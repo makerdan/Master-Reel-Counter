@@ -61,3 +61,4 @@
 - [Duplicate managed services](duplicate-managed-services.md) — a named stop can leave another instance alive; verify listeners before restarting.
 - [Bounded maintenance progress](bounded-maintenance-progress.md) — advance past failed attempts without losing retryability; batch success is not global completion.
 - [Bounded diagnostic reporters](bounded-diagnostic-reporters.md) — case summaries and output tails can omit assertion details; inspect failure artifacts before inferring a cause.
+- [Follow-up description budget](follow-up-description-budget.md) — count the complete rendered draft against the live callback limit before publication.

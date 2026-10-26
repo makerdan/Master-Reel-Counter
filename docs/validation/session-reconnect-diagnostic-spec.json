@@ -1,0 +1,35 @@
+{
+  "claim": "diagnose-session-reconnect-loop-1026",
+  "title": "Diagnose session reconnect loop",
+  "scope": "Read-only diagnosis of persistent Reconnecting in messages reported in development preview session 13. Inspect sanitized existing diagnostics and available authenticated browser evidence. Distinguish upgrade, authentication, room admission, heartbeat and client lifecycle failures; distinguish repeated failure, stale indicator and overlap. Deliver a revision-bound R1/R2/R3 handoff and evidence-based repair recommendation or precise blocker. No application or test edits, session data changes, authentication settings changes, deployment, service restarts, storage clearing, failure injection into live sessions or separate independent verification. Disposable diagnostic fixtures only through an available supported supervised route; report unavailable routes rather than bypassing the gate. Do not run validation against a pre-existing preview server or stop it without separate authorization.",
+  "tier": "test-heavy",
+  "why": "Only registered tier containing browser validation, necessary to distinguish the reported indicator from real authenticated connection and room recovery.",
+  "coverage": "docs/validation/manifest.json test-heavy browser-tests, unit-tests and vite-hmr-tests cover indicators, denied joins, room boundaries and upgrades. The 900000 ms tier and supported gate:run route do not replace incident observation. Inspect resource isolation before dispatch; an existing preview conflict or unavailable authenticated observation must be reported as blocked, not a diagnosis PASS.",
+  "approval": {
+    "reference": "Assigned native task 1026 and its current task description",
+    "direction": "Diagnose the reconnect loop without changing application behavior, real session records, authentication configuration or existing service lifecycles.",
+    "applicability": "This admission covers the unchanged read-only investigation and diagnostic handoff only; no repair implementation or disruptive runtime action is authorized."
+  },
+  "ignoredBaselines": [],
+  "ownedBaselines": [],
+  "regression": {
+    "form": "excluded",
+    "material": false,
+    "category": "internal",
+    "rationale": "Documentation-only diagnosis changes no application, test, authorization, recovery or resource lifecycle behavior. Later implementation needs its own material declaration and detecting recurrence guard."
+  },
+  "assertions": [
+    {
+      "requirement": "R1 observed socket failure boundary",
+      "check": "Identify sanitized observed upgrade result, open/close timing and reason, authentication or joined response, or explicitly record missing authenticated evidence and the exact blocker."
+    },
+    {
+      "requirement": "R2 retry and indicator lifecycle",
+      "check": "Correlate repeated failures with indicator transitions and distinguish transport open from joined. Do not claim stale state or socket overlap as incident causes without runtime evidence."
+    },
+    {
+      "requirement": "R3 repair recommendation and recurrence assertion",
+      "check": "Recommend only a repair supported by evidence or state the next capture needed; map planned regression scenarios to affected boundaries and observable assertions without editing tests."
+    }
+  ]
+}
