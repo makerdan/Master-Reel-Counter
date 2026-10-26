@@ -2303,7 +2303,7 @@ export async function registerRoutes(
         if (val !== undefined) safeBody[key] = val;
       }
       const [lk1, lk2] = deriveAdvisoryLockKeys(access.session.userId);
-      const { updated, encKey } = await db.transaction(async (tx) => {
+      const { updated, encKey, syncedPins } = await db.transaction(async (tx) => {
         await acquireSharedEncodingLock(tx, lk1, lk2);
         const key = await getEncryptionKey(access.session.userId);
         let updateData: any = safeBody;
@@ -2312,25 +2312,26 @@ export async function registerRoutes(
           .set({ ...updateData, updatedAt: new Date() })
           .where(eq(entries.id, entry.id))
           .returning();
-        return { updated: row, encKey: key };
+        const pinSync: Record<string, any> = {};
+        if (safeBody.reelTag !== undefined) pinSync.wireDetails = safeBody.reelTag;
+        if (safeBody.manufacturer !== undefined) pinSync.vendorCode = safeBody.manufacturer;
+        if (safeBody.footage !== undefined || safeBody.reelCount !== undefined) {
+          const count = Math.max(1, row.reelCount ?? 1);
+          pinSync.footage = row.footage == null ? null : row.footage / count;
+          pinSync.reelCount = row.reelCount;
+        }
+        // Use the returned persisted counterpart values, and commit both sides together.
+        const syncedPins = Object.keys(pinSync).length > 0;
+        if (syncedPins) {
+          await tx.update(pins).set({ ...pinSync, updatedAt: new Date() })
+            .where(eq(pins.entryId, entry.id));
+        }
+        return { updated: row, encKey: key, syncedPins };
       });
       const result = encKey && updated ? decryptEntry(updated, encKey) : updated;
 
-      {
-        const allSessionPins = await storage.getSessionPins(entry.sessionId);
-        const linkedPin = allSessionPins.find(p => p.entryId === entry.id);
-
-        if (linkedPin) {
-          const pinSync: Record<string, any> = {};
-          if (safeBody.reelTag !== undefined) pinSync.wireDetails = safeBody.reelTag;
-          if (safeBody.footage !== undefined) pinSync.footage = safeBody.footage;
-          if (safeBody.reelCount !== undefined) pinSync.reelCount = safeBody.reelCount;
-          if (safeBody.manufacturer !== undefined) pinSync.vendorCode = safeBody.manufacturer;
-          if (Object.keys(pinSync).length > 0) {
-            await storage.updatePin(linkedPin.id, pinSync);
-            broadcastToSession(entry.sessionId, { type: "sync", entity: "pins", sessionId: entry.sessionId });
-          }
-        }
+      if (syncedPins) {
+        broadcastToSession(entry.sessionId, { type: "sync", entity: "pins", sessionId: entry.sessionId });
       }
 
       if (safeBody.section !== undefined || safeBody.aisle !== undefined) {

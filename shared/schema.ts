@@ -7,6 +7,7 @@ import {
   serial,
   integer,
   real,
+  doublePrecision,
   timestamp,
   boolean,
   uniqueIndex,
@@ -181,7 +182,8 @@ export const pins = pgTable("pins", {
   reelCount: integer("reel_count").default(1),
   wireDetails: text("wire_details"),
   vendorCode: text("vendor_code"),
-  footage: integer("footage"),
+  // Per-reel base feet; entry totals need not divide evenly by the reel count.
+  footage: doublePrecision("footage"),
   flagged: boolean("flagged").default(false),
   flagReason: text("flag_reason"),
   draftClientId: text("draft_client_id"),

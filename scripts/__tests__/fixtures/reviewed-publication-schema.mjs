@@ -28,6 +28,8 @@ export function reviewedPublicationFixture(candidate) {
     schemaState: {
       columns: candidate.schemaState.columns
         .filter((c) => !candidateOnlyColumns.has(`${c.table_name}.${c.column_name}`))
+        .map((c) => c.table_name === "pins" && c.column_name === "footage"
+          ? { ...c, data_type: "integer", udt_name: "int4" } : c)
         .map((c) => c.table_name === "user_settings" && c.column_name === "photo_quality"
           ? { ...c, column_default: "85" } : { ...c })
         .concat([

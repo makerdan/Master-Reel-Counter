@@ -109,7 +109,7 @@ export default function SingleEntryMode({
     reelTag: editingEntry?.reelTag || "",
     wireType: editingEntry?.wireType || "",
     gauge: editingEntry?.gauge || "",
-    footage: editingEntry?.footage ? toDisplayUnit(editingEntry.footage, (entrySettings?.defaultUnit as UnitType) || "feet").toString() : "",
+    footage: editingEntry?.footage != null ? toDisplayUnit(editingEntry.footage, currentUnit).toString() : "",
     color: editingEntry?.color || "",
     manufacturer: editingEntry?.manufacturer || "",
     notes: editingEntry?.notes || "",
@@ -121,6 +121,9 @@ export default function SingleEntryMode({
   );
   const [receivingChecked, setReceivingChecked] = useState(editingEntry?.aisle?.toLowerCase() === "receiving" || false);
   const [footageOverride, setFootageOverride] = useState(!!editingEntry);
+  // Display-unit rounding must never become a new persisted total on an edit.
+  const editTotalFeet = useRef<number | null>(editingEntry?.footage ?? null);
+  const catalogEdited = useRef(false);
   const preReceivingSnapshot = useRef<{ aisle: string; section: string } | null>(null);
   const lastMatchedCatalog = useRef<string | null>(null);
   const userClearedFields = useRef<Set<string>>(new Set());
@@ -182,6 +185,8 @@ export default function SingleEntryMode({
 
   useEffect(() => {
     if (editingEntry) {
+      editTotalFeet.current = editingEntry.footage ?? null;
+      catalogEdited.current = false;
       const corrupted = getCorruptedFields(editingEntry);
       setCorruptedFields(corrupted);
       originalCorruptedRef.current = corrupted;
@@ -193,7 +198,7 @@ export default function SingleEntryMode({
         reelTag: clearSentinel(editingEntry.reelTag),
         wireType: clearSentinel(editingEntry.wireType),
         gauge: clearSentinel(editingEntry.gauge),
-        footage: editingEntry.footage && editingEntry.reelCount && editingEntry.reelCount > 1 ? Math.round(toDisplayUnit(editingEntry.footage, currentUnit) / editingEntry.reelCount).toString() : editingEntry.footage ? toDisplayUnit(editingEntry.footage, currentUnit).toString() : "",
+        footage: editingEntry.footage != null ? toDisplayUnit(editingEntry.footage, currentUnit).toString() : "",
         color: clearSentinel(editingEntry.color),
         manufacturer: clearSentinel(editingEntry.manufacturer),
         notes,
@@ -214,6 +219,15 @@ export default function SingleEntryMode({
       setForm(prev => ({ ...prev, aisle: entrySettings.defaultAislePrefix! }));
     }
   }, [editingEntry, entrySettings?.defaultAislePrefix]);
+
+  useEffect(() => {
+    if (editingEntry) {
+      setForm(f => ({
+        ...f,
+        footage: editTotalFeet.current == null ? "" : toDisplayUnit(editTotalFeet.current, currentUnit).toString(),
+      }));
+    }
+  }, [currentUnit]);
 
   useEffect(() => {
     if (editingEntry) return;
@@ -250,6 +264,7 @@ export default function SingleEntryMode({
   };
 
   useEffect(() => {
+    if (editingEntry && !catalogEdited.current) return;
     const match = getCatalogMatch(form.reelTag);
     if (match) {
       if (match.conductors && !form.conductors && !userClearedFields.current.has("conductors")) {
@@ -269,7 +284,8 @@ export default function SingleEntryMode({
           userClearedFields.current.delete("manufacturer");
           setFootageOverride(false);
           const reelCount = Math.max(1, parseInt(form.reelCount) || 1);
-          setForm(f => ({ ...f, footage: (toDisplayUnit(match.footage!, currentUnit) * reelCount).toString() }));
+          if (editingEntry) editTotalFeet.current = match.footage * reelCount;
+          setForm(f => ({ ...f, footage: (editingEntry ? toDisplayUnit(match.footage! * reelCount, currentUnit) : toDisplayUnit(match.footage!, currentUnit) * reelCount).toString() }));
         }
       } else {
         lastMatchedCatalog.current = match.catalog;
@@ -282,6 +298,8 @@ export default function SingleEntryMode({
   }, [form.reelTag]);
 
   useEffect(() => {
+    // Count-only edits retain the total; only selecting a catalog supplies a new total.
+    if (editingEntry) return;
     if (!footageOverride) {
       const match = getCatalogMatch(form.reelTag);
       if (match?.footage) {
@@ -448,6 +466,10 @@ export default function SingleEntryMode({
 
   const update = (field: string, value: string) => {
     markDirty(true);
+    if (field === "reelTag") catalogEdited.current = true;
+    if (field === "footage" && editingEntry) {
+      editTotalFeet.current = value === "" ? null : toBaseFeet(Number(value), currentUnit);
+    }
     setForm((f) => ({ ...f, [field]: value }));
     if (errors[field]) {
       setErrors((e) => { const n = { ...e }; delete n[field]; return n; });
@@ -464,6 +486,7 @@ export default function SingleEntryMode({
   const applyCatalogMatch = (match: ParsedCatalogEntry) => {
     markDirty(true);
     const reelCount = Math.max(1, parseInt(form.reelCount) || 1);
+    if (editingEntry && match.footage != null) editTotalFeet.current = match.footage * reelCount;
     lastMatchedCatalog.current = match.catalog;
     userClearedFields.current.clear();
     setFootageOverride(false);
@@ -478,7 +501,7 @@ export default function SingleEntryMode({
         ...f,
         reelTag: match.catalog,
         manufacturer: f.manufacturer || (uniqueVendor ?? ""),
-        footage: match.footage ? (toDisplayUnit(match.footage, currentUnit) * reelCount).toString() : f.footage,
+        footage: match.footage ? (editingEntry ? toDisplayUnit(match.footage * reelCount, currentUnit) : toDisplayUnit(match.footage, currentUnit) * reelCount).toString() : f.footage,
         conductors: f.conductors || match.conductors || "",
         notes,
       };
@@ -493,7 +516,7 @@ export default function SingleEntryMode({
     const newErrors: Record<string, string> = {};
     if (!form.aisle.trim()) newErrors.aisle = "Aisle is required";
     if (!isReceiving && !form.section.trim()) newErrors.section = "Section is required";
-    if (form.footage && (isNaN(parseInt(form.footage)) || parseInt(form.footage) < 1)) newErrors.footage = "Must be a positive number";
+    if (form.footage && (isNaN(parseInt(form.footage)) || parseInt(form.footage) < 0)) newErrors.footage = "Must be zero or a positive number";
     setErrors(newErrors);
     setTouched({ aisle: true, section: true, footage: true });
     return Object.keys(newErrors).length === 0;
@@ -503,7 +526,7 @@ export default function SingleEntryMode({
     mutationFn: async () => {
       const reelCount = Math.max(1, parseInt(form.reelCount) || 1);
       const displayFootage = form.footage ? parseInt(form.footage) : null;
-      const totalFootage = displayFootage !== null ? toBaseFeet(displayFootage, currentUnit) : null;
+      const totalFootage = editingEntry ? editTotalFeet.current : displayFootage !== null ? toBaseFeet(displayFootage, currentUnit) : null;
       const sectionValue = isReceiving && !form.section.trim() ? "000" : form.section;
       const body: Record<string, unknown> = {
         aisle: form.aisle,
@@ -867,6 +890,7 @@ export default function SingleEntryMode({
             enterKeyHint="next"
             data-testid="input-reel-count"
           />
+          {editingEntry && <p className="text-xs text-muted-foreground">Changing reels keeps the total footage.</p>}
         </div>
         <div className="space-y-1">
           <Label className="text-xs underline">Total Footage ({uLabel}):</Label>
@@ -880,7 +904,7 @@ export default function SingleEntryMode({
             }}
             onBlur={() => markTouched("footage")}
             onKeyDown={(e) => { if (e.key === "-" || e.key === "." || e.key === "e" || e.key === "+") e.preventDefault(); }}
-            min={1}
+            min={0}
             step={1}
             inputMode="numeric"
             placeholder="Auto or enter manually"
@@ -888,6 +912,7 @@ export default function SingleEntryMode({
             className={touched.footage && errors.footage ? "border-destructive" : ""}
             data-testid="input-footage"
           />
+          {editingEntry && <p className="text-xs text-muted-foreground">Combined length of all reels, not length per reel.</p>}
           {touched.footage && errors.footage && (
             <p className="text-xs text-destructive" data-testid="error-footage">{errors.footage}</p>
           )}

@@ -12,7 +12,7 @@ import {
   writeSessionKey,
   clearIdentityScopedBrowserState,
 } from "@/lib/storageKeys";
-import reelIconPath from "@assets/Master_Reel_Counter_-_i001_1776633528982.png";
+const reelIconPath = "/favicon.png";
 import { useQuery, useMutation } from "@tanstack/react-query";
 import { useLocation } from "wouter";
 import {

@@ -33,7 +33,7 @@ const REVIEWED_MIGRATION_NAMES = [
 export const REVIEWED_PUBLICATION_TRANSITION = Object.freeze({
   schemaName: "public",
   legacyFingerprint: "dad8f2e20ffdf33fa056d5e0bb384ea7489b3464e131d4c70e5f5cb949c26764",
-  candidateFingerprint: "a71e8c45bff0a02298b691e89f8968d03a5105afb8259f6e8b8fd0affd22373f",
+  candidateFingerprint: "ae2154a79884211cc472bcab3ce0b754c5bc3c9a0a53b42cabd062d1f29fbf73",
 });
 
 export class ReleaseSchemaPreflightError extends Error {

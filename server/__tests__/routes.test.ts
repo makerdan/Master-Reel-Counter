@@ -8,6 +8,21 @@ import
 import assert from "node:assert/strict"
 ;
 import sharp from "sharp";
+import { committedPinFootagePatch } from "../../shared/committed-pin-footage";
+
+test("committed pin metadata/count-only edits omit rounded footage; explicit edits retain null and zero", () => {
+  for (const total of [101, 100, null, 0]) {
+    for (const count of [1, 2, 3]) {
+      const patch = committedPinFootagePatch(undefined, count);
+      assert.deepEqual(patch, {});
+      assert.equal(({ footage: total, ...patch }).footage, total);
+    }
+  }
+  assert.deepEqual(committedPinFootagePatch(50.5, 2), { footage: 101 });
+  assert.deepEqual(committedPinFootagePatch(49, 2), { footage: 98 });
+  assert.deepEqual(committedPinFootagePatch(null, 2), { footage: null });
+  assert.deepEqual(committedPinFootagePatch(0, 2), { footage: 0 });
+});
 import { Readable } from "node:stream";
 import {
   acquireLabelScanSlot,

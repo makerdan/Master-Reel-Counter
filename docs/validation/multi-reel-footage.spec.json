@@ -1,0 +1,28 @@
+{
+  "claim": "multi-reel-footage-replacement-1022",
+  "title": "Fix multi-reel footage consistency",
+  "scope": "Implement the approved replacement task 1022, not archived task 980. Entry footage is total base feet; pin footage is per-reel base feet. Preserve original entry totals on unchanged, notes-only, reel-count-only and unit-switch edits; initialize the Total Footage input without division or rounding beyond display conversion. Explicit manual footage changes replace the total; explicit catalog selection retains existing catalog-times-count defaults. Preserve null and zero distinctly. Derive linked pin length from the persisted updated entry total and effective count for combined and partial PATCH requests, transactionally with the entry update. Support non-divisible totals with a fractional pin footage storage type and a non-reinterpreting migration; no bulk data repair. Final Results must use entry-total fallback without multiplying again. Preserve creation flows and global unit conversion. Add real UI/API disposable-data tests in tests/entry-footage.spec.ts for feet/meters, repeated 100/101 saves, notes-only, explicit total/count edits, null and one-reel controls, linked partial PATCH and missing-pin fallback. Add workbook content comparisons in tests/export.spec.ts. No upload/AI/offline changes, production data edits or deployment. Maintain docs/validation/multi-reel-footage-delivery.md with R1/R2/R3 evidence. Independent verification not selected.",
+  "tier": "test-standard",
+  "why": "The owner explicitly authorized test-heavy to test-standard for this task only. Standard remains final acceptance, not a replacement claim of browser coverage. Completion feedback adds the committed Photos pin edit path to the same lossless total contract. Add a browser regression but report it unexecuted under standard, and run detecting serialization unit coverage in standard. Preserve historical browser evidence for the other edit path and unresolved sign-in timeout.",
+  "coverage": "docs/validation/manifest.json test-standard has a 300000 ms budget and typecheck, storage-lint, port-reference-scan, storage-lint-contract, unit-tests, clerk-release-contract, vite-hmr-tests and manifest-parity. Historical R1/R2/R3 browser coverage comes from heavy runs deb8f326-3594-4d2a-a7c7-c47cd33c9112, 0d2adc8a-7df3-480c-99f7-46cbd95c0bff and e7cafc94-1f83-48d9-8adc-3606bc4232eb, with all footage-specific cases passing; those whole runs remain FAIL. No application or test changes follow that evidence. Standard does not rerun browser tests. Use only the amended bound gate:run route.",
+  "approval": {
+    "reference": "Assigned task 1022 in the active conversation",
+    "direction": "Fix multi-reel footage consistency and deliver R1/R2/R3 regression coverage. The owner approved existing favicon substitution and then answered: Investigate the sign-in failure. Also, I authorize a validation tier change to test-standard for this task only. Amend heavy to standard without changing global tiers, preserving historical failed browser outcomes and prior passing footage-specific assertions. Investigate existing sign-in evidence read-only; do not claim the unresolved session timeout is fixed or browser-covered by standard.",
+    "applicability": "This specification implements the supplied total-versus-per-reel contract, including fractional per-reel storage necessary to retain non-divisible totals; it does not repair production records or change units or reel-count types."
+  },
+  "ignoredBaselines": [],
+  "ownedBaselines": [],
+  "assertions": [
+    { "requirement": "R1 lossless editing", "check": "Actual edit-dialog unchanged and notes-only repeated saves of 100 and 101 feet with count two preserve exact API totals in feet and meters; explicit total/count edits and null controls retain the declared contract." },
+    { "requirement": "R2 independent linked persistence", "check": "Combined, count-only and footage-only PATCH requests on committed pin-entry pairs retain total and derived per-reel length, including 101/2, null and count one, independently of the UI save path." },
+    { "requirement": "R3 reported totals", "check": "Reloaded Final Results and parsed workbook totals equal persisted entry totals after updates; missing pin footage falls back to the entry total without multiplying twice." }
+  ],
+  "regression": {
+    "form": "normal",
+    "material": true,
+    "rationale": "Repairs silent persisted quantity corruption and inflated reported totals in existing multi-reel editing.",
+    "covers": "F-002 unchanged multi-reel edit division and meter round-trip drift; F-003 linked entry-total PATCH copied as per-reel length and multiplied again, including partial updates and missing footage.",
+    "testLocation": "tests/entry-footage.spec.ts; tests/export.spec.ts",
+    "assertion": "Real dialog repeated saves retain exact 100/101 base-foot totals; independent committed pair PATCH cases retain total/count per-reel length and null; reload Final Results and parse workbook cells to assert total parity and missing-pin fallback."
+  }
+}

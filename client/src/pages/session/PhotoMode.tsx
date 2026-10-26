@@ -27,6 +27,7 @@ import {
   Sheet, SheetContent,
 } from "@/components/ui/sheet";
 import { apiRequest, queryClient } from "@/lib/queryClient";
+import { committedPinFootagePatch } from "@shared/committed-pin-footage";
 import { createEntryOperationId, createEntryWithOfflineFallback } from "@/lib/offlineEntryCreate";
 import { saveToQueue } from "@/lib/offlineQueue";
 import { useUpload } from "@/hooks/use-upload";
@@ -202,6 +203,8 @@ export default function PhotoMode({ sessionId, photos, navigateToPhotoId, naviga
   const [relabelIsCommitted, setRelabelIsCommitted] = useState(false);
   const [editingCommittedPinId, setEditingCommittedPinId] = useState<string | null>(null);
   const [committedEditState, setCommittedEditState] = useState<{ label: string; wireDetails: string; vendorCode: string; footage: string; reelCount: string }>({ label: "", wireDetails: "", vendorCode: "", footage: "", reelCount: "1" });
+  const committedOriginalTotal = useRef<number | null>(null);
+  const committedEditedFeet = useRef<number | null | undefined>(undefined);
   const [committedCatalogSuggestions, setCommittedCatalogSuggestions] = useState<ParsedCatalogEntry[]>([]);
   const [showCommittedCatalogSuggestions, setShowCommittedCatalogSuggestions] = useState(false);
   const dragRef = useRef<{
@@ -1327,8 +1330,10 @@ export default function PhotoMode({ sessionId, photos, navigateToPhotoId, naviga
     if (committed) {
       const matchedEntry = committed.entryId && sessionEntries ? sessionEntries.find(e => e.id === committed.entryId) : null;
       const rc = matchedEntry?.reelCount && matchedEntry.reelCount > 0 ? matchedEntry.reelCount : (committed.reelCount || 1);
-      const totalFt = matchedEntry?.footage ? Number(matchedEntry.footage) : null;
+      const totalFt = matchedEntry?.footage != null ? Number(matchedEntry.footage) : null;
       const perReelFt = totalFt !== null ? totalFt / rc : null;
+      committedOriginalTotal.current = totalFt;
+      committedEditedFeet.current = undefined;
       setEditingCommittedPinId(pinId);
       setCommittedEditState({
         label: committed.label,
@@ -1341,6 +1346,15 @@ export default function PhotoMode({ sessionId, photos, navigateToPhotoId, naviga
       setShowCommittedCatalogSuggestions(false);
     }
   }, [localPins, committedPins, sessionEntries, currentUnit]);
+
+  useEffect(() => {
+    if (!editingCommittedPinId) return;
+    const count = Math.max(1, parseInt(committedEditState.reelCount) || 1);
+    const feet = committedEditedFeet.current !== undefined
+      ? committedEditedFeet.current
+      : committedOriginalTotal.current === null ? null : committedOriginalTotal.current / count;
+    setCommittedEditState(s => ({ ...s, footage: feet === null ? "" : String(toDisplayUnit(feet, currentUnit)) }));
+  }, [currentUnit, committedEditState.reelCount, editingCommittedPinId]);
 
   const applyRelabel = useCallback(async () => {
     if (!relabelPinId || !relabelValue.trim()) return;
@@ -1368,9 +1382,10 @@ export default function PhotoMode({ sessionId, photos, navigateToPhotoId, naviga
   }, [relabelPinId, relabelValue, relabelIsCommitted, committedPins, sessionId]);
 
   const applyCommittedCatalogMatch = useCallback((match: ParsedCatalogEntry) => {
+    if (match.footage != null) committedEditedFeet.current = match.footage;
     setCommittedEditState(s => {
       const updates: Partial<typeof s> = { wireDetails: match.catalog };
-      if (match.footage) {
+      if (match.footage != null) {
         updates.footage = String(toDisplayUnit(match.footage, currentUnit));
       }
       return { ...s, ...updates };
@@ -1384,8 +1399,6 @@ export default function PhotoMode({ sessionId, photos, navigateToPhotoId, naviga
     const pin = committedPins.find(p => p.id === editingCommittedPinId);
     if (!pin?.dbId) return;
     const newLabel = committedEditState.label.trim();
-    const displayFootage = committedEditState.footage ? Number(committedEditState.footage) : null;
-    const parsedFootage = displayFootage !== null && Number.isFinite(displayFootage) ? toBaseFeet(displayFootage, currentUnit) : null;
     const parsedReelCount = committedEditState.reelCount ? parseInt(committedEditState.reelCount) : 1;
 
     try {
@@ -1394,11 +1407,10 @@ export default function PhotoMode({ sessionId, photos, navigateToPhotoId, naviga
         setCommittedPins(prev => prev.map(p => p.id === editingCommittedPinId ? { ...p, label: newLabel } : p));
       }
       if (pin.entryId) {
-        const totalFootage = parsedFootage ? parsedFootage * (parsedReelCount > 0 ? parsedReelCount : 1) : undefined;
         await apiRequest("PATCH", `/api/entries/${pin.entryId}`, {
           reelTag: committedEditState.wireDetails || undefined,
           manufacturer: committedEditState.vendorCode || undefined,
-          footage: totalFootage,
+          ...committedPinFootagePatch(committedEditedFeet.current, parsedReelCount > 0 ? parsedReelCount : 1),
           reelCount: parsedReelCount > 0 ? parsedReelCount : 1,
         });
       }
@@ -3460,11 +3472,15 @@ export default function PhotoMode({ sessionId, photos, navigateToPhotoId, naviga
             </div>
             <div className="grid grid-cols-2 gap-3">
               <div>
-                <label className="text-[11px] font-medium text-muted-foreground mb-0.5 block">Footage ({uLabel}):</label>
+                <label className="text-[11px] font-medium text-muted-foreground mb-0.5 block">Per-reel footage ({uLabel}):</label>
                 <Input
                   type="number"
                   value={committedEditState.footage}
-                  onChange={(e) => setCommittedEditState(s => ({ ...s, footage: e.target.value }))}
+                  onChange={(e) => {
+                    const value = e.target.value;
+                    committedEditedFeet.current = value === "" ? null : toBaseFeet(Number(value), currentUnit);
+                    setCommittedEditState(s => ({ ...s, footage: value }));
+                  }}
                   className="h-8 text-sm"
                   data-testid="input-committed-footage"
                 />
@@ -3481,6 +3497,7 @@ export default function PhotoMode({ sessionId, photos, navigateToPhotoId, naviga
                 />
               </div>
             </div>
+            <p className="text-xs text-muted-foreground">Changing only the reel count preserves total footage. Editing per-reel footage sets a new total across all reels.</p>
             <div className="flex gap-2 pt-1">
               <Button
                 variant="outline"

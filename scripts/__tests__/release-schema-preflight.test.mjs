@@ -598,18 +598,29 @@ test("release-critical migration SQL executes against an isolated PostgreSQL tar
         }],
       );
       const previousCandidate = structuredClone(schema);
+      previousCandidate.schemaState.columns = previousCandidate.schemaState.columns.map(c =>
+        c.table_name === "pins" && c.column_name === "footage"
+          ? { ...c, data_type: "integer", udt_name: "int4" } : c);
       previousCandidate.schemaState.columns = previousCandidate.schemaState.columns.filter((c) =>
         !(c.table_name === "folders" && c.column_name === "trashed_from_parent_folder_id"));
       assert.equal(
         releaseSchemaFingerprint(previousCandidate),
         "ab7c906a008a22f19d2c976cab07f15b57180009ec564e0bc73b007c4d74063c",
-        "the entire previous candidate differs only by the reviewed folder snapshot column",
+        "the previous candidate differs only by the folder snapshot column and fractional pin storage",
       );
       assert.equal(
         releaseSchemaFingerprint(schema),
         REVIEWED_PUBLICATION_TRANSITION.candidateFingerprint,
         "a changed candidate schema needs a fresh review of the transition pair",
       );
+      await client.query("BEGIN");
+      try {
+        await client.query("ALTER TABLE pins ALTER COLUMN footage TYPE integer");
+        await client.query(await readFile(resolve(root, "migrations/0030_pin_fractional_footage.sql"), "utf8"));
+        assert.deepEqual(compareReleaseSchema(schema, await readReleaseSchema(client)), []);
+      } finally {
+        await client.query("ROLLBACK");
+      }
       assert.equal(
         (await assertPublicationSchema(client, { expectedSchema: schema })).mode,
         "current",

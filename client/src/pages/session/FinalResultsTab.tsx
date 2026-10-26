@@ -256,14 +256,16 @@ export default function FinalResultsTab({
       const aisle = photo?.aisle || "";
       const section = photo?.section || "";
       const reelCount = pin.reelCount ?? entry?.reelCount ?? 1;
-      const footage = pin.footage ?? entry?.footage ?? null;
+      const footage = pin.footage ?? (entry?.footage != null ? entry.footage / Math.max(1, reelCount) : null);
+      // A linked entry already stores the combined length, including indivisible totals.
+      const totalFootage = entry?.footage ?? (pin.footage != null ? pin.footage * reelCount : null);
 
       if (!map.has(key)) {
         map.set(key, { catalog, vendorCode, totalReels: 0, totalFootage: 0, locations: [] });
       }
       const row = map.get(key)!;
       row.totalReels += reelCount;
-      row.totalFootage += (footage != null ? footage * reelCount : 0);
+      row.totalFootage += totalFootage ?? 0;
       const pinLabel = pin.label ? `Pin ${pin.label}` : undefined;
       const locExtra = { photoId: pin.photoId, pinId: pin.id };
       row.locations.push({ aisle, section, reelCount, footage, ...(pinLabel !== undefined ? { pinLabel } : {}), ...locExtra });

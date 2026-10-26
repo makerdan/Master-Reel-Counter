@@ -15,6 +15,45 @@ import {
   createSessionViaApi,
   createEntryViaApi,
 } from "./fixtures";
+import { createLinkedFootageEntry, readFootagePair, dismissWelcome } from "./footage-helpers";
+
+test("multi-reel workbook total agrees with persisted entries and Final Results after partial edits", async ({ page, request }) => {
+  test.setTimeout(90_000);
+  const settings = await (await request.get("/api/settings")).json();
+  try {
+    expect((await request.patch("/api/settings", { data: { defaultUnit: "feet" } })).ok()).toBe(true);
+    const session = await createSessionViaApi(request);
+    const entry = await createLinkedFootageEntry(request, session.id);
+    for (const patch of [{ footage: 101 }, { reelCount: 2 }]) {
+      const response = await request.patch(`/api/entries/${entry.id}`, { data: patch });
+      expect(response.ok(), await response.text()).toBe(true);
+    }
+    const pair = await readFootagePair(request, session.id, entry.id);
+    expect(pair.entry.footage).toBe(101);
+    expect(pair.pin.footage).toBe(50.5);
+    await page.goto(`/session/${session.id}?tab=results`);
+    await dismissWelcome(page);
+    await expect(page.getByTestId("text-footage-0")).toHaveText("101");
+    await page.getByTestId("button-export").click();
+    const downloaded = page.waitForEvent("download");
+    await page.getByTestId("button-export-excel").click();
+    const download = await downloaded;
+    const path = await download.path();
+    expect(path).not.toBeNull();
+    const { default: ExcelJS } = await import("exceljs");
+    const workbook = new ExcelJS.Workbook();
+    await workbook.xlsx.readFile(path!);
+    const worksheet = workbook.getWorksheet("Reel Count")!;
+    const summaryRows: import("exceljs").Row[] = [];
+    worksheet.eachRow(row => {
+      if (row.getCell(1).value === "FOOTAGE-CHECK" && row.getCell(3).value === 2) summaryRows.push(row);
+    });
+    expect(summaryRows.length).toBeGreaterThan(0);
+    expect(summaryRows.some(row => row.getCell(4).value === 101)).toBe(true);
+  } finally {
+    expect((await request.patch("/api/settings", { data: { defaultUnit: settings.defaultUnit } })).ok()).toBe(true);
+  }
+});
 
 test.describe("export checks @export", () => {
   test("Excel export initiates a non-empty .xlsx download from the UI", async ({
