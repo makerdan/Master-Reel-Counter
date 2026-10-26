@@ -200,11 +200,25 @@ test.describe("mobile layout parity @mobile", () => {
     await installWebSocketMockCompatibility(page);
     await page.addInitScript(() => {
       const tracked: WebSocket[] = [];
+      const joinedSessionIds: number[] = [];
       (window as unknown as Record<string, unknown>).__testWsSockets = tracked;
+      (window as unknown as Record<string, unknown>).__testWsJoinedSessionIds = joinedSessionIds;
       const OrigWS = window.WebSocket;
       const PatchedWS = function (this: WebSocket, url: string, protocols?: string | string[]) {
         const ws = new OrigWS(url, protocols);
-        tracked.push(ws);
+        // Vite opens a socket before the session screen mounts. It is not the
+        // realtime room socket and must not satisfy readiness or be closed.
+        if (new URL(url, window.location.href).pathname === "/ws") {
+          tracked.push(ws);
+          ws.addEventListener("message", (event) => {
+            try {
+              const message = JSON.parse(event.data);
+              if (message.type === "joined" && typeof message.sessionId === "number") {
+                joinedSessionIds.push(message.sessionId);
+              }
+            } catch { /* Not an application JSON frame. */ }
+          });
+        }
         return ws;
       } as unknown as typeof WebSocket;
       PatchedWS.prototype = OrigWS.prototype;
@@ -225,11 +239,13 @@ test.describe("mobile layout parity @mobile", () => {
     await page.goto(`/session/${sess.id}`);
     await page.waitForLoadState("domcontentloaded");
 
-    // Wait until the app has created at least one WebSocket (tracked by PatchedWS)
-    await page.waitForFunction(() => {
-      const sockets = (window as unknown as Record<string, WebSocket[]>).__testWsSockets ?? [];
-      return Array.isArray(sockets) && sockets.length > 0;
-    }, undefined, { timeout: 10_000 });
+    // Force a drop only after actual room admission, not transport creation.
+    // Otherwise this test can close only Vite, or a still-connecting mock, and
+    // accidentally rely on an unrelated server authentication failure.
+    await page.waitForFunction((sessionId) => {
+      const joined = (window as unknown as Record<string, number[]>).__testWsJoinedSessionIds ?? [];
+      return joined.includes(sessionId);
+    }, sess.id, { timeout: 15_000 });
 
     // Close all tracked sockets while online → triggers wsStatus=reconnecting.
     // Don't filter by readyState because _WebSocketMock may not proxy it correctly.

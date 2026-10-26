@@ -168,9 +168,11 @@ export async function getVerifiedIdentityAliases(req: Request, canonicalUserId: 
   return getPersistedIdentityAliases(auth.userId, canonicalUserId);
 }
 
-async function clerkIdentity(req: Request): Promise<NormalizedUser | undefined> {
-  const auth = getAuth(req);
-  if (!auth.userId) return undefined;
+// Both transports must normalize the same verified SDK auth result. In
+// particular, a WebSocket upgrade is not decorated by clerkMiddleware, and
+// assigning a plain AuthObject to req.auth does not satisfy getAuth's contract.
+async function clerkIdentity(auth: ReturnType<typeof getAuth> | null): Promise<NormalizedUser | undefined> {
+  if (!auth?.userId) return undefined;
   const claims = (auth.sessionClaims ?? {}) as Record<string, unknown>;
   const resolved = await resolveClerkAccount(auth.userId);
   let {
@@ -236,7 +238,7 @@ async function clerkIdentity(req: Request): Promise<NormalizedUser | undefined> 
   };
 }
 async function resolveIdentity(req: Request): Promise<NormalizedUser | undefined> {
-  return clerkIdentity(req);
+  return clerkIdentity(getAuth(req));
 }
 
 export const isAuthenticated: RequestHandler = async (req, res, next) => {
@@ -269,6 +271,5 @@ export async function authenticateWebSocketRequest(req: Request): Promise<Normal
       }),
     },
   });
-  (req as any).auth = state.toAuth();
-  return resolveIdentity(req);
+  return clerkIdentity(state.toAuth());
 }

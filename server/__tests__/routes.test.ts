@@ -34,6 +34,7 @@ import {
 import { cropPhoto } from "../lib/cropPhoto";
 import { registerSessionAuthorizationTests } from "./session-authorization-cases";
 import { registerBoundedResourceTests } from "./bounded-resource-cases";
+import { registerRealtimeAuthAdapterTests } from "./realtime-auth-adapter-cases";
 import { authorizeLabelScanPins } from "../lib/labelScanAuthorization";
 
 test("label scan identifiers reject malformed and duplicate inputs before lookups", async () => {
@@ -2564,6 +2565,7 @@ type PatchRouteTestContext = {
 };
 
 registerBoundedResourceTests(buildProductionPatchRouteContext);
+registerRealtimeAuthAdapterTests(createIsolatedPatchTestSchema);
 
 type ConfigurablePoolOptions = {
   max?: number;
