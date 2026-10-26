@@ -3,11 +3,11 @@ import { queryClient } from "@/lib/queryClient";
 
 type MessageHandler = (msg: any) => void;
 /**
- * `"connecting"`   – initial connection attempt before any successful open.
+ * `"connecting"`   – initial attempts before room admission.
  *                    No reconnect UI should appear for this state.
- * `"connected"`    – WebSocket is open and live.
- * `"reconnecting"` – a prior successful connection was lost; back-off timer
- *                    is running. This is the state consumers should use to
+ * `"connected"`    – current WebSocket has confirmed room admission.
+ * `"reconnecting"` – prior room admission was lost; retry is pending or the
+ *                    new socket is awaiting admission. Consumers use this to
  *                    show a "Reconnecting…" indicator.
  */
 export type WsStatus = "connecting" | "connected" | "reconnecting" | "access-denied";
@@ -17,6 +17,8 @@ const WS_RECONNECT_BASE_MS = 1_000;
 const WS_RECONNECT_CAP_MS = 30_000;
 const WS_RECONNECT_JITTER_MS = 500;
 const WS_BUFFER_MAX = 20;
+// Unlike transport silence, admission must finish even when pongs keep arriving.
+const WS_ADMISSION_TIMEOUT_MS = 15_000;
 
 // Client sends an application-level ping every 25 s on idle connections.
 // The server echoes { type: "pong" } which resets the silence timer.
@@ -35,6 +37,10 @@ export function useSessionWebSocket(
   const reconnectDelayRef = useRef(WS_RECONNECT_BASE_MS);
   const pendingBufferRef = useRef<string[]>([]);
   const hasEverConnectedRef = useRef(false);
+  const admittedSocketRef = useRef<WebSocket | null>(null);
+  const clearConnectionTimersRef = useRef<(() => void) | null>(null);
+  const sessionIdRef = useRef(sessionId);
+  sessionIdRef.current = sessionId;
 
   // Two-level reconnect guard:
   //
@@ -69,28 +75,42 @@ export function useSessionWebSocket(
   const refreshingTimerRef = useRef<ReturnType<typeof setTimeout>>();
 
   const safeSend = useCallback((data: string) => {
+    if (!sessionId || sessionIdRef.current !== sessionId || !shouldReconnectRef.current) return;
     const ws = wsRef.current;
-    if (ws && ws.readyState === WebSocket.OPEN) {
+    if (ws && admittedSocketRef.current === ws && ws.readyState === WebSocket.OPEN) {
       ws.send(data);
     } else {
       if (pendingBufferRef.current.length < WS_BUFFER_MAX) {
         pendingBufferRef.current.push(data);
       }
     }
-  }, []);
+  }, [sessionId]);
 
   // connect is keyed only on sessionId (and the stable safeSend). Callbacks
   // (onMessage, userInfo) are read from refs so they never cause reconnects.
   const connect = useCallback(() => {
-    if (!sessionId) return;
+    if (!sessionId || sessionIdRef.current !== sessionId || !shouldReconnectRef.current) return;
 
     // Capture a connection-specific ID so this socket's onclose can detect
     // whether it has been superseded by cleanup or a newer connection.
     const myId = ++connectionIdRef.current;
+    clearConnectionTimersRef.current?.();
+    clearTimeout(refreshingTimerRef.current);
+    setIsRefreshing(false);
+    admittedSocketRef.current = null;
+    wsRef.current?.close();
+    clearTimeout(reconnectTimerRef.current);
+    setWsStatus(hasEverConnectedRef.current ? "reconnecting" : "connecting");
+    setReconnectDelayMs(null);
 
     const protocol = window.location.protocol === "https:" ? "wss:" : "ws:";
     const ws = new WebSocket(`${protocol}//${window.location.host}/ws`);
     wsRef.current = ws;
+    let closed = false;
+    let admitted = false;
+    const isCurrent = () => !closed && shouldReconnectRef.current &&
+      myId === connectionIdRef.current && sessionIdRef.current === sessionId &&
+      wsRef.current === ws;
 
     // Silence-detection: close the socket if no message arrives for
     // WS_SILENCE_TIMEOUT_MS. The browser WebSocket API cannot observe native
@@ -99,11 +119,20 @@ export function useSessionWebSocket(
     // Any other inbound message also resets the timer.
     let silenceTimer: ReturnType<typeof setTimeout> | null = null;
     let pingInterval: ReturnType<typeof setInterval> | null = null;
+    let admissionTimer: ReturnType<typeof setTimeout> | null = null;
 
     const clearHeartbeat = () => {
       if (silenceTimer !== null) { clearTimeout(silenceTimer); silenceTimer = null; }
       if (pingInterval !== null) { clearInterval(pingInterval); pingInterval = null; }
+      if (admissionTimer !== null) { clearTimeout(admissionTimer); admissionTimer = null; }
     };
+    clearConnectionTimersRef.current = clearHeartbeat;
+    admissionTimer = setTimeout(() => {
+      if (isCurrent() && !admitted) {
+        clearHeartbeat();
+        ws.close();
+      }
+    }, WS_ADMISSION_TIMEOUT_MS);
 
     const resetSilenceTimer = () => {
       if (silenceTimer !== null) clearTimeout(silenceTimer);
@@ -111,41 +140,17 @@ export function useSessionWebSocket(
         // No message received within the silence window — the connection is
         // likely dead. Close the socket so the existing onclose → reconnect
         // path fires and the "Retry now" UI is shown.
-        ws.close();
+        if (isCurrent()) ws.close();
       }, WS_SILENCE_TIMEOUT_MS);
     };
 
     ws.onopen = () => {
-      reconnectDelayRef.current = WS_RECONNECT_BASE_MS;
-      const isReconnect = hasEverConnectedRef.current;
-      hasEverConnectedRef.current = true;
-      setWsStatus("connected");
-      setReconnectDelayMs(null);
-      setAccessOutcome(null);
-
-      // On reconnect, proactively invalidate session caches so collaborators
-      // never see stale entries, photos, or pins after a silent reconnect.
-      if (isReconnect && sessionId) {
-        const sid = sessionId.toString();
-        queryClient.invalidateQueries({ queryKey: ["/api/sessions", sid] });
-        queryClient.invalidateQueries({ queryKey: ["/api/sessions", sid, "collaborators"] });
-        queryClient.invalidateQueries({ queryKey: ["/api/sessions", sid, "entries"] });
-        queryClient.invalidateQueries({ queryKey: ["/api/sessions", sid, "photos"] });
-        queryClient.invalidateQueries({ queryKey: ["/api/sessions", sid, "pins"] });
-        queryClient.invalidateQueries({ queryKey: ["/api/sessions", sid, "incomplete-pins"] });
-        clearTimeout(refreshingTimerRef.current);
-        setIsRefreshing(true);
-        refreshingTimerRef.current = setTimeout(() => setIsRefreshing(false), 2_000);
-      }
+      if (!isCurrent() || ws.readyState !== WebSocket.OPEN) return;
       // Send join first so the server registers room membership before any
       // buffered messages arrive — buffered messages may require room context.
       // Read userInfo from the ref to avoid stale closures.
       const ui = userInfoRef.current;
-      safeSend(JSON.stringify({ type: "join", sessionId, userId: ui?.userId, username: ui?.username }));
-      const buffered = pendingBufferRef.current.splice(0);
-      for (const msg of buffered) {
-        safeSend(msg);
-      }
+      ws.send(JSON.stringify({ type: "join", sessionId, userId: ui?.userId, username: ui?.username }));
 
       // Start silence detection. Reset the timer on open so we don't fire
       // immediately for sessions where the server sends no early messages.
@@ -155,13 +160,14 @@ export function useSessionWebSocket(
       // completely idle sessions, keeping the silence timer from firing
       // spuriously.
       pingInterval = setInterval(() => {
-        if (ws.readyState === WebSocket.OPEN) {
+        if (isCurrent() && ws.readyState === WebSocket.OPEN) {
           ws.send(JSON.stringify({ type: "ping" }));
         }
       }, WS_PING_INTERVAL_MS);
     };
 
     ws.onmessage = (event) => {
+      if (!isCurrent() || ws.readyState !== WebSocket.OPEN) return;
       // Any inbound message proves the connection is alive — reset the timer.
       resetSilenceTimer();
 
@@ -169,6 +175,12 @@ export function useSessionWebSocket(
         const msg = JSON.parse(event.data);
         if (msg.type === "auth_expired") {
           shouldReconnectRef.current = false;
+          admittedSocketRef.current = null;
+          clearHeartbeat();
+          clearTimeout(reconnectTimerRef.current);
+          clearTimeout(refreshingTimerRef.current);
+          pendingBufferRef.current = [];
+          ws.close();
           window.location.assign(`${import.meta.env.BASE_URL.replace(/\/$/, "")}/sign-in`);
           return;
         }
@@ -178,6 +190,10 @@ export function useSessionWebSocket(
             ? msg.message
             : "Your access to this session changed.";
           setAccessOutcome({ code, message });
+          admittedSocketRef.current = null;
+          clearHeartbeat();
+          clearTimeout(refreshingTimerRef.current);
+          setIsRefreshing(false);
           queryClient.invalidateQueries({ queryKey: ["/api/sessions", sessionId.toString()] });
           queryClient.invalidateQueries({ queryKey: ["/api/sessions", sessionId.toString(), "collaborators"] });
 
@@ -204,6 +220,36 @@ export function useSessionWebSocket(
         }
         // pong is only a heartbeat acknowledgement; no further processing needed.
         if (msg.type === "pong") return;
+        if (msg.type === "joined") {
+          if (admitted || msg.sessionId !== sessionId) return;
+          admitted = true;
+          admittedSocketRef.current = ws;
+          if (admissionTimer !== null) { clearTimeout(admissionTimer); admissionTimer = null; }
+          const isReconnect = hasEverConnectedRef.current;
+          hasEverConnectedRef.current = true;
+          reconnectDelayRef.current = WS_RECONNECT_BASE_MS;
+          setWsStatus("connected");
+          setReconnectDelayMs(null);
+          setAccessOutcome(null);
+          // Only readmission refreshes caches; opening a transport proves no access.
+          if (isReconnect) {
+            const key = ["/api/sessions", sessionId.toString()];
+            queryClient.invalidateQueries({ queryKey: key });
+            for (const entity of ["collaborators", "entries", "photos", "pins", "incomplete-pins"]) {
+              queryClient.invalidateQueries({ queryKey: [...key, entity] });
+            }
+            clearTimeout(refreshingTimerRef.current);
+            setIsRefreshing(true);
+            refreshingTimerRef.current = setTimeout(() => {
+              if (isCurrent()) setIsRefreshing(false);
+            }, 2_000);
+          }
+          const buffered = pendingBufferRef.current.splice(0);
+          for (const message of buffered) safeSend(message);
+          return;
+        }
+        // Room-dependent frames cannot synchronize state before admission.
+        if (!admitted) return;
         if (msg.type === "sync") {
           const sid = msg.sessionId?.toString() || sessionId.toString();
           if (msg.entity === "entries") {
@@ -228,13 +274,19 @@ export function useSessionWebSocket(
 
     ws.onclose = () => {
       clearHeartbeat();
+      if (closed) return;
+      closed = true;
       // Primary guard: if the cleanup has already run (or a newer connection is
       // active), this onclose belongs to a superseded socket — do nothing.
       // The cleanup always increments connectionIdRef, so any onclose that fires
       // after cleanup will see myId !== connectionIdRef.current even when the
       // next effect calls connect() with sessionId=null (early return, no
       // further increment).
-      if (myId !== connectionIdRef.current) return;
+      if (myId !== connectionIdRef.current || sessionIdRef.current !== sessionId) return;
+      admittedSocketRef.current = null;
+      wsRef.current = null;
+      clearTimeout(refreshingTimerRef.current);
+      setIsRefreshing(false);
       // Secondary guard: explicit intentional teardown signal.
       if (!shouldReconnectRef.current) return;
 
@@ -250,12 +302,19 @@ export function useSessionWebSocket(
     };
 
     ws.onerror = () => {
-      ws.close();
+      if (isCurrent()) ws.close();
     };
   }, [sessionId, safeSend]);
 
   useEffect(() => {
     shouldReconnectRef.current = true;
+    hasEverConnectedRef.current = false;
+    reconnectDelayRef.current = WS_RECONNECT_BASE_MS;
+    pendingBufferRef.current = [];
+    setWsStatus("connecting");
+    setAccessOutcome(null);
+    setReconnectDelayMs(null);
+    setIsRefreshing(false);
     connect();
     return () => {
       // Increment the connection ID *before* closing so that the async onclose
@@ -267,6 +326,10 @@ export function useSessionWebSocket(
       shouldReconnectRef.current = false;
       clearTimeout(reconnectTimerRef.current);
       clearTimeout(refreshingTimerRef.current);
+      clearConnectionTimersRef.current?.();
+      clearConnectionTimersRef.current = null;
+      admittedSocketRef.current = null;
+      pendingBufferRef.current = [];
       wsRef.current?.close();
       wsRef.current = null;
     };

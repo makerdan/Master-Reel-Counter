@@ -63,3 +63,5 @@
 - [Bounded diagnostic reporters](bounded-diagnostic-reporters.md) — case summaries and output tails can omit assertion details; inspect failure artifacts before inferring a cause.
 - [Follow-up description budget](follow-up-description-budget.md) — count the complete rendered draft against the live callback limit before publication.
 - [Auth adapter test boundaries](auth-adapter-test-boundaries.md) — pair deterministic SDK-backed server guards with real-provider browser admission; neither substitutes for the other.
+- [Vite browser hook harnesses](vite-browser-hook-harness.md) — disposable documents need Vite module-ID routes and compatible dependency exports, not root-relative node_modules URLs.
+- [Managed port exposure fingerprints](managed-port-exposure-fingerprints.md) — leave transient exposure flags settled before validation; host cleanup can otherwise change the tested target.

@@ -19,6 +19,7 @@ const directPhoto = {
 async function interceptLostFirstRegistration(
   context: import("@playwright/test").BrowserContext,
   sessionId: number,
+  onCommitted?: () => void,
 ): Promise<{ attempts: () => number; uploads: () => number; keys: string[] }> {
   let attemptCount = 0;
   let uploadCount = 0;
@@ -46,6 +47,7 @@ async function interceptLostFirstRegistration(
         body: JSON.stringify(payload),
       });
       expect(committedResponse.ok).toBe(true);
+      onCommitted?.();
       await route.abort("connectionreset");
       return;
     }
@@ -138,10 +140,40 @@ test.describe("photo POST validation @photo-upload", () => {
   }) => {
     const sess = await createSessionViaApi(request, `Photo Mode Retry ${Date.now()}`);
     cleanupIds.push(sess.id);
-    const intercepted = await interceptLostFirstRegistration(context, sess.id);
+    // This case tests real HTTP registration/idempotency, not server WS auth.
+    // Explicitly model an admitted room and its normal post-commit photo sync.
+    await page.addInitScript(() => {
+      if (typeof (URL as unknown as Record<string, unknown>).parse !== "function") {
+        (URL as unknown as Record<string, unknown>).parse = (url: string, base?: string) => {
+          try { return new URL(url, base); } catch { return null; }
+        };
+      }
+    });
+    let admissionSent = false;
+    let publishPhotoSync: (() => void) | undefined;
+    await page.routeWebSocket(/\/ws(?:\?|$)/, (ws) => {
+      ws.onMessage((message) => {
+        const frame = JSON.parse(String(message));
+        if (frame.type === "join") {
+          expect(frame.sessionId).toBe(sess.id);
+          ws.send(JSON.stringify({ type: "joined", sessionId: sess.id }));
+          publishPhotoSync = () => ws.send(JSON.stringify({
+            type: "sync", entity: "photos", sessionId: sess.id,
+          }));
+          admissionSent = true;
+        } else if (frame.type === "ping") {
+          ws.send(JSON.stringify({ type: "pong" }));
+        }
+      });
+    });
+    const intercepted = await interceptLostFirstRegistration(context, sess.id, () => {
+      expect(publishPhotoSync).toBeDefined();
+      publishPhotoSync!();
+    });
 
     await page.goto(`/session/${sess.id}`);
     await page.locator('[data-testid="tab-photo-mode"]').click();
+    await expect.poll(() => admissionSent).toBe(true);
     const input = page.locator('[data-testid="input-photo-file"]');
     await input.setInputFiles(directPhoto);
     await expect.poll(intercepted.attempts).toBe(1);

@@ -8,6 +8,88 @@
 import { test, expect, createSessionViaApi } from "./fixtures";
 import type { Page } from "@playwright/test";
 
+type AdmissionSocket = {
+  readyState: number;
+  createdAt: number;
+  sent: Array<Record<string, unknown>>;
+  closeCalls: number;
+  open: () => void;
+  frame: (message: object) => void;
+  staleFrame: (message: object) => void;
+  drop: () => void;
+  error: () => void;
+};
+declare global {
+  interface Window {
+    admissionTest: {
+      sockets: AdmissionSocket[];
+      state: { wsStatus: string; reconnectDelayMs: number | null; isRefreshing: boolean; accessOutcome: unknown };
+      invalidations: string[][];
+      send: (data: object) => void;
+      retry: () => void;
+      savedSend?: (data: object) => void;
+      navigate: (sessionId: number | null) => void;
+      unmount: () => void;
+    };
+  }
+}
+
+// An isolated browser document mounts the production hook without polling or
+// backend auth dependencies. All sockets and callbacks belong to this page.
+async function mountAdmissionHarness(page: Page, random = 0.5) {
+  await installWebSocketMockCompatibility(page);
+  await page.clock.install();
+  // Pause before constructing the hook so its deadline starts at this exact time.
+  await page.clock.pauseAt(new Date(Date.now() + 1_000));
+  await page.route("**/__ws-admission-harness", (route) => route.fulfill({
+    contentType: "text/html",
+    body: `<!doctype html><div id="root"></div><script type="module">
+      import React from "/@id/react";
+      import ReactDOM from "/@id/react-dom/client";
+      import { useSessionWebSocket } from "/src/hooks/use-websocket.ts";
+      import { queryClient } from "/src/lib/queryClient.ts";
+      Math.random = () => ${random};
+      const harness = window.admissionTest = { sockets: [], invalidations: [] };
+      class Socket {
+        static CONNECTING = 0; static OPEN = 1; static CLOSING = 2; static CLOSED = 3;
+        readyState = 0; sent = []; closeCalls = 0; createdAt = Date.now();
+        constructor() { harness.sockets.push(this); }
+        send(data) {
+          if (this.readyState !== 1) throw new Error("send on closed fixture");
+          this.sent.push(JSON.parse(data));
+        }
+        open() { this.readyState = 1; this.onopen?.(); this.savedMessage = this.onmessage; }
+        frame(data) { this.onmessage?.({ data: JSON.stringify(data) }); }
+        staleFrame(data) { this.savedMessage?.({ data: JSON.stringify(data) }); }
+        close() { this.closeCalls++; this.drop(); }
+        drop() { this.readyState = 3; this.onclose?.(); }
+        error() { this.onerror?.(); }
+      }
+      window.WebSocket = Socket;
+      queryClient.invalidateQueries = (options) => {
+        harness.invalidations.push(options.queryKey); return Promise.resolve();
+      };
+      function Fixture() {
+        const [sessionId, navigate] = React.useState(41);
+        const result = useSessionWebSocket(sessionId);
+        harness.state = {
+          wsStatus: result.wsStatus, reconnectDelayMs: result.reconnectDelayMs,
+          isRefreshing: result.isRefreshing, accessOutcome: result.accessOutcome,
+        };
+        harness.send = result.sendMessage;
+        harness.retry = result.forceReconnect;
+        harness.navigate = navigate;
+        return React.createElement("output", { id: "status" }, result.wsStatus);
+      }
+      const root = ReactDOM.createRoot(document.getElementById("root"));
+      harness.unmount = () => root.unmount();
+      root.render(React.createElement(Fixture));
+    </script>`,
+  }));
+  await page.goto("/__ws-admission-harness");
+  await expect.poll(() => page.evaluate(() => window.admissionTest?.sockets.length)).toBe(1);
+}
+
 async function installWebSocketMockCompatibility(page: Page) {
   await page.addInitScript(() => {
     // Playwright's routeWebSocket mock (_WebSocketMock) calls URL.parse() internally.
@@ -195,66 +277,47 @@ test.describe("mobile layout parity @mobile", () => {
 
     cleanupIds.push(sess.id);
 
-    // Track WS instances so we can close the live socket without going offline
-    // (offline shows a different indicator; reconnecting shows while online but WS dropped).
     await installWebSocketMockCompatibility(page);
-    await page.addInitScript(() => {
-      const tracked: WebSocket[] = [];
-      const joinedSessionIds: number[] = [];
-      (window as unknown as Record<string, unknown>).__testWsSockets = tracked;
-      (window as unknown as Record<string, unknown>).__testWsJoinedSessionIds = joinedSessionIds;
-      const OrigWS = window.WebSocket;
-      const PatchedWS = function (this: WebSocket, url: string, protocols?: string | string[]) {
-        const ws = new OrigWS(url, protocols);
-        // Vite opens a socket before the session screen mounts. It is not the
-        // realtime room socket and must not satisfy readiness or be closed.
-        if (new URL(url, window.location.href).pathname === "/ws") {
-          tracked.push(ws);
-          ws.addEventListener("message", (event) => {
-            try {
-              const message = JSON.parse(event.data);
-              if (message.type === "joined" && typeof message.sessionId === "number") {
-                joinedSessionIds.push(message.sessionId);
-              }
-            } catch { /* Not an application JSON frame. */ }
-          });
-        }
-        return ws;
-      } as unknown as typeof WebSocket;
-      PatchedWS.prototype = OrigWS.prototype;
-      (["CONNECTING", "OPEN", "CLOSING", "CLOSED"] as const).forEach(
-        (k) => ((PatchedWS as unknown as Record<string, unknown>)[k] = OrigWS[k]),
-      );
-      window.WebSocket = PatchedWS;
-    });
-
-    // Allow the first WS connection; reject reconnect attempts so the app stays
-    // in the countdown state rather than immediately recovering.
+    // Explicit client-contract admission, independent of backend authentication.
     let firstConnection = true;
+    let admitted = false;
+    let closeFirstSocket: (() => Promise<void>) | undefined;
+    let sendAdmissionSync: (() => void) | undefined;
     await page.routeWebSocket(/\/ws/, (ws) => {
-      if (firstConnection) { firstConnection = false; ws.connectToServer(); }
+      if (firstConnection) {
+        firstConnection = false;
+        closeFirstSocket = () => ws.close({ code: 1011, reason: "test-force-reconnect" });
+        sendAdmissionSync = () => ws.send(JSON.stringify({
+          type: "sync", entity: "entries", sessionId: sess.id,
+        }));
+        ws.onMessage((message) => {
+          const frame = JSON.parse(String(message));
+          if (frame.type === "join") {
+            ws.send(JSON.stringify({ type: "joined", sessionId: sess.id }));
+            admitted = true;
+          }
+        });
+      }
       else ws.close();
     });
 
+    const isEntriesResponse = (response: import("@playwright/test").Response) =>
+      new URL(response.url()).pathname === `/api/sessions/${sess.id}/entries` &&
+      response.request().method() === "GET" && response.ok();
+    const initialEntries = page.waitForResponse(isEntriesResponse);
     await page.goto(`/session/${sess.id}`);
     await page.waitForLoadState("domcontentloaded");
+    await initialEntries;
+    await expect.poll(() => admitted).toBe(true);
+    // The hook processes room sync only after joined. Observe that refresh to
+    // establish browser-side admission, without tracking Vite's unrelated socket.
+    const admissionRefresh = page.waitForResponse(isEntriesResponse);
+    sendAdmissionSync!();
+    await admissionRefresh;
 
-    // Force a drop only after actual room admission, not transport creation.
-    // Otherwise this test can close only Vite, or a still-connecting mock, and
-    // accidentally rely on an unrelated server authentication failure.
-    await page.waitForFunction((sessionId) => {
-      const joined = (window as unknown as Record<string, number[]>).__testWsJoinedSessionIds ?? [];
-      return joined.includes(sessionId);
-    }, sess.id, { timeout: 15_000 });
-
-    // Close all tracked sockets while online → triggers wsStatus=reconnecting.
-    // Don't filter by readyState because _WebSocketMock may not proxy it correctly.
-    await page.evaluate(() => {
-      const sockets = (window as unknown as Record<string, WebSocket[]>).__testWsSockets ?? [];
-      for (const s of sockets) {
-        try { s.close(1000, "test-force-reconnect"); } catch { /* ignore if already closed */ }
-      }
-    });
+    // A server-originated drop delivers the browser close event without requiring
+    // the mock to echo a client-originated close handshake.
+    await closeFirstSocket!();
 
     await expect(
       page.locator('[data-testid="text-ws-reconnecting-mobile"]'),
@@ -296,5 +359,277 @@ test.describe("mobile layout parity @mobile", () => {
     await page.waitForTimeout(1_500);
     expect(connectionCount, "terminal authorization changes must not reconnect").toBe(1);
     await expect(page.locator('[data-testid="text-ws-reconnecting"]')).toHaveCount(0);
+  });
+});
+
+test.describe("room admission client contract", () => {
+  test.afterEach(async ({ page }) => {
+    await page.evaluate(() => window.admissionTest?.unmount());
+  });
+
+  for (const recovery of [false, true]) {
+    test(`R1 ${recovery ? "readmission" : "initial admission"} retains exponential backoff through transport opens`, async ({ page }) => {
+      await mountAdmissionHarness(page);
+      if (recovery) {
+        await page.evaluate(() => {
+          const socket = window.admissionTest.sockets[0];
+          socket.open();
+          socket.frame({ type: "joined", sessionId: 41 });
+        });
+        await expect(page.locator("#status")).toHaveText("connected");
+        await page.evaluate(() => window.admissionTest.sockets[0].drop());
+        await page.clock.runFor(1_000);
+      }
+      const expected = recovery ? "reconnecting" : "connecting";
+      const delays = recovery ? [2_000, 4_000, 8_000, 16_000, 30_000, 30_000]
+        : [1_000, 2_000, 4_000, 8_000, 16_000, 30_000, 30_000];
+      for (const delay of delays) {
+        const before = await page.evaluate(() => {
+          const h = window.admissionTest;
+          h.sockets.at(-1)!.open();
+          h.sockets.at(-1)!.frame({ type: "pong" });
+          h.sockets.at(-1)!.frame({ type: "presence", users: [] });
+          h.sockets.at(-1)!.frame({ type: "joined", sessionId: 99 });
+          return h.sockets.length;
+        });
+        await expect(page.locator("#status")).toHaveText(expected);
+        expect(await page.evaluate(() => window.admissionTest.invalidations)).toEqual([]);
+        await page.evaluate(() => window.admissionTest.sockets.at(-1)!.drop());
+        if (recovery) {
+          await expect.poll(() => page.evaluate(() => window.admissionTest.state.reconnectDelayMs)).toBe(delay);
+        }
+        await page.clock.runFor(delay - 1);
+        expect(await page.evaluate(() => window.admissionTest.sockets.length)).toBe(before);
+        await page.clock.runFor(1);
+        expect(await page.evaluate(() => window.admissionTest.sockets.length)).toBe(before + 1);
+      }
+      await page.evaluate(() => {
+        const s = window.admissionTest.sockets.at(-1)!;
+        s.open(); s.frame({ type: "joined", sessionId: 41 });
+      });
+      await expect(page.locator("#status")).toHaveText("connected");
+      await page.evaluate(() => window.admissionTest.sockets.at(-1)!.drop());
+      const count = await page.evaluate(() => window.admissionTest.sockets.length);
+      await page.clock.runFor(999);
+      expect(await page.evaluate(() => window.admissionTest.sockets.length)).toBe(count);
+      await page.clock.runFor(1);
+      expect(await page.evaluate(() => window.admissionTest.sockets.length)).toBe(count + 1);
+    });
+  }
+
+  test("R1 jitter is retained and capped before admission", async ({ page }) => {
+    await mountAdmissionHarness(page, 0.999);
+    for (const delay of [1_499, 2_499, 4_499, 8_499, 16_499, 30_000]) {
+      const count = await page.evaluate(() => {
+        const h = window.admissionTest;
+        h.sockets.at(-1)!.open(); h.sockets.at(-1)!.drop();
+        return h.sockets.length;
+      });
+      await page.clock.runFor(delay - 1);
+      expect(await page.evaluate(() => window.admissionTest.sockets.length)).toBe(count);
+      await page.clock.runFor(1);
+      expect(await page.evaluate(() => window.admissionTest.sockets.length)).toBe(count + 1);
+    }
+  });
+
+  test("R2 matching joined alone flushes bounded ordered messages and refreshes once on readmission", async ({ page }) => {
+    await mountAdmissionHarness(page);
+    await page.evaluate(() => {
+      const h = window.admissionTest;
+      h.send({ type: "room", n: 0 });
+      h.sockets[0].open();
+      h.send({ type: "room", n: 1 });
+      h.sockets[0].frame({ type: "pong" });
+      h.sockets[0].frame({ type: "joined", sessionId: "41" });
+      h.sockets[0].frame({ type: "sync", entity: "entries", sessionId: 41 });
+      h.sockets[0].frame({ type: "presence", users: [] });
+    });
+    await expect(page.locator("#status")).toHaveText("connecting");
+    expect(await page.evaluate(() => window.admissionTest.sockets[0].sent)).toEqual([{ type: "join", sessionId: 41 }]);
+    expect(await page.evaluate(() => window.admissionTest.invalidations)).toEqual([]);
+    await page.evaluate(() => window.admissionTest.sockets[0].frame({ type: "joined", sessionId: 41 }));
+    await expect(page.locator("#status")).toHaveText("connected");
+    expect(await page.evaluate(() => window.admissionTest.sockets[0].sent)).toEqual([
+      { type: "join", sessionId: 41 }, { type: "room", n: 0 }, { type: "room", n: 1 },
+    ]);
+    expect(await page.evaluate(() => window.admissionTest.invalidations)).toEqual([]);
+    await page.evaluate(() => window.admissionTest.sockets[0].drop());
+    await page.clock.runFor(1_000);
+    await page.evaluate(() => {
+      const h = window.admissionTest;
+      h.sockets[1].open();
+      for (let n = 0; n < 25; n++) h.send({ type: "room", n });
+      h.sockets[0].staleFrame({ type: "joined", sessionId: 41 });
+      h.sockets[1].frame({ type: "joined", sessionId: 42 });
+      h.sockets[1].frame({ type: "pong" });
+    });
+    await expect(page.locator("#status")).toHaveText("reconnecting");
+    expect(await page.evaluate(() => window.admissionTest.invalidations)).toEqual([]);
+    expect(await page.evaluate(() => window.admissionTest.sockets[1].sent)).toEqual([{ type: "join", sessionId: 41 }]);
+    await page.evaluate(() => {
+      const s = window.admissionTest.sockets[1];
+      s.frame({ type: "joined", sessionId: 41 });
+      s.frame({ type: "joined", sessionId: 41 });
+    });
+    await expect(page.locator("#status")).toHaveText("connected");
+    expect(await page.evaluate(() => window.admissionTest.sockets[1].sent)).toEqual([
+      { type: "join", sessionId: 41 }, ...Array.from({ length: 20 }, (_, n) => ({ type: "room", n })),
+    ]);
+    expect(await page.evaluate(() => window.admissionTest.invalidations)).toEqual([
+      ["/api/sessions", "41"],
+      ...["collaborators", "entries", "photos", "pins", "incomplete-pins"].map((entity) => ["/api/sessions", "41", entity]),
+    ]);
+    await page.clock.runFor(2_000);
+    expect(await page.evaluate(() => window.admissionTest.state.isRefreshing)).toBe(false);
+  });
+
+  test("R3 pongs cannot extend admission and successful admission cancels its deadline", async ({ page }) => {
+    await mountAdmissionHarness(page);
+    await page.evaluate(() => window.admissionTest.sockets[0].open());
+    for (let n = 0; n < 3; n++) {
+      await page.clock.runFor(4_000);
+      await page.evaluate(() => window.admissionTest.sockets.at(-1)!.frame({ type: "pong" }));
+    }
+    await page.clock.runFor(3_000);
+    expect(await page.evaluate(() => window.admissionTest.sockets[0].closeCalls)).toBe(1);
+    await page.clock.runFor(1_000);
+    await page.evaluate(() => window.admissionTest.sockets[1].open());
+    await page.clock.runFor(15_000);
+    expect(await page.evaluate(() => window.admissionTest.sockets[1].closeCalls)).toBe(1);
+    await page.clock.runFor(1_999);
+    expect(await page.evaluate(() => window.admissionTest.sockets.length)).toBe(2);
+    await page.clock.runFor(1);
+    await page.evaluate(() => {
+      const s = window.admissionTest.sockets[2];
+      s.open(); s.frame({ type: "joined", sessionId: 41 });
+    });
+    await expect(page.locator("#status")).toHaveText("connected");
+    await page.clock.runFor(25_000);
+    expect(await page.evaluate(() => window.admissionTest.sockets[2].sent)).toContainEqual({ type: "ping" });
+    expect(await page.evaluate(() => window.admissionTest.sockets[2].closeCalls)).toBe(0);
+  });
+
+  test("R3 terminal denial clears admission, retries and buffered sends", async ({ page }) => {
+    await mountAdmissionHarness(page);
+    await page.evaluate(() => {
+      const h = window.admissionTest; const s = h.sockets[0];
+      s.open(); h.send({ type: "room", n: 1 });
+      s.frame({ type: "authorization_changed", outcome: "denied_join", message: "Not authorized" });
+      s.staleFrame({ type: "joined", sessionId: 41 });
+      h.send({ type: "room", n: 2 });
+    });
+    await expect(page.locator("#status")).toHaveText("access-denied");
+    await page.clock.runFor(90_000);
+    expect(await page.evaluate(() => window.admissionTest.sockets.length)).toBe(1);
+    expect(await page.evaluate(() => window.admissionTest.sockets[0].closeCalls)).toBe(1);
+    expect(await page.evaluate(() => window.admissionTest.sockets[0].sent)).toEqual([{ type: "join", sessionId: 41 }]);
+  });
+
+  test("R3 navigation and unmount reject obsolete open, message, error and close callbacks", async ({ page }) => {
+    await mountAdmissionHarness(page);
+    await page.evaluate(() => {
+      const h = window.admissionTest;
+      h.sockets[0].open(); h.send({ type: "old-room" }); h.navigate(42);
+    });
+    await expect.poll(() => page.evaluate(() => window.admissionTest.sockets.length)).toBe(2);
+    await page.evaluate(() => {
+      const h = window.admissionTest;
+      h.sockets[0].open(); // Even a delayed open from the obsolete socket.
+      h.sockets[0].staleFrame({ type: "joined", sessionId: 41 });
+      h.sockets[0].staleFrame({ type: "authorization_changed", outcome: "denied_join" });
+      h.sockets[0].error();
+      h.sockets[0].drop();
+      h.sockets[1].open(); h.send({ type: "new-room" });
+      h.sockets[1].frame({ type: "joined", sessionId: 41 });
+    });
+    await expect(page.locator("#status")).toHaveText("connecting");
+    await page.evaluate(() => window.admissionTest.sockets[1].frame({ type: "joined", sessionId: 42 }));
+    await expect(page.locator("#status")).toHaveText("connected");
+    expect(await page.evaluate(() => window.admissionTest.sockets[1].sent)).toEqual([
+      { type: "join", sessionId: 42 }, { type: "new-room" },
+    ]);
+    expect(await page.evaluate(() => window.admissionTest.invalidations)).toEqual([]);
+    await page.evaluate(() => {
+      const h = window.admissionTest;
+      h.navigate(null);
+    });
+    await expect(page.locator("#status")).toHaveText("connecting");
+    await page.evaluate(() => {
+      const h = window.admissionTest;
+      h.sockets[1].staleFrame({ type: "joined", sessionId: 42 });
+      h.unmount();
+      h.sockets[1].open(); h.sockets[1].drop();
+    });
+    await page.clock.runFor(90_000);
+    expect(await page.evaluate(() => window.admissionTest.sockets.length)).toBe(2);
+    expect(await page.evaluate(() => window.admissionTest.invalidations)).toEqual([]);
+  });
+
+  test("R3 expired authentication retains sign-in navigation without retry", async ({ page }) => {
+    await mountAdmissionHarness(page);
+    await page.route("**/sign-in", (route) => route.fulfill({ contentType: "text/html", body: "Sign in" }));
+    await page.evaluate(() => {
+      const s = window.admissionTest.sockets[0];
+      s.open(); s.frame({ type: "auth_expired" });
+    });
+    await expect(page).toHaveURL(/\/sign-in$/);
+  });
+
+  test("R3 supersession and teardown cancel pending admission and retry timers", async ({ page }) => {
+    await mountAdmissionHarness(page);
+    await page.evaluate(() => {
+      const h = window.admissionTest;
+      h.sockets[0].open(); h.send({ type: "same-room" }); h.retry();
+    });
+    await expect.poll(() => page.evaluate(() => window.admissionTest.sockets.length)).toBe(2);
+    await page.evaluate(() => {
+      const h = window.admissionTest;
+      h.sockets[0].staleFrame({ type: "joined", sessionId: 41 });
+      h.sockets[0].error();
+      h.sockets[1].open();
+    });
+    await expect(page.locator("#status")).toHaveText("connecting");
+    expect(await page.evaluate(() => window.admissionTest.sockets[1].sent)).toEqual([{ type: "join", sessionId: 41 }]);
+    await page.evaluate(() => window.admissionTest.unmount());
+    await page.clock.runFor(90_000);
+    expect(await page.evaluate(() => window.admissionTest.sockets.length)).toBe(2);
+    expect(await page.evaluate(() => window.admissionTest.sockets.map((s) => s.closeCalls))).toEqual([1, 1]);
+    expect(await page.evaluate(() => window.admissionTest.invalidations)).toEqual([]);
+  });
+
+  test("R3 navigation during retry cancels it and rejects the previous room sender", async ({ page }) => {
+    await mountAdmissionHarness(page);
+    await page.evaluate(() => {
+      const h = window.admissionTest; const s = h.sockets[0];
+      s.open(); s.frame({ type: "joined", sessionId: 41 });
+    });
+    await expect(page.locator("#status")).toHaveText("connected");
+    await page.evaluate(() => {
+      const h = window.admissionTest;
+      h.sockets[0].drop();
+      h.savedSend = h.send;
+      h.send({ type: "old-room" });
+      h.navigate(42);
+    });
+    await expect.poll(() => page.evaluate(() => window.admissionTest.sockets.length)).toBe(2);
+    await page.evaluate(() => {
+      const h = window.admissionTest; const s = h.sockets[1];
+      h.savedSend!({ type: "obsolete-sender" });
+      s.open(); h.send({ type: "new-room" });
+      s.frame({ type: "joined", sessionId: 42 });
+    });
+    await expect(page.locator("#status")).toHaveText("connected");
+    await page.clock.runFor(2_000);
+    expect(await page.evaluate(() => window.admissionTest.sockets.length)).toBe(2);
+    expect(await page.evaluate(() => window.admissionTest.sockets[1].sent)).toEqual([
+      { type: "join", sessionId: 42 }, { type: "new-room" },
+    ]);
+    expect(await page.evaluate(() => window.admissionTest.invalidations)).toEqual([]);
+    await page.evaluate(() => {
+      const h = window.admissionTest;
+      h.sockets[1].drop(); h.unmount();
+    });
+    await page.clock.runFor(90_000);
+    expect(await page.evaluate(() => window.admissionTest.sockets.length)).toBe(2);
   });
 });
