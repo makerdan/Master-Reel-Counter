@@ -1,5 +1,13 @@
 # Project instructions
 
+## Architecture (Unified Light)
+
+The owner selected `docs/validation/architecture/architecture-unified-light-2026-10-26.md` as proportionality guidance on 2026-10-26. Source attachment SHA-256: `0a45eda60d479fcd0e787805e311fbff16d8cb083eb94bc7ce377057a7bc8d3b`; the project copy changes only its generic adoption-status sentence. This guidance is explanatory, not a gate; Unified Master is context, not another authority. Canonical `.agents` contracts and approved task scope remain controlling.
+
+When a task is selected, briefly compare its plan with the relevant current implementation, canonical contracts, and Light as part of existing preflight. Proceed unchanged when compatible. Reconcile stale wording through supported mechanisms, preserving seals and bindings; before affected work, present the smallest material amendment not already authorized. Review tasks as selected, not the backlog. Do not rewrite completed work or interrupt active tasks for a general review.
+
+For concrete complexity relevant to the selected work, recommend retain, simplify, retire, or defer with a specific reason. Recommendations do not authorize operational cleanup, weakening protections, or changing task history. Preserve necessary safeguards and historical evidence. Do not add a framework, synchronization service, reviewer task, scanner, activation gate, validation workload, or task batch to enforce Light.
+
 ## App Support Ops
 
 Use the complete canonical `.agents/skills/app-support-ops/` package, including
