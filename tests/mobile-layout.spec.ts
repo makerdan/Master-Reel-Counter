@@ -13,6 +13,7 @@ type AdmissionSocket = {
   createdAt: number;
   sent: Array<Record<string, unknown>>;
   closeCalls: number;
+  heartbeats: Array<() => void>;
   open: () => void;
   frame: (message: object) => void;
   staleFrame: (message: object) => void;
@@ -52,7 +53,7 @@ async function mountAdmissionHarness(page: Page, random = 0.5) {
       const harness = window.admissionTest = { sockets: [], invalidations: [] };
       class Socket {
         static CONNECTING = 0; static OPEN = 1; static CLOSING = 2; static CLOSED = 3;
-        readyState = 0; sent = []; closeCalls = 0; createdAt = Date.now();
+        readyState = 0; sent = []; closeCalls = 0; createdAt = Date.now(); heartbeats = [];
         constructor() { harness.sockets.push(this); }
         send(data) {
           if (this.readyState !== 1) throw new Error("send on closed fixture");
@@ -66,6 +67,15 @@ async function mountAdmissionHarness(page: Page, random = 0.5) {
         error() { this.onerror?.(); }
       }
       window.WebSocket = Socket;
+      // Retain heartbeat callbacks so tests can replay a callback already queued
+      // before cancellation, without changing timers in the production hook.
+      for (const [method, delay] of [["setTimeout", 45000], ["setInterval", 25000]]) {
+        const schedule = window[method].bind(window);
+        window[method] = (callback, ms, ...args) => {
+          if (ms === delay) harness.sockets.at(-1)?.heartbeats.push(() => callback(...args));
+          return schedule(callback, ms, ...args);
+        };
+      }
       queryClient.invalidateQueries = (options) => {
         harness.invalidations.push(options.queryKey); return Promise.resolve();
       };
@@ -507,6 +517,156 @@ test.describe("room admission client contract", () => {
     await page.clock.runFor(25_000);
     expect(await page.evaluate(() => window.admissionTest.sockets[2].sent)).toContainEqual({ type: "ping" });
     expect(await page.evaluate(() => window.admissionTest.sockets[2].closeCalls)).toBe(0);
+  });
+
+  test("H1 admitted silence closes at 45000 ms and refreshes once only after readmission", async ({ page }) => {
+    await mountAdmissionHarness(page);
+    await page.evaluate(() => {
+      const s = window.admissionTest.sockets[0];
+      s.open(); s.frame({ type: "joined", sessionId: 41 });
+    });
+    await expect(page.locator("#status")).toHaveText("connected");
+    await page.clock.runFor(24_999);
+    expect(await page.evaluate(() => window.admissionTest.sockets[0].sent)).toEqual([{ type: "join", sessionId: 41 }]);
+    await page.clock.runFor(1);
+    expect(await page.evaluate(() => window.admissionTest.sockets[0].sent)).toEqual([
+      { type: "join", sessionId: 41 }, { type: "ping" },
+    ]);
+    await page.clock.runFor(19_999);
+    expect(await page.evaluate(() => window.admissionTest.sockets[0].closeCalls)).toBe(0);
+    await expect(page.locator("#status")).toHaveText("connected");
+    await page.clock.runFor(1);
+    expect(await page.evaluate(() => window.admissionTest.sockets[0].closeCalls)).toBe(1);
+    await expect(page.locator("#status")).toHaveText("reconnecting");
+    await expect.poll(() => page.evaluate(() => window.admissionTest.state.reconnectDelayMs)).toBe(1_000);
+    await page.clock.runFor(999);
+    expect(await page.evaluate(() => window.admissionTest.sockets.length)).toBe(1);
+    await page.clock.runFor(1);
+    expect(await page.evaluate(() => window.admissionTest.sockets.length)).toBe(2);
+    await page.evaluate(() => {
+      const s = window.admissionTest.sockets[1];
+      s.open(); s.frame({ type: "pong" }); s.frame({ type: "joined", sessionId: 42 });
+    });
+    await expect(page.locator("#status")).toHaveText("reconnecting");
+    expect(await page.evaluate(() => window.admissionTest.invalidations)).toEqual([]);
+    expect(await page.evaluate(() => window.admissionTest.state.isRefreshing)).toBe(false);
+    await page.evaluate(() => {
+      const s = window.admissionTest.sockets[1];
+      s.frame({ type: "joined", sessionId: 41 });
+      s.frame({ type: "joined", sessionId: 41 });
+      s.frame({ type: "pong" });
+    });
+    await expect(page.locator("#status")).toHaveText("connected");
+    const refreshKeys = [
+      ["/api/sessions", "41"],
+      ...["collaborators", "entries", "photos", "pins", "incomplete-pins"].map((entity) => ["/api/sessions", "41", entity]),
+    ];
+    expect(await page.evaluate(() => window.admissionTest.invalidations)).toEqual(refreshKeys);
+    expect(await page.evaluate(() => window.admissionTest.state.isRefreshing)).toBe(true);
+    await page.clock.runFor(2_000);
+    expect(await page.evaluate(() => window.admissionTest.state.isRefreshing)).toBe(false);
+    await page.evaluate(() => window.admissionTest.sockets[1].frame({ type: "pong" }));
+    expect(await page.evaluate(() => window.admissionTest.invalidations)).toEqual(refreshKeys);
+    expect(await page.evaluate(() => window.admissionTest.state.isRefreshing)).toBe(false);
+    expect(await page.evaluate(() => window.admissionTest.sockets[1].sent)).toEqual([{ type: "join", sessionId: 41 }]);
+  });
+
+  test("H2 pong resets exactly the admitted silence window without restarting ping or admission", async ({ page }) => {
+    await mountAdmissionHarness(page);
+    await page.evaluate(() => {
+      const s = window.admissionTest.sockets[0];
+      s.open(); s.frame({ type: "joined", sessionId: 41 });
+    });
+    await expect(page.locator("#status")).toHaveText("connected");
+    await page.clock.runFor(30_000);
+    await page.evaluate(() => window.admissionTest.sockets[0].frame({ type: "pong" }));
+    // Cross both the original silence deadline and a fresh admission deadline.
+    await page.clock.runFor(19_999);
+    expect(await page.evaluate(() => window.admissionTest.sockets[0].closeCalls)).toBe(0);
+    expect(await page.evaluate(() => window.admissionTest.sockets[0].sent)).toEqual([
+      { type: "join", sessionId: 41 }, { type: "ping" },
+    ]);
+    await page.clock.runFor(1);
+    expect(await page.evaluate(() => window.admissionTest.sockets[0].sent)).toEqual([
+      { type: "join", sessionId: 41 }, { type: "ping" }, { type: "ping" },
+    ]);
+    await page.clock.runFor(24_999);
+    await expect(page.locator("#status")).toHaveText("connected");
+    expect(await page.evaluate(() => window.admissionTest.sockets[0].closeCalls)).toBe(0);
+    expect(await page.evaluate(() => window.admissionTest.invalidations)).toEqual([]);
+    expect(await page.evaluate(() => window.admissionTest.state.isRefreshing)).toBe(false);
+    await page.clock.runFor(1);
+    expect(await page.evaluate(() => window.admissionTest.sockets[0].closeCalls)).toBe(1);
+    await expect(page.locator("#status")).toHaveText("reconnecting");
+  });
+
+  test("H3 obsolete admitted heartbeat timers and callbacks cannot affect a replacement", async ({ page }) => {
+    await mountAdmissionHarness(page);
+    await page.evaluate(() => {
+      const s = window.admissionTest.sockets[0];
+      s.open(); s.frame({ type: "joined", sessionId: 41 });
+    });
+    await expect(page.locator("#status")).toHaveText("connected");
+    await page.clock.runFor(20_000);
+    await page.evaluate(() => window.admissionTest.retry());
+    await expect.poll(() => page.evaluate(() => window.admissionTest.sockets.length)).toBe(2);
+    await page.evaluate(() => {
+      const s = window.admissionTest.sockets[1];
+      s.open(); s.frame({ type: "joined", sessionId: 41 });
+    });
+    await expect(page.locator("#status")).toHaveText("connected");
+    // The original socket's 25s ping and 45s silence deadlines pass while
+    // the replacement is still inside its own 45s window.
+    await page.clock.runFor(25_000);
+    expect(await page.evaluate(() => window.admissionTest.sockets.map((s) => s.closeCalls))).toEqual([1, 0]);
+    expect(await page.evaluate(() => window.admissionTest.sockets[0].sent)).toEqual([{ type: "join", sessionId: 41 }]);
+    const before = await page.evaluate(() => ({
+      sent: window.admissionTest.sockets.map((s) => s.sent),
+      invalidations: window.admissionTest.invalidations,
+    }));
+    expect(await page.evaluate(() => window.admissionTest.sockets[0].heartbeats.length)).toBe(3);
+    await page.evaluate(() => {
+      const s = window.admissionTest.sockets[0];
+      for (const callback of s.heartbeats) callback();
+      s.staleFrame({ type: "pong" });
+      s.staleFrame({ type: "joined", sessionId: 41 });
+      s.error(); s.drop();
+    });
+    await expect(page.locator("#status")).toHaveText("connected");
+    expect(await page.evaluate(() => ({
+      sent: window.admissionTest.sockets.map((s) => s.sent),
+      invalidations: window.admissionTest.invalidations,
+    }))).toEqual(before);
+    // A stale pong at t=45s must not extend the replacement's t=65s deadline.
+    await page.clock.runFor(19_999);
+    expect(await page.evaluate(() => window.admissionTest.sockets.map((s) => s.closeCalls))).toEqual([1, 0]);
+    expect(await page.evaluate(() => window.admissionTest.sockets.length)).toBe(2);
+    await page.clock.runFor(1);
+    expect(await page.evaluate(() => window.admissionTest.sockets.map((s) => s.closeCalls))).toEqual([1, 1]);
+    await expect(page.locator("#status")).toHaveText("reconnecting");
+    await page.clock.runFor(1_000);
+    expect(await page.evaluate(() => window.admissionTest.sockets.length)).toBe(3);
+  });
+
+  test("H3 unmount cancels admitted heartbeat timers and ignores queued callbacks", async ({ page }) => {
+    await mountAdmissionHarness(page);
+    await page.evaluate(() => {
+      const s = window.admissionTest.sockets[0];
+      s.open(); s.frame({ type: "joined", sessionId: 41 });
+    });
+    await expect(page.locator("#status")).toHaveText("connected");
+    await page.clock.runFor(24_999);
+    await page.evaluate(() => {
+      const h = window.admissionTest; const s = h.sockets[0];
+      h.unmount();
+      for (const callback of s.heartbeats) callback();
+      s.staleFrame({ type: "pong" }); s.error(); s.drop();
+    });
+    await page.clock.runFor(90_000);
+    expect(await page.evaluate(() => window.admissionTest.sockets.length)).toBe(1);
+    expect(await page.evaluate(() => window.admissionTest.sockets[0].closeCalls)).toBe(1);
+    expect(await page.evaluate(() => window.admissionTest.sockets[0].sent)).toEqual([{ type: "join", sessionId: 41 }]);
+    expect(await page.evaluate(() => window.admissionTest.invalidations)).toEqual([]);
   });
 
   test("R3 terminal denial clears admission, retries and buffered sends", async ({ page }) => {
