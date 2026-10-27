@@ -8,10 +8,10 @@ import express from "express";
 import { clerkMiddleware } from "@clerk/express";
 import { buildPublishableKey } from "@clerk/shared/keys";
 import { eq } from "drizzle-orm";
-import WebSocket from "ws";
+import WebSocket, { WebSocketServer } from "ws";
 import { db } from "../db";
 import { users } from "../../shared/models/auth";
-import { countingSessions } from "../../shared/schema";
+import { countingSessions, sessionCollaborators } from "../../shared/schema";
 import { registerRoutes } from "../routes";
 import { isAuthenticated } from "../replit_integrations/auth/replitAuth";
 import { resolveClerkEnvironmentPublishableKey } from "../../shared/clerk-config";
@@ -32,8 +32,19 @@ export function registerRealtimeAuthAdapterTests(
     const previousEnv = envNames.map((name) => [name, process.env[name]] as const);
     let server: http.Server | undefined;
     const sockets: WebSocket[] = [];
+    const productionSockets: WebSocket[] = [];
+    let webSocketServer: WebSocketServer | undefined;
+    let webSocketServerClosed = false;
     t.after(async () => {
       for (const socket of sockets) socket.terminate();
+      if (webSocketServer && !webSocketServerClosed) {
+        await new Promise<void>((resolve) => {
+          webSocketServer!.close(() => {
+            webSocketServerClosed = true;
+            resolve();
+          });
+        }).catch(() => {});
+      }
       if (server?.listening) {
         server.closeAllConnections();
         await new Promise<void>((resolve) => server!.close(() => resolve()));
@@ -48,6 +59,8 @@ export function registerRealtimeAuthAdapterTests(
     try {
     const localId = `realtime-adapter-${randomUUID()}`;
     const clerkId = `user_${randomUUID().replaceAll("-", "")}`;
+    const collaboratorId = `realtime-adapter-collaborator-${randomUUID()}`;
+    const collaboratorClerkId = `user_${randomUUID().replaceAll("-", "")}`;
     const issuer = "realtime-fixture.clerk.accounts.dev";
     const publishableKey = buildPublishableKey(issuer);
     process.env.NODE_ENV = "test";
@@ -66,16 +79,17 @@ export function registerRealtimeAuthAdapterTests(
       if (url.hostname === "127.0.0.1") return realFetch(input, init);
       throw new Error("Unexpected external request in realtime adapter fixture");
     });
-    const makeToken = (lifetime: number) => {
+    const makeToken = (lifetime: number, subject = clerkId) => {
       const now = Math.floor(Date.now() / 1000);
       const encode = (value: object) => Buffer.from(JSON.stringify(value)).toString("base64url");
       const body = `${encode({ alg: "RS256", typ: "JWT", kid })}.${encode({
-        sub: clerkId, sid: `sess_${randomUUID().replaceAll("-", "")}`,
+        sub: subject, sid: `sess_${randomUUID().replaceAll("-", "")}`,
         iss: `https://${issuer}`, iat: now - 120, nbf: now - 120, exp: now + lifetime,
       })}`;
       return `${body}.${sign("RSA-SHA256", Buffer.from(body), privateKey).toString("base64url")}`;
     };
     const jwt = makeToken(600);
+    const collaboratorJwt = makeToken(600, collaboratorClerkId);
     // Development cookie authentication also requires the normal browser
     // state cookies. Their presence does not bypass JWT signature validation.
     const clientUat = Math.floor(Date.now() / 1000) - 180;
@@ -84,9 +98,15 @@ export function registerRealtimeAuthAdapterTests(
     await db.insert(users).values({
       id: localId, clerkUserId: clerkId, approved: true, rejected: false, role: "User",
     });
+    await db.insert(users).values({
+      id: collaboratorId, clerkUserId: collaboratorClerkId, approved: true, rejected: false, role: "User",
+    });
     const [owned] = await db.insert(countingSessions).values({
       userId: localId, name: "Disposable realtime adapter room",
     }).returning();
+    await db.insert(sessionCollaborators).values({
+      sessionId: owned.id, userId: collaboratorId, username: "heartbeat-peer", role: "editor",
+    });
     const [other] = await db.insert(countingSessions).values({
       userId: `other-${randomUUID()}`, name: "Disposable isolated room",
     }).returning();
@@ -103,6 +123,40 @@ export function registerRealtimeAuthAdapterTests(
       id: (req as any).user.claims.sub,
     }));
     server = http.createServer(app);
+
+    let heartbeat: (() => void) | undefined;
+    let heartbeatTimer: ReturnType<typeof setInterval> | undefined;
+    let revalidate: (() => void) | undefined;
+    const clearedIntervals = new Set<ReturnType<typeof setInterval>>();
+    const originalInterval = globalThis.setInterval;
+    const originalClearInterval = globalThis.clearInterval;
+    t.mock.method(globalThis, "setInterval", ((callback: (...args: any[]) => void, ms?: number, ...args: any[]) => {
+      const timer = originalInterval(callback, ms, ...args);
+      if (ms === 20_000) {
+        heartbeat = callback;
+        heartbeatTimer = timer;
+      }
+      if (ms === 10 * 60 * 1000) revalidate = callback;
+      return timer;
+    }) as typeof setInterval);
+    t.mock.method(globalThis, "clearInterval", ((timer: ReturnType<typeof setInterval>) => {
+      clearedIntervals.add(timer);
+      return originalClearInterval(timer);
+    }) as typeof clearInterval);
+
+    const originalHandleUpgrade = WebSocketServer.prototype.handleUpgrade;
+    t.mock.method(WebSocketServer.prototype, "handleUpgrade", function(
+      this: WebSocketServer,
+      ...args: Parameters<typeof originalHandleUpgrade>
+    ) {
+      const [request, socket, head, callback] = args;
+      return originalHandleUpgrade.call(this, request, socket, head, (serverSocket, upgradedRequest) => {
+        webSocketServer = this;
+        productionSockets.push(serverSocket);
+        callback(serverSocket, upgradedRequest);
+      });
+    });
+
     await registerRoutes(server, app);
     await new Promise<void>((resolve) => server!.listen(0, "127.0.0.1", resolve));
     const base = `http://127.0.0.1:${(server.address() as { port: number }).port}`;
@@ -112,24 +166,26 @@ export function registerRealtimeAuthAdapterTests(
     assert.equal(response.status, 200);
     assert.deepEqual(await response.json(), { id: localId });
 
-    let revalidate: (() => void) | undefined;
-    const originalInterval = globalThis.setInterval;
-    t.mock.method(globalThis, "setInterval", ((callback: () => void, ms?: number, ...args: any[]) => {
-      if (ms === 10 * 60 * 1000) revalidate = callback;
-      return originalInterval(callback, ms, ...args);
-    }) as typeof setInterval);
-
-    const connect = (signedIn: boolean, sessionId: number, cookie = jwt) => {
+    const connect = (
+      signedIn: boolean,
+      sessionId: number,
+      cookie = jwt,
+      options: { autoPong?: boolean } = {},
+    ) => {
+      const serverSocketIndex = productionSockets.length;
       const socket = new WebSocket(base.replace("http:", "ws:") + "/ws", {
         headers: signedIn ? { Cookie: cookieHeader(cookie) } : {},
+        ...options,
       });
       sockets.push(socket);
       const frames: Frame[] = [];
       let closed: { code: number; reason: string } | undefined;
       let socketError = false;
+      let nativePingCount = 0;
       socket.on("message", (data) => frames.push(JSON.parse(data.toString())));
       socket.on("close", (code, reason) => { closed = { code, reason: reason.toString() }; });
       socket.on("error", () => { socketError = true; });
+      socket.on("ping", () => { nativePingCount++; });
       socket.on("open", () => {
         socket.send(JSON.stringify({ type: "join", sessionId }));
         socket.send(JSON.stringify({ type: "ping" }));
@@ -140,7 +196,12 @@ export function registerRealtimeAuthAdapterTests(
         // Do not include headers, JWTs or arbitrary provider errors in failures.
         assert.ok(predicate(), `Expected realtime event missing; types=${frames.map((f) => f.type).join(",")}; close=${closed?.code ?? "none"}`);
       };
-      return { socket, frames, wait, closed: () => closed };
+      const serverSocket = () => {
+        const connectedSocket = productionSockets[serverSocketIndex];
+        assert.ok(connectedSocket, "Expected the mounted production WebSocket to be captured");
+        return connectedSocket;
+      };
+      return { socket, frames, wait, closed: () => closed, nativePingCount: () => nativePingCount, serverSocket };
     };
 
     await t.test("R1/R3 approved mapped cookie identity joins the exact room, presence and pong", async () => {
@@ -198,6 +259,82 @@ export function registerRealtimeAuthAdapterTests(
         assert.equal(denied.closed()?.code, 1008);
         assert.equal(denied.frames.some((f) => f.type === "joined"), false);
       }
+    });
+
+    await t.test("native heartbeat removes unanswered peers, preserves pong peers, and clears on server close", async () => {
+      const dead = connect(true, owned.id, jwt, { autoPong: false });
+      await dead.wait(() => dead.frames.some((f) => f.type === "joined") &&
+        dead.frames.some((f) => f.type === "presence"));
+      const live = connect(true, owned.id, collaboratorJwt);
+      await live.wait(() => live.frames.some((f) => f.type === "joined") &&
+        live.frames.some((f) => f.type === "presence" &&
+          f.users?.some((user) => user.userId === localId) &&
+          f.users?.some((user) => user.userId === collaboratorId)));
+
+      assert.ok(heartbeat, "The production 20-second heartbeat callback must be scheduled");
+      assert.ok(heartbeatTimer, "The production heartbeat interval handle must be captured");
+      const waitForNativePing = async (connection: typeof live, count: number) => {
+        const deadline = Date.now() + 5000;
+        while (connection.nativePingCount() < count && Date.now() < deadline) await delay(10);
+        assert.ok(connection.nativePingCount() >= count, `Expected native ping count ${count}`);
+      };
+      const livePongAfterFirstTick = new Promise<void>((resolve) => {
+        live.serverSocket().once("pong", () => resolve());
+      });
+      const deadPing = waitForNativePing(dead, 1);
+      const livePing = waitForNativePing(live, 1);
+      heartbeat();
+      await Promise.all([deadPing, livePing, livePongAfterFirstTick]);
+      assert.equal(dead.closed(), undefined, "An unanswered ping must get one heartbeat interval before termination");
+
+      const livePongAfterSecondTick = new Promise<void>((resolve) => {
+        live.serverSocket().once("pong", () => resolve());
+      });
+      const secondLivePing = waitForNativePing(live, 2);
+      heartbeat();
+      await Promise.all([dead.wait(() => dead.closed() !== undefined), secondLivePing, livePongAfterSecondTick]);
+      const presenceAfterDeadPeer = [...live.frames].reverse().find((frame) => frame.type === "presence");
+      assert.ok(presenceAfterDeadPeer?.users?.some((user) => user.userId === collaboratorId));
+      assert.equal(presenceAfterDeadPeer?.users?.some((user) => user.userId === localId), false,
+        "Heartbeat cleanup must remove the dead user's presence while the collaborator remains online");
+      assert.equal(live.closed(), undefined, "The native-pong peer must remain open after the next heartbeat tick");
+      const priorApplicationPongs = live.frames.filter((frame) => frame.type === "pong").length;
+      live.socket.send(JSON.stringify({ type: "ping" }));
+      await live.wait(() => live.frames.filter((frame) => frame.type === "pong").length > priorApplicationPongs);
+
+      const throwing = connect(true, owned.id, jwt);
+      await throwing.wait(() => throwing.frames.some((f) => f.type === "joined") &&
+        throwing.frames.some((f) => f.type === "presence" &&
+          f.users?.some((user) => user.userId === localId)));
+      const throwingServerSocket = throwing.serverSocket();
+      const originalPing = throwingServerSocket.ping;
+      throwingServerSocket.ping = (() => {
+        throw new Error("test-owned socket ping failure");
+      }) as typeof throwingServerSocket.ping;
+
+      const livePongAfterThrowingTick = new Promise<void>((resolve) => {
+        live.serverSocket().once("pong", () => resolve());
+      });
+      const thirdLivePing = waitForNativePing(live, 3);
+      heartbeat();
+      await Promise.all([throwing.wait(() => throwing.closed() !== undefined), thirdLivePing, livePongAfterThrowingTick]);
+      throwingServerSocket.ping = originalPing;
+      const presenceAfterPingThrows = [...live.frames].reverse().find((frame) => frame.type === "presence");
+      assert.ok(presenceAfterPingThrows?.users?.some((user) => user.userId === collaboratorId));
+      assert.equal(presenceAfterPingThrows?.users?.some((user) => user.userId === localId), false,
+        "A socket whose native ping throws must be cleaned from presence");
+
+      live.socket.close();
+      await live.wait(() => live.closed() !== undefined);
+      await new Promise<void>((resolve, reject) => {
+        webSocketServer!.close((error) => {
+          webSocketServerClosed = true;
+          if (error) reject(error);
+          else resolve();
+        });
+      });
+      assert.ok(clearedIntervals.has(heartbeatTimer),
+        "Closing the WebSocket server must cancel its actual heartbeat interval");
     });
     } catch (error) {
       // The gate intentionally retains only a bounded output tail. Keep the
