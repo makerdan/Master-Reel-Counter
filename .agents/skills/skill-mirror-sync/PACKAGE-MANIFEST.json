@@ -1,0 +1,43 @@
+{
+  "schemaVersion": 1,
+  "skillIdentity": "skill-mirror-sync",
+  "revisionLabel": "optional-canonical-source-selection",
+  "identityFiles": [
+    "SKILL.md",
+    "references/optional-pipeline.md",
+    "tests/policy.test.mjs"
+  ],
+  "safetyPackageSha256": "8d4e967240f040797b112a5c26b791c49f5d651a5cbdaceea45a9f9d56fc147c",
+  "files": [
+    {
+      "path": "README.md",
+      "role": "explanatory",
+      "bytes": 1784,
+      "sha256": "16533ab1a8fdbdad07e31bfb0a85686f0545c69161a1c60f530abd76a9145555"
+    },
+    {
+      "path": "REVISION-NOTES.md",
+      "role": "explanatory",
+      "bytes": 1291,
+      "sha256": "e6c9251f793b54ed2b688f02a2b6e59fcd204414ff3dbde313abe62df62c46fb"
+    },
+    {
+      "path": "SKILL.md",
+      "role": "normative",
+      "bytes": 5766,
+      "sha256": "11746344cbf2f0eccdee202926c7f3324812a0c89de5cf9658740e60139e6dc8"
+    },
+    {
+      "path": "references/optional-pipeline.md",
+      "role": "normative",
+      "bytes": 3581,
+      "sha256": "2029f789bbb93842667d46f3555cdae3cff8314655349eb912c8d69e8b326de6"
+    },
+    {
+      "path": "tests/policy.test.mjs",
+      "role": "test",
+      "bytes": 2803,
+      "sha256": "9a31311b6e39da6a5462fc8a60022871faf8c2ef4a524f154170e253d59ac5ff"
+    }
+  ]
+}

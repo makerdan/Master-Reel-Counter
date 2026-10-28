@@ -1,137 +1,99 @@
 ---
 name: skill-mirror-sync
-title: Skill Mirror Sync
+title: Canonical Skill Sources
 description: >-
-  Add, audit, project, invoke, validate, verify, or repair workspace-managed
-  skills and their disposable runtime mirrors. Use when source selection,
-  projection freshness, metadata, interrupted refreshes, locks, or mirror
-  parity are uncertain.
+  Resolve conflicting or uncertain canonical skill sources, reconcile project
+  source-selection instructions, or assess an existing workspace projection
+  pipeline for retention or retirement. Not a prerequisite for ordinary skill use.
 ---
 
-# Skill Mirror Sync
+# Canonical Skill Sources
 
-Use this skill when adding, auditing, invoking, validating, repairing, or
-investigating a workspace-managed skill projection or runtime mirror. Keep the
-boundary one-way and fail closed: the workspace source is authoritative, the
-project projection is generated, and the runtime mirror is disposable.
+The stable identity remains `skill-mirror-sync` so existing references can be
+reconciled without creating a second competing skill. The default job is source
+selection, not synchronization. Do not add this skill to every project merely
+because the project uses custom skills.
 
-## Authority and boundaries
+## Choose the relevant case
 
-- `WORKSPACE_SKILLS_SOURCE` is the required, explicit, authoritative
-  workspace/platform source. Treat its workspace-wide `.workspace-revision` as opaque;
-  it must be present and non-empty. Never invent, infer, or silently substitute
-  a fallback source.
-- The generated project projection belongs only under
-  `.agents/skills/.workspace-projections/`. Project-authored skills elsewhere
-  under `.agents/skills/` must not be overwritten or removed.
-- `.local/custom_skills/<skill-id>/` is a platform-owned runtime mirror. It is
-  downstream and disposable. Never edit it directly, promote it back, or use
-  its body, timestamps, or metadata to claim that the workspace source is current.
-- The direction is workspace source → generated project projection → runtime mirror.
-  A runtime mirror never flows back into either upstream stage, and repository
-  automation must not simulate platform provisioning by writing its sidecar.
-- Do not copy private workspace instructions, credentials, secrets, or a
-  reconstructed registry into tracked repository files.
+| Case | Action |
+|---|---|
+| Project-authored customization under `.agents/skills/` | Read its actual canonical package and project selection instructions |
+| Replit-provided system skill available only under `.local/skills/` | Use the platform-provided skill under current platform instructions; no custom projection requirement |
+| Existing workspace-managed projection with an actual consumer | Read [the optional pipeline contract](references/optional-pipeline.md) before touching that pipeline |
+| No authoritative custom source, or unresolved conflicting definitions | Report the affected source-selection gap; do not promote a runtime copy |
 
-## Source and fingerprint contract
+An unset `WORKSPACE_SKILLS_SOURCE` does not block project-authored skills or
+platform-provided system skills. Its absence matters only to a pipeline that
+actually depends on it. Do not create a workspace source, revision file,
+projection, mirror metadata sidecar or synchronization service to enable ordinary
+canonical skill use.
 
-Before loading a skill, validate the source and projection:
+## Resolve canonical project guidance
 
-1. Resolve only `WORKSPACE_SKILLS_SOURCE`; if it is unset, unreadable, not a
-   directory, or has an empty `.workspace-revision`, stop with an unavailable or
-   blocked result. Do not load an older projection.
-2. Discover deterministic immediate source directories. Each skill directory
-   must have a valid lowercase slug and `SKILL.md`. Recursively enumerate every
-   regular supporting file, sort paths deterministically, and reject symlinks,
-   special files, and unexpected source entries.
-3. The projection manifest records its format, source revision, sorted file
-   lists, and each skill fingerprint. The authoritative fingerprint is
-   SHA-256 over each relative path and its bytes in sorted order, with stable
-   separators. Compare the opaque revision and fingerprint exactly; do not
-   derive either from timestamps. MD5 is not an authoritative fingerprint.
-4. Reject a missing or malformed manifest, missing or extra files, a revision
-   mismatch, a fingerprint mismatch, or any source change detected during the
-   copy. These are incomplete or stale projections, never a reason to load
-   old instructions.
+1. Identify the requested skill and actual project instruction surface, usually
+   `replit.md` or a verified equivalent. Locate the canonical customization under
+   `.agents/skills/<skill-id>/`; use an explicitly established alternative canonical
+   `.agents` layout when the project actually has one, not a guessed fallback.
+2. Read the definition and required supporting files. Inspect any revision/pin
+   requirements already adopted by the project. Do not invent a manifest requirement
+   merely to install or use an authorized exact-source definition.
+3. Compare competing current instructions and valid local obligations. Prefer the
+   established canonical custom source, never a copied runtime custom definition.
+   A newer timestamp or a matching filename alone does not establish authority.
+   Report an unresolved consequential conflict before the affected action.
+4. For an authorized installation/update, merge explicit source-selection guidance
+   into the actual instruction surface; preserve unrelated instructions. Updating
+   project guidance does not override higher-priority rules or live tool schemas.
+   It cannot guarantee that the platform stops loading its own skill.
+5. Distinguish package installed, source explicitly selected, source actually read
+   in this session and behavior observed. File equality or a text test does not
+   prove future Agent compliance, host enforcement or cross-project propagation.
 
-## Safe refresh and loading
+No independent reviewer, original receipt, separate approval service, universal
+audit command or synchronization gate is introduced by this skill. Existing
+governing authorization and validation requirements still apply.
 
-Refresh only through the supported projection helper:
+## Runtime copies and privacy
 
-1. Acquire its serialized, ownership-aware lock before inspecting or changing
-   the projection. If a lock is live or cannot be safely inspected, report
-   busy and do not remove active work.
-2. Recover an abandoned lock only when its structured owner is provably dead,
-   or an unstructured lock is provably stale under the helper's timeout.
-   Recovery must be atomic and race-safe.
-3. Under the lock, remove only helper-owned staging and backup directories
-   whose names have the expected format and valid identifier. Never delete a
-   similarly named or active directory.
-4. Build the complete projection in a new staging directory. Validate its
-   recursive manifest and all bytes before installation, then re-read the
-   source revision. If the source changed, discard staging and retry or report
-   the change; do not install a mixed snapshot.
-5. Install with guarded directory renames: move an existing projection to an
-   owned backup, rename staging into place, and restore the backup if the
-   install fails. Clean staging and backup artifacts in a `finally` path.
-   Never replace the destination by an unguarded delete-and-copy operation.
-6. Validate the installed projection again immediately before loading. If the
-   requested skill is absent or validation fails, fail closed. Return only
-   supported content from the validated projection.
+Do not edit, delete, replace or reverse-promote `.local/custom_skills/` runtime
+copies. Do not edit platform-managed `.local/skills/` definitions. Neither is a
+destination for installing a project-authored customization.
 
-An interrupted refresh is handled by the same ownership-safe cleanup on the
-next supported refresh. Do not manually rescue partial files, merge staging
-contents, or load a prior projection while the source is unavailable.
+Do not fabricate platform metadata or treat a locally written sidecar as platform
+evidence. Do not print secret values or copy private workspace instructions into
+tracked files. A real workspace distribution pipeline has separate ownership;
+project source-selection instructions do not provision it.
 
-## Read-only mirror status
+## Evaluate existing synchronization tooling
 
-Use the supported non-mutating command:
+Before recommending retention or retirement, trace actual imports, CLI entries,
+routers, generated instructions, tests and CI/validation callers. Fixture-only
+coverage proves tested repository behavior, not that the platform consumes a
+projection or provides its required metadata.
 
-```sh
-pnpm workspace-skill:status -- --skill <skill-id>
-```
+- Retain the optional pipeline when a real consumer and supported authority make
+  it necessary. Missing inputs leave that dependent operation unavailable, not
+  passing. Preserve its safety controls; do not bypass it with an old projection.
+- If no active consumer remains, propose a scoped retirement of repository-owned
+  tooling and stale instructions. An unavailable status result alone is not proof
+  that removal is safe. Unknown consumers mean defer removal, not speculate.
+- Do not turn an optional mirror diagnostic into an application, task-admission,
+  completion or CI gate. Do not silently remove an existing gate; reconcile its
+  actual ownership and authorization first.
 
-It reads the workspace source and the platform-owned
-`.local/custom_skills/<skill-id>/.workspace-skill-metadata.json` sidecar. The
-sidecar's format, skill ID, source revision, and fingerprint must exactly match
-the canonical workspace metadata. Interpret outcomes as:
+## Retirement boundary
 
-- `pass` (exit 0): identity, revision, and fingerprint match;
-- `mismatch` (exit 1): mirror metadata is invalid or differs;
-- `unavailable-source` (exit 2): canonical source or revision cannot be read;
-- `missing-mirror` (exit 3): the platform mirror sidecar is absent.
+Authorized retirement removes or archives only identified repository-owned code,
+commands, obsolete tests and current references. Preserve historical task records
+and handoffs, authored skills, unrelated checks, existing state and ignore rules
+that prevent private generated content from becoming tracked.
 
-Status is read-only. Do not write the mirror, sidecar, projection, or source
-just to make a check pass. Do not print skill contents, source paths, secrets,
-credentials, mirror values, or private workspace instructions. Missing
-authoritative metadata is unknown/unavailable, not a pass. If the platform
-does not expose authoritative mirror metadata, parity is unknown.
+Never automatically clean projections, staging directories, backups, transaction
+records, locks or runtime mirrors. Any later cleanup requires a separate,
+ownership-safe decision under the actual pipeline contract. Do not remove a live
+or uncertain lock, reset task identities or rewrite historical validation results.
 
-## Failure ownership and reporting
-
-Classify before remediating:
-
-| Observation | Owner | Repository action |
-|---|---|---|
-| Workspace content, revision, or publication is wrong | Workspace/platform skill owner | Report identity and bounded result; do not patch a mirror |
-| Mirror is missing or stale after supported refresh | Workspace/platform provisioning or sync owner | Report environment, identity, and opaque metadata; request platform remediation |
-| Canonical workspace source or validation metadata is unavailable | Workspace/platform owner | Report unavailable and preserve fail-closed loading |
-| Projection implementation, boundary, or focused contract is wrong | Repository maintainer | Fix the repository contract or implementation |
-
-Reports should contain the skill ID, environment, validation surface, bounded
-outcome, and opaque revision or SHA-256 fingerprint when available. Include a
-timestamp only if the reporting system requires it. Never fabricate a source
-path, revision, fingerprint, manifest, sidecar, or success result. Hand-editing
-`.local/custom_skills` is never remediation.
-
-## Prohibited shortcuts
-
-- Do not edit `.local/custom_skills`, reverse-promote its files, or make a
-  runtime mirror authoritative.
-- Do not endorse a direct canonical-to-runtime copy as a substitute for the
-  workspace-source and generated-projection stages.
-- Do not use MD5, timestamps, file-body comparison alone, or a made-up
-  fallback source as authoritative validation.
-- Do not expose or persist private workspace-level skill contents.
-- Do not bypass the lock, atomic rename/rollback, source-change check, recursive
-  validation, or fail-closed behavior to make invocation succeed.
+Report what was retained/retired, observed evidence, unresolved consumers and the
+safe source/config rollback path. This skill supplies no refresh daemon, publisher,
+platform override or native task interception.
