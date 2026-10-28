@@ -15,3 +15,14 @@ the shell could read the same object successfully, while the gate returned
 object read. Preserve the history and request scoped gate maintenance when
 needed; do not truncate records, reset the registry, or attempt Git-history
 repair solely on that generic message.
+
+Large validation registries can also exceed the file-editing tool's size limit
+during a merge, even when Git and the registry parser can read them.
+
+**Why:** A ledger conflict was readable but the patch tool rejected the file
+above its 16 MiB ceiling; this was a tool limit, not corrupt or disposable state.
+
+**How to apply:** Preserve both Git-stage histories and tombstones. Regenerate
+an independent-record union through the existing registry comparison/save
+mechanisms, rejecting divergent histories rather than choosing one side.
+Never untrack the authoritative ledger as if it were a transient cache.

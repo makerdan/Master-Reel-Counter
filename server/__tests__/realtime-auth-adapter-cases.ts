@@ -7,8 +7,8 @@ import { test } from "node:test";
 import express from "express";
 import { clerkMiddleware } from "@clerk/express";
 import { buildPublishableKey } from "@clerk/shared/keys";
-import { eq } from "drizzle-orm";
 import WebSocket, { WebSocketServer } from "ws";
+import { count, eq, or } from "drizzle-orm";
 import { db } from "../db";
 import { users } from "../../shared/models/auth";
 import { countingSessions, sessionCollaborators } from "../../shared/schema";
@@ -24,7 +24,7 @@ export function registerRealtimeAuthAdapterTests(
   isolate: () => Promise<() => Promise<void>>,
 ): void {
   test("real WebSocket adapter authentication and room admission integration", { timeout: 90000 }, async (t) => {
-    // Only the issuer's key endpoint is a fixture: authentication, signature
+    // Only issuer keys and provider profiles are fixtures: authentication, signature
     // verification, HTTP decoration, identity resolution and room admission
     // all execute production code. The browser guard separately uses Clerk's
     // real disposable sign-in. No private request branding or adapter mock.
@@ -71,11 +71,26 @@ export function registerRealtimeAuthAdapterTests(
     delete process.env.CLERK_JWT_KEY;
     const { privateKey, publicKey } = generateKeyPairSync("rsa", { modulusLength: 2048 });
     const kid = `fixture-${randomUUID()}`;
+    const profiles = new Map<string, { externalId: string | null; requests: number }>();
     const realFetch = globalThis.fetch;
     t.mock.method(globalThis, "fetch", async (input: Parameters<typeof fetch>[0], init?: RequestInit) => {
       const url = new URL(typeof input === "string" ? input : input instanceof URL ? input.href : input.url);
       if (url.hostname === "api.clerk.com" && url.pathname === "/v1/jwks") {
         return Response.json({ keys: [{ ...publicKey.export({ format: "jwk" }), kid, alg: "RS256", use: "sig" }] });
+      }
+      if (url.hostname === "api.clerk.com" && url.pathname.startsWith("/v1/users/")) {
+        const id = url.pathname.slice("/v1/users/".length);
+        const profile = profiles.get(id);
+        assert.ok(profile, "Only test-owned provider profiles may be requested");
+        profile.requests++;
+        // Wire-format provider data deliberately crosses the SDK's User
+        // deserializer; do not stub resolveClerkAccount or authStorage.
+        return Response.json({
+          object: "user", id, external_id: profile.externalId,
+          username: null, first_name: "Disposable", last_name: "FirstLogin",
+          image_url: "", primary_email_address_id: null, email_addresses: [],
+          external_accounts: [], private_metadata: {}, public_metadata: {}, unsafe_metadata: {},
+        });
       }
       if (url.hostname === "127.0.0.1") return realFetch(input, init);
       throw new Error("Unexpected external request in realtime adapter fixture");
@@ -262,7 +277,7 @@ export function registerRealtimeAuthAdapterTests(
       }
     });
 
-    // This case closes the shared server, so execute it after all outage cases.
+    // This case closes the shared server, so execute it after outage and first-login cases.
     const runHeartbeat = () => t.test("native heartbeat removes unanswered peers, preserves pong peers, and clears on server close", async () => {
       const dead = connect(true, owned.id, jwt, { autoPong: false });
       await dead.wait(() => dead.frames.some((f) => f.type === "joined") &&
@@ -337,6 +352,7 @@ export function registerRealtimeAuthAdapterTests(
       });
       assert.ok(clearedIntervals.has(heartbeatTimer),
         "Closing the WebSocket server must cancel its actual heartbeat interval");
+// refused_by: statement_fold · collision: `await t.test("native heartbeat removes unanswered peers, preser…`
     });
     // A distinct room owner observes presence through the wire, so a stale
     // target membership cannot be hidden by same-user presence deduplication.
@@ -439,6 +455,96 @@ export function registerRealtimeAuthAdapterTests(
         await delay(25); // Allow rejected-promise reporting to cross an event-loop turn.
         assert.equal(unhandledRejections, 0);
       });
+    }
+    // Each adapter must encounter an UNBOUND identity first. Merely doing
+    // HTTP then socket once only tests the socket's persisted-binding path.
+    for (const binding of ["externalId", "native"] as const) {
+      for (const firstAdapter of ["HTTP", "socket"] as const) {
+        await t.test(`F1/F2 ${binding} first login through ${firstAdapter} agrees across adapters without duplicate accounts`, async () => {
+          const subject = `user_${randomUUID().replaceAll("-", "")}`;
+          const canonicalId = binding === "externalId" ? `legacy-${randomUUID()}` : subject;
+          const profile = { externalId: binding === "externalId" ? canonicalId : null, requests: 0 };
+          profiles.set(subject, profile);
+          if (binding === "externalId") {
+            // An existing migrated account, not yet linked to Clerk.
+            await db.insert(users).values({
+              id: canonicalId, approved: false, rejected: false, role: "User",
+            });
+          }
+          const [{ total: before }] = await db.select({ total: count() }).from(users);
+          const initial = await db.select().from(users).where(or(
+            eq(users.id, canonicalId), eq(users.id, subject), eq(users.clerkUserId, subject),
+          ));
+          assert.equal(initial.length, binding === "externalId" ? 1 : 0);
+          if (binding === "externalId") assert.equal(initial[0].clerkUserId, null);
+          const [room] = await db.insert(countingSessions).values({
+            userId: canonicalId, name: "Disposable first-login owned room",
+          }).returning();
+          const token = makeToken(600, subject);
+          const readIdentity = async () => {
+            const response = await fetch(`${base}/identity`, {
+              headers: { Cookie: cookieHeader(token) }, signal: AbortSignal.timeout(10000),
+            });
+            assert.equal(response.status, 200);
+            const identity = await response.json() as { id: string };
+            assert.deepEqual(identity, { id: canonicalId });
+            return identity.id;
+          };
+          const assertPending = async () => {
+            const denied = connect(true, room.id, token);
+            await denied.wait(() => denied.closed() !== undefined);
+            assert.equal(denied.closed()?.code, 1008);
+            assert.ok(denied.frames.some((f) => f.type === "authorization_changed" && f.outcome === "pending"));
+            assert.equal(denied.frames.some((f) => f.type === "joined"), false);
+            assert.equal(denied.frames.some((f) => f.type === "presence"), false);
+          };
+          const assertSingleAccount = async (approved: boolean) => {
+            const matches = await db.select().from(users).where(or(
+              eq(users.id, canonicalId), eq(users.id, subject), eq(users.clerkUserId, subject),
+            ));
+            assert.equal(matches.length, 1, "A first login must not create an alias account");
+            const account = matches[0];
+            assert.equal(account.id, canonicalId);
+            assert.equal(account.clerkUserId, subject);
+            assert.equal(account.approved, approved);
+            assert.equal(account.rejected, false);
+            assert.equal(account.role, "User");
+            if (binding === "native") assert.equal(account.firstName, "Disposable");
+            const [{ total }] = await db.select({ total: count() }).from(users);
+            assert.equal(total, before + (binding === "native" ? 1 : 0));
+          };
+
+          if (firstAdapter === "HTTP") await readIdentity();
+          else await assertPending();
+          assert.ok(profile.requests > 0, "First login must load the provider profile through the SDK");
+          await assertSingleAccount(false);
+          // Exercise both transports again while pending, including the
+          // persisted-binding path. Authentication alone is not room approval.
+          const httpId = await readIdentity();
+          await assertPending();
+          await assertSingleAccount(false);
+
+          const approved = await db.update(users).set({ approved: true })
+            .where(eq(users.id, canonicalId)).returning({ id: users.id });
+          assert.deepEqual(approved, [{ id: canonicalId }]);
+          const live = connect(true, room.id, token);
+          await live.wait(() => live.frames.some((f) => f.type === "joined") &&
+            live.frames.some((f) => f.type === "presence") && live.frames.some((f) => f.type === "pong"));
+          assert.deepEqual(live.frames.filter((f) => f.type === "joined"), [{ type: "joined", sessionId: room.id }]);
+          const presence = live.frames.find((f) => f.type === "presence");
+          assert.deepEqual(presence?.users?.map((u) => u.userId), [httpId]);
+          assert.equal(live.closed(), undefined);
+          assert.equal(await readIdentity(), httpId);
+
+          const wrongRoom = connect(true, other.id, token);
+          await wrongRoom.wait(() => wrongRoom.closed() !== undefined);
+          assert.equal(wrongRoom.closed()?.code, 1008);
+          assert.ok(wrongRoom.frames.some((f) => f.outcome === "denied_join"));
+          assert.equal(wrongRoom.frames.some((f) => f.type === "joined"), false);
+          await assertSingleAccount(true);
+          live.socket.terminate();
+        });
+      }
     }
     await runHeartbeat();
     } catch (error) {
