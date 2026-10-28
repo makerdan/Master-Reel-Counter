@@ -1,7 +1,7 @@
 import { useState, useRef, useEffect, useCallback, useMemo } from "react";
 import { photoNotesDismissedKey } from "@/lib/storageKeys";
 import { useMutation, useQuery } from "@tanstack/react-query";
-import { Pencil, ExternalLink, Loader2, Link2, X, Copy, Trash2, LayoutGrid, ZoomIn, ChevronLeft, ChevronRight, MoreVertical, Camera, ImagePlus, ImageOff } from "lucide-react";
+import { Pencil, ExternalLink, Loader2, Link2, X, Copy, Trash2, LayoutGrid, ZoomIn, ZoomOut, RotateCcw, ChevronLeft, ChevronRight, MoreVertical, Camera, ImagePlus, ImageOff } from "lucide-react";
 import {
   DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
@@ -1059,9 +1059,71 @@ function Lightbox({
   const current = photos[index];
   const hasPrev = index > 0;
   const hasNext = index < total - 1;
+  const [zoom, setZoom] = useState(1);
+  const [pan, setPan] = useState({ x: 0, y: 0 });
+  const zoomRef = useRef(1);
+  const viewportRef = useRef<HTMLDivElement>(null);
+  const imageGroupRef = useRef<HTMLDivElement>(null);
+  const dragRef = useRef<{ pointerId: number; x: number; y: number; panX: number; panY: number } | null>(null);
 
   const prev = useCallback(() => { if (hasPrev) onNavigate(index - 1); }, [hasPrev, index, onNavigate]);
   const next = useCallback(() => { if (hasNext) onNavigate(index + 1); }, [hasNext, index, onNavigate]);
+
+  const setZoomLevel = useCallback((nextZoom: number) => {
+    const boundedZoom = Math.max(1, Math.min(8, nextZoom));
+    zoomRef.current = boundedZoom;
+    setZoom(boundedZoom);
+    if (boundedZoom === 1) setPan({ x: 0, y: 0 });
+  }, []);
+
+  useEffect(() => {
+    zoomRef.current = 1;
+    setZoom(1);
+    setPan({ x: 0, y: 0 });
+    dragRef.current = null;
+  }, [index]);
+
+  useEffect(() => {
+    const viewport = viewportRef.current;
+    if (!viewport) return;
+    const handleWheel = (e: WheelEvent) => {
+      e.preventDefault();
+      e.stopPropagation();
+      setZoomLevel(zoomRef.current * (e.deltaY < 0 ? 1.2 : 1 / 1.2));
+    };
+    viewport.addEventListener("wheel", handleWheel, { passive: false });
+    return () => viewport.removeEventListener("wheel", handleWheel);
+  }, [setZoomLevel]);
+
+  const handlePointerDown = useCallback((e: React.PointerEvent<HTMLDivElement>) => {
+    if (zoom <= 1 || e.pointerType !== "mouse" || e.button !== 0) return;
+    e.preventDefault();
+    e.stopPropagation();
+    dragRef.current = { pointerId: e.pointerId, x: e.clientX, y: e.clientY, panX: pan.x, panY: pan.y };
+    e.currentTarget.setPointerCapture(e.pointerId);
+  }, [pan.x, pan.y, zoom]);
+
+  const handlePointerMove = useCallback((e: React.PointerEvent<HTMLDivElement>) => {
+    const drag = dragRef.current;
+    if (!drag || drag.pointerId !== e.pointerId) return;
+
+    const viewport = viewportRef.current;
+    const imageGroup = imageGroupRef.current;
+    if (!viewport || !imageGroup) return;
+
+    const maxX = Math.max(0, (imageGroup.offsetWidth * zoom - viewport.clientWidth) / 2);
+    const maxY = Math.max(0, (imageGroup.offsetHeight * zoom - viewport.clientHeight) / 2);
+    const x = drag.panX + e.clientX - drag.x;
+    const y = drag.panY + e.clientY - drag.y;
+    setPan({
+      x: Math.max(-maxX, Math.min(maxX, x)),
+      y: Math.max(-maxY, Math.min(maxY, y)),
+    });
+  }, [zoom]);
+
+  const handlePointerEnd = useCallback((e: React.PointerEvent<HTMLDivElement>) => {
+    if (dragRef.current?.pointerId === e.pointerId) dragRef.current = null;
+  }, []);
 
   const handleKey = useCallback((e: KeyboardEvent) => {
     if (e.key === "Escape") { onClose(); return; }
@@ -1077,21 +1139,23 @@ function Lightbox({
   const touchStartRef = useRef<{ x: number; y: number; time: number } | null>(null);
 
   const handleTouchStart = useCallback((e: React.TouchEvent) => {
+    e.stopPropagation();
     const touch = e.touches[0];
     touchStartRef.current = { x: touch.clientX, y: touch.clientY, time: Date.now() };
   }, []);
 
   const handleTouchEnd = useCallback((e: React.TouchEvent) => {
+    e.stopPropagation();
     if (!touchStartRef.current) return;
     const touch = e.changedTouches[0];
     const dx = touch.clientX - touchStartRef.current.x;
     const dy = touch.clientY - touchStartRef.current.y;
     const dt = Date.now() - touchStartRef.current.time;
     touchStartRef.current = null;
-    if (dt > 500 || Math.abs(dx) < 40 || Math.abs(dy) > Math.abs(dx)) return;
+    if (zoom !== 1 || dt > 500 || Math.abs(dx) < 40 || Math.abs(dy) > Math.abs(dx)) return;
     if (dx < 0) next();
     else prev();
-  }, [prev, next]);
+  }, [prev, next, zoom]);
 
   return (
     <div
@@ -1126,38 +1190,99 @@ function Lightbox({
         </button>
       )}
 
-      <div className="relative px-10 sm:px-16" onClick={(e) => e.stopPropagation()}>
-        <img
-          src={current.url}
-          alt={current.label}
-          className="max-w-[calc(100vw-5rem)] sm:max-w-[85vw] max-h-[88vh] object-contain rounded shadow-2xl block"
-          data-testid="img-lightbox-full"
-        />
-        {current.pins && current.pins.map((pin) => {
-          const shadeIdx = current.isDetailShot ? (current.detailShadeIndex ?? 0) : (pin.label ? current.linkedPinShadeMap?.get(pin.label) : undefined);
-          const shade = shadeIdx !== undefined && shadeIdx >= 0 ? blueShade(shadeIdx) : null;
-          const dotBg = shade ? shade.bg : "bg-orange-500";
-          const dotBorder = shade ? shade.border : "border-orange-300";
-          const dotShadow = shade ? shade.shadow : "shadow-[0_0_0_3px_rgba(251,146,60,0.5)]";
-          return (
-          <div
-            key={pin.id}
-            className="absolute pointer-events-none"
-            style={{
-              left: `${pin.xPercent}%`,
-              top: `${pin.yPercent}%`,
-              transform: "translate(-50%, -50%)",
-            }}
-          >
-            {(pin.reelCount ?? 1) >= 2 ? (
-              <div className={`w-8 h-8 rounded-full ${dotBg} border-[3px] ${dotBorder} ${dotShadow} flex items-center justify-center`}>
-                <span className="text-sm font-bold leading-none text-black">{pin.reelCount}</span>
+      <div
+        ref={viewportRef}
+        className="absolute inset-0 z-0 flex items-center justify-center overflow-hidden"
+        onClick={(e) => e.stopPropagation()}
+        onPointerDown={handlePointerDown}
+        onPointerMove={handlePointerMove}
+        onPointerUp={handlePointerEnd}
+        onPointerCancel={handlePointerEnd}
+        style={{ cursor: zoom > 1 ? (dragRef.current ? "grabbing" : "grab") : "default" }}
+        data-testid="lightbox-image-viewport"
+      >
+        <div
+          ref={imageGroupRef}
+          className="relative inline-block"
+          style={{
+            transform: `translate(${pan.x}px, ${pan.y}px) scale(${zoom})`,
+            transformOrigin: "center center",
+            transition: dragRef.current ? "none" : "transform 120ms ease-out",
+          }}
+          data-testid="lightbox-image-group"
+          data-zoom-scale={zoom}
+        >
+          <img
+            src={current.url}
+            alt={current.label}
+            draggable={false}
+            className="max-w-[calc(100vw-5rem)] sm:max-w-[85vw] max-h-[88vh] object-contain rounded shadow-2xl block select-none"
+            data-testid="img-lightbox-full"
+          />
+          {current.pins && current.pins.map((pin) => {
+            const shadeIdx = current.isDetailShot ? (current.detailShadeIndex ?? 0) : (pin.label ? current.linkedPinShadeMap?.get(pin.label) : undefined);
+            const shade = shadeIdx !== undefined && shadeIdx >= 0 ? blueShade(shadeIdx) : null;
+            const dotBg = shade ? shade.bg : "bg-orange-500";
+            const dotBorder = shade ? shade.border : "border-orange-300";
+            const dotShadow = shade ? shade.shadow : "shadow-[0_0_0_3px_rgba(251,146,60,0.5)]";
+            return (
+              <div
+                key={pin.id}
+                className="absolute pointer-events-none"
+                style={{
+                  left: `${pin.xPercent}%`,
+                  top: `${pin.yPercent}%`,
+                  transform: "translate(-50%, -50%)",
+                }}
+                data-testid={`lightbox-pin-${pin.id}`}
+              >
+                {(pin.reelCount ?? 1) >= 2 ? (
+                  <div className={`w-8 h-8 rounded-full ${dotBg} border-[3px] ${dotBorder} ${dotShadow} flex items-center justify-center`}>
+                    <span className="text-sm font-bold leading-none text-black">{pin.reelCount}</span>
+                  </div>
+                ) : (
+                  <div className={`w-5 h-5 rounded-full ${dotBg} border-[3px] ${dotBorder} ${dotShadow}`} />
+                )}
               </div>
-            ) : (
-              <div className={`w-5 h-5 rounded-full ${dotBg} border-[3px] ${dotBorder} ${dotShadow}`} />
-            )}
-          </div>
-        );})}
+            );
+          })}
+        </div>
+      </div>
+
+      <div className="absolute bottom-4 left-4 z-10 flex items-center gap-1.5 rounded-full bg-black/60 p-1" onClick={(e) => e.stopPropagation()}>
+        <button
+          className="rounded-full p-1.5 text-white/80 transition-colors hover:bg-white/15 hover:text-white disabled:opacity-40"
+          onClick={() => setZoomLevel(zoom / 1.2)}
+          disabled={zoom <= 1}
+          data-testid="button-lightbox-zoom-out"
+          title="Zoom out"
+          aria-label="Zoom out"
+        >
+          <ZoomOut className="h-5 w-5" />
+        </button>
+        <span className="min-w-12 text-center text-xs tabular-nums text-white" aria-label={`Zoom ${Math.round(zoom * 100)} percent`}>
+          {Math.round(zoom * 100)}%
+        </span>
+        <button
+          className="rounded-full p-1.5 text-white/80 transition-colors hover:bg-white/15 hover:text-white disabled:opacity-40"
+          onClick={() => setZoomLevel(zoom * 1.2)}
+          disabled={zoom >= 8}
+          data-testid="button-lightbox-zoom-in"
+          title="Zoom in"
+          aria-label="Zoom in"
+        >
+          <ZoomIn className="h-5 w-5" />
+        </button>
+        <button
+          className="rounded-full p-1.5 text-white/80 transition-colors hover:bg-white/15 hover:text-white disabled:opacity-40"
+          onClick={() => setZoomLevel(1)}
+          disabled={zoom === 1}
+          data-testid="button-lightbox-zoom-reset"
+          title="Reset zoom"
+          aria-label="Reset zoom"
+        >
+          <RotateCcw className="h-4 w-4" />
+        </button>
       </div>
 
       {hasNext && (

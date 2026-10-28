@@ -67,3 +67,4 @@
 - [Managed port exposure fingerprints](managed-port-exposure-fingerprints.md) — leave transient exposure flags settled before validation; host cleanup can otherwise change the tested target.
 - [Browser validation concurrency](browser-validation-concurrency.md) — separate ports/databases do not isolate saved browser logins; let existing managed validation finish before task-bound runs.
 - [Playwright rejection formatting](playwright-rejection-formatting.md) — assertion messages can contain internal ANSI styling; match stable method text or strip controls.
+- [Mobile browser approval fixtures](playwright-mobile-approval.md) — a `pending_approval` API failure before mobile UI loads is a browser-fixture admission issue, not evidence of a product-flow defect.
