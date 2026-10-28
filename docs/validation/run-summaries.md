@@ -148,3 +148,19 @@ npm run gate:merge-guard
 
 These are disposable gate maintenance checks, not a live task-tier PASS. No
 workload or tier registration was changed to add reporting.
+
+The writer-specific crash matrix can be run without the lifecycle/retry suites:
+
+```sh
+timeout 120s node --test scripts/__tests__/unified-gate-summaries.test.mjs
+```
+
+Its child-only filesystem instrumentation pauses the actual `saveSummary` writer
+during a partial temporary-file write, immediately after temporary-file fsync,
+and immediately after rename (before directory fsync). The parent confirms the
+derived mutex is held, then kills only that disposable writer and waits for exit.
+Assertions check old-or-new complete JSON, ignored private staging residue, mutex
+release, subsequent count/age retention and untouched authoritative sentinels.
+There is no runtime hook or environment flag. This tests process death, not power
+loss, kernel/filesystem failure or durability across host restart. See the appended
+crash-matrix evidence in [run-summaries-handoff.md](run-summaries-handoff.md).

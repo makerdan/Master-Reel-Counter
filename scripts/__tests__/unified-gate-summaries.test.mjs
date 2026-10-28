@@ -8,16 +8,17 @@ import { join, dirname, resolve } from "node:path";
 import { spawn, spawnSync } from "node:child_process";
 import { once } from "node:events";
 import { pathToFileURL } from "node:url";
+import Database from "better-sqlite3";
 import { hash, git, emptyRegistry, TIERS, readRegistry, taskState } from "../lib/unified-gate/store.mjs";
 import { provision, amend } from "../lib/unified-gate/plans.mjs";
 import { run } from "../lib/unified-gate/execution.mjs";
 import { deriveSummary, compareSummaries, eligibility, validateSummary, reportingContext,
-  saveSummary, summaryHistory, SUMMARY_DIRECTORY, SUMMARY_BYTES, renderComparison } from "../lib/unified-gate/summaries.mjs";
+  saveSummary, summaryHistory, SUMMARY_DIRECTORY, SUMMARY_BYTES, SUMMARY_LIMIT, renderComparison } from "../lib/unified-gate/summaries.mjs";
 
 const project = resolve(import.meta.dirname, "../..");
 function write(root, path, value) {
   mkdirSync(dirname(join(root, path)), { recursive: true });
-  writeFileSync(join(root, path), typeof value === "string" ? value : JSON.stringify(value));
+  writeFileSync(join(root, path), typeof value === "string" || Buffer.isBuffer(value) ? value : JSON.stringify(value));
 }
 function directory(t) {
   const root = mkdtempSync(join(tmpdir(), "gate-summary-"));
@@ -84,6 +85,87 @@ const failFirst = (s) => {
   s.steps[1] = { ...s.steps[1], outcome: "NOT_REACHED", durationMs: null, trustworthy: false };
   return s;
 };
+
+// Instrument built-in fs only in an owned disposable process, before importing
+// the real writer. No hooks, flags or timing changes enter production modules.
+async function crashSummaryWriter(root, summary, now, point, inspect) {
+  const url = pathToFileURL(join(project, "scripts/lib/unified-gate/summaries.mjs")).href;
+  const child = spawn(process.execPath, ["--input-type=module", "-e", `
+    import fs from "node:fs";
+    import { syncBuiltinESMExports } from "node:module";
+    const point = ${JSON.stringify(point)}, paths = new Map();
+    const original = { ...fs };
+    function pause(stage) {
+      original.writeSync(1, JSON.stringify({ stage }) + "\\n");
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0);
+      throw new Error("fixture pause unexpectedly resumed");
+    }
+    fs.openSync = (...args) => {
+      const fd = original.openSync(...args); paths.set(fd, String(args[0])); return fd;
+    };
+    fs.closeSync = (fd) => { paths.delete(fd); return original.closeSync(fd); };
+    fs.writeFileSync = (fd, bytes, ...args) => {
+      if (point === "partial-temp" && paths.get(fd)?.endsWith(".tmp")) {
+        original.writeFileSync(fd, bytes.slice(0, Math.floor(bytes.length / 2)), ...args);
+        pause("partial-temp");
+      }
+      return original.writeFileSync(fd, bytes, ...args);
+    };
+    fs.fsyncSync = (fd) => {
+      const result = original.fsyncSync(fd);
+      if (point === "temp-fsynced" && paths.get(fd)?.endsWith(".tmp")) pause("temp-fsynced");
+      return result;
+    };
+    fs.renameSync = (from, to) => {
+      const result = original.renameSync(from, to);
+      if (point === "renamed" && String(from).endsWith(".tmp")) pause("renamed");
+      return result;
+    };
+    syncBuiltinESMExports();
+    const { saveSummary } = await import(${JSON.stringify(url)});
+    saveSummary(${JSON.stringify(root)}, ${JSON.stringify(summary)}, ${now});
+    throw new Error("writer did not reach requested crash point");
+  `], { cwd: root, env: { PATH: process.env.PATH }, stdio: ["ignore", "pipe", "pipe"] });
+  let output = "", errors = "", timer, cleanupTimer;
+  child.stderr.on("data", (bytes) => { errors = (errors + bytes).slice(-4096); });
+  const closed = new Promise((res) => {
+    child.once("error", (error) => res({ error }));
+    child.once("close", (code, signal) => res({ code, signal }));
+  });
+  const staged = new Promise((res, reject) => {
+    child.stdout.on("data", (bytes) => {
+      output += bytes;
+      if (output.length > 1024) reject(new Error("oversize fixture checkpoint"));
+      else if (output.includes("\n")) {
+        try { res(JSON.parse(output.trim())); } catch (error) { reject(error); }
+      }
+    });
+  });
+  let reached = false;
+  try {
+    const checkpoint = await Promise.race([
+      staged,
+      closed.then((result) => { throw new Error(`writer exited before checkpoint: ${JSON.stringify(result)} ${errors}`); }),
+      new Promise((_, reject) => {
+        timer = setTimeout(() => reject(new Error(`writer checkpoint timeout: ${errors}`)), 8000);
+      }),
+    ]);
+    clearTimeout(timer);
+    assert.deepEqual(checkpoint, { stage: point });
+    reached = true;
+    inspect();
+  } finally {
+    clearTimeout(timer);
+    // Signal this child only, never a process group or a pre-existing process.
+    if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
+    try {
+      const result = await Promise.race([closed, new Promise((_, reject) => {
+        cleanupTimer = setTimeout(() => reject(new Error("writer cleanup timeout")), 3000);
+      })]);
+      if (reached) assert.deepEqual(result, { code: null, signal: "SIGKILL" });
+    } finally { clearTimeout(cleanupTimer); }
+  }
+}
 test("R1/R2 across-task/revision comparison, fail-fast unknowns and safe negative controls", () => {
   const prior = record(), current = failFirst(later(prior));
   assert.equal(eligibility(current), null);
@@ -215,6 +297,87 @@ test("R3 concurrent processes publish complete atomic summaries under coordinate
   assert.equal(history.records.length, 4); assert.deepEqual(history.warnings, []);
   assert.equal(readdirSync(join(root, SUMMARY_DIRECTORY)).filter((n) => n.endsWith(".tmp")).length, 0);
 });
+for (const point of ["partial-temp", "temp-fsynced", "renamed"]) {
+  test(`R3 writer crash at ${point} preserves complete reports, releases mutex and recovers bounded retention`,
+    { timeout: 15000 }, async (t) => {
+      const root = directory(t), now = Date.parse("2026-01-05T00:00:00.000Z");
+      const sentinels = new Map([
+        "docs/validation/failure-baseline.json", "docs/validation/unified-registry.json",
+        "docs/validation/unified-pin.json", "docs/validation/manifest.json",
+        ".local/failure-gate-unified/runs/sentinel.jsonl", ".local/tasks/sentinel.md",
+      ].map((path) => [path, Buffer.from(`authoritative sentinel: ${path}\n\u0000unchanged`)]));
+      for (const [path, bytes] of sentinels) write(root, path, bytes);
+      const prior = record();
+      saveSummary(root, prior, now);
+      const destination = join(root, SUMMARY_DIRECTORY, `${prior.runId}.json`);
+      const priorBytes = readFileSync(destination);
+      const retained = [prior];
+      for (let i = 1; i < SUMMARY_LIMIT; i++) {
+        const at = Date.parse(prior.finishedAt) - i * 1000;
+        const seeded = record({ startedAt: new Date(at - 10).toISOString(), finishedAt: new Date(at).toISOString() });
+        write(root, `${SUMMARY_DIRECTORY}/${seeded.runId}.json`, seeded);
+        chmodSync(join(root, SUMMARY_DIRECTORY, `${seeded.runId}.json`), 0o600);
+        retained.push(seeded);
+      }
+      const expired = record({ startedAt: "2025-01-01T00:00:00.000Z", finishedAt: "2025-01-01T00:00:01.000Z" });
+      write(root, `${SUMMARY_DIRECTORY}/${expired.runId}.json`, expired);
+      chmodSync(join(root, SUMMARY_DIRECTORY, `${expired.runId}.json`), 0o600);
+      const replacement = record({ ...prior, state: "BLOCKED",
+        startedAt: "2026-01-04T00:00:00.000Z", finishedAt: "2026-01-04T00:00:01.000Z" });
+      const replacementBytes = Buffer.from(JSON.stringify(replacement) + "\n");
+      const expected = point === "renamed" ? replacementBytes : priorBytes;
+      let stagedPath, stagedBytes;
+      const assertHistory = () => {
+        assert.deepEqual(readFileSync(destination), expected);
+        const history = summaryHistory(root, { limit: SUMMARY_LIMIT, now });
+        assert.deepEqual(history.warnings, []);
+        assert.equal(history.records.length, SUMMARY_LIMIT);
+        assert.deepEqual(new Set(history.records.map((s) => s.runId)), new Set(retained.map((s) => s.runId)));
+        assert.equal(history.records.find((s) => s.runId === prior.runId).state,
+          point === "renamed" ? "BLOCKED" : "PASS");
+        for (const item of retained.slice(1)) {
+          assert.deepEqual(JSON.parse(readFileSync(join(root, SUMMARY_DIRECTORY, `${item.runId}.json`))), item);
+        }
+        for (const [path, bytes] of sentinels) assert.deepEqual(readFileSync(join(root, path)), bytes);
+      };
+      await crashSummaryWriter(root, replacement, now, point, () => {
+        const mutex = new Database(join(root, SUMMARY_DIRECTORY, "retention.sqlite"), { timeout: 20 });
+        try { assert.throws(() => mutex.exec("BEGIN IMMEDIATE"), { code: "SQLITE_BUSY" }); }
+        finally { mutex.close(); }
+        const temps = readdirSync(join(root, SUMMARY_DIRECTORY)).filter((name) => name.endsWith(".tmp"));
+        assert.equal(temps.length, point === "renamed" ? 0 : 1);
+        if (temps.length) {
+          stagedPath = join(root, SUMMARY_DIRECTORY, temps[0]);
+          stagedBytes = readFileSync(stagedPath);
+          assert.equal(statSync(stagedPath).mode & 0o777, 0o600);
+          if (point === "partial-temp") {
+            assert.throws(() => JSON.parse(stagedBytes.toString()));
+            assert.ok(stagedBytes.length > 0 && stagedBytes.length < replacementBytes.length);
+          } else assert.deepEqual(stagedBytes, replacementBytes);
+        }
+        assertHistory();
+      });
+      assertHistory(); // Same complete JSON after death, not just while paused.
+      const successor = later(replacement);
+      const survivors = [successor, point === "renamed" ? replacement : prior, ...retained.slice(1)]
+        .sort((a, b) => b.finishedAt.localeCompare(a.finishedAt) || b.runId.localeCompare(a.runId))
+        .slice(0, SUMMARY_LIMIT);
+      saveSummary(root, successor, now); // Would throw SQLITE_BUSY if ownership survived death.
+      const history = summaryHistory(root, { limit: SUMMARY_LIMIT, now });
+      assert.deepEqual(history.warnings, []);
+      assert.deepEqual(history.records, survivors);
+      const reports = readdirSync(join(root, SUMMARY_DIRECTORY)).filter((name) => name.endsWith(".json"));
+      assert.equal(reports.length, SUMMARY_LIMIT);
+      assert.equal(existsSync(join(root, SUMMARY_DIRECTORY, `${expired.runId}.json`)), false);
+      for (const name of reports) {
+        const saved = validateSummary(JSON.parse(readFileSync(join(root, SUMMARY_DIRECTORY, name))));
+        assert.ok(now - Date.parse(saved.finishedAt) <= 30 * 24 * 60 * 60 * 1000);
+        assert.equal(statSync(join(root, SUMMARY_DIRECTORY, name)).mode & 0o777, 0o600);
+      }
+      if (stagedPath) assert.deepEqual(readFileSync(stagedPath), stagedBytes); // Never promoted or silently repaired.
+      for (const [path, bytes] of sentinels) assert.deepEqual(readFileSync(join(root, path)), bytes);
+    });
+}
 test("R1-R4 real exported/CLI runs preserve JSON, states, cross-task selection, not-reached and read-only history", { timeout: 20000 }, async (t) => {
   const root = fixture(t, { extra: [{ name: "later", kind: "test", command: [process.execPath, "-e", "process.exit(0)"] }] });
   const first = await provision(root, spec());
