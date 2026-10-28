@@ -37,6 +37,13 @@ import {
   writeSessionKey,
 } from "@/lib/storageKeys";
 
+const ONBOARDING_ARTICLE_IDS = ["dashboard", "mobile-flow", "full-mode"] as const;
+const onboardingArticles = ONBOARDING_ARTICLE_IDS.map((id) => {
+  const article = HELP_ARTICLES.find((item) => item.id === id);
+  if (!article) throw new Error(`Missing onboarding help article: ${id}`);
+  return article;
+});
+
 /** Concise first-run guidance shared across dashboard and session surfaces. */
 export function HelpOnboarding() {
   const [open, setOpen] = useState(false);
@@ -66,11 +73,11 @@ export function HelpOnboarding() {
         <DialogHeader>
           <DialogTitle>Welcome to Master Reel Counter</DialogTitle>
           <DialogDescription>
-            Start on the Dashboard, capture photos in Mobile Flow, then annotate and review reels in Full Mode.
+            Start on the Dashboard, create a new Session, then capture photos in Mobile Flow, followed by annotation and review in Full Mode.
           </DialogDescription>
         </DialogHeader>
         <div className="grid gap-2 text-sm text-muted-foreground" aria-label="Getting started steps">
-          {HELP_ARTICLES.slice(0, 3).map((article, index) => (
+          {onboardingArticles.map((article, index) => (
             <div key={article.id} className="flex gap-2">
               <span className="font-semibold text-foreground">{index + 1}.</span>
               <span><strong className="text-foreground">{article.title}:</strong> {article.summary}</span>

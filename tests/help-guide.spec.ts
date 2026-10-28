@@ -2,6 +2,23 @@ import { expect, test } from "./fixtures";
 import { clerk as clerkTesting } from "@clerk/testing/playwright";
 
 test.describe("support help", () => {
+  test("welcome onboarding describes the requested workflow in order", async ({ page }) => {
+    await page.goto("/");
+
+    const dialog = page.getByTestId("dialog-help-onboarding");
+    await expect(dialog).toBeVisible();
+    await expect(dialog.getByRole("heading", { name: "Welcome to Master Reel Counter" })).toBeVisible();
+    await expect(dialog.getByText(
+      "Start on the Dashboard, create a new Session, then capture photos in Mobile Flow, followed by annotation and review in Full Mode.",
+      { exact: true },
+    )).toBeVisible();
+    await expect(dialog.getByLabel("Getting started steps").locator(":scope > div")).toHaveText([
+      "1.Start on the Dashboard: Create, find, organize, and manage counting sessions.",
+      "2.Capture with Mobile Flow: Take warehouse photos quickly from a phone.",
+      "3.Count reels in Full Mode: Annotate photos, place pins, enter reel details, and review results.",
+    ]);
+  });
+
   test("searchable help guide is available without hover-only controls", async ({ page }) => {
     await page.goto("/help");
     const search = page.getByTestId("input-help-search");
