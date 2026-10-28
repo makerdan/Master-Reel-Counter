@@ -14,6 +14,7 @@ import { users } from "../../shared/models/auth";
 import { countingSessions, sessionCollaborators } from "../../shared/schema";
 import { registerRoutes } from "../routes";
 import { isAuthenticated } from "../replit_integrations/auth/replitAuth";
+import { authStorage } from "../replit_integrations/auth/storage";
 import { resolveClerkEnvironmentPublishableKey } from "../../shared/clerk-config";
 
 type Frame = { type: string; sessionId?: number; users?: Array<{ userId: string }>; outcome?: string };
@@ -261,7 +262,8 @@ export function registerRealtimeAuthAdapterTests(
       }
     });
 
-    await t.test("native heartbeat removes unanswered peers, preserves pong peers, and clears on server close", async () => {
+    // This case closes the shared server, so execute it after all outage cases.
+    const runHeartbeat = () => t.test("native heartbeat removes unanswered peers, preserves pong peers, and clears on server close", async () => {
       const dead = connect(true, owned.id, jwt, { autoPong: false });
       await dead.wait(() => dead.frames.some((f) => f.type === "joined") &&
         dead.frames.some((f) => f.type === "presence"));
@@ -336,6 +338,109 @@ export function registerRealtimeAuthAdapterTests(
       assert.ok(clearedIntervals.has(heartbeatTimer),
         "Closing the WebSocket server must cancel its actual heartbeat interval");
     });
+    // A distinct room owner observes presence through the wire, so a stale
+    // target membership cannot be hidden by same-user presence deduplication.
+    const observerId = `realtime-observer-${randomUUID()}`;
+    const observerClerkId = `user_${randomUUID().replaceAll("-", "")}`;
+    await db.insert(users).values({
+      id: observerId, clerkUserId: observerClerkId, approved: true, rejected: false, role: "User",
+    });
+    const [observedRoom] = await db.insert(countingSessions).values({
+      userId: observerId, name: "Disposable lookup-outage room",
+    }).returning();
+    await db.insert(sessionCollaborators).values({
+      sessionId: observedRoom.id, userId: localId, role: "editor",
+    });
+    const observerJwt = makeToken(600, observerClerkId);
+
+    for (const phase of ["initial", "periodic"] as const) {
+      await t.test(`identity bridge ${phase} lookup failure fails closed without residual presence`, async (outage) => {
+        let unhandledRejections = 0;
+        const onUnhandled = () => { unhandledRejections++; };
+        process.on("unhandledRejection", onUnhandled);
+        outage.after(() => { process.off("unhandledRejection", onUnhandled); });
+        revalidate = undefined;
+        const observer = connect(true, observedRoom.id, observerJwt);
+        const close = async (connection: ReturnType<typeof connect>) => {
+          connection.socket.terminate();
+          await connection.wait(() => connection.closed() !== undefined);
+        };
+        outage.after(() => close(observer));
+        await observer.wait(() => observer.frames.some((f) =>
+          f.type === "presence" && f.users?.length === 1 && f.users[0].userId === observerId));
+
+        let live: ReturnType<typeof connect> | undefined;
+        let periodicCallback: (() => void) | undefined;
+        if (phase === "periodic") {
+          // Wait for the observer's timer before capturing the target's timer.
+          await observer.wait(() => revalidate !== undefined);
+          const observerCallback = revalidate;
+          live = connect(true, observedRoom.id);
+          outage.after(() => close(live!));
+          await live.wait(() => live!.frames.some((f) => f.type === "joined") &&
+            revalidate !== observerCallback);
+          await observer.wait(() => observer.frames.some((f) =>
+            f.type === "presence" && f.users?.some((u) => u.userId === localId)));
+          periodicCallback = revalidate;
+        }
+
+        const lookup = authStorage.getUserByClerkUserId.bind(authStorage);
+        let failedLookups = 0;
+        const fault = outage.mock.method(authStorage, "getUserByClerkUserId", async (id: string) => {
+          if (id === clerkId) {
+            failedLookups++;
+            throw new Error("Disposable fixture account lookup unavailable");
+          }
+          return lookup(id);
+        });
+        try {
+          const unavailable = await fetch(`${base}/api/auth/user`, {
+            headers, signal: AbortSignal.timeout(10000),
+          });
+          assert.equal(unavailable.status, 503);
+          assert.deepEqual(await unavailable.json(), { message: "identity_bridge_unavailable" });
+          assert.equal(failedLookups, 1, "HTTP must reach the failing canonical lookup");
+
+          const beforeSocketLookup = failedLookups;
+          const presenceStart = observer.frames.length;
+          if (phase === "initial") {
+            live = connect(true, observedRoom.id);
+            outage.after(() => close(live!));
+          } else {
+            assert.ok(periodicCallback, "Must invoke the target's production periodic callback");
+            periodicCallback();
+          }
+          await live!.wait(() => live!.closed() !== undefined);
+          assert.ok(failedLookups > beforeSocketLookup, "Socket SDK adapter must reach the failing lookup");
+          assert.equal(live!.closed()?.code, 1008);
+          assert.equal(live!.closed()?.reason,
+            phase === "initial" ? "Authentication required" : "Session expired");
+          if (phase === "initial") {
+            assert.equal(live!.frames.some((f) => f.type === "joined"), false);
+          } else {
+            await observer.wait(() => observer.frames.slice(presenceStart).some((f) =>
+              f.type === "presence" && f.users?.length === 1 && f.users[0].userId === observerId));
+          }
+        } finally {
+          fault.mock.restore();
+        }
+
+        // A fresh join obtains current registry-derived presence, not merely an
+        // old broadcast. This also proves normal admission recovers afterward.
+        const probe = connect(true, observedRoom.id, observerJwt);
+        outage.after(() => close(probe));
+        await probe.wait(() => probe.frames.some((f) => f.type === "joined") &&
+          probe.frames.some((f) => f.type === "presence"));
+        for (const presence of probe.frames.filter((f) => f.type === "presence")) {
+          assert.ok(presence.users?.length);
+          assert.ok(presence.users.every((u) => u.userId === observerId),
+            "Failed target must not remain in room presence");
+        }
+        await delay(25); // Allow rejected-promise reporting to cross an event-loop turn.
+        assert.equal(unhandledRejections, 0);
+      });
+    }
+    await runHeartbeat();
     } catch (error) {
       // The gate intentionally retains only a bounded output tail. Keep the
       // setup assertion separately so a long suite cannot hide its cause.
