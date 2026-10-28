@@ -66,3 +66,4 @@
 - [Vite browser hook harnesses](vite-browser-hook-harness.md) — disposable documents need Vite module-ID routes and compatible dependency exports, not root-relative node_modules URLs.
 - [Managed port exposure fingerprints](managed-port-exposure-fingerprints.md) — leave transient exposure flags settled before validation; host cleanup can otherwise change the tested target.
 - [Browser validation concurrency](browser-validation-concurrency.md) — separate ports/databases do not isolate saved browser logins; let existing managed validation finish before task-bound runs.
+- [Playwright rejection formatting](playwright-rejection-formatting.md) — assertion messages can contain internal ANSI styling; match stable method text or strip controls.

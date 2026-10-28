@@ -241,6 +241,79 @@ async function enterMobileFlow(page: import("@playwright/test").Page): Promise<v
 }
 
 test.describe("Mobile Flow photo queue @mobile-photo-upload", () => {
+  test("rejects failed session readiness without toggling and recovers through Retry @mobile-image-orientation", async ({
+    page,
+    request,
+  }, testInfo) => {
+    expect(testInfo.project.use.isMobile).toBe(true);
+    expect(testInfo.project.use.hasTouch).toBe(true);
+    const session = await createSessionViaApi(request, `Failed readiness ${Date.now()}`);
+    await page.addInitScript(() => {
+      const clicks: string[] = [];
+      Object.assign(window, { mobileFlowToggleClicks: clicks });
+      document.addEventListener("click", event => {
+        const toggle = (event.target as Element | null)?.closest('[data-testid="button-toggle-mobile"]');
+        if (toggle) clicks.push(toggle.textContent?.trim() ?? "");
+      }, true);
+    });
+
+    const sessionPath = `/api/sessions/${session.id}`;
+    const matchesSession = (url: URL) => url.pathname === sessionPath;
+    await page.route(matchesSession, async route => {
+      if (route.request().method() !== "GET") return route.continue();
+      await route.fulfill({
+        status: 503,
+        contentType: "application/json",
+        body: JSON.stringify({ message: "Controlled session readiness failure" }),
+      });
+    });
+    try {
+      await page.goto(`/session/${session.id}`);
+      const retry = page.getByTestId("button-retry-session");
+      const toggle = page.getByTestId("button-toggle-mobile");
+      const header = page.getByTestId("header-mobile-flow");
+      await expect(page.getByText("Failed to load session", { exact: true })).toBeVisible();
+      await expect(retry).toBeVisible();
+      await expect(retry).toBeEnabled();
+      await expect(toggle).toHaveCount(0);
+      await expect(header).toHaveCount(0);
+
+      // Invoke once and let the unchanged helper's normal assertion bound
+      // expire. Failure is not evidence of full mode or permission to click.
+      await expect(enterMobileFlow(page)).rejects.toThrow(/toBeVisible/);
+      await expect(page.getByText("Failed to load session", { exact: true })).toBeVisible();
+      await expect(retry).toBeVisible();
+      await expect(toggle).toHaveCount(0);
+      expect(await page.evaluate(() =>
+        (window as typeof window & { mobileFlowToggleClicks: string[] }).mobileFlowToggleClicks)).toEqual([]);
+
+      // This fresh browser context still has its first-visit welcome dialog.
+      // Dismiss it through the real UI rather than forcing a covered Retry click.
+      await page.getByTestId("dialog-help-onboarding")
+        .getByRole("button", { name: "Not now", exact: true }).click();
+
+      // Remove only this GET override; Retry must fetch the real session.
+      await page.unroute(matchesSession);
+      const [recovered] = await Promise.all([
+        page.waitForResponse(response =>
+          new URL(response.url()).pathname === sessionPath &&
+          response.request().method() === "GET" && response.ok()),
+        retry.click(),
+      ]);
+      expect((await recovered.json()).id).toBe(session.id);
+      await enterMobileFlow(page);
+      await expect(header).toBeVisible();
+      await expect(page.getByTestId("text-session-name")).toHaveText(session.name);
+      await expect(page.getByTestId("input-mobile-aisle")).toBeVisible();
+      await expect(toggle).toHaveText("Reel IDs");
+      await expect(retry).toHaveCount(0);
+      expect(await page.evaluate(() =>
+        (window as typeof window & { mobileFlowToggleClicks: string[] }).mobileFlowToggleClicks)).toEqual([]);
+    } finally {
+      await page.unroute(matchesSession);
+    }
+  });
+
   for (const initialMode of ["phone capture", "full mode"] as const) {
     test(`waits for delayed session readiness from ${initialMode} @mobile-image-orientation`, async ({
       page,
