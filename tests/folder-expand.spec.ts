@@ -71,6 +71,122 @@ async function permanentlyRemoveFolder(
 }
 
 test.describe("folder auto-expand @folder-expand", () => {
+  test("explicit root choice before parent restore preserves the subtree and session", async ({
+    page,
+    request,
+    cleanupIds,
+  }) => {
+    const suffix = `${Date.now()}-${Math.random().toString(36).slice(2)}`;
+    const folderIds: number[] = [];
+    const trackedFolder = async (name: string, parentFolderId: number | null = null) => {
+      const folder = await createFolder(request, `${name} ${suffix}`, parentFolderId);
+      folderIds.push(folder.id);
+      return folder;
+    };
+
+    try {
+      const parent = await trackedFolder("Root choice parent");
+      const child = await trackedFolder("Root choice child", parent.id);
+      const grandchild = await trackedFolder("Root choice grandchild", child.id);
+      const session = await createSessionViaApi(request, `Root choice session ${suffix}`);
+      cleanupIds.push(session.id);
+      await moveSessionToFolder(request, session.id, child.id);
+      const control = await trackedFolder("Untouched child", parent.id);
+      const controlGrandchild = await trackedFolder("Untouched grandchild", control.id);
+      const controlSession = await createSessionViaApi(request, `Untouched session ${suffix}`);
+      cleanupIds.push(controlSession.id);
+      await moveSessionToFolder(request, controlSession.id, control.id);
+
+      await expectOk(await request.delete(`/api/folders/${parent.id}`));
+      let active = await getFolders(request);
+      expect(active.find((folder) => folder.id === parent.id)).toBeUndefined();
+      for (const promoted of [child, control]) {
+        expect(active.find((folder) => folder.id === promoted.id)).toMatchObject({
+          parentFolderId: null,
+          trashedFromParentFolderId: parent.id,
+          deletedAt: null,
+        });
+      }
+
+      // Same-location intent must clear the snapshot, not just actual moves.
+      const explicitRoot = await request.patch(`/api/folders/${child.id}`, {
+        data: { parentFolderId: null },
+      });
+      await expectOk(explicitRoot);
+      expect(await explicitRoot.json()).toMatchObject({
+        id: child.id,
+        parentFolderId: null,
+        trashedFromParentFolderId: null,
+      });
+      active = await getFolders(request);
+      expect(active.find((folder) => folder.id === child.id)).toMatchObject({
+        parentFolderId: null,
+        trashedFromParentFolderId: null,
+      });
+      expect(active.find((folder) => folder.id === control.id)).toMatchObject({
+        parentFolderId: null,
+        trashedFromParentFolderId: parent.id,
+      });
+
+      await expectOk(await request.post(`/api/folders/${parent.id}/restore`));
+      active = await getFolders(request);
+      expect(active.find((folder) => folder.id === parent.id)).toMatchObject({
+        parentFolderId: null,
+        deletedAt: null,
+      });
+      expect(active.find((folder) => folder.id === child.id)).toMatchObject({
+        parentFolderId: null,
+        trashedFromParentFolderId: null,
+        deletedAt: null,
+      });
+      expect(active.find((folder) => folder.id === control.id)).toMatchObject({
+        parentFolderId: parent.id,
+        trashedFromParentFolderId: null,
+        deletedAt: null,
+      });
+      for (const [descendant, owner, originalSession] of [
+        [grandchild, child, session],
+        [controlGrandchild, control, controlSession],
+      ] as const) {
+        expect(active.find((folder) => folder.id === descendant.id)).toMatchObject({
+          parentFolderId: owner.id,
+          trashedFromParentFolderId: null,
+          deletedAt: null,
+        });
+        const sessionRead = await request.get(`/api/sessions/${originalSession.id}`);
+        await expectOk(sessionRead);
+        expect(await sessionRead.json()).toMatchObject({
+          id: originalSession.id,
+          folderId: owner.id,
+          deletedAt: null,
+        });
+      }
+
+      await page.reload();
+      await expect(page.getByTestId(`folder-header-${parent.id}`)).toBeVisible();
+      await expect(page.getByTestId(`folder-header-${child.id}`)).toBeVisible();
+      await expect(page.getByTestId(`folder-header-${control.id}`)).not.toBeVisible();
+      await page.getByTestId(`button-toggle-folder-${parent.id}`).click();
+      await expect(page.getByTestId(`folder-header-${control.id}`)).toBeVisible();
+      await page.getByTestId(`button-toggle-folder-${control.id}`).click();
+      await expect(page.getByTestId(`folder-header-${controlGrandchild.id}`)).toBeVisible();
+      await expect(page.getByTestId(`card-session-${controlSession.id}`)).toBeVisible();
+      await page.getByTestId(`button-toggle-folder-${child.id}`).click();
+      await expect(page.getByTestId(`folder-header-${grandchild.id}`)).toBeVisible();
+      const sessionCard = page.getByTestId(`card-session-${session.id}`);
+      await expect(sessionCard).toBeVisible();
+      await expect(sessionCard).toContainText(session.name);
+      await sessionCard.click();
+      await expect(page).toHaveURL(new RegExp(`/session/${session.id}(?:\\?.*)?$`));
+      await expect(page.getByTestId("text-session-name")).toHaveText(session.name);
+    } finally {
+      // Remove only this case's folders, descendants first, even after a failed assertion.
+      for (const folderId of folderIds.reverse()) {
+        await permanentlyRemoveFolder(request, folderId);
+      }
+    }
+  });
+
   test("parent trash, restore, and permanent deletion preserve nested folders and sessions", async ({
     page,
     request,
