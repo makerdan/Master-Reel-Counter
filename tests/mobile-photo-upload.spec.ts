@@ -381,6 +381,85 @@ test.describe("Mobile Flow photo queue @mobile-photo-upload", () => {
     });
   }
 
+  test("keeps phone capture active through delayed reload readiness @mobile-image-orientation", async ({
+    page,
+    request,
+    cleanupIds,
+  }, testInfo) => {
+    expect(testInfo.project.use.isMobile).toBe(true);
+    expect(testInfo.project.use.hasTouch).toBe(true);
+    const session = await createSessionViaApi(request, `Reload Readiness ${Date.now()}`);
+    cleanupIds.push(session.id);
+    await page.addInitScript(() => {
+      const clicks: string[] = [];
+      Object.assign(window, {
+        mobileFlowDocumentId: crypto.randomUUID(),
+        mobileFlowToggleClicks: clicks,
+      });
+      document.addEventListener("click", event => {
+        const toggle = (event.target as Element | null)?.closest('[data-testid="button-toggle-mobile"]');
+        if (toggle) clicks.push(toggle.textContent?.trim() ?? "");
+      }, true);
+    });
+    const documentState = () => page.evaluate(() => {
+      const state = window as typeof window & {
+        mobileFlowDocumentId: string;
+        mobileFlowToggleClicks: string[];
+      };
+      return { id: state.mobileFlowDocumentId, clicks: state.mobileFlowToggleClicks };
+    });
+
+    await page.goto(`/session/${session.id}`);
+    await enterMobileFlow(page);
+    await expect(page.locator('[data-testid="text-session-name"]')).toHaveText(session.name);
+    await expect(page.locator('[data-testid="input-mobile-aisle"]')).toBeVisible();
+    const initialDocument = await documentState();
+    expect(initialDocument.clicks).toEqual([]);
+
+    let releaseSession!: () => void;
+    const released = new Promise<void>(resolve => { releaseSession = resolve; });
+    let observeRequest!: () => void;
+    const requested = new Promise<void>(resolve => { observeRequest = resolve; });
+    let heldRequests = 0;
+    const sessionPath = `/api/sessions/${session.id}`;
+    await page.route(url => url.pathname === sessionPath, async route => {
+      if (route.request().method() !== "GET" || heldRequests !== 0) return route.continue();
+      heldRequests++;
+      observeRequest();
+      await released;
+      // Only the reload's session readiness is delayed; use the real response.
+      await route.continue();
+    });
+    let entering: Promise<void> | undefined;
+    try {
+      await page.reload();
+      await requested;
+      const reloadedDocument = await documentState();
+      expect(reloadedDocument.id).not.toBe(initialDocument.id);
+      expect(reloadedDocument.clicks).toEqual([]);
+      await expect(page.locator('[data-testid="header-mobile-flow"]')).toHaveCount(0);
+      await expect(page.locator('[data-testid="button-toggle-mobile"]')).toHaveCount(0);
+      await expect(page.locator('[data-testid="input-mobile-aisle"]')).toHaveCount(0);
+      entering = enterMobileFlow(page);
+      // Complete a browser round-trip while the helper is waiting on readiness.
+      await expect(page.locator('[data-testid="button-toggle-mobile"]')).toHaveCount(0);
+      releaseSession();
+      await entering;
+      expect(heldRequests).toBe(1);
+      await expect(page.locator('[data-testid="header-mobile-flow"]')).toBeVisible();
+      await expect(page.locator('[data-testid="text-session-name"]')).toHaveText(session.name);
+      await expect(page.locator('[data-testid="input-mobile-aisle"]')).toBeVisible();
+      expect(await documentState()).toEqual({ id: reloadedDocument.id, clicks: [] });
+      await enterMobileFlow(page);
+      await expect(page.locator('[data-testid="header-mobile-flow"]')).toBeVisible();
+      await expect(page.locator('[data-testid="input-mobile-aisle"]')).toBeVisible();
+      expect(await documentState()).toEqual({ id: reloadedDocument.id, clicks: [] });
+    } finally {
+      releaseSession();
+      await entering?.catch(() => {});
+    }
+  });
+
   test("hands a captured photo to Photos Reel and reloads its protected image @mobile-image-orientation", async ({
     page,
     context,
