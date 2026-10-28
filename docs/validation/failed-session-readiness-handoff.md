@@ -109,3 +109,134 @@ recorded below; admission is not a workload PASS.
 - No production behavior, helper, upload, WebSocket, authentication,
   dependency, validation command or project-selection changes were made.
   No deployment or independent verifier was performed.
+
+## Repeated explicit Retry failure and recovery
+
+### Context and preflight
+
+- Scope: extend the existing phone browser case only; production behavior,
+  helper, authentication, uploads, WebSockets and project selection remain
+  unchanged. Stop and amend if a product defect is discovered.
+- Assigned task: 1044. Ordinary execution authorization was explicitly given
+  in this conversation.
+- Local identity: `c6bb8b3f-b6a7-4bc9-95aa-536984ef06e9`, revision 1,
+  stable claim `native-1044-catch-repeated-session-retry-failures-before-recovery-breaks`.
+  Plan hash: `295d44b05d745815af50ec8dadc0379fd83b05e45063651f5f520bbab5bc3e96`.
+- Unified contract: `5ea3dd706f5b8ab94ab7d9a2ce95365ed678d8acccb7f64cc7b78e178bd0323b`.
+  Regression Guard: `1e19c766f4eb453d7a123df93a10ea43925dc520a10f6fa078b9143d1d2bf4a3`.
+- Classification: pure test work, non-material, self-satisfying. The valid
+  baseline catalog was empty; no failures are waived.
+- `gate:guard -- --tier test-heavy` passed before implementation. The selected
+  workload includes `typecheck` and authenticated phone `browser-tests`; the
+  local `gate:status` historical blockers are scoped to older task identities.
+- The existing query client has automatic query retries disabled. The test
+  explicitly fails one exact session GET during initial load and one on the
+  first Retry click, then removes only that route for the second Retry.
+- Separate independent verification: not selected.
+
+### Requirement/assertion map
+
+Case: `rejects failed session readiness without toggling and recovers through Retry
+@mobile-image-orientation` in `tests/mobile-photo-upload.spec.ts`.
+
+| Label | Planned contract | Delivered assertion | Result |
+|---|---|---|---|
+| R1 | Initial failed session read remains a recoverable error | Assert the isolated session GET returns 503; the error and enabled Retry are visible; the capture toggle, header, aisle, file input and upload button are absent; helper behavior does not produce toggle clicks. | Passed in the clean isolated diagnostic and full-tier rerun. |
+| R2 | First explicit Retry may also fail without losing recovery controls | Dismiss onboarding through its real Not now button, click Retry once, assert exact GET returns 503, error and enabled Retry remain, capture controls stay absent, and click history remains empty. | Passed in the clean isolated diagnostic and full-tier rerun. |
+| R3 | Second explicit Retry restores real readiness | Remove only the exact session GET route, click Retry again, assert successful HTTP 200 and matching session ID, then require capture header, matching session name, aisle input and Reel IDs toggle with no Retry and zero toggle clicks. | Passed in the clean isolated diagnostic and full-tier rerun. |
+
+The test keeps the real authenticated session creation and uses no automatic or
+helper retries. Only GETs for this one session path are controlled. Upload,
+WebSocket and project-selection behavior are untouched.
+
+### Validation
+
+Bound tier: `test-heavy`, defined by `docs/validation/manifest.json`.
+Supported execution uses this task's `TASK_ID` and `TASK_PLAN_FILE` with
+`npm run gate:run -- --tier test-heavy`. A supported file/case diagnostic may
+retain compiler checks but cannot replace the full tier. Results, browser
+project coverage, failures and not-reached assertions will be recorded below
+after the run; no workload PASS is claimed here.
+
+#### Focused browser diagnostics
+
+- Run `6eb18fe6-9dc3-4c3c-8bc9-17ff64ff05cf`: **FAIL / NO_MATCH** before
+  browser cases executed. The exact `--case` selector was anchored to the test
+  name without its parent describe title. Compiler checks passed; zero browser
+  tests were selected. This is a selector failure, not an application/test
+  assertion failure, and no failure is classified as pre-existing.
+- Run `fa040a45-56f6-4330-ac38-091d787bc182`: focused diagnostic **SUCCEEDED**;
+  one case selected and passed on `mobile-chromium`, zero failed/skipped/
+  cancelled. Compiler checks passed. A concurrent `test-heavy` process was
+  later observed during this run window, so repeat it without overlap before
+  treating it as independent evidence.
+- Supported diagnostic selector: `--step browser-tests --file
+  tests/mobile-photo-upload.spec.ts --pattern 'rejects failed session readiness'`.
+- The clean isolated diagnostic and final unfiltered run results are recorded below.
+
+#### Full-tier attempt with an observed browser-state overlap
+
+- Run `707d3a33-30f4-45b0-84fc-86abcf753da8`: **FAIL**, 772003 ms;
+  evidence `.local/failure-gate-unified/runs/707d3a33-30f4-45b0-84fc-86abcf753da8.jsonl`.
+  The 18 preceding registered steps passed; `browser-tests` failed and no
+  later steps were not reached. Tested HEAD `a67a0ad946571d7018afe744537756e8598435b5`,
+  fingerprint `5db86361131559dd3559f64e3ca0b2dd9cead436992a3aa9ba8766405193dbfd`.
+- The saved Playwright JSON report records 30 passed, 73 failed, 3 skipped,
+  zero flaky. The changed case failed in `createSessionViaApi` with
+  `403 {"message":"pending_approval"}` before its page and retry assertions.
+  Across the suite, 51 failures had the same approval response and three
+  Clerk setup failures reported that the disposable user could not be found.
+- An unrelated `npm run test-heavy --allow-no-plan` process was observed
+  running at the same time as this task's browser step. These outcomes are
+  preserved as a failed, overlapped run; they are not waived, called
+  pre-existing, or treated as evidence of an application defect. The overlap
+  is consistent with shared authenticated-browser-state interference.
+- After that process exited, no other `test-heavy`, gate-run or browser-test
+  process remained. The clean isolated diagnostic and full-tier results below
+  were collected afterward. No application or test source change was made in
+  response to the overlapped run.
+
+#### Isolated rerun
+
+- Run `d4201311-1226-498f-bd97-09e165bfd781`: diagnostic outcome
+  **SUCCEEDED**, one exact case selected and passed on `mobile-chromium`,
+  zero failed/skipped/cancelled, and all compiler checks passed. The gate
+  record is **INCOMPLETE** as expected for filtered diagnostic scope; this
+  does not replace the full tier or establish pre-existing provenance.
+- Command: bound `gate:run -- --tier test-heavy --step browser-tests --file
+  tests/mobile-photo-upload.spec.ts --pattern 'rejects failed session readiness'`.
+  No competing test-heavy, gate-run or browser-test process was observed at
+  dispatch. Diagnostic target fingerprint:
+  `c9f7287f84cb63af09d9551b9761fd312a65474710c3ac872a39a71445e1166a`.
+- Run `1b613791-6e37-4883-98cf-69bc03f15f17`: clean unfiltered **PASS**,
+  738214 ms; evidence `.local/failure-gate-unified/runs/1b613791-6e37-4883-98cf-69bc03f15f17.jsonl`.
+  All 19 registered steps passed; no step was not reached. Browser aggregate:
+  **104 passed, 2 unchanged intentional skips, 0 failures, 0 flaky**.
+  The changed case passed on `mobile-chromium` at attempt 0. The projects in
+  this local run were `chromium` and `mobile-chromium`; mobile-WebKit remains
+  CI-only and is not claimed here.
+- Tested HEAD: `a67a0ad946571d7018afe744537756e8598435b5`; source fingerprint:
+  `d992c05a3c7e7a1015ef58d84f86d3c2e56594ee575c4f58344b677388a25e9c`,
+  unchanged through the run. Test-file SHA-256:
+  `34974c6293da8d4c0946e2190a159f155a8c2467e40e05d63c873bb812ac98f1`.
+- The full-tier failure from run `707d3a33-30f4-45b0-84fc-86abcf753da8`
+  remains preserved as the first, overlapped attempt. The clean full run
+  subsequently passed without another validation process observed at
+  dispatch or during the mid-run process check; no failure was waived or
+  classified as pre-existing.
+- Only this handoff result record was updated after the clean run. The test,
+  application, dependency and validation-workload sources were not changed
+  afterward. No deployment or independent verifier was performed.
+
+### Separate unavailable-session observation
+
+- During follow-up review, the authenticated session endpoint's 404 response
+  (used for both missing and inaccessible sessions) was found to enter the
+  generic session-load error state, which presents Retry and a temporary
+  connection message instead of the page's neutral not-found state. This is
+  outside the repeated-503 case delivered here; no production behavior was
+  changed. Any fix must preserve the indistinguishable 404 privacy boundary and
+  keep transient 5xx failures retryable.
+- The user requested a short prompt for fixing this separate defect. It is
+  proposed separately as an unadmitted follow-up; it is not authorization to
+  implement the product change in Task 1044.

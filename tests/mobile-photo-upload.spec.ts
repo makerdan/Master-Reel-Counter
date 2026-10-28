@@ -259,8 +259,17 @@ test.describe("Mobile Flow photo queue @mobile-photo-upload", () => {
 
     const sessionPath = `/api/sessions/${session.id}`;
     const matchesSession = (url: URL) => url.pathname === sessionPath;
+    const isSessionGet = (response: import("@playwright/test").Response) =>
+      new URL(response.url()).pathname === sessionPath && response.request().method() === "GET";
+    const sessionReadStatuses: number[] = [];
+    page.on("response", response => {
+      if (isSessionGet(response)) sessionReadStatuses.push(response.status());
+    });
+    let failNextSessionRead = true;
     await page.route(matchesSession, async route => {
       if (route.request().method() !== "GET") return route.continue();
+      if (!failNextSessionRead) return route.continue();
+      failNextSessionRead = false;
       await route.fulfill({
         status: 503,
         contentType: "application/json",
@@ -268,39 +277,72 @@ test.describe("Mobile Flow photo queue @mobile-photo-upload", () => {
       });
     });
     try {
+      const initialReadPromise = page.waitForResponse(response =>
+        isSessionGet(response) && response.status() === 503);
       await page.goto(`/session/${session.id}`);
+      const initialRead = await initialReadPromise;
+      expect(initialRead.status()).toBe(503);
+      expect(sessionReadStatuses).toEqual([503]);
+
       const retry = page.getByTestId("button-retry-session");
       const toggle = page.getByTestId("button-toggle-mobile");
       const header = page.getByTestId("header-mobile-flow");
+      const aisle = page.getByTestId("input-mobile-aisle");
+      const fileInput = page.getByTestId("input-mobile-file");
+      const uploadButton = page.getByTestId("button-mobile-upload");
       await expect(page.getByText("Failed to load session", { exact: true })).toBeVisible();
       await expect(retry).toBeVisible();
       await expect(retry).toBeEnabled();
       await expect(toggle).toHaveCount(0);
       await expect(header).toHaveCount(0);
+      await expect(aisle).toHaveCount(0);
+      await expect(fileInput).toHaveCount(0);
+      await expect(uploadButton).toHaveCount(0);
 
       // Invoke once and let the unchanged helper's normal assertion bound
       // expire. Failure is not evidence of full mode or permission to click.
       await expect(enterMobileFlow(page)).rejects.toThrow(/toBeVisible/);
       await expect(page.getByText("Failed to load session", { exact: true })).toBeVisible();
       await expect(retry).toBeVisible();
+      await expect(retry).toBeEnabled();
       await expect(toggle).toHaveCount(0);
       expect(await page.evaluate(() =>
         (window as typeof window & { mobileFlowToggleClicks: string[] }).mobileFlowToggleClicks)).toEqual([]);
 
       // This fresh browser context still has its first-visit welcome dialog.
-      // Dismiss it through the real UI rather than forcing a covered Retry click.
+      // Dismiss it through the real UI before the explicit Retry.
       await page.getByTestId("dialog-help-onboarding")
         .getByRole("button", { name: "Not now", exact: true }).click();
 
-      // Remove only this GET override; Retry must fetch the real session.
+      // Fail only the next session read, triggered by this explicit Retry.
+      failNextSessionRead = true;
+      const failedRetryReadPromise = page.waitForResponse(response =>
+        isSessionGet(response) && response.status() === 503);
+      await retry.click();
+      const failedRetryRead = await failedRetryReadPromise;
+      expect(failedRetryRead.status()).toBe(503);
+      expect(sessionReadStatuses).toEqual([503, 503]);
+      await expect(page.getByText("Failed to load session", { exact: true })).toBeVisible();
+      await expect(retry).toBeVisible();
+      await expect(retry).toBeEnabled();
+      await expect(toggle).toHaveCount(0);
+      await expect(header).toHaveCount(0);
+      await expect(aisle).toHaveCount(0);
+      await expect(fileInput).toHaveCount(0);
+      await expect(uploadButton).toHaveCount(0);
+      expect(await page.evaluate(() =>
+        (window as typeof window & { mobileFlowToggleClicks: string[] }).mobileFlowToggleClicks)).toEqual([]);
+
+      // Remove only this GET override; the second explicit Retry must fetch the real session.
       await page.unroute(matchesSession);
       const [recovered] = await Promise.all([
         page.waitForResponse(response =>
-          new URL(response.url()).pathname === sessionPath &&
-          response.request().method() === "GET" && response.ok()),
+          isSessionGet(response) && response.ok()),
         retry.click(),
       ]);
+      expect(recovered.status()).toBe(200);
       expect((await recovered.json()).id).toBe(session.id);
+      expect(sessionReadStatuses).toEqual([503, 503, 200]);
       await enterMobileFlow(page);
       await expect(header).toBeVisible();
       await expect(page.getByTestId("text-session-name")).toHaveText(session.name);
