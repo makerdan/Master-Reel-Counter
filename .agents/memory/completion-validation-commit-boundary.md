@@ -11,6 +11,14 @@ Platform-managed completion validation may commit task changes and advance `HEAD
 
 Platform completion can also run all registered validation commands as independent workloads, rather than dispatching only the task's sealed Unified tier. A passing admitted tier does not guarantee the platform will mark the task complete.
 
+When completion review attributes unrelated changes to the task after synchronization,
+compare the task branch against the synchronized main reference before undoing files.
+Preserve upstream changes and report their provenance; revalidate the changed target.
+
+**Why:** Completion synchronized unrelated skill and onboarding revisions from main,
+then review considered those changes alongside a test-only task. Reverting them as
+task-owned changes would have undone other authorized work.
+
 After completion synchronizes with main, installed dependencies can still reflect
 the pre-sync lockfile. Compare actual installed versions with the merged lockfile
 before changing source to address an apparent API/type incompatibility.

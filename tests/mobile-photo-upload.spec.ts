@@ -356,6 +356,64 @@ test.describe("Mobile Flow photo queue @mobile-photo-upload", () => {
     }
   });
 
+  test("returns to the dashboard after a real missing-session 404 @mobile-image-orientation", async ({
+    page,
+    request,
+  }, testInfo) => {
+    expect(testInfo.project.use.isMobile).toBe(true);
+    expect(testInfo.project.use.hasTouch).toBe(true);
+    const session = await createSessionViaApi(request, `Missing session ${Date.now()}`);
+    const deleted = await request.delete(`/api/sessions/${session.id}`);
+    expect(deleted.status()).toBe(200);
+    expect(await deleted.json()).toEqual({ success: true });
+
+    await page.addInitScript(() => {
+      const clicks: string[] = [];
+      Object.assign(window, { mobileFlowToggleClicks: clicks });
+      document.addEventListener("click", event => {
+        const toggle = (event.target as Element | null)?.closest('[data-testid="button-toggle-mobile"]');
+        if (toggle) clicks.push(toggle.textContent?.trim() ?? "");
+      }, true);
+    });
+
+    const sessionPath = `/api/sessions/${session.id}`;
+    const missingSessionResponse = page.waitForResponse(response =>
+      new URL(response.url()).pathname === sessionPath &&
+      response.request().method() === "GET");
+    await page.goto(`/session/${session.id}`);
+    const response = await missingSessionResponse;
+    expect(response.status()).toBe(404);
+
+    const welcome = page.getByTestId("dialog-help-onboarding");
+    await expect(welcome).toBeVisible();
+    await welcome.getByRole("button", { name: "Not now", exact: true }).click();
+
+    const toggle = page.getByTestId("button-toggle-mobile");
+    const header = page.getByTestId("header-mobile-flow");
+    const backToDashboard = page.getByTestId("button-error-back");
+    await expect(page.getByText("Failed to load session", { exact: true })).toBeVisible();
+    await expect(backToDashboard).toBeVisible();
+    await expect(page.getByTestId("button-retry-session")).toBeVisible();
+    await expect(toggle).toHaveCount(0);
+    await expect(header).toHaveCount(0);
+
+    await expect(enterMobileFlow(page)).rejects.toThrow(/toBeVisible/);
+    expect(await page.evaluate(() =>
+      (window as typeof window & { mobileFlowToggleClicks: string[] }).mobileFlowToggleClicks)).toEqual([]);
+
+    await Promise.all([
+      page.waitForURL(url => url.pathname === "/"),
+      backToDashboard.click(),
+    ]);
+    await expect(page.getByTestId("button-new-session")).toBeVisible();
+    await expect(page.getByTestId("input-search-sessions")).toBeVisible();
+    await expect(page.getByTestId(`card-session-${session.id}`)).toHaveCount(0);
+
+    const stillMissing = await request.get(sessionPath);
+    expect(stillMissing.status()).toBe(404);
+    expect(testInfo.project.use.isMobile).toBe(true);
+  });
+
   for (const initialMode of ["phone capture", "full mode"] as const) {
     test(`waits for delayed session readiness from ${initialMode} @mobile-image-orientation`, async ({
       page,
