@@ -690,6 +690,7 @@ export default function PhotoMode({ sessionId, photos, navigateToPhotoId, naviga
       setPinsLoaded(false);
       return;
     }
+    let isActive = true;
     dismissedDetailWarn.current.clear();
     setDetectedBoxes([]);
     detectedPinIdsRef.current = new Set();
@@ -704,23 +705,36 @@ export default function PhotoMode({ sessionId, photos, navigateToPhotoId, naviga
     if (cached) {
       applyPins(cached);
       setPinsLoaded(true);
-      setTimeout(() => { skipAutoSave.current = false; }, 500);
-      return;
+      const saveSuppressionTimer = setTimeout(() => {
+        if (isActive) skipAutoSave.current = false;
+      }, 500);
+      return () => {
+        isActive = false;
+        clearTimeout(saveSuppressionTimer);
+      };
     }
     setPinsLoaded(false);
     const loadPins = async () => {
       try {
         const res = await apiRequest("GET", `/api/photos/${currentPhoto.dbId}/pins`);
         const dbPins: Pin[] = await res.json();
+        if (!isActive) return;
         pinFetchCache.current.set(currentPhoto.dbId!, dbPins);
         applyPins(dbPins);
       } catch {
+        if (!isActive) return;
         setLocalPins([]);
       }
+      if (!isActive) return;
       setPinsLoaded(true);
-      setTimeout(() => { skipAutoSave.current = false; }, 500);
+      setTimeout(() => {
+        if (isActive) skipAutoSave.current = false;
+      }, 500);
     };
     loadPins();
+    return () => {
+      isActive = false;
+    };
   }, [currentPhoto?.dbId, applyPins, pinLoadKey]);
 
   useEffect(() => {
