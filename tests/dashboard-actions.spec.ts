@@ -14,6 +14,22 @@ test.describe("dashboard session actions", () => {
     await expect(page.getByTestId("bulk-action-bar")).toHaveCount(0);
   });
 
+  test("inline rename can be cancelled without changing the session", async ({ page, request }) => {
+    const session = await createSessionViaApi(request, `Dashboard inline rename cancel ${Date.now()}`);
+
+    await page.goto("/");
+    await expect(page.getByTestId(`card-session-${session.id}`)).toBeVisible();
+    await page.getByTestId(`btn-rename-hint-${session.id}`).click();
+
+    const renameInput = page.getByTestId(`input-inline-rename-${session.id}`);
+    await expect(renameInput).toBeFocused();
+    await renameInput.fill(`${session.name} unsaved`);
+    await renameInput.press("Escape");
+
+    await expect(page.getByTestId(`text-session-name-${session.id}`)).toHaveText(session.name);
+    await expect(page).toHaveURL("/");
+  });
+
   test("cancelling dashboard PDF quality selection stops progress polling", async ({
     page,
     request,

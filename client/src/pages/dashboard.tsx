@@ -12,10 +12,10 @@ import { useQuery } from "@tanstack/react-query";
 import { useLocation } from "wouter";
 import {
   Cable, Plus, LogOut, MapPin, Clock, Trash2, ChevronRight, Settings, BarChart3,
-  Pencil, Hash, Ruler, CheckCircle2, RotateCcw, Camera, Layers, Users,
+  Pencil, CheckCircle2, RotateCcw, Users,
   FolderPlus, Folder, MoreVertical, Copy, FolderInput,
   Search, X, ArrowUpDown, ArrowUp, ArrowDown, AlertTriangle,
-  Lock, Unlock, History, Download, FileText, FileSpreadsheet, Loader2, RotateCw,
+  Lock, Unlock, History, Loader2,
   SlidersHorizontal, Lightbulb,
 } from "lucide-react";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
@@ -25,7 +25,6 @@ import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Badge } from "@/components/ui/badge";
 import { Skeleton } from "@/components/ui/skeleton";
-import { Checkbox } from "@/components/ui/checkbox";
 import { Switch } from "@/components/ui/switch";
 import {
   Dialog, DialogContent, DialogHeader, DialogTitle, DialogTrigger, DialogFooter, DialogDescription,
@@ -47,7 +46,7 @@ import { queryClient } from "@/lib/queryClient";
 import { useTimezone } from "@/hooks/use-timezone";
 import { formatTimestamp } from "@/lib/timezone";
 import type { Folder as FolderType } from "@shared/schema";
-import { toDisplayUnit, unitLabel } from "@/lib/unit-conversion";
+import { unitLabel } from "@/lib/unit-conversion";
 import type { UnitType } from "@/lib/unit-conversion";
 import { findFolderConflict, getNextAutoNumberedName } from "@/lib/folder-conflicts";
 import { FolderConflictDialog } from "@/components/folder-conflict-dialog";
@@ -60,6 +59,7 @@ import { useDashboardFolderActions, type FolderConflict } from "./dashboard/hook
 import { useDashboardSessionActions } from "./dashboard/hooks/useDashboardSessionActions";
 import { DashboardPdfQualityDialog } from "./dashboard/components/DashboardPdfQualityDialog";
 import { DashboardFolderTree } from "./dashboard/components/DashboardFolderTree";
+import { DashboardSessionCard } from "./dashboard/components/DashboardSessionCard";
 import type { SessionWithStats, SharedSessionWithStats, SortField } from "./dashboard/types";
 
 export default function Dashboard() {
@@ -130,18 +130,6 @@ export default function Dashboard() {
   } = dashboardExports;
 
   const thumbSize = userSettings?.thumbnailSize || "medium";
-  const thumbClasses: Record<string, string> = {
-    none: "hidden",
-    small: "w-8 h-8",
-    medium: "w-12 h-12",
-    large: "w-16 h-16",
-  };
-  const thumbIconClasses: Record<string, string> = {
-    small: "h-3.5 w-3.5",
-    medium: "h-5 w-5",
-    large: "h-6 w-6",
-  };
-
   const sessionData = useDashboardSessions(!!user, showTrash);
   const {
     PAGE_SIZE, sessions, setSessionsOffset, sessionsTotal,
@@ -272,416 +260,63 @@ export default function Dashboard() {
     return mins > 0 ? `${hours}h ${mins}m` : `${hours}h`;
   };
 
-  const reasonLabels: Record<string, string> = {
-    name: "Matched Name",
-    location: "Matched Location",
-    status: "Matched Status",
-    date: "Matched Date",
-    footage: `Matched Footage (${uLabel})`,
-    reels: "Matched Reels",
-    collaborator: "Matched Collaborator",
-    entries: "Matched Entry Content",
-  };
-
-  const renderSessionCard = (session: SessionWithStats, isShared = false) => {
-    const prefix = isShared ? "shared-" : "";
-    const sessionReasons = isSearching ? (matchReasons[session.id] || []) : [];
-    const sessionSnippets = isSearching ? (entrySnippets[session.id] || []) : [];
-    const isSelected = selectedSessions.has(session.id);
-    return (
-      <Card
-        key={session.id}
-        className={`hover-elevate cursor-pointer ${isSelected ? "border border-primary ring-2 ring-primary/30" : "border-0"}`}
-        data-testid={`card-${prefix}session-${session.id}`}
-        onClick={() => { if (inlineRenameId !== session.id) setLocation(`/session/${session.id}`); }}
-      >
-        <CardContent className="p-4">
-          <div className="flex items-start justify-between gap-2">
-            {!isShared && (
-              <div className="-ml-1 mt-1 shrink-0" onClick={(e) => e.stopPropagation()}>
-                <Checkbox
-                  checked={isSelected}
-                  onCheckedChange={() => toggleSessionSelection(session.id, { stopPropagation: () => {} } as React.MouseEvent)}
-                  data-testid={`checkbox-select-session-${session.id}`}
-                />
-              </div>
-            )}
-            <div className={`shrink-0 ${thumbSize === "none" ? "hidden" : ""}`} data-testid={`img-session-thumbnail-${session.id}`}>
-              {session.thumbnailKey ? (
-                <img
-                  src={session.thumbnailKey}
-                  alt=""
-                  className={`${thumbClasses[thumbSize] || thumbClasses.medium} rounded-md object-cover`}
-                />
-              ) : (
-                <div className={`${thumbClasses[thumbSize] || thumbClasses.medium} rounded-md bg-muted flex items-center justify-center`}>
-                  <Camera className={thumbIconClasses[thumbSize] || thumbIconClasses.medium + " text-muted-foreground"} />
-                </div>
-              )}
-            </div>
-            <div className="flex-1 min-w-0">
-              <div className="flex items-center gap-2 flex-wrap">
-                {!isShared && inlineRenameId === session.id ? (
-                  <input
-                    autoFocus
-                    value={inlineRenameValue}
-                    onClick={e => e.stopPropagation()}
-                    onChange={e => setInlineRenameValue(e.target.value)}
-                    onKeyDown={e => {
-                      if (e.key === "Enter") {
-                        const trimmed = inlineRenameValue.trim();
-                        if (trimmed && trimmed !== session.name) {
-                          updateSession.mutate({ id: session.id, name: trimmed, location: session.location || "", expectedLastUpdatedAt: session.lastUpdatedAt });
-                        }
-                        setInlineRenameId(null);
-                      }
-                      if (e.key === "Escape") { e.stopPropagation(); setInlineRenameId(null); }
-                    }}
-                    onBlur={() => {
-                      const trimmed = inlineRenameValue.trim();
-                      if (trimmed && trimmed !== session.name) {
-                        updateSession.mutate({ id: session.id, name: trimmed, location: session.location || "", expectedLastUpdatedAt: session.lastUpdatedAt });
-                      }
-                      setInlineRenameId(null);
-                    }}
-                    className="font-semibold text-sm bg-transparent border-b border-primary outline-none min-w-0 flex-1 font-[inherit]"
-                    data-testid={`input-inline-rename-${session.id}`}
-                  />
-                ) : (
-                  <div
-                    className={`inline-flex items-center gap-1 min-w-0 max-w-full${!isShared ? " group/rename cursor-text" : ""}`}
-                    onClick={!isShared ? (e) => { e.stopPropagation(); setInlineRenameId(session.id); setInlineRenameValue(session.name); } : undefined}
-                    title={!isShared ? "Click to rename" : undefined}
-                    data-testid={`btn-rename-hint-${session.id}`}
-                  >
-                    <h3
-                      className={`font-semibold text-sm truncate${!isShared ? " group-hover/rename:text-primary transition-colors" : ""}`}
-                      data-testid={`text-${prefix}session-name-${session.id}`}
-                    >
-                      {session.name}
-                    </h3>
-                    {!isShared && (
-                      <Pencil
-                        className="h-3 w-3 shrink-0 text-muted-foreground opacity-100 sm:opacity-0 sm:group-hover/rename:opacity-100 transition-opacity"
-                        data-testid={`icon-rename-hint-${session.id}`}
-                      />
-                    )}
-                  </div>
-                )}
-                <Badge
-                  variant={session.status === "active" ? "default" : "secondary"}
-                  className="no-default-hover-elevate no-default-active-elevate"
-                  data-testid={`badge-${prefix}session-status-${session.id}`}
-                >
-                  {session.status}
-                </Badge>
-                {session.isLocked && (
-                  <Tooltip>
-                    <TooltipTrigger asChild>
-                      <Lock className="h-3.5 w-3.5 text-amber-500" data-testid={`icon-locked-${session.id}`} />
-                    </TooltipTrigger>
-                    <TooltipContent>Session is locked</TooltipContent>
-                  </Tooltip>
-                )}
-                {isShared && (session as SharedSessionWithStats).role && (
-                  <Badge
-                    variant="outline"
-                    className="no-default-hover-elevate no-default-active-elevate"
-                    data-testid={`badge-shared-session-role-${session.id}`}
-                  >
-                    {(session as SharedSessionWithStats).role}
-                  </Badge>
-                )}
-                {sessionReasons.length > 0 && (
-                  <span className="flex items-center gap-1 flex-wrap" data-testid={`match-reasons-${session.id}`}>
-                    <span className="text-xs text-primary/70 font-medium">Matched:</span>
-                    {sessionReasons.map(reason => (
-                      <Badge
-                        key={reason}
-                        variant="outline"
-                        className="no-default-hover-elevate no-default-active-elevate border-primary/40 text-primary bg-primary/5 text-xs"
-                        data-testid={`badge-match-reason-${reason}-${session.id}`}
-                      >
-                        {reasonLabels[reason] || reason}
-                      </Badge>
-                    ))}
-                  </span>
-                )}
-              </div>
-              {(() => {
-                const wt = session.wireTypes;
-                if (!wt || wt.length === 0 || session.entryCount === 0) return null;
-                const shown = wt.slice(0, 2).join(" · ");
-                return (
-                  <p className="text-xs text-muted-foreground mt-0.5 truncate mono" data-testid={`text-wire-summary-${session.id}`}>
-                    {shown} — {wt.length} wire type{wt.length !== 1 ? "s" : ""}, {session.entryCount} reel{session.entryCount !== 1 ? "s" : ""}
-                  </p>
-                );
-              })()}
-              <div className="flex items-start gap-3 mt-2 text-xs text-muted-foreground flex-wrap">
-                {isShared && (session as SharedSessionWithStats).ownerUsername && (
-                  <span className="flex items-center gap-1" data-testid={`text-shared-session-owner-${session.id}`}>
-                    <Users className="h-3 w-3 shrink-0" />
-                    {(session as SharedSessionWithStats).ownerUsername}
-                  </span>
-                )}
-                {session.location && (
-                  <span className="flex items-center gap-1">
-                    <MapPin className="h-3 w-3 shrink-0" />
-                    {session.location}
-                  </span>
-                )}
-                <span className="flex items-center gap-1" data-testid={`text-${prefix}session-time-${session.id}`}>
-                  <Clock className="h-3 w-3 shrink-0" />
-                  {session.firstPhotoAt
-                    ? `${formatDate(session.firstPhotoAt)}${session.lastPhotoAt && session.lastPhotoAt !== session.firstPhotoAt ? ` - ${formatDate(session.lastPhotoAt)}` : ""}`
-                    : "No photos yet"}
-                  {(() => {
-                    const elapsed = formatElapsedMinutes(session.firstPhotoAt, session.lastPhotoAt);
-                    return elapsed ? <span className="ml-1 mono" data-testid={`badge-${prefix}session-elapsed-${session.id}`}>({elapsed})</span> : null;
-                  })()}
-                </span>
-                <span className="flex items-center gap-1 mono" data-testid={`text-${prefix}session-photos-${session.id}`}>
-                  <Camera className="h-3 w-3 shrink-0" />
-                  {session.photoCount} photos
-                </span>
-                {session.sectionCount > 0 && (
-                  <span className="flex items-center gap-1 mono" data-testid={`text-${prefix}session-sections-${session.id}`}>
-                    <Layers className="h-3 w-3 shrink-0" />
-                    {session.sectionCount} sections
-                  </span>
-                )}
-                <span className="flex items-center gap-1 mono" data-testid={`text-${prefix}session-entries-${session.id}`}>
-                  <Hash className="h-3 w-3 shrink-0" />
-                  {session.entryCount} reels
-                </span>
-                {session.totalFootage > 0 && (
-                  <span className="flex items-center gap-1 mono" data-testid={`text-${prefix}session-footage-${session.id}`}>
-                    <Ruler className="h-3 w-3 shrink-0" />
-                    {toDisplayUnit(session.totalFootage, currentUnit).toLocaleString()} {uLabel}
-                  </span>
-                )}
-              </div>
-              {(session as any).collaboratorUsernames?.length > 0 && (
-                <div className="flex items-center gap-1 mt-2" data-testid={`avatars-session-${session.id}`}>
-                  {(session as any).collaboratorUsernames.slice(0, 3).map((name: string, i: number) => (
-                    <div
-                      key={i}
-                      className="w-6 h-6 rounded-full bg-primary/20 text-primary flex items-center justify-center text-[10px] font-bold uppercase border border-background"
-                      title={name}
-                      data-testid={`avatar-collaborator-${session.id}-${i}`}
-                    >
-                      {name.charAt(0)}
-                    </div>
-                  ))}
-                  {(session as any).collaboratorUsernames.length > 3 && (
-                    <span className="text-[10px] text-muted-foreground ml-0.5">
-                      +{(session as any).collaboratorUsernames.length - 3}
-                    </span>
-                  )}
-                </div>
-              )}
-              {sessionSnippets.length > 0 && (
-                <div className="mt-2 space-y-0.5" data-testid={`entry-snippets-${session.id}`}>
-                  {sessionSnippets.slice(0, 2).map((snippet, i) => (
-                    <p key={i} className="text-xs text-muted-foreground italic" data-testid={`snippet-${session.id}-${i}`}>
-                      <span className="font-medium not-italic text-muted-foreground/80">{snippet.field}:</span> "{snippet.preview}"
-                    </p>
-                  ))}
-                </div>
-              )}
-            </div>
-            <div className="flex items-center gap-1 shrink-0">
-              {!isShared && (
-                <DropdownMenu>
-                  <DropdownMenuTrigger asChild>
-                    <Button
-                      size="icon"
-                      variant="ghost"
-                      onClick={(e) => e.stopPropagation()}
-                      data-testid={`button-session-menu-${session.id}`}
-                      title="Session menu"
-                    >
-                      <MoreVertical className="h-4 w-4" />
-                    </Button>
-                  </DropdownMenuTrigger>
-                  <DropdownMenuContent align="start" collisionPadding={8} onClick={(e) => e.stopPropagation()}>
-                    <DropdownMenuItem
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        toggleStatus.mutate({
-                          id: session.id,
-                          status: session.status === "active" ? "completed" : "active",
-                          expectedLastUpdatedAt: session.lastUpdatedAt,
-                        });
-                      }}
-                      data-testid={`menu-toggle-status-${session.id}`}
-                    >
-                      {session.status === "active" ? (
-                        <><CheckCircle2 className="h-4 w-4 mr-2" /> Mark Complete</>
-                      ) : (
-                        <><RotateCcw className="h-4 w-4 mr-2" /> Reopen</>
-                      )}
-                    </DropdownMenuItem>
-                    <DropdownMenuItem
-                      onClick={(e) => openEditDialog(session, e)}
-                      data-testid={`menu-rename-session-${session.id}`}
-                    >
-                      <Pencil className="h-4 w-4 mr-2" /> Rename Session
-                    </DropdownMenuItem>
-                    <DropdownMenuItem
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        openDuplicateDialog(session, e);
-                      }}
-                      data-testid={`menu-duplicate-session-${session.id}`}
-                    >
-                      <Copy className="h-4 w-4 mr-2" /> Duplicate
-                    </DropdownMenuItem>
-                    <DropdownMenuSub>
-                      <DropdownMenuSubTrigger data-testid={`menu-move-session-${session.id}`}>
-                        <FolderInput className="h-4 w-4 mr-2" /> Move to Folder
-                      </DropdownMenuSubTrigger>
-                      <DropdownMenuSubContent collisionPadding={8}>
-                        {session.folderId && (
-                          <DropdownMenuItem
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              moveSession.mutate({ id: session.id, folderId: null });
-                            }}
-                            data-testid={`menu-move-unfiled-${session.id}`}
-                          >
-                            <X className="h-4 w-4 mr-2" /> Remove from folder
-                          </DropdownMenuItem>
-                        )}
-                        {(userFolders || []).filter(f => f.id !== session.folderId).map(folder => (
-                          <DropdownMenuItem
-                            key={folder.id}
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              moveSession.mutate({ id: session.id, folderId: folder.id });
-                            }}
-                            data-testid={`menu-move-to-folder-${folder.id}-${session.id}`}
-                          >
-                            <Folder className="h-4 w-4 mr-2" /> {folder.name}
-                          </DropdownMenuItem>
-                        ))}
-                        {(userFolders || []).filter(f => f.id !== session.folderId).length > 0 && <DropdownMenuSeparator />}
-                        <DropdownMenuItem
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            setCreateFolderForSession(session);
-                            setInlineFolderName("");
-                          }}
-                          data-testid={`menu-create-folder-${session.id}`}
-                        >
-                          <FolderPlus className="h-4 w-4 mr-2" /> Create New Folder
-                        </DropdownMenuItem>
-                      </DropdownMenuSubContent>
-                    </DropdownMenuSub>
-                    <DropdownMenuItem
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        toggleLock.mutate({ id: session.id, locked: !session.isLocked });
-                      }}
-                      data-testid={`menu-lock-session-${session.id}`}
-                    >
-                      {session.isLocked ? (
-                        <><Unlock className="h-4 w-4 mr-2" /> Unlock Session</>
-                      ) : (
-                        <><Lock className="h-4 w-4 mr-2" /> Lock Session</>
-                      )}
-                    </DropdownMenuItem>
-                    <DropdownMenuItem
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        setLocation(`/session/${session.id}?activity=1`);
-                      }}
-                      data-testid={`menu-activity-log-${session.id}`}
-                    >
-                      <History className="h-4 w-4 mr-2" /> Activity Log
-                    </DropdownMenuItem>
-                    <DropdownMenuSub>
-                      <DropdownMenuSubTrigger data-testid={`menu-export-session-${session.id}`}>
-                        <Download className="h-4 w-4 mr-2" /> Export
-                      </DropdownMenuSubTrigger>
-                      <DropdownMenuSubContent collisionPadding={8}>
-                        {(userSettings?.defaultExportFormat === "excel") ? (
-                          <>
-                            <DropdownMenuItem
-                              onClick={(e) => {
-                                e.stopPropagation();
-                                handleExportExcel(session);
-                              }}
-                              data-testid={`menu-export-excel-${session.id}`}
-                            >
-                              <FileSpreadsheet className="h-4 w-4 mr-2" /> Excel
-                            </DropdownMenuItem>
-                            <DropdownMenuItem
-                              onClick={(e) => {
-                                e.stopPropagation();
-                                handleExportPdf(session);
-                              }}
-                              data-testid={`menu-export-pdf-${session.id}`}
-                            >
-                              <FileText className="h-4 w-4 mr-2" /> PDF
-                            </DropdownMenuItem>
-                          </>
-                        ) : (
-                          <>
-                            <DropdownMenuItem
-                              onClick={(e) => {
-                                e.stopPropagation();
-                                handleExportPdf(session);
-                              }}
-                              data-testid={`menu-export-pdf-${session.id}`}
-                            >
-                              <FileText className="h-4 w-4 mr-2" /> PDF
-                            </DropdownMenuItem>
-                            <DropdownMenuItem
-                              onClick={(e) => {
-                                e.stopPropagation();
-                                handleExportExcel(session);
-                              }}
-                              data-testid={`menu-export-excel-${session.id}`}
-                            >
-                              <FileSpreadsheet className="h-4 w-4 mr-2" /> Excel
-                            </DropdownMenuItem>
-                          </>
-                        )}
-                      </DropdownMenuSubContent>
-                    </DropdownMenuSub>
-                    <DropdownMenuSeparator />
-                    <DropdownMenuItem
-                      className="text-destructive"
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        setResetSessionTarget({ id: session.id, name: session.name });
-                      }}
-                      data-testid={`menu-reset-session-${session.id}`}
-                    >
-                      <RotateCw className="h-4 w-4 mr-2" /> Reset to Photos Only
-                    </DropdownMenuItem>
-                    <DropdownMenuItem
-                      className="text-destructive"
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        setDeleteSessionTarget({ id: session.id, name: session.name });
-                      }}
-                      data-testid={`menu-delete-session-${session.id}`}
-                    >
-                      <Trash2 className="h-4 w-4 mr-2" /> Delete
-                    </DropdownMenuItem>
-                  </DropdownMenuContent>
-                </DropdownMenu>
-              )}
-              <ChevronRight className="h-4 w-4 text-muted-foreground" />
-            </div>
-          </div>
-        </CardContent>
-      </Card>
-    );
-  };
+  const renderSessionCard = (session: SessionWithStats, isShared = false) => (
+    <DashboardSessionCard
+      key={`${isShared ? "shared-" : ""}${session.id}`}
+      session={session as SessionWithStats | SharedSessionWithStats}
+      isShared={isShared}
+      isSelected={selectedSessions.has(session.id)}
+      isSearching={isSearching}
+      matchReasons={isSearching ? (matchReasons[session.id] || []) : []}
+      entrySnippets={isSearching ? (entrySnippets[session.id] || []) : []}
+      currentUnit={currentUnit}
+      unitLabel={uLabel}
+      thumbnailSize={thumbSize}
+      inlineRenameId={inlineRenameId}
+      inlineRenameValue={inlineRenameValue}
+      folders={userFolders || []}
+      defaultExportFormat={userSettings?.defaultExportFormat}
+      formatDate={formatDate}
+      formatElapsedMinutes={formatElapsedMinutes}
+      onNavigate={(sessionId) => setLocation(`/session/${sessionId}`)}
+      onToggleSelection={toggleSessionSelection}
+      onStartInlineRename={(target) => {
+        setInlineRenameId(target.id);
+        setInlineRenameValue(target.name);
+      }}
+      onInlineRenameValueChange={setInlineRenameValue}
+      onCommitInlineRename={(target) => {
+        const trimmed = inlineRenameValue.trim();
+        if (trimmed && trimmed !== target.name) {
+          updateSession.mutate({
+            id: target.id,
+            name: trimmed,
+            location: target.location || "",
+            expectedLastUpdatedAt: target.lastUpdatedAt,
+          });
+        }
+      }}
+      onCancelInlineRename={() => setInlineRenameId(null)}
+      onToggleStatus={(target) => toggleStatus.mutate({
+        id: target.id,
+        status: target.status === "active" ? "completed" : "active",
+        expectedLastUpdatedAt: target.lastUpdatedAt,
+      })}
+      onRename={openEditDialog}
+      onDuplicate={openDuplicateDialog}
+      onMove={(target, folderId) => moveSession.mutate({ id: target.id, folderId })}
+      onCreateFolder={(target) => {
+        setCreateFolderForSession(target);
+        setInlineFolderName("");
+      }}
+      onToggleLock={(target) => toggleLock.mutate({ id: target.id, locked: !target.isLocked })}
+      onActivity={(target) => setLocation(`/session/${target.id}?activity=1`)}
+      onExportExcel={handleExportExcel}
+      onExportPdf={handleExportPdf}
+      onReset={(target) => setResetSessionTarget({ id: target.id, name: target.name })}
+      onDelete={(target) => setDeleteSessionTarget({ id: target.id, name: target.name })}
+    />
+  );
 
   const unfiledSessions = folderedSessions.get(null) || [];
 
