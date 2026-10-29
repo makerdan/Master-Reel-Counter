@@ -1,0 +1,195 @@
+import { useEffect, useRef, useState } from "react";
+import { PDF_EXPORT_QUALITY_KEY } from "@/lib/storageKeys";
+import { useToast } from "@/hooks/use-toast";
+import { buildExportFilename } from "@/pages/session/utils";
+import type { SessionWithStats } from "../types";
+import { createDashboardExportRetryAction } from "../components/DashboardExportRetryAction";
+
+type ExportSettings = {
+  companyName?: string | null;
+  exportFooterText?: string | null;
+};
+
+type PdfProgress = { done: number; total: number };
+
+export function useDashboardExports(userSettings?: ExportSettings) {
+  const { toast } = useToast();
+  const [pdfQualityOpen, setPdfQualityOpen] = useState(false);
+  const [pdfQualityChoice, setPdfQualityChoice] = useState<"full" | "standard">(
+    () => (localStorage.getItem(PDF_EXPORT_QUALITY_KEY) as "full" | "standard") ?? "full",
+  );
+  const [pdfDialogWaiting, setPdfDialogWaiting] = useState(false);
+  const [pdfProgress, setPdfProgress] = useState<PdfProgress | null>(null);
+  const [exportSessionTarget, setExportSessionTarget] = useState<SessionWithStats | null>(null);
+  const fullJobRef = useRef<string | null>(null);
+  const stdJobRef = useRef<string | null>(null);
+  const pdfPollAbortRef = useRef<AbortController | null>(null);
+
+  const abortPdfFetches = () => {
+    fullJobRef.current = null;
+    stdJobRef.current = null;
+    pdfPollAbortRef.current?.abort();
+    pdfPollAbortRef.current = null;
+    setPdfProgress(null);
+  };
+
+  useEffect(() => {
+    return () => { abortPdfFetches(); };
+  }, []);
+
+  const handleExportExcel = async (session: SessionWithStats) => {
+    toast({ title: "Exporting Excel…", description: session.name });
+    try {
+      const params = new URLSearchParams();
+      if (userSettings?.companyName) params.set("companyName", userSettings.companyName);
+      const url = `/api/sessions/${session.id}/export/excel?${params}`;
+      const res = await fetch(url, { credentials: "include" });
+      if (!res.ok) throw new Error("Failed");
+      const blob = await res.blob();
+      const blobUrl = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = blobUrl;
+      a.download = buildExportFilename(session, "xlsx");
+      a.click();
+      URL.revokeObjectURL(blobUrl);
+      toast({ title: "Excel export complete" });
+    } catch {
+      toast({ title: "Failed to export Excel", variant: "destructive" });
+    }
+  };
+
+  const buildPdfStartUrl = (sessionId: number, quality: "full" | "standard") => {
+    const params = new URLSearchParams();
+    if (userSettings?.companyName) params.set("companyName", userSettings.companyName);
+    if (userSettings?.exportFooterText) params.set("footerText", userSettings.exportFooterText);
+    params.set("quality", quality);
+    return `/api/sessions/${sessionId}/export/pdf/start?${params}`;
+  };
+
+  const triggerPdfGeneration = (sessionId: number, quality: "full" | "standard", jobId: string) => {
+    const params = new URLSearchParams();
+    if (userSettings?.companyName) params.set("companyName", userSettings.companyName);
+    if (userSettings?.exportFooterText) params.set("footerText", userSettings.exportFooterText);
+    params.set("quality", quality);
+    params.set("jobId", jobId);
+    fetch(`/api/sessions/${sessionId}/export/pdf?${params}`, { credentials: "include" }).catch(() => null);
+  };
+
+  const pollPdfJob = async (
+    sessionId: number,
+    jobId: string,
+    signal: AbortSignal,
+    onProgress: (progress: PdfProgress) => void,
+  ): Promise<Blob | null | "job_missing"> => {
+    while (!signal.aborted) {
+      await new Promise<void>((resolve) => setTimeout(resolve, 800));
+      if (signal.aborted) return null;
+      try {
+        const res = await fetch(`/api/sessions/${sessionId}/export/pdf/progress/${jobId}`, {
+          credentials: "include", signal,
+        });
+        if (res.status === 404) return "job_missing";
+        if (!res.ok) return null;
+        const progress = await res.json();
+        if (progress.error) return null;
+        if (progress.total > 0) onProgress({ done: progress.done, total: progress.total });
+        if (progress.complete) {
+          const download = await fetch(`/api/sessions/${sessionId}/export/pdf/download/${jobId}`, {
+            credentials: "include", signal,
+          });
+          if (!download.ok) return null;
+          return await download.blob();
+        }
+      } catch {
+        return null;
+      }
+    }
+    return null;
+  };
+
+  const startPdfJob = (sessionId: number, quality: "full" | "standard") => {
+    fetch(buildPdfStartUrl(sessionId, quality), { method: "POST", credentials: "include" })
+      .then((res) => res.ok ? res.json() : null)
+      .then((data) => {
+        if (!data?.jobId) return;
+        const jobId = data.jobId;
+        if (quality === "full") fullJobRef.current = jobId;
+        else stdJobRef.current = jobId;
+        triggerPdfGeneration(sessionId, quality, jobId);
+      })
+      .catch(() => null);
+  };
+
+  const handleExportPdf = (session: SessionWithStats) => {
+    setExportSessionTarget(session);
+    abortPdfFetches();
+    setPdfQualityOpen(true);
+    startPdfJob(session.id, "full");
+    startPdfJob(session.id, "standard");
+  };
+
+  const confirmPdfQualityExport = async () => {
+    if (!exportSessionTarget) return;
+    localStorage.setItem(PDF_EXPORT_QUALITY_KEY, pdfQualityChoice);
+    const jobId = pdfQualityChoice === "full" ? fullJobRef.current : stdJobRef.current;
+    if (!jobId) {
+      setPdfDialogWaiting(true);
+      await new Promise((resolve) => setTimeout(resolve, 1500));
+      const retryJobId = pdfQualityChoice === "full" ? fullJobRef.current : stdJobRef.current;
+      if (!retryJobId) {
+        setPdfDialogWaiting(false);
+        toast({ title: "PDF Export Failed", description: "Export failed — Try again in a moment.", variant: "destructive" });
+        return;
+      }
+    }
+    const finalJobId = pdfQualityChoice === "full" ? fullJobRef.current : stdJobRef.current;
+    if (!finalJobId) return;
+    setPdfDialogWaiting(true);
+    setPdfProgress(null);
+    const controller = new AbortController();
+    pdfPollAbortRef.current = controller;
+    const blob = await pollPdfJob(exportSessionTarget.id, finalJobId, controller.signal, setPdfProgress);
+    setPdfDialogWaiting(false);
+    setPdfQualityOpen(false);
+    const session = exportSessionTarget;
+    setExportSessionTarget(null);
+    abortPdfFetches();
+    if (blob === "job_missing") {
+      toast({
+        title: "PDF Export Interrupted",
+        description: "PDF generation was interrupted — the server may have restarted. Please try again.",
+        variant: "destructive",
+        action: session ? createDashboardExportRetryAction(() => handleExportPdf(session)) : undefined,
+      });
+      return;
+    }
+    if (!blob || blob.size < 500) {
+      toast({ title: "PDF Export Failed", description: "Export failed — Try again in a moment.", variant: "destructive" });
+      return;
+    }
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    const baseName = buildExportFilename(session, "pdf");
+    a.download = pdfQualityChoice === "standard"
+      ? baseName.replace(/\.pdf$/, " (Standard Quality).pdf")
+      : baseName;
+    a.click();
+    URL.revokeObjectURL(url);
+    toast({ title: "PDF export complete" });
+  };
+
+  const cancelPdfQualityDialog = () => {
+    abortPdfFetches();
+    setPdfQualityOpen(false);
+    setExportSessionTarget(null);
+  };
+
+  return {
+    pdfQualityOpen, setPdfQualityOpen,
+    pdfQualityChoice, setPdfQualityChoice,
+    pdfDialogWaiting, pdfProgress,
+    handleExportExcel, handleExportPdf,
+    confirmPdfQualityExport, cancelPdfQualityDialog,
+  };
+}

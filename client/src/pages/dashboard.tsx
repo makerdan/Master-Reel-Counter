@@ -1,24 +1,19 @@
-import { useState, useMemo, useCallback, useEffect, useRef } from "react";
+import { useState, useMemo, useEffect } from "react";
 import {
-  PDF_EXPORT_QUALITY_KEY,
-  clearSessionKeys,
-  clearSessionResetKeys,
   dashboardStateKey,
   lastSessionKey,
-  recentSearchesKey,
   readKey,
   readSessionKey,
-  writeKey,
   writeSessionKey,
   clearIdentityScopedBrowserState,
 } from "@/lib/storageKeys";
 const reelIconPath = "/favicon.png";
-import { useQuery, useMutation } from "@tanstack/react-query";
+import { useQuery } from "@tanstack/react-query";
 import { useLocation } from "wouter";
 import {
   Cable, Plus, LogOut, MapPin, Clock, Trash2, ChevronRight, Settings, BarChart3,
   Pencil, Hash, Ruler, CheckCircle2, RotateCcw, Camera, Layers, Users,
-  FolderPlus, FolderOpen, Folder, MoreVertical, Copy, FolderInput,
+  FolderPlus, Folder, MoreVertical, Copy, FolderInput,
   Search, X, ArrowUpDown, ArrowUp, ArrowDown, AlertTriangle,
   Lock, Unlock, History, Download, FileText, FileSpreadsheet, Loader2, RotateCw,
   SlidersHorizontal, Lightbulb,
@@ -45,42 +40,27 @@ import {
   DropdownMenuSeparator, DropdownMenuTrigger, DropdownMenuSub,
   DropdownMenuSubContent, DropdownMenuSubTrigger,
 } from "@/components/ui/dropdown-menu";
-import {
-  Collapsible, CollapsibleContent,
-} from "@/components/ui/collapsible";
 import { ThemeToggle } from "@/components/theme-toggle";
 import HelpMenu from "@/components/HelpMenu";
 import { useAuth } from "@/hooks/use-auth";
-import { apiRequest, queryClient, parseApiErrorPayload } from "@/lib/queryClient";
-import { useToast } from "@/hooks/use-toast";
-import { ToastAction } from "@/components/ui/toast";
+import { queryClient } from "@/lib/queryClient";
 import { useTimezone } from "@/hooks/use-timezone";
 import { formatTimestamp } from "@/lib/timezone";
-import { SESSION_VALIDATION_ERROR_CODE, type Session, type Folder as FolderType } from "@shared/schema";
+import type { Folder as FolderType } from "@shared/schema";
 import { toDisplayUnit, unitLabel } from "@/lib/unit-conversion";
 import type { UnitType } from "@/lib/unit-conversion";
 import { findFolderConflict, getNextAutoNumberedName } from "@/lib/folder-conflicts";
-import { FolderConflictDialog, type ConflictResolution } from "@/components/folder-conflict-dialog";
+import { FolderConflictDialog } from "@/components/folder-conflict-dialog";
 import { LogoutGuardDialog } from "@/components/LogoutGuardDialog";
-import { buildExportFilename } from "./session/utils";
 import { useNetworkStatus } from "@/hooks/use-network-status";
-
-type SessionWithStats = Session & {
-  entryCount: number;
-  totalFootage: number;
-  sectionCount: number;
-  photoCount: number;
-  firstPhotoAt: string | null;
-  lastPhotoAt: string | null;
-  thumbnailKey: string | null;
-  collaboratorUsernames: string[];
-  wireTypes?: string[];
-};
-
-type SharedSessionWithStats = SessionWithStats & {
-  role: string;
-  ownerUsername?: string;
-};
+import { useDashboardSessions } from "./dashboard/hooks/useDashboardSessions";
+import { useDashboardSearch } from "./dashboard/hooks/useDashboardSearch";
+import { useDashboardExports } from "./dashboard/hooks/useDashboardExports";
+import { useDashboardFolderActions, type FolderConflict } from "./dashboard/hooks/useDashboardFolderActions";
+import { useDashboardSessionActions } from "./dashboard/hooks/useDashboardSessionActions";
+import { DashboardPdfQualityDialog } from "./dashboard/components/DashboardPdfQualityDialog";
+import { DashboardFolderTree } from "./dashboard/components/DashboardFolderTree";
+import type { SessionWithStats, SharedSessionWithStats, SortField } from "./dashboard/types";
 
 export default function Dashboard() {
   const { user, identityId, identityAliases, logout } = useAuth();
@@ -88,7 +68,6 @@ export default function Dashboard() {
   const { pendingCount } = useNetworkStatus(identityId, identityAliases);
   const [logoutDialogOpen, setLogoutDialogOpen] = useState(false);
   const [, setLocation] = useLocation();
-  const { toast } = useToast();
   const tz = useTimezone();
   const { data: dashSettings } = useQuery<{ defaultUnit: string }>({
     queryKey: ["/api/settings"],
@@ -108,99 +87,15 @@ export default function Dashboard() {
   const [newFolderName, setNewFolderName] = useState("");
   const [renamingFolder, setRenamingFolder] = useState<FolderType | null>(null);
   const [renameFolderName, setRenameFolderName] = useState("");
-  const readDashboardState = useCallback((field: Parameters<typeof dashboardStateKey>[0]): string | null => {
-    return storageUserId ? readSessionKey(dashboardStateKey(field, storageUserId)) : null;
-  }, [storageUserId]);
   const [openFolders, setOpenFolders] = useState<Set<number>>(() => {
     try {
       const stored = storageUserId ? readSessionKey(dashboardStateKey("openFolders", storageUserId)) : null;
       return stored ? new Set<number>(JSON.parse(stored)) : new Set();
     } catch { return new Set(); }
   });
-  const [searchQuery, setSearchQuery] = useState(() => readDashboardState("searchQuery") || "");
-  const [searchInside, setSearchInside] = useState(() => readDashboardState("searchInside") === "true");
-  const [showRecentSearches, setShowRecentSearches] = useState(false);
-  const [showFilterBar, setShowFilterBar] = useState(() => readDashboardState("showFilterBar") === "true");
-  const [filterStatus, setFilterStatus] = useState<"" | "active" | "completed">(() => (readDashboardState("filterStatus") as "" | "active" | "completed") || "");
-  const [filterCollaborator, setFilterCollaborator] = useState(() => readDashboardState("filterCollaborator") || "");
-  const [filterWireType, setFilterWireType] = useState(() => readDashboardState("filterWireType") || "");
-  const [filterMinFootage, setFilterMinFootage] = useState(() => readDashboardState("filterMinFootage") || "");
-  const [filterDateMonth, setFilterDateMonth] = useState(() => readDashboardState("filterDateMonth") || "");
-  const [filterDateYear, setFilterDateYear] = useState(() => readDashboardState("filterDateYear") || "");
-
-  type SortField = "date" | "name" | "entries" | "footage";
-  type SortDirection = "asc" | "desc";
-  const [sortField, setSortField] = useState<SortField>(() => (readDashboardState("sortField") as SortField) || "date");
-  const [sortDirection, setSortDirection] = useState<SortDirection>(() => (readDashboardState("sortDirection") as SortDirection) || "desc");
 
   const [inlineRenameId, setInlineRenameId] = useState<number | null>(null);
   const [inlineRenameValue, setInlineRenameValue] = useState("");
-  const searchInputRef = useRef<HTMLInputElement>(null);
-  const recentDropdownRef = useRef<HTMLDivElement>(null);
-
-  const MAX_RECENT = 8;
-
-  const getRecentSearches = useCallback((): string[] => {
-    try {
-      const stored = storageUserId ? readKey(recentSearchesKey(storageUserId)) : null;
-      return stored ? JSON.parse(stored) : [];
-    } catch { return []; }
-  }, [storageUserId]);
-
-  const [recentSearches, setRecentSearches] = useState<string[]>(getRecentSearches);
-
-  const addRecentSearch = useCallback((query: string) => {
-    const trimmed = query.trim();
-    if (!trimmed) return;
-    setRecentSearches(prev => {
-      const filtered = prev.filter(s => s !== trimmed);
-      const updated = [trimmed, ...filtered].slice(0, MAX_RECENT);
-      if (storageUserId) writeKey(recentSearchesKey(storageUserId), JSON.stringify(updated));
-      return updated;
-    });
-  }, [storageUserId]);
-
-  const removeRecentSearch = useCallback((query: string) => {
-    setRecentSearches(prev => {
-      const updated = prev.filter(s => s !== query);
-      if (storageUserId) writeKey(recentSearchesKey(storageUserId), JSON.stringify(updated));
-      return updated;
-    });
-  }, [storageUserId]);
-
-  const clearRecentSearches = useCallback(() => {
-    if (storageUserId) {
-      try { localStorage.removeItem(recentSearchesKey(storageUserId)); } catch {}
-    }
-    setRecentSearches([]);
-  }, [storageUserId]);
-
-  useEffect(() => {
-    const handler = (e: MouseEvent) => {
-      if (
-        recentDropdownRef.current &&
-        !recentDropdownRef.current.contains(e.target as Node) &&
-        searchInputRef.current &&
-        !searchInputRef.current.contains(e.target as Node)
-      ) {
-        setShowRecentSearches(false);
-      }
-    };
-    document.addEventListener("mousedown", handler);
-    return () => document.removeEventListener("mousedown", handler);
-  }, []);
-
-  useEffect(() => { if (storageUserId) writeSessionKey(dashboardStateKey("searchQuery", storageUserId), searchQuery); }, [searchQuery, storageUserId]);
-  useEffect(() => { if (storageUserId) writeSessionKey(dashboardStateKey("searchInside", storageUserId), String(searchInside)); }, [searchInside, storageUserId]);
-  useEffect(() => { if (storageUserId) writeSessionKey(dashboardStateKey("showFilterBar", storageUserId), String(showFilterBar)); }, [showFilterBar, storageUserId]);
-  useEffect(() => { if (storageUserId) writeSessionKey(dashboardStateKey("filterStatus", storageUserId), filterStatus); }, [filterStatus, storageUserId]);
-  useEffect(() => { if (storageUserId) writeSessionKey(dashboardStateKey("filterCollaborator", storageUserId), filterCollaborator); }, [filterCollaborator, storageUserId]);
-  useEffect(() => { if (storageUserId) writeSessionKey(dashboardStateKey("filterWireType", storageUserId), filterWireType); }, [filterWireType, storageUserId]);
-  useEffect(() => { if (storageUserId) writeSessionKey(dashboardStateKey("filterMinFootage", storageUserId), filterMinFootage); }, [filterMinFootage, storageUserId]);
-  useEffect(() => { if (storageUserId) writeSessionKey(dashboardStateKey("filterDateMonth", storageUserId), filterDateMonth); }, [filterDateMonth, storageUserId]);
-  useEffect(() => { if (storageUserId) writeSessionKey(dashboardStateKey("filterDateYear", storageUserId), filterDateYear); }, [filterDateYear, storageUserId]);
-  useEffect(() => { if (storageUserId) writeSessionKey(dashboardStateKey("sortField", storageUserId), sortField); }, [sortField, storageUserId]);
-  useEffect(() => { if (storageUserId) writeSessionKey(dashboardStateKey("sortDirection", storageUserId), sortDirection); }, [sortDirection, storageUserId]);
   useEffect(() => { if (storageUserId) writeSessionKey(dashboardStateKey("openFolders", storageUserId), JSON.stringify([...openFolders])); }, [openFolders, storageUserId]);
 
   const [_moveSessionTarget, setMoveSessionTarget] = useState<SessionWithStats | null>(null);
@@ -215,24 +110,7 @@ export default function Dashboard() {
   const [resetSessionTarget, setResetSessionTarget] = useState<{ id: number; name: string } | null>(null);
   const [showTrash, setShowTrash] = useState(false);
 
-  const [pdfQualityOpen, setPdfQualityOpen] = useState(false);
-  const [pdfQualityChoice, setPdfQualityChoice] = useState<"full" | "standard">(
-    () => (localStorage.getItem(PDF_EXPORT_QUALITY_KEY) as "full" | "standard") ?? "full"
-  );
-  const [pdfDialogWaiting, setPdfDialogWaiting] = useState(false);
-  const [pdfProgress, setPdfProgress] = useState<{done: number, total: number} | null>(null);
-  const [exportSessionTarget, setExportSessionTarget] = useState<SessionWithStats | null>(null);
-  const fullJobRef = useRef<string | null>(null);
-  const stdJobRef  = useRef<string | null>(null);
-  const pdfPollAbortRef = useRef<AbortController | null>(null);
-
-  const [folderConflict, setFolderConflict] = useState<{
-    mode: "create" | "create-and-move";
-    proposedName: string;
-    autoNumberedName: string;
-    existingFolderId: number;
-    sessionId?: number;
-  } | null>(null);
+  const [folderConflict, setFolderConflict] = useState<FolderConflict | null>(null);
 
   const { data: userSettings } = useQuery<{
     thumbnailSize: string;
@@ -244,6 +122,12 @@ export default function Dashboard() {
     queryKey: ["/api/settings"],
     enabled: !!user,
   });
+  const dashboardExports = useDashboardExports(userSettings);
+  const {
+    pdfQualityOpen, pdfQualityChoice, setPdfQualityChoice,
+    pdfDialogWaiting, pdfProgress, handleExportExcel, handleExportPdf,
+    confirmPdfQualityExport, cancelPdfQualityDialog,
+  } = dashboardExports;
 
   const thumbSize = userSettings?.thumbnailSize || "medium";
   const thumbClasses: Record<string, string> = {
@@ -258,190 +142,37 @@ export default function Dashboard() {
     large: "h-6 w-6",
   };
 
-  const PAGE_SIZE = 50;
-  const [sessionsOffset, setSessionsOffset] = useState(0);
-  const [allLoadedSessions, setAllLoadedSessions] = useState<SessionWithStats[]>([]);
-
-  type SessionsResponse = { sessions: SessionWithStats[]; total: number; limit: number; offset: number };
-
-  const { data: sessionsData, isLoading, isFetching: isFetchingSessions, isError: sessionsError } = useQuery<SessionsResponse>({
-    queryKey: ["/api/sessions", showTrash, sessionsOffset],
-    queryFn: async () => {
-      const params = new URLSearchParams();
-      if (showTrash) params.set("trash", "true");
-      params.set("limit", String(PAGE_SIZE));
-      params.set("offset", String(sessionsOffset));
-      const res = await fetch(`/api/sessions?${params}`);
-      if (!res.ok) throw new Error("Failed to fetch sessions");
-      return res.json();
-    },
-    enabled: !!user,
-  });
-
-  // Pagination accumulator: when the user loads the first page (offset 0) the
-  // list is replaced wholesale (handles remount with cached data and trash-mode
-  // toggle). For subsequent "load more" pages (offset > 0) new sessions are
-  // appended with ID-based deduplication so a concurrent server-side insert
-  // between pages doesn't produce a duplicate row in the displayed list.
-  useEffect(() => {
-    if (sessionsData) {
-      if (sessionsOffset === 0) {
-        setAllLoadedSessions(sessionsData.sessions);
-      } else {
-        setAllLoadedSessions(prev => {
-          const existingIds = new Set(prev.map(s => s.id));
-          const newSessions = sessionsData.sessions.filter(s => !existingIds.has(s.id));
-          return [...prev, ...newSessions];
-        });
-      }
-    }
-  }, [sessionsData, sessionsOffset]);
-
-  useEffect(() => {
-    setSessionsOffset(0);
-    // Do NOT clear allLoadedSessions here. When showTrash changes, sessionsOffset
-    // resets to 0 and a fresh query fires. The sessionsData effect above will
-    // replace the list (offset === 0 branch) once the response arrives, keeping
-    // the previous list visible in the meantime instead of showing a blank flash.
-    // Clearing here also races with the sessionsData effect on every remount,
-    // wiping cache-rehydrated data and causing the empty-dashboard-on-back bug.
-  }, [showTrash]);
-
-  const sessions = allLoadedSessions;
-  const sessionsTotal = sessionsData?.total ?? 0;
-  const hasMoreSessions = sessions.length < sessionsTotal;
-
-  const { data: sharedSessions } = useQuery<SharedSessionWithStats[]>({
-    queryKey: ["/api/sessions/shared"],
-    enabled: !!user && !showTrash,
-    placeholderData: [],
-  });
-
-  const { data: userFolders } = useQuery<FolderType[]>({
-    queryKey: ["/api/folders"],
-    enabled: !!user,
-    placeholderData: [],
-  });
-
-  const { data: trashedFolders } = useQuery<FolderType[]>({
-    queryKey: ["/api/folders/trash"],
-    enabled: !!user && showTrash,
-    placeholderData: [],
-  });
-
-  type SearchResult = { ownedIds: number[]; sharedIds: number[]; reasons: Record<number, string[]>; entrySnippets?: Record<number, { field: string; preview: string }[]>; encryptionActive?: boolean; wireTypeFilterDisabled?: boolean };
-  const emptySearch: SearchResult = { ownedIds: [], sharedIds: [], reasons: {}, entrySnippets: {}, encryptionActive: false, wireTypeFilterDisabled: false };
-
-  const activeFilters = {
-    status: filterStatus || undefined,
-    collaborator: filterCollaborator.trim() || undefined,
-    wireType: filterWireType.trim() || undefined,
-    minFootage: filterMinFootage ? parseInt(filterMinFootage) : undefined,
-    dateMonth: filterDateMonth ? parseInt(filterDateMonth) : undefined,
-    dateYear: filterDateYear ? parseInt(filterDateYear) : undefined,
-  };
-  const hasActiveFilters = !!(activeFilters.status || activeFilters.collaborator || activeFilters.wireType || activeFilters.minFootage || activeFilters.dateMonth || activeFilters.dateYear);
-
+  const sessionData = useDashboardSessions(!!user, showTrash);
   const {
-    data: searchResults,
-    isLoading: isSearchLoading,
-    isFetching: isSearchFetching,
-    isError: searchError,
-    refetch: retrySearch,
-  } = useQuery<SearchResult>({
-    queryKey: ["/api/search/sessions", searchQuery, searchInside, activeFilters],
-    queryFn: async () => {
-      if (!searchQuery.trim() && !hasActiveFilters) return emptySearch;
-      const params = new URLSearchParams({ q: searchQuery, inside: String(searchInside) });
-      if (activeFilters.status) params.set("status", activeFilters.status);
-      if (activeFilters.collaborator) params.set("collaborator", activeFilters.collaborator);
-      if (activeFilters.wireType) params.set("wireType", activeFilters.wireType);
-      if (activeFilters.minFootage) params.set("minFootage", String(activeFilters.minFootage));
-      if (activeFilters.dateMonth) params.set("dateMonth", String(activeFilters.dateMonth));
-      if (activeFilters.dateYear) params.set("dateYear", String(activeFilters.dateYear));
-      const res = await fetch(`/api/search/sessions?${params}`);
-      if (!res.ok) throw new Error("Failed to search sessions");
-      return res.json();
-    },
-    enabled: !!user && (searchQuery.trim().length > 0 || hasActiveFilters),
-    placeholderData: emptySearch,
-    retry: false,
-  });
+    PAGE_SIZE, sessions, setSessionsOffset, sessionsTotal,
+    hasMoreSessions, isLoading, isFetchingSessions, sessionsError,
+    sharedSessions, userFolders, trashedFolders, invalidateAll,
+  } = sessionData;
 
-  useEffect(() => {
-    if (searchQuery.trim() && searchResults && (searchResults.ownedIds.length > 0 || searchResults.sharedIds.length > 0)) {
-      addRecentSearch(searchQuery);
-    }
-  }, [searchResults]);
-
-  const isSearching = searchQuery.trim().length > 0 || hasActiveFilters;
-  const ownedMatchSet = useMemo(() => new Set(searchResults?.ownedIds || []), [searchResults]);
-  const sharedMatchSet = useMemo(() => new Set(searchResults?.sharedIds || []), [searchResults]);
-  const matchReasons = searchResults?.reasons || {};
-  const entrySnippets = searchResults?.entrySnippets || {};
-  const hasUnloadedSearchMatches = useMemo(() => {
-    if (!isSearching || searchError || !searchResults || !hasMoreSessions) return false;
-    const loadedIds = new Set(sessions.map(session => session.id));
-    return searchResults.ownedIds.some(id => !loadedIds.has(id));
-  }, [isSearching, searchError, searchResults, hasMoreSessions, sessions]);
-
-  // Search returns IDs for the complete owned-session set, while the dashboard
-  // list is paginated for normal browsing. Keep loading pages until every
-  // matching owned session is available to render; otherwise a match beyond
-  // the first page would look like a false empty result.
-  useEffect(() => {
-    if (
-      !isSearching ||
-      showTrash ||
-      searchError ||
-      isSearchLoading ||
-      isSearchFetching ||
-      isFetchingSessions ||
-      !hasUnloadedSearchMatches
-    ) return;
-    setSessionsOffset(prev => prev + PAGE_SIZE);
-  }, [
-    isSearching,
-    showTrash,
-    searchError,
-    isSearchLoading,
-    isSearchFetching,
+  const search = useDashboardSearch({
+    userEnabled: !!user,
+    storageUserId,
+    sessions,
+    sharedSessions,
+    hasMoreSessions,
     isFetchingSessions,
-    hasUnloadedSearchMatches,
-  ]);
-
-  const filteredSessions = useMemo(() => {
-    if (!sessions) return [];
-    if (!isSearching) return sessions;
-    return sessions.filter(s => ownedMatchSet.has(s.id));
-  }, [sessions, isSearching, ownedMatchSet]);
-
-  const sortSessions = useCallback((list: SessionWithStats[]) => {
-    return [...list].sort((a, b) => {
-      let cmp = 0;
-      switch (sortField) {
-        case "date":
-          cmp = new Date(a.startedAt).getTime() - new Date(b.startedAt).getTime();
-          break;
-        case "name":
-          cmp = a.name.localeCompare(b.name);
-          break;
-        case "entries":
-          cmp = a.entryCount - b.entryCount;
-          break;
-        case "footage":
-          cmp = a.totalFootage - b.totalFootage;
-          break;
-      }
-      return sortDirection === "desc" ? -cmp : cmp;
-    });
-  }, [sortField, sortDirection]);
-
-  const filteredSharedSessions = useMemo(() => {
-    if (!sharedSessions) return [];
-    const filtered = isSearching ? sharedSessions.filter(s => sharedMatchSet.has(s.id)) : sharedSessions;
-    return sortSessions(filtered as SessionWithStats[]) as SharedSessionWithStats[];
-  }, [sharedSessions, isSearching, sharedMatchSet, sortSessions]);
+    showTrash,
+    pageSize: PAGE_SIZE,
+    setSessionsOffset,
+  });
+  const {
+    searchQuery, setSearchQuery, searchInside, setSearchInside,
+    showRecentSearches, setShowRecentSearches, showFilterBar, setShowFilterBar,
+    filterStatus, setFilterStatus, filterCollaborator, setFilterCollaborator,
+    filterWireType, setFilterWireType, filterMinFootage, setFilterMinFootage,
+    filterDateMonth, setFilterDateMonth, filterDateYear, setFilterDateYear,
+    sortField, setSortField, sortDirection, setSortDirection,
+    searchInputRef, recentDropdownRef, recentSearches, addRecentSearch,
+    removeRecentSearch, clearRecentSearches, searchResults, isSearchLoading,
+    isSearchFetching, searchError, retrySearch, isSearching, matchReasons,
+    entrySnippets, hasUnloadedSearchMatches, filteredSessions,
+    filteredSharedSessions, sortSessions, hasActiveFilters,
+  } = search;
 
   const folderedSessions = useMemo(() => {
     const map = new Map<number | null, SessionWithStats[]>();
@@ -460,648 +191,47 @@ export default function Dashboard() {
     return map;
   }, [filteredSessions, userFolders, sortSessions]);
 
-  const invalidateAll = useCallback(() => {
-    setSessionsOffset(0);
-    setAllLoadedSessions([]);
-    queryClient.invalidateQueries({ queryKey: ["/api/sessions"] });
-    queryClient.invalidateQueries({ queryKey: ["/api/folders"] });
-  }, []);
-
-  const createSession = useMutation({
-    mutationFn: async () => {
-      const res = await apiRequest("POST", "/api/sessions", {
-        name: sessionName,
-        location: sessionLocation || null,
-      });
-      return res.json();
-    },
-    onSuccess: (session: Session) => {
-      invalidateAll();
-      setNewDialogOpen(false);
-      setSessionName("");
-      setSessionLocation("");
-      setLocation(`/session/${session.id}`);
-    },
-    onError: (error: unknown) => {
-      const parsed = parseApiErrorPayload(error);
-      if (parsed?.code === SESSION_VALIDATION_ERROR_CODE) {
-        const fieldErrors = parsed.errors;
-        const messages = fieldErrors && typeof fieldErrors === "object"
-          ? Object.values(fieldErrors as Record<string, unknown>)
-            .flatMap((value) => Array.isArray(value) ? value : [])
-            .filter((value): value is string => typeof value === "string")
-          : [];
-        toast({
-          title: "Check session details",
-          description: messages[0] || "Enter a valid session name and try again.",
-          variant: "destructive",
-        });
-        return;
-      }
-      toast({ title: "Failed to create session", variant: "destructive" });
-    },
+  const folderActions = useDashboardFolderActions({
+    userFolders,
+    invalidateAll,
+    setOpenFolders,
+    newFolderName,
+    setNewFolderDialogOpen,
+    setNewFolderName,
+    renamingFolder,
+    renameFolderName,
+    setCreateFolderForSession,
+    setInlineFolderName,
+    setMoveSessionTarget,
+    folderConflict,
+    setFolderConflict,
   });
-
-  const deleteSession = useMutation({
-    mutationFn: async (id: number) => {
-      await apiRequest("DELETE", `/api/sessions/${id}`);
-    },
-    onSuccess: (_data, id) => {
-      clearSessionKeys(id);
-      invalidateAll();
-      toast({ title: "Session moved to trash" });
-    },
-    onError: () => {
-      toast({ title: "Failed to delete session", variant: "destructive" });
-    },
+  const {
+    createFolder, renameFolder, moveFolder, deleteFolder, restoreFolder,
+    permanentDeleteFolder, moveSession, createFolderAndMove,
+    handleFolderConflictResolution,
+  } = folderActions;
+  const sessionActions = useDashboardSessionActions({
+    invalidateAll,
+    sessionName,
+    sessionLocation,
+    setNewDialogOpen,
+    setSessionName,
+    setSessionLocation,
+    setLocation,
+    editingSession,
+    editName,
+    editLocation,
+    setDuplicatingSession,
+    setSelectedSessions,
+    setBulkMoveOpen,
   });
-
-  const restoreSession = useMutation({
-    mutationFn: async (id: number) => {
-      await apiRequest("POST", `/api/sessions/${id}/restore`);
-    },
-    onSuccess: (_data, id) => {
-      clearSessionKeys(id);
-      invalidateAll();
-      toast({ title: "Session restored" });
-    },
-    onError: () => {
-      toast({ title: "Failed to restore session", variant: "destructive" });
-    },
-  });
-
-  const permanentDeleteSession = useMutation({
-    mutationFn: async (id: number) => {
-      await apiRequest("DELETE", `/api/sessions/${id}/permanent`);
-    },
-    onSuccess: (_data, id) => {
-      clearSessionKeys(id);
-      invalidateAll();
-      toast({ title: "Session permanently deleted" });
-    },
-    onError: () => {
-      toast({ title: "Failed to permanently delete session", variant: "destructive" });
-    },
-  });
-
-  const resetSession = useMutation({
-    mutationFn: async (id: number) => {
-      await apiRequest("POST", `/api/sessions/${id}/reset-to-photos`);
-    },
-    onSuccess: (_data, id) => {
-      clearSessionResetKeys(id);
-      invalidateAll();
-      toast({ title: "Session reset to photos only" });
-    },
-    onError: () => {
-      toast({ title: "Failed to reset session", variant: "destructive" });
-    },
-  });
-
-  // Tracks the authoritative lastUpdatedAt timestamp for the session currently
-  // being edited inline. Stored as a ref (not state) so that the auto-save
-  // effect can read the latest value without being listed as a dependency —
-  // adding it to deps would cause the effect to re-fire and reset the debounce
-  // timer every time a save completes, making rapid edits unreliable. The ref
-  // is seeded from editingSession on open and updated on every successful save
-  // or SESSION_VERSION_CONFLICT response so the next auto-save always sends the
-  // most recent timestamp to updateSessionIfUnchanged.
-  const editingSessionVersionRef = useRef<string | Date | null | undefined>(undefined);
-
-  const updateSession = useMutation({
-    mutationFn: async ({ id, name, location, expectedLastUpdatedAt }: { id: number; name: string; location: string; expectedLastUpdatedAt?: string | Date | null }) => {
-      const res = await apiRequest("PATCH", `/api/sessions/${id}`, { name, location: location || null, expectedLastUpdatedAt });
-      return res.json();
-    },
-    onSuccess: async (result) => {
-      if (result?.lastUpdatedAt) editingSessionVersionRef.current = result.lastUpdatedAt;
-      await queryClient.refetchQueries({ queryKey: ["/api/sessions"] });
-    },
-    onError: async (err: unknown) => {
-      let message = "Failed to update session";
-      const parsed = parseApiErrorPayload(err);
-      if (parsed?.code === "SESSION_VERSION_CONFLICT") {
-        // Another client (or browser tab) saved the session between when we
-        // loaded it and when we tried to save. The server returns the current
-        // lastUpdatedAt so we can update our ref and retry on the next
-        // auto-save without a full page reload. We also refetch the session
-        // list so the displayed data is consistent with the DB state.
-        if (typeof parsed.message === "string") message = parsed.message;
-        if (typeof parsed.currentLastUpdatedAt === "string") editingSessionVersionRef.current = parsed.currentLastUpdatedAt;
-        await queryClient.refetchQueries({ queryKey: ["/api/sessions"] });
-      }
-      toast({ title: message, variant: "destructive" });
-    },
-  });
-
-  const sessionAutoSaveRef = useRef<ReturnType<typeof setTimeout>>();
-  useEffect(() => {
-    if (!editingSession) return;
-    if (!editName.trim()) return;
-    if (editName === editingSession.name && (editLocation || "") === (editingSession.location || "")) return;
-    clearTimeout(sessionAutoSaveRef.current);
-    sessionAutoSaveRef.current = setTimeout(() => {
-      updateSession.mutate({ id: editingSession.id, name: editName, location: editLocation, expectedLastUpdatedAt: editingSessionVersionRef.current ?? editingSession.lastUpdatedAt });
-    }, 1000);
-    return () => clearTimeout(sessionAutoSaveRef.current);
-  }, [editName, editLocation, editingSession]);
-
-  useEffect(() => {
-    editingSessionVersionRef.current = editingSession?.lastUpdatedAt;
-  }, [editingSession?.id]);
-
-  const toggleStatus = useMutation({
-    mutationFn: async ({ id, status, expectedLastUpdatedAt }: { id: number; status: string; expectedLastUpdatedAt?: string | Date | null }) => {
-      const body: any = { status, expectedLastUpdatedAt };
-      if (status === "completed") body.completedAt = new Date().toISOString();
-      else body.completedAt = null;
-      const res = await apiRequest("PATCH", `/api/sessions/${id}`, body);
-      return res.json();
-    },
-    onSuccess: async () => {
-      await queryClient.refetchQueries({ queryKey: ["/api/sessions"] });
-    },
-    onError: async (err: unknown) => {
-      let message = "Failed to update session status";
-      const parsed = parseApiErrorPayload(err);
-      if (parsed?.code === "SESSION_VERSION_CONFLICT") {
-        if (typeof parsed.message === "string") message = parsed.message;
-        await queryClient.refetchQueries({ queryKey: ["/api/sessions"] });
-      }
-      toast({ title: message, variant: "destructive" });
-    },
-  });
-
-  const toggleLock = useMutation({
-    mutationFn: async ({ id, locked }: { id: number; locked: boolean }) => {
-      const res = await apiRequest("POST", `/api/sessions/${id}/lock`, { locked });
-      return res.json();
-    },
-    onSuccess: async (_data, variables) => {
-      await queryClient.refetchQueries({ queryKey: ["/api/sessions"] });
-      await queryClient.refetchQueries({ queryKey: ["/api/shared-sessions"] });
-      toast({ title: variables.locked ? "Session locked" : "Session unlocked" });
-    },
-    onError: () => {
-      toast({ title: "Failed to toggle lock", variant: "destructive" });
-    },
-  });
-
-  const createFolder = useMutation({
-    mutationFn: async (nameOverride?: string) => {
-      const res = await apiRequest("POST", "/api/folders", { name: nameOverride || newFolderName });
-      return res.json() as Promise<FolderType>;
-    },
-    onSuccess: (newFolder) => {
-      setOpenFolders(prev => new Set([...prev, newFolder.id]));
-      invalidateAll();
-      setNewFolderDialogOpen(false);
-      setNewFolderName("");
-      toast({ title: "Folder created" });
-    },
-    onError: () => {
-      toast({ title: "Failed to create folder", variant: "destructive" });
-    },
-  });
-
-  const renameFolder = useMutation({
-    mutationFn: async ({ id, name }: { id: number; name: string }) => {
-      const res = await apiRequest("PATCH", `/api/folders/${id}`, { name });
-      return res.json();
-    },
-    onSuccess: () => {
-      invalidateAll();
-    },
-    onError: () => {
-      toast({ title: "Failed to rename folder", variant: "destructive" });
-    },
-  });
-
-  const moveFolder = useMutation({
-    mutationFn: async ({ id, parentFolderId }: { id: number; parentFolderId: number | null }) => {
-      const res = await apiRequest("PATCH", `/api/folders/${id}`, { parentFolderId });
-      return res.json();
-    },
-    onSuccess: () => {
-      invalidateAll();
-      toast({ title: "Folder moved" });
-    },
-    onError: () => {
-      toast({ title: "Failed to move folder", variant: "destructive" });
-    },
-  });
-
-  const folderAutoSaveRef = useRef<ReturnType<typeof setTimeout>>();
-  useEffect(() => {
-    if (!renamingFolder) return;
-    if (!renameFolderName.trim()) return;
-    if (renameFolderName === renamingFolder.name) return;
-    clearTimeout(folderAutoSaveRef.current);
-    folderAutoSaveRef.current = setTimeout(() => {
-      renameFolder.mutate({ id: renamingFolder.id, name: renameFolderName });
-    }, 1000);
-    return () => clearTimeout(folderAutoSaveRef.current);
-  }, [renameFolderName, renamingFolder]);
-
-  const deleteFolder = useMutation({
-    mutationFn: async (id: number) => {
-      await apiRequest("DELETE", `/api/folders/${id}`);
-    },
-    onSuccess: () => {
-      invalidateAll();
-      queryClient.invalidateQueries({ queryKey: ["/api/folders/trash"] });
-      toast({ title: "Folder moved to trash (sessions moved to main list)" });
-    },
-    onError: () => {
-      toast({ title: "Failed to delete folder", variant: "destructive" });
-    },
-  });
-
-  const restoreFolder = useMutation({
-    mutationFn: async (id: number) => {
-      const res = await apiRequest("POST", `/api/folders/${id}/restore`);
-      return res.json() as Promise<{ success: boolean; relinkedCount: number; relinkedSessionNames: string[] }>;
-    },
-    onSuccess: (data, folderId) => {
-      invalidateAll();
-      queryClient.invalidateQueries({ queryKey: ["/api/folders/trash"] });
-      const count = data?.relinkedCount ?? 0;
-      const names = data?.relinkedSessionNames ?? [];
-      let desc: React.ReactNode;
-      if (count === 0) {
-        desc = "No sessions could be relinked (they may have been moved or deleted).";
-      } else if (count <= 3) {
-        desc = `${names.join(", ")} ${count === 1 ? "was" : "were"} moved back into the folder.`;
-      } else {
-        desc = (
-          <span>
-            {count} sessions were moved back into the folder.{" "}
-            <button
-              className="underline font-medium"
-              onClick={() => {
-                setOpenFolders((prev) => new Set([...prev, folderId]));
-                const el = document.getElementById(`folder-section-${folderId}`);
-                el?.scrollIntoView({ behavior: "smooth", block: "start" });
-              }}
-            >
-              View folder
-            </button>
-          </span>
-        );
-      }
-      toast({ title: "Folder restored", description: desc });
-    },
-    onError: () => {
-      toast({ title: "Failed to restore folder", variant: "destructive" });
-    },
-  });
-
-  const permanentDeleteFolder = useMutation({
-    mutationFn: async (id: number) => {
-      await apiRequest("DELETE", `/api/folders/${id}/permanent`);
-    },
-    onSuccess: () => {
-      invalidateAll();
-      queryClient.invalidateQueries({ queryKey: ["/api/folders/trash"] });
-      toast({ title: "Folder permanently deleted" });
-    },
-    onError: () => {
-      toast({ title: "Failed to permanently delete folder", variant: "destructive" });
-    },
-  });
-
-  const moveSession = useMutation({
-    mutationFn: async ({ id, folderId }: { id: number; folderId: number | null }) => {
-      const res = await apiRequest("POST", `/api/sessions/${id}/move`, { folderId });
-      return res.json();
-    },
-    onSuccess: (_data, variables) => {
-      if (variables.folderId != null) {
-        setOpenFolders(prev => new Set([...prev, variables.folderId!]));
-      }
-      invalidateAll();
-      setMoveSessionTarget(null);
-      toast({ title: "Session moved" });
-    },
-    onError: () => {
-      toast({ title: "Failed to move session", variant: "destructive" });
-    },
-  });
-
-  const createFolderAndMove = useMutation({
-    mutationFn: async ({ sessionId, folderName }: { sessionId: number; folderName: string }) => {
-      const folderRes = await apiRequest("POST", "/api/folders", { name: folderName });
-      const folder = await folderRes.json() as FolderType;
-      await apiRequest("POST", `/api/sessions/${sessionId}/move`, { folderId: folder.id });
-      return folder;
-    },
-    onSuccess: (newFolder) => {
-      setOpenFolders(prev => new Set([...prev, newFolder.id]));
-      invalidateAll();
-      setCreateFolderForSession(null);
-      setInlineFolderName("");
-      toast({ title: "Folder created and session moved" });
-    },
-    onError: () => {
-      toast({ title: "Failed to create folder", variant: "destructive" });
-    },
-  });
-
-  const handleFolderConflictResolution = useCallback(
-    (resolution: ConflictResolution) => {
-      if (!folderConflict) return;
-      const { mode, proposedName: _proposedName, sessionId } = folderConflict;
-
-      switch (resolution.type) {
-        case "rename": {
-          const name = resolution.newName;
-          const reConflict = findFolderConflict(name, null, userFolders || []);
-          if (reConflict) {
-            setFolderConflict({
-              ...folderConflict,
-              proposedName: name,
-              autoNumberedName: getNextAutoNumberedName(name, null, userFolders || []),
-              existingFolderId: reConflict.id,
-            });
-            return;
-          }
-          setFolderConflict(null);
-          if (mode === "create") {
-            createFolder.mutate(name);
-          } else if (mode === "create-and-move" && sessionId) {
-            createFolderAndMove.mutate({ sessionId, folderName: name });
-          }
-          break;
-        }
-        case "auto-number": {
-          const name = resolution.newName;
-          setFolderConflict(null);
-          if (mode === "create") {
-            createFolder.mutate(name);
-          } else if (mode === "create-and-move" && sessionId) {
-            createFolderAndMove.mutate({ sessionId, folderName: name });
-          }
-          break;
-        }
-        case "merge":
-          setFolderConflict(null);
-          if (mode === "create-and-move" && sessionId) {
-            moveSession.mutate({ id: sessionId, folderId: resolution.existingFolderId });
-            setCreateFolderForSession(null);
-            setInlineFolderName("");
-          } else {
-            setNewFolderDialogOpen(false);
-            setNewFolderName("");
-            const targetFolder = (userFolders || []).find(
-              (f) => f.id === resolution.existingFolderId,
-            );
-            if (targetFolder) {
-              setOpenFolders((prev) => new Set([...prev, targetFolder.id]));
-              toast({ title: `Folder "${targetFolder.name}" already exists` });
-            }
-          }
-          break;
-      }
-    },
-    [folderConflict, userFolders, createFolder, createFolderAndMove, moveSession, toast],
-  );
-
-  const duplicateSession = useMutation({
-    mutationFn: async ({ id, name }: { id: number; name?: string }) => {
-      const res = await apiRequest("POST", `/api/sessions/${id}/duplicate`, { name });
-      return res.json();
-    },
-    onSuccess: () => {
-      invalidateAll();
-      setDuplicatingSession(null);
-      // The duplicate receives a new server-assigned ID, so no `session-tab-{id}`
-      // key exists for it in localStorage — the user will always land on the
-      // default tab. Tab state is intentionally NOT copied from the source.
-      toast({ title: "Session duplicated" });
-    },
-    onError: () => {
-      toast({ title: "Failed to duplicate session", variant: "destructive" });
-    },
-  });
-
-  const bulkUpdateStatus = useMutation({
-    mutationFn: async ({ ids, status }: { ids: number[]; status: string }) => {
-      const res = await apiRequest("POST", "/api/sessions/bulk/status", { ids, status });
-      return res.json();
-    },
-    onSuccess: (data: any) => {
-      invalidateAll();
-      setSelectedSessions(new Set());
-      toast({ title: `${data.updated.length} session(s) updated` });
-    },
-    onError: () => {
-      toast({ title: "Failed to update sessions", variant: "destructive" });
-    },
-  });
-
-  const bulkMove = useMutation({
-    mutationFn: async ({ ids, folderId }: { ids: number[]; folderId: number | null }) => {
-      const res = await apiRequest("POST", "/api/sessions/bulk/move", { ids, folderId });
-      return res.json();
-    },
-    onSuccess: (data: any) => {
-      invalidateAll();
-      setSelectedSessions(new Set());
-      setBulkMoveOpen(false);
-      toast({ title: `${data.moved.length} session(s) moved` });
-    },
-    onError: () => {
-      toast({ title: "Failed to move sessions", variant: "destructive" });
-    },
-  });
-
-  const bulkDelete = useMutation({
-    mutationFn: async (ids: number[]) => {
-      const res = await apiRequest("POST", "/api/sessions/bulk/delete", { ids });
-      return res.json();
-    },
-    onSuccess: (data: any) => {
-      invalidateAll();
-      setSelectedSessions(new Set());
-      toast({ title: `${data.deleted.length} session(s) deleted` });
-    },
-    onError: () => {
-      toast({ title: "Failed to delete sessions", variant: "destructive" });
-    },
-  });
-
-  const toggleSessionSelection = (id: number, e: React.MouseEvent) => {
-    e.stopPropagation();
-    setSelectedSessions(prev => {
-      const next = new Set(prev);
-      if (next.has(id)) next.delete(id);
-      else next.add(id);
-      return next;
-    });
-  };
-
-  useEffect(() => {
-    return () => { abortPdfFetches(); };
-  }, []);
-
-  const handleExportExcel = async (session: SessionWithStats) => {
-    toast({ title: "Exporting Excel…", description: session.name });
-    try {
-      const params = new URLSearchParams();
-      if (userSettings?.companyName) params.set("companyName", userSettings.companyName);
-      const url = `/api/sessions/${session.id}/export/excel?${params}`;
-      const res = await fetch(url, { credentials: "include" });
-      if (!res.ok) throw new Error("Failed");
-      const blob = await res.blob();
-      const blobUrl = URL.createObjectURL(blob);
-      const a = document.createElement("a");
-      a.href = blobUrl;
-      a.download = buildExportFilename(session, "xlsx");
-      a.click();
-      URL.revokeObjectURL(blobUrl);
-      toast({ title: "Excel export complete" });
-    } catch {
-      toast({ title: "Failed to export Excel", variant: "destructive" });
-    }
-  };
-
-  const buildPdfStartUrl = (sessionId: number, quality: "full" | "standard") => {
-    const params = new URLSearchParams();
-    if (userSettings?.companyName) params.set("companyName", userSettings.companyName);
-    if (userSettings?.exportFooterText) params.set("footerText", userSettings.exportFooterText);
-    params.set("quality", quality);
-    return `/api/sessions/${sessionId}/export/pdf/start?${params}`;
-  };
-
-  const triggerPdfGeneration = (sessionId: number, quality: "full" | "standard", jobId: string) => {
-    const params = new URLSearchParams();
-    if (userSettings?.companyName) params.set("companyName", userSettings.companyName);
-    if (userSettings?.exportFooterText) params.set("footerText", userSettings.exportFooterText);
-    params.set("quality", quality);
-    params.set("jobId", jobId);
-    fetch(`/api/sessions/${sessionId}/export/pdf?${params}`, { credentials: "include" }).catch(() => null);
-  };
-
-  const pollPdfJob = async (
-    sessionId: number,
-    jobId: string,
-    signal: AbortSignal,
-    onProgress: (p: {done: number, total: number}) => void
-  ): Promise<Blob | null | "job_missing"> => {
-    while (!signal.aborted) {
-      await new Promise<void>(r => setTimeout(r, 800));
-      if (signal.aborted) return null;
-      try {
-        const res = await fetch(`/api/sessions/${sessionId}/export/pdf/progress/${jobId}`, {
-          credentials: "include", signal,
-        });
-        if (res.status === 404) return "job_missing";
-        if (!res.ok) return null;
-        const prog = await res.json();
-        if (prog.error) return null;
-        if (prog.total > 0) onProgress({ done: prog.done, total: prog.total });
-        if (prog.complete) {
-          const dlRes = await fetch(`/api/sessions/${sessionId}/export/pdf/download/${jobId}`, {
-            credentials: "include", signal,
-          });
-          if (!dlRes.ok) return null;
-          return await dlRes.blob();
-        }
-      } catch {
-        return null;
-      }
-    }
-    return null;
-  };
-
-  const startPdfJob = (sessionId: number, quality: "full" | "standard") => {
-    fetch(buildPdfStartUrl(sessionId, quality), { method: "POST", credentials: "include" })
-      .then(r => r.ok ? r.json() : null)
-      .then((data) => {
-        if (!data?.jobId) return;
-        const jobId = data.jobId;
-        if (quality === "full") fullJobRef.current = jobId;
-        else stdJobRef.current = jobId;
-        // Fire-and-forget: trigger actual PDF generation with this job ID
-        triggerPdfGeneration(sessionId, quality, jobId);
-      })
-      .catch(() => null);
-  };
-
-  const abortPdfFetches = () => {
-    fullJobRef.current = null;
-    stdJobRef.current  = null;
-    pdfPollAbortRef.current?.abort();
-    pdfPollAbortRef.current = null;
-    setPdfProgress(null);
-  };
-
-  const handleExportPdf = (session: SessionWithStats) => {
-    setExportSessionTarget(session);
-    abortPdfFetches();
-    setPdfQualityOpen(true);
-    startPdfJob(session.id, "full");
-    startPdfJob(session.id, "standard");
-  };
-
-  const confirmPdfQualityExport = async () => {
-    if (!exportSessionTarget) return;
-    localStorage.setItem(PDF_EXPORT_QUALITY_KEY, pdfQualityChoice);
-    const sessionId = exportSessionTarget.id;
-    const jobId = pdfQualityChoice === "full" ? fullJobRef.current : stdJobRef.current;
-    if (!jobId) {
-      // Job ID not yet returned — wait briefly then try once more
-      setPdfDialogWaiting(true);
-      await new Promise(r => setTimeout(r, 1500));
-      const retryJobId = pdfQualityChoice === "full" ? fullJobRef.current : stdJobRef.current;
-      if (!retryJobId) {
-        setPdfDialogWaiting(false);
-        toast({ title: "PDF Export Failed", description: "Export failed — Try again in a moment.", variant: "destructive" });
-        return;
-      }
-    }
-    const finalJobId = pdfQualityChoice === "full" ? fullJobRef.current : stdJobRef.current;
-    if (!finalJobId) return;
-    setPdfDialogWaiting(true);
-    setPdfProgress(null);
-    const ctrl = new AbortController();
-    pdfPollAbortRef.current = ctrl;
-    const blob = await pollPdfJob(sessionId, finalJobId, ctrl.signal, setPdfProgress);
-    setPdfDialogWaiting(false);
-    setPdfQualityOpen(false);
-    const session = exportSessionTarget;
-    setExportSessionTarget(null);
-    abortPdfFetches();
-    if (blob === "job_missing") {
-      toast({
-        title: "PDF Export Interrupted",
-        description: "PDF generation was interrupted — the server may have restarted. Please try again.",
-        variant: "destructive",
-        action: session ? <ToastAction altText="Try again" onClick={() => handleExportPdf(session)}>Try Again</ToastAction> : undefined,
-      });
-      return;
-    }
-    if (!blob || blob.size < 500) {
-      toast({ title: "PDF Export Failed", description: "Export failed — Try again in a moment.", variant: "destructive" });
-      return;
-    }
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement("a");
-    a.href = url;
-    const baseName = buildExportFilename(session, "pdf");
-    a.download = pdfQualityChoice === "standard"
-      ? baseName.replace(/\.pdf$/, " (Standard Quality).pdf")
-      : baseName;
-    a.click();
-    URL.revokeObjectURL(url);
-    toast({ title: "PDF export complete" });
-  };
-
-  const cancelPdfQualityDialog = () => {
-    abortPdfFetches();
-    setPdfQualityOpen(false);
-    setExportSessionTarget(null);
-  };
+  const {
+    createSession, deleteSession, restoreSession, permanentDeleteSession,
+    resetSession, updateSession, editingSessionVersionRef, toggleStatus,
+    toggleLock, duplicateSession, bulkUpdateStatus, bulkMove, bulkDelete,
+    toggleSessionSelection,
+  } = sessionActions;
 
   const openEditDialog = (session: SessionWithStats, e?: React.MouseEvent) => {
     e?.stopPropagation();
@@ -1550,117 +680,6 @@ export default function Dashboard() {
           </div>
         </CardContent>
       </Card>
-    );
-  };
-
-  const renderFolderSection = (folder: FolderType, visited = new Set<number>()) => {
-    if (visited.has(folder.id)) return null;
-    visited.add(folder.id);
-    const folderSessions = folderedSessions.get(folder.id) || [];
-    const isCollapsed = isSearching ? false : !openFolders.has(folder.id);
-
-    if (isSearching && folderSessions.length === 0) return null;
-
-    return (
-      <Collapsible
-        key={folder.id}
-        open={!isCollapsed}
-      >
-        <div id={`folder-section-${folder.id}`} className="rounded-md p-3" style={{ backgroundColor: 'hsl(var(--folder-bg))', border: '1px solid hsl(var(--folder-border))' }}>
-        <div className="flex items-start justify-between gap-2 group" data-testid={`folder-header-${folder.id}`}>
-          <Button variant="ghost" size="sm" className="gap-2 px-2 items-start h-auto touch-manipulation min-w-0" data-testid={`button-toggle-folder-${folder.id}`} title="Toggle folder" onPointerDown={(e) => { e.preventDefault(); toggleFolderCollapse(folder.id); }}>
-              {isCollapsed ? <Folder className="h-4 w-4 text-primary shrink-0 mt-0.5" /> : <FolderOpen className="h-4 w-4 text-primary shrink-0 mt-0.5" />}
-              <span className="font-semibold text-base text-left">{folder.name}</span>
-              <Badge variant="secondary" className="ml-1 no-default-hover-elevate no-default-active-elevate text-xs shrink-0 mt-0.5">
-                {folderSessions.length}
-              </Badge>
-            </Button>
-          <DropdownMenu>
-            <DropdownMenuTrigger asChild>
-              <Button
-                size="icon"
-                variant="ghost"
-                className="shrink-0"
-                data-testid={`button-folder-menu-${folder.id}`}
-                title="Folder options"
-              >
-                <MoreVertical className="h-3 w-3" />
-              </Button>
-            </DropdownMenuTrigger>
-            <DropdownMenuContent align="start">
-              <DropdownMenuItem
-                onClick={() => {
-                  setRenamingFolder(folder);
-                  setRenameFolderName(folder.name);
-                }}
-                data-testid={`menu-rename-folder-${folder.id}`}
-              >
-                <Pencil className="h-4 w-4 mr-2" /> Rename Folder
-              </DropdownMenuItem>
-              <DropdownMenuSub>
-                <DropdownMenuSubTrigger data-testid={`menu-move-folder-${folder.id}`}>
-                  <FolderInput className="h-4 w-4 mr-2" /> Move to Folder
-                </DropdownMenuSubTrigger>
-                <DropdownMenuSubContent collisionPadding={8}>
-                  {folder.parentFolderId && (
-                    <DropdownMenuItem
-                      onClick={() => moveFolder.mutate({ id: folder.id, parentFolderId: null })}
-                      data-testid={`menu-folder-move-root-${folder.id}`}
-                    >
-                      <X className="h-4 w-4 mr-2" /> Move to Root
-                    </DropdownMenuItem>
-                  )}
-                  {(() => {
-                    const descendants = new Set<number>();
-                    const findDescendants = (parentId: number) => {
-                      for (const f of (userFolders || [])) {
-                        if (f.parentFolderId === parentId && !descendants.has(f.id)) {
-                          descendants.add(f.id);
-                          findDescendants(f.id);
-                        }
-                      }
-                    };
-                    findDescendants(folder.id);
-                    return (userFolders || [])
-                      .filter(f => f.id !== folder.id && f.id !== folder.parentFolderId && !descendants.has(f.id))
-                      .map(target => (
-                        <DropdownMenuItem
-                          key={target.id}
-                          onClick={() => moveFolder.mutate({ id: folder.id, parentFolderId: target.id })}
-                          data-testid={`menu-folder-move-to-${target.id}-${folder.id}`}
-                        >
-                          <Folder className="h-4 w-4 mr-2" /> {target.name}
-                        </DropdownMenuItem>
-                      ));
-                  })()}
-                </DropdownMenuSubContent>
-              </DropdownMenuSub>
-              <DropdownMenuSeparator />
-              <DropdownMenuItem
-                className="text-destructive"
-                onClick={() => {
-                  const folderSessions = folderedSessions.get(folder.id) || [];
-                  setDeleteFolderTarget({ id: folder.id, name: folder.name, sessionCount: folderSessions.length });
-                }}
-                data-testid={`menu-delete-folder-${folder.id}`}
-              >
-                <Trash2 className="h-4 w-4 mr-2" /> Delete Folder
-              </DropdownMenuItem>
-            </DropdownMenuContent>
-          </DropdownMenu>
-        </div>
-        <CollapsibleContent>
-          <div className="space-y-2 mt-2">
-            {(userFolders || []).filter(f => f.parentFolderId === folder.id).map(child => renderFolderSection(child, visited))}
-            {folderSessions.length === 0 && (userFolders || []).filter(f => f.parentFolderId === folder.id).length === 0 ? (
-              <p className="text-xs text-muted-foreground py-2 pl-2">No sessions in this folder</p>
-            ) : (
-              folderSessions.map(session => renderSessionCard(session))
-            )}
-          </div>
-        </CollapsibleContent>
-        </div>
-      </Collapsible>
     );
   };
 
@@ -2510,7 +1529,22 @@ export default function Dashboard() {
           </Card>
         ) : !filteredSessions.length && !isSearching && (userFolders || []).length > 0 ? (
           <div className="space-y-4">
-            {(userFolders || []).filter(f => !f.parentFolderId).map(folder => renderFolderSection(folder))}
+            <DashboardFolderTree
+              folders={userFolders || []}
+              folderedSessions={folderedSessions}
+              openFolders={openFolders}
+              isSearching={isSearching}
+              onToggle={toggleFolderCollapse}
+              onRename={(folder) => {
+                setRenamingFolder(folder);
+                setRenameFolderName(folder.name);
+              }}
+              onMove={(id, parentFolderId) => moveFolder.mutate({ id, parentFolderId })}
+              onDelete={(folder, sessionCount) => setDeleteFolderTarget({
+                id: folder.id, name: folder.name, sessionCount,
+              })}
+              renderSession={renderSessionCard}
+            />
             <Card className="border border-border">
               <CardContent className="py-8 text-center">
                 <Cable className="h-8 w-8 mx-auto mb-3 text-muted-foreground" />
@@ -2549,7 +1583,22 @@ export default function Dashboard() {
                 Found {filteredSessions.length + filteredSharedSessions.length} result{filteredSessions.length + filteredSharedSessions.length !== 1 ? "s" : ""} matching "{searchQuery}":
               </p>
             )}
-            {(userFolders || []).filter(f => !f.parentFolderId).map(folder => renderFolderSection(folder))}
+            <DashboardFolderTree
+              folders={userFolders || []}
+              folderedSessions={folderedSessions}
+              openFolders={openFolders}
+              isSearching={isSearching}
+              onToggle={toggleFolderCollapse}
+              onRename={(folder) => {
+                setRenamingFolder(folder);
+                setRenameFolderName(folder.name);
+              }}
+              onMove={(id, parentFolderId) => moveFolder.mutate({ id, parentFolderId })}
+              onDelete={(folder, sessionCount) => setDeleteFolderTarget({
+                id: folder.id, name: folder.name, sessionCount,
+              })}
+              renderSession={renderSessionCard}
+            />
 
             {unfiledSessions.length > 0 && (
               <div className="space-y-2">
@@ -2981,65 +2030,15 @@ export default function Dashboard() {
         );
       })()}
 
-      <Dialog open={pdfQualityOpen} onOpenChange={(open) => { if (!open) cancelPdfQualityDialog(); }}>
-        <DialogContent className="sm:max-w-md">
-          <DialogHeader>
-            <DialogTitle>PDF Export Quality</DialogTitle>
-          </DialogHeader>
-          <div className="space-y-3 py-2">
-            {(["full", "standard"] as const).map((q) => (
-              <button
-                key={q}
-                onClick={() => setPdfQualityChoice(q)}
-                className={`w-full text-left rounded-lg border-2 p-4 transition-colors ${
-                  pdfQualityChoice === q
-                    ? "border-orange-500 bg-orange-50 dark:bg-orange-950/30"
-                    : "border-border hover:border-muted-foreground/40"
-                }`}
-                data-testid={`button-dashboard-pdf-quality-${q}`}
-              >
-                <div className="flex items-center justify-between">
-                  <span className="font-semibold text-sm">
-                    {q === "full" ? "Full Quality" : "Standard"}
-                  </span>
-                  {q === "full" && (
-                    <span className="text-[10px] font-medium px-1.5 py-0.5 rounded bg-orange-100 dark:bg-orange-900/40 text-orange-700 dark:text-orange-300 uppercase tracking-wide">
-                      Recommended
-                    </span>
-                  )}
-                </div>
-                <p className="text-xs text-muted-foreground mt-1">
-                  {q === "full"
-                    ? "Original resolution — best for auditing reel labels"
-                    : "1600 px wide — faster download, smaller file"}
-                </p>
-              </button>
-            ))}
-          </div>
-          <div className="flex justify-end gap-2 pt-2">
-            <Button variant="outline" onClick={cancelPdfQualityDialog} data-testid="button-dashboard-pdf-quality-cancel">
-              Cancel
-            </Button>
-            <Button
-              onClick={confirmPdfQualityExport}
-              disabled={pdfDialogWaiting}
-              className="bg-orange-600 hover:bg-orange-700 text-white"
-              data-testid="button-dashboard-pdf-quality-confirm"
-            >
-              {pdfDialogWaiting ? (
-                <>
-                  <Loader2 className="h-4 w-4 mr-2 animate-spin" />
-                  {pdfProgress && pdfProgress.total > 0
-                    ? `Generating… ${pdfProgress.done} of ${pdfProgress.total}`
-                    : "Generating…"}
-                </>
-              ) : (
-                "Export"
-              )}
-            </Button>
-          </div>
-        </DialogContent>
-      </Dialog>
+      <DashboardPdfQualityDialog
+        open={pdfQualityOpen}
+        quality={pdfQualityChoice}
+        onQualityChange={setPdfQualityChoice}
+        waiting={pdfDialogWaiting}
+        progress={pdfProgress}
+        onCancel={cancelPdfQualityDialog}
+        onConfirm={confirmPdfQualityExport}
+      />
     </div>
   );
 }
