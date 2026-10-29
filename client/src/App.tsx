@@ -1,5 +1,11 @@
 import { useEffect, useRef, useState } from "react";
-import { THEME_MODE_KEY, PAGEVIEW_LAST_KEY, readSessionKey, writeSessionKey } from "@/lib/storageKeys";
+import {
+  THEME_MODE_KEY,
+  PAGEVIEW_LAST_KEY,
+  readKey,
+  readSessionKey,
+  writeSessionKey,
+} from "@/lib/storageKeys";
 import { Switch, Route, useLocation, useSearch, Router as WouterRouter } from "wouter";
 import { queryClient } from "./lib/queryClient";
 import { QueryClientProvider, useQuery, useQueryClient } from "@tanstack/react-query";
@@ -148,7 +154,7 @@ function ThemeSyncer() {
     enabled: !!user,
   });
   useEffect(() => {
-    if (settings?.defaultTheme && !localStorage.getItem(THEME_MODE_KEY)) {
+    if (settings?.defaultTheme && !readKey(THEME_MODE_KEY)) {
       setThemeMode(settings.defaultTheme as "light" | "dark" | "system");
     }
   }, [settings?.defaultTheme, setThemeMode]);

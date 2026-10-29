@@ -6,7 +6,13 @@ import {
   Lock, Check, Loader2, AlertTriangle, Flag, Users, TabletSmartphone, Monitor, Trash2, LayoutGrid, X, ClipboardCheck, BarChart2,
 } from "lucide-react";
 import { toDisplayUnit, unitLabel } from "@/lib/unit-conversion";
-import { lastSessionKey, sessionTabKey, PDF_EXPORT_QUALITY_KEY } from "@/lib/storageKeys";
+import {
+  lastSessionKey,
+  sessionTabKey,
+  PDF_EXPORT_QUALITY_KEY,
+  readKey,
+  writeKey,
+} from "@/lib/storageKeys";
 import type { UnitType } from "@/lib/unit-conversion";
 import {
   DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger,
@@ -53,6 +59,12 @@ import { formatSessionTimeWithTz, formatSessionTimeMobile, formatTimestamp } fro
 import { useUndoRedo } from "@/hooks/use-undo";
 import { useSessionWebSocket } from "@/hooks/use-websocket";
 import { useAuth } from "@/hooks/use-auth";
+
+type PdfExportQuality = "full" | "standard";
+
+function readPdfExportQuality(): PdfExportQuality {
+  return readKey(PDF_EXPORT_QUALITY_KEY) === "standard" ? "standard" : "full";
+}
 
 export default function SessionPage() {
   const { identityId } = useAuth();
@@ -543,9 +555,7 @@ function SessionWorkspace({
   const [isExcelExporting, setIsExcelExporting] = useState(false);
   const isAnyExportRunning = isPdfExporting || isExcelExporting || !!(serverActiveTasks?.pdf) || !!(serverActiveTasks?.excel);
   const [pdfQualityOpen, setPdfQualityOpen] = useState(false);
-  const [pdfQualityChoice, setPdfQualityChoice] = useState<"full" | "standard">(
-    () => (localStorage.getItem(PDF_EXPORT_QUALITY_KEY) as "full" | "standard") ?? "full"
-  );
+  const [pdfQualityChoice, setPdfQualityChoice] = useState<PdfExportQuality>(readPdfExportQuality);
   const [pdfDialogWaiting, setPdfDialogWaiting] = useState(false);
   const [pdfProgress, setPdfProgress] = useState<{done: number, total: number} | null>(null);
   const fullJobRef = useRef<string | null>(null);
@@ -676,7 +686,7 @@ function SessionWorkspace({
   };
 
   const confirmQualityExport = async () => {
-    localStorage.setItem(PDF_EXPORT_QUALITY_KEY, pdfQualityChoice);
+    writeKey(PDF_EXPORT_QUALITY_KEY, pdfQualityChoice);
     const jobId = pdfQualityChoice === "full" ? fullJobRef.current : stdJobRef.current;
     if (!jobId) {
       // Job ID not yet returned — wait briefly then try once more
@@ -739,7 +749,7 @@ function SessionWorkspace({
   };
 
   const doExportPdf = async () => {
-    const quality = (localStorage.getItem(PDF_EXPORT_QUALITY_KEY) as "full" | "standard") ?? "full";
+    const quality = readPdfExportQuality();
     const canProceed = await flushBeforeExport();
     if (!canProceed) return;
     setIsPdfExporting(true);
