@@ -68,3 +68,4 @@
 - [Browser validation concurrency](browser-validation-concurrency.md) — separate ports/databases do not isolate saved browser logins; let existing managed validation finish before task-bound runs.
 - [Playwright rejection formatting](playwright-rejection-formatting.md) — assertion messages can contain internal ANSI styling; match stable method text or strip controls.
 - [Mobile browser approval fixtures](playwright-mobile-approval.md) — a `pending_approval` API failure before mobile UI loads is a browser-fixture admission issue, not evidence of a product-flow defect.
+- [Playwright toast exact matching](playwright-toast-exact-matching.md) — toast text may also appear in the live announcement region; use exact text to avoid strict locator ambiguity.

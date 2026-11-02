@@ -71,4 +71,71 @@ test.describe("dashboard session actions", () => {
     await expect(page.getByTestId("button-dashboard-pdf-quality-confirm")).toHaveCount(0);
     expect(progressRequests).toBe(0);
   });
+
+  test("retrying an interrupted dashboard PDF export starts a fresh export", async ({
+    page,
+    request,
+  }) => {
+    const session = await createSessionViaApi(request, `Dashboard PDF retry ${Date.now()}`);
+    const startCounts = { full: 0, standard: 0 };
+    const startUrl = new RegExp(`/api/sessions/${session.id}/export/pdf/start\\?.*`);
+    const generateUrl = new RegExp(`/api/sessions/${session.id}/export/pdf\\?.*`);
+    const progressUrl = new RegExp(`/api/sessions/${session.id}/export/pdf/progress/.*`);
+    const downloadUrl = new RegExp(`/api/sessions/${session.id}/export/pdf/download/.*`);
+
+    await page.addInitScript(() => {
+      localStorage.setItem("pdfExportQuality", "full");
+    });
+    await page.route(startUrl, async (route) => {
+      const quality = new URL(route.request().url()).searchParams.get("quality") as "full" | "standard";
+      startCounts[quality] += 1;
+      await route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify({ jobId: `dashboard-${quality}-job-${startCounts[quality]}` }),
+      });
+    });
+    await page.route(generateUrl, async (route) => {
+      await route.fulfill({ status: 200, body: "" });
+    });
+    await page.route(progressUrl, async (route) => {
+      const jobId = new URL(route.request().url()).pathname.split("/").at(-1);
+      if (jobId === "dashboard-full-job-1") {
+        await route.fulfill({ status: 404, body: "Job not found" });
+        return;
+      }
+      await route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify({ done: 1, total: 1, complete: true }),
+      });
+    });
+    await page.route(downloadUrl, async (route) => {
+      expect(new URL(route.request().url()).pathname).toContain("dashboard-full-job-2");
+      await route.fulfill({
+        status: 200,
+        contentType: "application/pdf",
+        body: "x".repeat(600),
+      });
+    });
+
+    await page.goto("/");
+    await page.getByTestId(`button-session-menu-${session.id}`).click();
+    await page.getByTestId(`menu-export-session-${session.id}`).click();
+    await page.getByTestId(`menu-export-pdf-${session.id}`).click();
+    await page.getByTestId("button-dashboard-pdf-quality-confirm").click();
+
+    await expect(page.getByText("PDF Export Interrupted", { exact: true })).toBeVisible();
+    await expect(page.getByText(
+      "PDF generation was interrupted — the server may have restarted. Please try again.",
+      { exact: true },
+    )).toBeVisible();
+    await page.getByRole("button", { name: "Try Again" }).click();
+    await expect(page.getByTestId("button-dashboard-pdf-quality-confirm")).toBeVisible();
+    await expect.poll(() => startCounts.full).toBe(2);
+    await expect.poll(() => startCounts.standard).toBe(2);
+
+    await page.getByTestId("button-dashboard-pdf-quality-confirm").click();
+    await expect(page.getByText("PDF export complete", { exact: true })).toBeVisible();
+  });
 });
