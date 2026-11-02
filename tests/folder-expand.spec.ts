@@ -75,6 +75,21 @@ async function openCreateAndMoveConflict(
   await expect(page.getByTestId("dialog-folder-conflict")).toBeVisible();
 }
 
+async function openNewFolderConflict(page: Page, folderName: string, existingFolderId: number) {
+  await page.goto("/");
+  const existingFolderSection = page.locator(`#folder-section-${existingFolderId}`);
+  const existingFolderContent = existingFolderSection.locator("xpath=..");
+  await expect(existingFolderSection).toBeVisible();
+  if (await existingFolderContent.getAttribute("data-state") !== "closed") {
+    await page.getByTestId(`button-toggle-folder-${existingFolderId}`).click();
+  }
+  await expect(existingFolderContent).toHaveAttribute("data-state", "closed");
+  await page.getByTestId("button-new-folder").click();
+  await page.getByTestId("input-folder-name").fill(folderName);
+  await page.getByTestId("button-create-folder").click();
+  await expect(page.getByTestId("dialog-folder-conflict")).toBeVisible();
+}
+
 async function expectSessionInFolder(
   page: Page,
   request: Parameters<typeof createSessionViaApi>[0],
@@ -90,6 +105,18 @@ async function expectSessionInFolder(
   await expect(
     page.locator(`#folder-section-${folderId}`).getByTestId(`card-session-${sessionId}`),
   ).toBeVisible();
+}
+
+async function expectSessionRemainsInFolder(
+  request: Parameters<typeof createSessionViaApi>[0],
+  sessionId: number,
+  folderId: number,
+) {
+  await expect.poll(async () => {
+    const response = await request.get(`/api/sessions/${sessionId}`);
+    await expectOk(response);
+    return (await response.json() as { folderId: number | null }).folderId;
+  }).toBe(folderId);
 }
 
 async function permanentlyRemoveFolder(
@@ -638,6 +665,113 @@ test.describe("folder auto-expand @folder-expand", () => {
 
       await expect(destination.locator("xpath=..")).toHaveAttribute("data-state", "open");
       await expectSessionInFolder(page, request, session.id, existingFolder.id);
+    } finally {
+      await permanentlyRemoveFolder(request, existingFolder.id).catch(() => {});
+    }
+  });
+
+  test("New Folder conflict rename creates a folder without moving existing sessions", async ({
+    page,
+    request,
+    cleanupIds,
+  }) => {
+    const suffix = `${Date.now()}-${Math.random().toString(36).slice(2)}`;
+    const conflictingName = `New Folder Rename ${suffix}`;
+    const renamedName = `New Folder Renamed ${suffix}`;
+    const existingFolder = await createFolder(request, conflictingName);
+    const session = await createSessionViaApi(request, `New Folder Rename Session ${suffix}`);
+    cleanupIds.push(session.id);
+    await moveSessionToFolder(request, session.id, existingFolder.id);
+
+    try {
+      await openNewFolderConflict(page, conflictingName, existingFolder.id);
+      await page.getByTestId("option-rename").click();
+      await page.getByTestId("input-rename-folder").fill(renamedName);
+      await page.getByTestId("button-confirm-conflict").click();
+      await expect(page.getByTestId("dialog-folder-conflict")).not.toBeVisible();
+
+      await expect.poll(async () =>
+        (await getFolders(request)).find((folder) => folder.name === renamedName)?.id,
+      ).toBeDefined();
+      const renamedFolder = (await getFolders(request)).find((folder) => folder.name === renamedName);
+      expect(renamedFolder).toBeDefined();
+      await expect(
+        page.locator(`#folder-section-${renamedFolder!.id}`).locator("xpath=.."),
+      ).toHaveAttribute("data-state", "open");
+      await expectSessionRemainsInFolder(request, session.id, existingFolder.id);
+    } finally {
+      const folders = await getFolders(request).catch(() => []);
+      const folderIds = folders
+        .filter((folder) => folder.name === conflictingName || folder.name === renamedName)
+        .map((folder) => folder.id);
+      for (const folderId of folderIds.reverse()) {
+        await permanentlyRemoveFolder(request, folderId).catch(() => {});
+      }
+    }
+  });
+
+  test("New Folder conflict auto-number creates a folder without moving existing sessions", async ({
+    page,
+    request,
+    cleanupIds,
+  }) => {
+    const suffix = `${Date.now()}-${Math.random().toString(36).slice(2)}`;
+    const conflictingName = `New Folder Number ${suffix}`;
+    const numberedName = `${conflictingName} (1)`;
+    const existingFolder = await createFolder(request, conflictingName);
+    const session = await createSessionViaApi(request, `New Folder Number Session ${suffix}`);
+    cleanupIds.push(session.id);
+    await moveSessionToFolder(request, session.id, existingFolder.id);
+
+    try {
+      await openNewFolderConflict(page, conflictingName, existingFolder.id);
+      await page.getByTestId("option-auto-number").click();
+      await expect(page.getByTestId("option-auto-number")).toContainText(numberedName);
+      await page.getByTestId("button-confirm-conflict").click();
+      await expect(page.getByTestId("dialog-folder-conflict")).not.toBeVisible();
+
+      await expect.poll(async () =>
+        (await getFolders(request)).find((folder) => folder.name === numberedName)?.id,
+      ).toBeDefined();
+      const numberedFolder = (await getFolders(request)).find((folder) => folder.name === numberedName);
+      expect(numberedFolder).toBeDefined();
+      await expect(
+        page.locator(`#folder-section-${numberedFolder!.id}`).locator("xpath=.."),
+      ).toHaveAttribute("data-state", "open");
+      await expectSessionRemainsInFolder(request, session.id, existingFolder.id);
+    } finally {
+      const folders = await getFolders(request).catch(() => []);
+      const folderIds = folders
+        .filter((folder) => folder.name === conflictingName || folder.name === numberedName)
+        .map((folder) => folder.id);
+      for (const folderId of folderIds.reverse()) {
+        await permanentlyRemoveFolder(request, folderId).catch(() => {});
+      }
+    }
+  });
+
+  test("New Folder conflict merge opens existing folder without moving its sessions", async ({
+    page,
+    request,
+    cleanupIds,
+  }) => {
+    const suffix = `${Date.now()}-${Math.random().toString(36).slice(2)}`;
+    const conflictingName = `New Folder Merge ${suffix}`;
+    const existingFolder = await createFolder(request, conflictingName);
+    const session = await createSessionViaApi(request, `New Folder Merge Session ${suffix}`);
+    cleanupIds.push(session.id);
+    await moveSessionToFolder(request, session.id, existingFolder.id);
+
+    try {
+      await openNewFolderConflict(page, conflictingName, existingFolder.id);
+      const destination = page.locator(`#folder-section-${existingFolder.id}`);
+      await expect(destination.locator("xpath=..")).toHaveAttribute("data-state", "closed");
+      await page.getByTestId("option-merge").click();
+      await page.getByTestId("button-confirm-conflict").click();
+      await expect(page.getByTestId("dialog-folder-conflict")).not.toBeVisible();
+
+      await expect(destination.locator("xpath=..")).toHaveAttribute("data-state", "open");
+      await expectSessionRemainsInFolder(request, session.id, existingFolder.id);
     } finally {
       await permanentlyRemoveFolder(request, existingFolder.id).catch(() => {});
     }
