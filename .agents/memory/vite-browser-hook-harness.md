@@ -15,6 +15,16 @@ browser fixture never reaches its hook assertions.
 through its source-module route, and use the resolved dependency default exports.
 Separate module-loading failures from application assertion failures.
 
+Resolve context-provider imports to the same optimized module URL used by the
+production component, including its version query.
+
+**Why:** An `/@id/` package import and Vite's optimized dependency URL can create
+separate context singletons. A mounted provider then does not satisfy the real
+component's context, even though both imports name the same package.
+
+**How to apply:** Inspect the served component's transformed imports and reuse
+that exact provider module URL in disposable browser documents.
+
 Pause virtual browser time before mounting timer-owning hooks.
 
 **Why:** Pausing after mounting consumes a variable part of the first deadline;

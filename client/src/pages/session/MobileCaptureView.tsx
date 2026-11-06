@@ -797,7 +797,7 @@ function MobileCaptureView({ sessionId, photos, initialAisle, initialSection, de
                   <Plus className="h-20 w-20" strokeWidth={3} />
                 </Button>
               </div>
-              <div className="flex flex-col gap-1 pt-1 w-full">
+              <div className="flex flex-col gap-1 pt-1 w-max self-start">
                 <label className="flex items-center gap-2 cursor-pointer" data-testid="checkbox-receiving">
                   <Checkbox
                     checked={isReceiving}
@@ -823,7 +823,7 @@ function MobileCaptureView({ sessionId, photos, initialAisle, initialSection, de
                     onCheckedChange={(checked) => handleOnFloorToggle(!!checked)}
                     className="h-8 w-8 [&_svg]:h-5 [&_svg]:w-5"
                   />
-                  <span className="text-sm text-muted-foreground">On Floor, In Front Of</span>
+                  <span className="text-sm text-muted-foreground whitespace-nowrap">On Floor, In Front Of</span>
                 </label>
               </div>
             </div>
