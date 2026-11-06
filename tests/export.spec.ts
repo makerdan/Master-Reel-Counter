@@ -219,4 +219,110 @@ test.describe("export checks @export", () => {
     const { size } = statSync(path!);
     expect(size, "Downloaded PDF file must be non-empty").toBeGreaterThan(0);
   });
+
+  test("session PDF retry reconfirms unpinned entries and downloads a fresh job", async ({
+    page,
+    request,
+  }) => {
+    const session = await createSessionViaApi(
+      request,
+      `Export PDF retry E2E ${Date.now()}`,
+    );
+    await createEntryViaApi(request, session.id, {
+      reelTag: "EXPORT-PDF-RETRY-14",
+    });
+
+    const startCounts = { full: 0, standard: 0 };
+    const missingJobIds: string[] = [];
+    const generatedJobIds: string[] = [];
+    const completedJobIds: string[] = [];
+    const startUrl = new RegExp(`/api/sessions/${session.id}/export/pdf/start\\?.*`);
+    const generateUrl = new RegExp(`/api/sessions/${session.id}/export/pdf\\?.*`);
+    const progressUrl = new RegExp(`/api/sessions/${session.id}/export/pdf/progress/.*`);
+    const downloadUrl = new RegExp(`/api/sessions/${session.id}/export/pdf/download/.*`);
+
+    await page.addInitScript(() => {
+      localStorage.setItem("pdfExportQuality", "full");
+    });
+    await page.route(startUrl, async (route) => {
+      const quality = new URL(route.request().url()).searchParams.get("quality") as "full" | "standard";
+      startCounts[quality] += 1;
+      await route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify({ jobId: `session-retry-${quality}-${startCounts[quality]}` }),
+      });
+    });
+    await page.route(generateUrl, async (route) => {
+      generatedJobIds.push(new URL(route.request().url()).searchParams.get("jobId")!);
+      await route.fulfill({ status: 200, body: "" });
+    });
+    await page.route(progressUrl, async (route) => {
+      const jobId = new URL(route.request().url()).pathname.split("/").at(-1)!;
+      if (jobId === "session-retry-full-1") {
+        missingJobIds.push(jobId);
+        await route.fulfill({ status: 404, body: "Job not found" });
+        return;
+      }
+      completedJobIds.push(jobId);
+      await route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify({ done: 1, total: 1, complete: true }),
+      });
+    });
+    await page.route(downloadUrl, async (route) => {
+      expect(new URL(route.request().url()).pathname).toContain("session-retry-full-2");
+      await route.fulfill({
+        status: 200,
+        contentType: "application/pdf",
+        body: "x".repeat(600),
+      });
+    });
+
+    await page.goto(`/session/${session.id}`);
+    await page.getByTestId("button-export").click();
+    await page.getByTestId("button-export-pdf").click();
+
+    const warningTitle = page.getByRole("heading", {
+      name: "Entries Without Photos (PDF Export)",
+    });
+    const exportAnywayButton = page.getByTestId("button-export-anyway");
+    await expect(warningTitle).toBeVisible();
+    await expect(page.getByText("1 entry has no linked photo")).toBeVisible();
+    await exportAnywayButton.click();
+    const fullQualityButton = page.getByTestId("button-pdf-quality-full");
+    await expect(fullQualityButton).toBeVisible();
+    await fullQualityButton.click();
+    await page.getByTestId("button-pdf-quality-confirm").click();
+
+    await expect(page.getByText("PDF Export Interrupted", { exact: true })).toBeVisible();
+    await expect(page.getByText(
+      "PDF generation was interrupted — the server may have restarted. Please try again.",
+      { exact: true },
+    )).toBeVisible();
+    expect(missingJobIds).toEqual(["session-retry-full-1"]);
+
+    await page.getByRole("button", { name: "Try Again" }).click();
+    await expect(warningTitle).toBeVisible();
+    await expect(page.getByText("1 entry has no linked photo")).toBeVisible();
+    await exportAnywayButton.click();
+    await expect(fullQualityButton).toBeVisible();
+    await fullQualityButton.click();
+    await expect(page.getByTestId("button-pdf-quality-confirm")).toBeVisible();
+    await expect.poll(() => startCounts.full).toBe(2);
+    await expect.poll(() => startCounts.standard).toBe(2);
+
+    const downloadPromise = page.waitForEvent("download");
+    await page.getByTestId("button-pdf-quality-confirm").click();
+    const download = await downloadPromise;
+    expect(download.suggestedFilename()).toMatch(/\.pdf$/i);
+    const path = await download.path();
+    expect(path).not.toBeNull();
+    expect(generatedJobIds).toContain("session-retry-full-2");
+    expect(completedJobIds).toContain("session-retry-full-2");
+
+    const { statSync } = await import("fs");
+    expect(statSync(path!).size).toBeGreaterThan(0);
+  });
 });
