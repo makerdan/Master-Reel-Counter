@@ -438699,6 +438699,364 @@
           "digest": "21e63307a96bf82b42ef7ea72d9c08d2250eadd913bfe3227cc85908e2c50605"
         }
       ]
+    },
+    "b965c43f-07ba-4c3d-8762-890d80e1489a": {
+      "history": [
+        {
+          "op": "provision",
+          "at": "2026-11-06T21:13:17.049Z",
+          "previous": null,
+          "state": {
+            "id": "b965c43f-07ba-4c3d-8762-890d80e1489a",
+            "createdAt": "2026-11-06T21:13:17.048Z",
+            "status": "reserved",
+            "revision": 0,
+            "tier": "test-fast",
+            "pin": "5ea3dd706f5b8ab94ab7d9a2ce95365ed678d8acccb7f64cc7b78e178bd0323b",
+            "planPath": ".local/tasks/b965c43f-07ba-4c3d-8762-890d80e1489a.md",
+            "specHash": "d96acea31f8a200ad36232e8decf4a9c311fc1bb10ecd4b3a1d18e6cc3d67b14",
+            "runs": [],
+            "claim": "native-1082-production-photo-handoff-definition"
+          },
+          "digest": "10d754cfa3ebb4ec887d52da834f1c7c1c15fe56acef63dcf1f3fb5bc13c8062"
+        },
+        {
+          "op": "amend",
+          "at": "2026-11-06T21:13:43.765Z",
+          "previous": "10d754cfa3ebb4ec887d52da834f1c7c1c15fe56acef63dcf1f3fb5bc13c8062",
+          "state": {
+            "id": "b965c43f-07ba-4c3d-8762-890d80e1489a",
+            "createdAt": "2026-11-06T21:13:17.048Z",
+            "status": "sealed",
+            "revision": 1,
+            "tier": "test-fast",
+            "pin": "5ea3dd706f5b8ab94ab7d9a2ce95365ed678d8acccb7f64cc7b78e178bd0323b",
+            "planPath": ".local/tasks/b965c43f-07ba-4c3d-8762-890d80e1489a.md",
+            "specHash": "d96acea31f8a200ad36232e8decf4a9c311fc1bb10ecd4b3a1d18e6cc3d67b14",
+            "runs": [],
+            "claim": "native-1082-production-photo-handoff-definition",
+            "spec": {
+              "title": "Create Photo Handoff Skill",
+              "scope": "Author only the canonical .agents/skills/production-photo-handoff package with a concise SKILL.md and required checklist/result template for Master Reel Counter. Preserve the approved archived production verification scope without executing it or editing its task. Require one generated non-sensitive JPEG and one uniquely labeled run-owned session on the exact authorized production origin, default https://master-reel-counter-ai.replit.app/. Cover normal existing-account authentication, current production-write authorization, fresh execution admission and supported guarded diagnostics, bounded private per-run evidence and resource manifests, visible Mobile Flow field interaction during a demonstrably pending real transfer, original Session and capture metadata preservation, upload/registration correlation, exactly one saved photo, queue clearance, protected image decode in Photos Reel and Reel IDs, persistence after reload and session reopening, and bounded positively owned cleanup including permanent removal. Report auth, authorization, local validation, live results and cleanup separately. Assess instructions against success, blocked access, pre-registration failure, partial upload/cleanup failure, proven overlap, too-fast upload, capture metadata and repeated-run scenarios without live execution. No production requests, account provisioning, runnable automation, application edits, gate changes, workload changes, mirrors, shared publication or resumption of archived task 1081. Deliver path, invocation, template, local results and explicit limits on runtime discovery and production claims.",
+              "tier": "test-fast",
+              "why": "Purely additive prose package; application and validation behavior remain unchanged. Content adequacy is assessed separately without live execution.",
+              "coverage": "docs/validation/manifest.json test-fast includes typecheck, storage-lint and storage-lint-contract; invoke the task-context-preserving gate:run after provision and Agent-first gate:guard. No production claim follows from local checks.",
+              "approval": {
+                "reference": "Assigned task 1082 and its approved definition-only scope in the active conversation",
+                "direction": "Create the app-specific canonical production-photo-handoff instruction package only",
+                "applicability": "Unchanged assigned scope, including local test-fast validation; excludes all live production verification and archived-task changes"
+              },
+              "ignoredBaselines": [],
+              "ownedBaselines": [],
+              "assertions": [
+                {
+                  "requirement": "Complete bounded production handoff instructions",
+                  "check": "Assess package text for all eight approved scenarios, real pending-transfer visible interaction, original metadata, exact-photo readback/decode and repeated persistence checks without live execution."
+                },
+                {
+                  "requirement": "Safe run boundaries and honest reporting",
+                  "check": "Assess current authorization/admission, private fresh manifests, positive cleanup ownership, partial-upload recovery, finite limits and separate blockers; confirm definition installation never claims live success or runtime discovery."
+                }
+              ],
+              "guardContract": "1e19c766f4eb453d7a123df93a10ea43925dc520a10f6fa078b9143d1d2bf4a3",
+              "regression": {
+                "form": "excluded",
+                "material": false,
+                "category": "additive",
+                "rationale": "Independent instruction package only; no existing application behavior, skill contract, execution admission or validation workload is replaced or materially changed."
+              },
+              "regressionGuard": null
+            },
+            "workloadHash": "ae2305e90fbc3dc0ce3a53588cf7081aa986c955aba4e270cb9fe4c205466010",
+            "amendmentReason": "initial complete plan and binding",
+            "plan": "# Create Photo Handoff Skill\n\n## Task identity\n**Task ID:** b965c43f-07ba-4c3d-8762-890d80e1489a\n**Revision:** 1\n**Skill pin:** 5ea3dd706f5b8ab94ab7d9a2ce95365ed678d8acccb7f64cc7b78e178bd0323b\n\n## Scope\nAuthor only the canonical .agents/skills/production-photo-handoff package with a concise SKILL.md and required checklist/result template for Master Reel Counter. Preserve the approved archived production verification scope without executing it or editing its task. Require one generated non-sensitive JPEG and one uniquely labeled run-owned session on the exact authorized production origin, default https://master-reel-counter-ai.replit.app/. Cover normal existing-account authentication, current production-write authorization, fresh execution admission and supported guarded diagnostics, bounded private per-run evidence and resource manifests, visible Mobile Flow field interaction during a demonstrably pending real transfer, original Session and capture metadata preservation, upload/registration correlation, exactly one saved photo, queue clearance, protected image decode in Photos Reel and Reel IDs, persistence after reload and session reopening, and bounded positively owned cleanup including permanent removal. Report auth, authorization, local validation, live results and cleanup separately. Assess instructions against success, blocked access, pre-registration failure, partial upload/cleanup failure, proven overlap, too-fast upload, capture metadata and repeated-run scenarios without live execution. No production requests, account provisioning, runnable automation, application edits, gate changes, workload changes, mirrors, shared publication or resumption of archived task 1081. Deliver path, invocation, template, local results and explicit limits on runtime discovery and production claims.\n\n## Regression classification\n**Guard contract:** 1e19c766f4eb453d7a123df93a10ea43925dc520a10f6fa078b9143d1d2bf4a3\n**Form:** excluded\n**Material scope:** false\n**Rationale:** Independent instruction package only; no existing application behavior, skill contract, execution admission or validation workload is replaced or materially changed.\n\n## Approval evidence\n**Reference:** Assigned task 1082 and its approved definition-only scope in the active conversation\n**Owner direction:** Create the app-specific canonical production-photo-handoff instruction package only\n**Applicability:** Unchanged assigned scope, including local test-fast validation; excludes all live production verification and archived-task changes\n\n## Pre-existing failures to ignore\nNone known at plan time. Treat every failure as a potential regression.\n\n**Flaky-test rule:** A passing retry establishes intermittency, not pre-existing provenance.\n\n## Validation\n**Command:** `test-fast`\n**Why:** Purely additive prose package; application and validation behavior remain unchanged. Content adequacy is assessed separately without live execution.\n**Coverage evidence:** docs/validation/manifest.json; docs/validation/manifest.json test-fast includes typecheck, storage-lint and storage-lint-contract; invoke the task-context-preserving gate:run after provision and Agent-first gate:guard. No production claim follows from local checks.; supported invocation: TASK_ID=b965c43f-07ba-4c3d-8762-890d80e1489a TASK_PLAN_FILE=.local/tasks/b965c43f-07ba-4c3d-8762-890d80e1489a.md npm run gate:run -- --id b965c43f-07ba-4c3d-8762-890d80e1489a --tier test-fast\n**Do not switch tiers:** This task ID is strictly bound to this tier. Other tiers will block execution; changes require a supported amendment.\n\n## Planned guard assertions\n- Complete bounded production handoff instructions — Assess package text for all eight approved scenarios, real pending-transfer visible interaction, original metadata, exact-photo readback/decode and repeated persistence checks without live execution.\n- Safe run boundaries and honest reporting — Assess current authorization/admission, private fresh manifests, positive cleanup ownership, partial-upload recovery, finite limits and separate blockers; confirm definition installation never claims live success or runtime discovery.\n",
+            "planHash": "dee37556ff5be50524975795ca78372760714bfc8ad06f9e8c4368753434d510",
+            "approvalHash": "72f877ef4cddb5705adbc1ca02811c7b813e92fb76038dd5b945f18604d4c3b7"
+          },
+          "digest": "3e134151a5ad968eab7a35fddc942968d5c548a0632cf07547e3ff553d943408"
+        },
+        {
+          "op": "run",
+          "at": "2026-11-06T21:17:33.807Z",
+          "previous": "3e134151a5ad968eab7a35fddc942968d5c548a0632cf07547e3ff553d943408",
+          "state": {
+            "id": "b965c43f-07ba-4c3d-8762-890d80e1489a",
+            "createdAt": "2026-11-06T21:13:17.048Z",
+            "status": "sealed",
+            "revision": 1,
+            "tier": "test-fast",
+            "pin": "5ea3dd706f5b8ab94ab7d9a2ce95365ed678d8acccb7f64cc7b78e178bd0323b",
+            "planPath": ".local/tasks/b965c43f-07ba-4c3d-8762-890d80e1489a.md",
+            "specHash": "d96acea31f8a200ad36232e8decf4a9c311fc1bb10ecd4b3a1d18e6cc3d67b14",
+            "runs": [
+              {
+                "id": "384bd18f-0442-48ec-865c-4f634ab381da",
+                "taskId": "b965c43f-07ba-4c3d-8762-890d80e1489a",
+                "purpose": "bound-tier",
+                "nativeAuthorizationObservation": "NOT_OBSERVED",
+                "state": "RUNNING",
+                "revision": 1,
+                "pin": "5ea3dd706f5b8ab94ab7d9a2ce95365ed678d8acccb7f64cc7b78e178bd0323b",
+                "tier": "test-fast",
+                "planHash": "dee37556ff5be50524975795ca78372760714bfc8ad06f9e8c4368753434d510",
+                "workloadHash": "ae2305e90fbc3dc0ce3a53588cf7081aa986c955aba4e270cb9fe4c205466010",
+                "target": {
+                  "head": "546b35ba94f781533bd089eacd9f42a2ad8074ca",
+                  "filesHash": "a0fd135dfdbc61fa57ecfde6dd59c40457462c5fdae27d7edcbe9a9b66551bbc"
+                },
+                "startedAt": "2026-11-06T21:17:33.778Z",
+                "cleanupDeadline": "2026-11-06T21:20:36.778Z",
+                "evidencePath": ".local/failure-gate-unified/runs/384bd18f-0442-48ec-865c-4f634ab381da.jsonl",
+                "observations": [],
+                "reportingContext": {
+                  "runtime": {
+                    "node": "20.20.0",
+                    "platform": "linux",
+                    "arch": "x64",
+                    "osReleaseHash": "203f814aac15e67338ee001c847797bd5065f1b06cb807cd9e69e54c185fdd99",
+                    "dependencyLock": "8912c3757224466cc294b573ea4347a44d8008e35d5741911ca5435ba157ec6e",
+                    "implementation": "cc1721d601fda42cb17be538d3eefde9122c2dc2b762dfecf9eb079282dee890"
+                  },
+                  "dirty": true,
+                  "steps": [
+                    {
+                      "key": "26f3bcbc850934e4bf7fc57e8f09314d7335d81b30f6221aee76db6f54567be2",
+                      "label": "typecheck",
+                      "kind": "typecheck"
+                    },
+                    {
+                      "key": "4e6d944e7fe5744cd443b2f6f8d8bc4a22386f7b40bcad818ba846a3669c13b1",
+                      "label": "storage-lint",
+                      "kind": "lint"
+                    },
+                    {
+                      "key": "87c93c1725db927139241123a1f6e47113c8419d3a3ac9d3cd6c2d1632bacad0",
+                      "label": "storage-lint-contract",
+                      "kind": "test"
+                    }
+                  ],
+                  "omittedSteps": 0
+                }
+              }
+            ],
+            "claim": "native-1082-production-photo-handoff-definition",
+            "spec": {
+              "title": "Create Photo Handoff Skill",
+              "scope": "Author only the canonical .agents/skills/production-photo-handoff package with a concise SKILL.md and required checklist/result template for Master Reel Counter. Preserve the approved archived production verification scope without executing it or editing its task. Require one generated non-sensitive JPEG and one uniquely labeled run-owned session on the exact authorized production origin, default https://master-reel-counter-ai.replit.app/. Cover normal existing-account authentication, current production-write authorization, fresh execution admission and supported guarded diagnostics, bounded private per-run evidence and resource manifests, visible Mobile Flow field interaction during a demonstrably pending real transfer, original Session and capture metadata preservation, upload/registration correlation, exactly one saved photo, queue clearance, protected image decode in Photos Reel and Reel IDs, persistence after reload and session reopening, and bounded positively owned cleanup including permanent removal. Report auth, authorization, local validation, live results and cleanup separately. Assess instructions against success, blocked access, pre-registration failure, partial upload/cleanup failure, proven overlap, too-fast upload, capture metadata and repeated-run scenarios without live execution. No production requests, account provisioning, runnable automation, application edits, gate changes, workload changes, mirrors, shared publication or resumption of archived task 1081. Deliver path, invocation, template, local results and explicit limits on runtime discovery and production claims.",
+              "tier": "test-fast",
+              "why": "Purely additive prose package; application and validation behavior remain unchanged. Content adequacy is assessed separately without live execution.",
+              "coverage": "docs/validation/manifest.json test-fast includes typecheck, storage-lint and storage-lint-contract; invoke the task-context-preserving gate:run after provision and Agent-first gate:guard. No production claim follows from local checks.",
+              "approval": {
+                "reference": "Assigned task 1082 and its approved definition-only scope in the active conversation",
+                "direction": "Create the app-specific canonical production-photo-handoff instruction package only",
+                "applicability": "Unchanged assigned scope, including local test-fast validation; excludes all live production verification and archived-task changes"
+              },
+              "ignoredBaselines": [],
+              "ownedBaselines": [],
+              "assertions": [
+                {
+                  "requirement": "Complete bounded production handoff instructions",
+                  "check": "Assess package text for all eight approved scenarios, real pending-transfer visible interaction, original metadata, exact-photo readback/decode and repeated persistence checks without live execution."
+                },
+                {
+                  "requirement": "Safe run boundaries and honest reporting",
+                  "check": "Assess current authorization/admission, private fresh manifests, positive cleanup ownership, partial-upload recovery, finite limits and separate blockers; confirm definition installation never claims live success or runtime discovery."
+                }
+              ],
+              "guardContract": "1e19c766f4eb453d7a123df93a10ea43925dc520a10f6fa078b9143d1d2bf4a3",
+              "regression": {
+                "form": "excluded",
+                "material": false,
+                "category": "additive",
+                "rationale": "Independent instruction package only; no existing application behavior, skill contract, execution admission or validation workload is replaced or materially changed."
+              },
+              "regressionGuard": null
+            },
+            "workloadHash": "ae2305e90fbc3dc0ce3a53588cf7081aa986c955aba4e270cb9fe4c205466010",
+            "amendmentReason": "initial complete plan and binding",
+            "plan": "# Create Photo Handoff Skill\n\n## Task identity\n**Task ID:** b965c43f-07ba-4c3d-8762-890d80e1489a\n**Revision:** 1\n**Skill pin:** 5ea3dd706f5b8ab94ab7d9a2ce95365ed678d8acccb7f64cc7b78e178bd0323b\n\n## Scope\nAuthor only the canonical .agents/skills/production-photo-handoff package with a concise SKILL.md and required checklist/result template for Master Reel Counter. Preserve the approved archived production verification scope without executing it or editing its task. Require one generated non-sensitive JPEG and one uniquely labeled run-owned session on the exact authorized production origin, default https://master-reel-counter-ai.replit.app/. Cover normal existing-account authentication, current production-write authorization, fresh execution admission and supported guarded diagnostics, bounded private per-run evidence and resource manifests, visible Mobile Flow field interaction during a demonstrably pending real transfer, original Session and capture metadata preservation, upload/registration correlation, exactly one saved photo, queue clearance, protected image decode in Photos Reel and Reel IDs, persistence after reload and session reopening, and bounded positively owned cleanup including permanent removal. Report auth, authorization, local validation, live results and cleanup separately. Assess instructions against success, blocked access, pre-registration failure, partial upload/cleanup failure, proven overlap, too-fast upload, capture metadata and repeated-run scenarios without live execution. No production requests, account provisioning, runnable automation, application edits, gate changes, workload changes, mirrors, shared publication or resumption of archived task 1081. Deliver path, invocation, template, local results and explicit limits on runtime discovery and production claims.\n\n## Regression classification\n**Guard contract:** 1e19c766f4eb453d7a123df93a10ea43925dc520a10f6fa078b9143d1d2bf4a3\n**Form:** excluded\n**Material scope:** false\n**Rationale:** Independent instruction package only; no existing application behavior, skill contract, execution admission or validation workload is replaced or materially changed.\n\n## Approval evidence\n**Reference:** Assigned task 1082 and its approved definition-only scope in the active conversation\n**Owner direction:** Create the app-specific canonical production-photo-handoff instruction package only\n**Applicability:** Unchanged assigned scope, including local test-fast validation; excludes all live production verification and archived-task changes\n\n## Pre-existing failures to ignore\nNone known at plan time. Treat every failure as a potential regression.\n\n**Flaky-test rule:** A passing retry establishes intermittency, not pre-existing provenance.\n\n## Validation\n**Command:** `test-fast`\n**Why:** Purely additive prose package; application and validation behavior remain unchanged. Content adequacy is assessed separately without live execution.\n**Coverage evidence:** docs/validation/manifest.json; docs/validation/manifest.json test-fast includes typecheck, storage-lint and storage-lint-contract; invoke the task-context-preserving gate:run after provision and Agent-first gate:guard. No production claim follows from local checks.; supported invocation: TASK_ID=b965c43f-07ba-4c3d-8762-890d80e1489a TASK_PLAN_FILE=.local/tasks/b965c43f-07ba-4c3d-8762-890d80e1489a.md npm run gate:run -- --id b965c43f-07ba-4c3d-8762-890d80e1489a --tier test-fast\n**Do not switch tiers:** This task ID is strictly bound to this tier. Other tiers will block execution; changes require a supported amendment.\n\n## Planned guard assertions\n- Complete bounded production handoff instructions — Assess package text for all eight approved scenarios, real pending-transfer visible interaction, original metadata, exact-photo readback/decode and repeated persistence checks without live execution.\n- Safe run boundaries and honest reporting — Assess current authorization/admission, private fresh manifests, positive cleanup ownership, partial-upload recovery, finite limits and separate blockers; confirm definition installation never claims live success or runtime discovery.\n",
+            "planHash": "dee37556ff5be50524975795ca78372760714bfc8ad06f9e8c4368753434d510",
+            "approvalHash": "72f877ef4cddb5705adbc1ca02811c7b813e92fb76038dd5b945f18604d4c3b7"
+          },
+          "digest": "69ab320cac4a6da7ef1cbf4100dec243e8a5eb869fa1868c1e3b3376197d53ec"
+        },
+        {
+          "op": "run",
+          "at": "2026-11-06T21:18:25.714Z",
+          "previous": "69ab320cac4a6da7ef1cbf4100dec243e8a5eb869fa1868c1e3b3376197d53ec",
+          "state": {
+            "id": "b965c43f-07ba-4c3d-8762-890d80e1489a",
+            "createdAt": "2026-11-06T21:13:17.048Z",
+            "status": "sealed",
+            "revision": 1,
+            "tier": "test-fast",
+            "pin": "5ea3dd706f5b8ab94ab7d9a2ce95365ed678d8acccb7f64cc7b78e178bd0323b",
+            "planPath": ".local/tasks/b965c43f-07ba-4c3d-8762-890d80e1489a.md",
+            "specHash": "d96acea31f8a200ad36232e8decf4a9c311fc1bb10ecd4b3a1d18e6cc3d67b14",
+            "runs": [
+              {
+                "id": "384bd18f-0442-48ec-865c-4f634ab381da",
+                "taskId": "b965c43f-07ba-4c3d-8762-890d80e1489a",
+                "purpose": "bound-tier",
+                "nativeAuthorizationObservation": "NOT_OBSERVED",
+                "state": "PASS",
+                "revision": 1,
+                "pin": "5ea3dd706f5b8ab94ab7d9a2ce95365ed678d8acccb7f64cc7b78e178bd0323b",
+                "tier": "test-fast",
+                "planHash": "dee37556ff5be50524975795ca78372760714bfc8ad06f9e8c4368753434d510",
+                "workloadHash": "ae2305e90fbc3dc0ce3a53588cf7081aa986c955aba4e270cb9fe4c205466010",
+                "target": {
+                  "head": "546b35ba94f781533bd089eacd9f42a2ad8074ca",
+                  "filesHash": "a0fd135dfdbc61fa57ecfde6dd59c40457462c5fdae27d7edcbe9a9b66551bbc"
+                },
+                "startedAt": "2026-11-06T21:17:33.778Z",
+                "cleanupDeadline": "2026-11-06T21:20:36.778Z",
+                "evidencePath": ".local/failure-gate-unified/runs/384bd18f-0442-48ec-865c-4f634ab381da.jsonl",
+                "observations": [
+                  {
+                    "name": "typecheck",
+                    "kind": "typecheck",
+                    "command": [
+                      "npm",
+                      "run",
+                      "typecheck"
+                    ],
+                    "purpose": "bound-tier",
+                    "code": 0,
+                    "signal": null,
+                    "cleanupComplete": true,
+                    "durationMs": 15926,
+                    "timedOut": false,
+                    "interrupted": false,
+                    "truncated": false,
+                    "outputBytes": 2820,
+                    "outputHash": "2519f3da4e5ea5b07c7f61708dec45a80463faa00eca1e49e2827221b600981f",
+                    "outputExcerpt": "\n> rest-express@1.0.0 typecheck\n> npm run check:playwright-configs && tsc --noEmit && tsc --project tsconfig.tests.json --noEmit && tsc --project tsconfig.playwright.json --noEmit\n\n\n> rest-express@1.0.0 check:playwright-configs\n> node scripts/check-playwright-config-coverage.mjs && node --test scripts/__tests__/playwright-config-coverage.test.mjs\n\n[playwright-config] PASS: 3 executable TypeScript configuration(s) are compiler-covered.\nTAP version 13\n# Subtest: all current Playwright configurations are compiler-covered\nok 1 - all current Playwright configurations are compiler-covered\n  ---\n  duration_ms: 169.334838\n  ...\n# Subtest: a package script config cannot bypass compiler coverage\nok 2 - a package script config cannot bypass compiler coverage\n  ---\n  duration_ms: 0.548681\n  ...\n# Subtest: a direct Playwright CLI package script config cannot bypass coverage\nok 3 - a direct Playwright CLI package script config cannot bypass coverage\n  ---\n  duration_ms: 0.237044\n  ...\n# Subtest: a package command cannot hide an untyped Playwright launch in nested helpers\nok 4 - a package command cannot hide an untyped Playwright launch in nested helpers\n  ---\n  duration_ms: 0.423635\n  ...\n# Subtest: transitive guarded retries keep the shared compiler boundary without hiding config discovery\nok 5 - transitive guarded retries keep the shared compiler boundary without hiding config discovery\n  ---\n  duration_ms: 5.258318\n  ...\n# Subtest: Playwright configs passed by a helper are added to compiler coverage\nok 6 - Playwright configs passed by a helper are added to compiler coverage\n  ---\n  duration_ms: 0.27721\n  ...\n# Subtest: a tier-invoked config cannot bypass compiler coverage\nok 7 - a tier-invoked config cannot bypass compiler coverage\n  ---\n  duration_ms: 1.76805\n  ...\n# Subtest: browser package scripts must run typecheck before Playwright\nok 8 - browser package scripts must run typecheck before Playwright\n  ---\n  duration_ms: 0.252967\n  ...\n# Subtest: the shared Playwright runner typechecks before launching the browser CLI\nok 9 - the shared Playwright runner typechecks before launching the browser CLI\n  ---\n  duration_ms: 0.639002\n  ...\n# Subtest: browser validation tiers must run typecheck before their browser step\nok 10 - browser validation tiers must run typecheck before their browser step\n  ---\n  duration_ms: 2.183493\n  ...\n# Subtest: documented browser commands use the compiler-gated package script\nok 11 - documented browser commands use the compiler-gated package script\n  ---\n  duration_ms: 0.460502\n  ...\n# Subtest: standard recursive include patterns cover nested configs\nok 12 - standard recursive include patterns cover nested configs\n  ---\n  duration_ms: 0.197446\n  ...\n1..12\n# tests 12\n# suites 0\n# pass 12\n# fail 0\n# cancelled 0\n# skipped 0\n# todo 0\n# duration_ms 250.634175\n",
+                    "result": "PASS"
+                  },
+                  {
+                    "name": "storage-lint",
+                    "kind": "lint",
+                    "command": [
+                      "npm",
+                      "run",
+                      "lint:storage"
+                    ],
+                    "purpose": "bound-tier",
+                    "code": 0,
+                    "signal": null,
+                    "cleanupComplete": true,
+                    "durationMs": 2287,
+                    "timedOut": false,
+                    "interrupted": false,
+                    "truncated": false,
+                    "outputBytes": 122,
+                    "outputHash": "f9eb26eb369a1530e2e0a39d6565c5c99a89001dfb94c185bc807879bb304d02",
+                    "outputExcerpt": "\n> rest-express@1.0.0 lint:storage\n> node scripts/lint-storage.mjs --strict\n\n\nNo unregistered storage key literals found.\n",
+                    "result": "PASS"
+                  },
+                  {
+                    "name": "storage-lint-contract",
+                    "kind": "test",
+                    "command": [
+                      "npm",
+                      "run",
+                      "test:storage-lint-contract"
+                    ],
+                    "purpose": "bound-tier",
+                    "code": 0,
+                    "signal": null,
+                    "cleanupComplete": true,
+                    "durationMs": 7515,
+                    "timedOut": false,
+                    "interrupted": false,
+                    "truncated": false,
+                    "outputBytes": 3118,
+                    "outputHash": "73efcf79a17dbace22eb0150c13d1160df82b31b622c44d7b22590f840fca3f0",
+                    "outputExcerpt": "\n> rest-express@1.0.0 test:storage-lint-contract\n> node --test scripts/__tests__/lint-storage.test.mjs\n\nTAP version 13\n# Subtest: report-only mode reports direct and multiline executable calls\nok 1 - report-only mode reports direct and multiline executable calls\n  ---\n  duration_ms: 577.527309\n  ...\n# Subtest: strict mode returns a failure when executable calls violate the registry\nok 2 - strict mode returns a failure when executable calls violate the registry\n  ---\n  duration_ms: 578.611775\n  ...\n# Subtest: raw indirect keys and local storage aliases cannot bypass strict mode\nok 3 - raw indirect keys and local storage aliases cannot bypass strict mode\n  ---\n  duration_ms: 819.710901\n  ...\n# Subtest: registry imports, namespace imports, and aliases are accepted\nok 4 - registry imports, namespace imports, and aliases are accepted\n  ---\n  duration_ms: 1075.969362\n  ...\n# Subtest: comments, strings, and template contents are not treated as calls\nok 5 - comments, strings, and template contents are not treated as calls\n  ---\n  duration_ms: 897.727697\n  ...\n# Subtest: dash-prefixed raw keys are not a broad exemption\nok 6 - dash-prefixed raw keys are not a broad exemption\n  ---\n  duration_ms: 1002.315817\n  ...\n# Subtest: malformed source fails closed without crashing the linter\nok 7 - malformed source fails closed without crashing the linter\n  ---\n  duration_ms: 734.221725\n  ...\n# Subtest: malformed source fails strict mode\nok 8 - malformed source fails strict mode\n  ---\n  duration_ms: 667.992805\n  ...\n# Subtest: accepts multiline registry constants, factories, and local aliases\nok 9 - accepts multiline registry constants, factories, and local aliases\n  ---\n  duration_ms: 17.000434\n  ...\n# Subtest: rejects unknown registry exports and expression-built keys\nok 10 - rejects unknown registry exports and expression-built keys\n  ---\n  duration_ms: 3.631877\n  ...\n# Subtest: accepts only the documented identity-scoped dashboard factory shape\nok 11 - accepts only the documented identity-scoped dashboard factory shape\n  ---\n  duration_ms: 1.728091\n  ...\n# Subtest: does not treat shadowed storage globals as browser storage\nok 12 - does not treat shadowed storage globals as browser storage\n  ---\n  duration_ms: 0.715398\n  ...\n# Subtest: rejects shadowed registry factories and namespace aliases\nok 13 - rejects shadowed registry factories and namespace aliases\n  ---\n  duration_ms: 0.760596\n  ...\n# Subtest: accepts namespace imports and window storage aliases for registry keys\nok 14 - accepts namespace imports and window storage aliases for registry keys\n  ---\n  duration_ms: 0.706293\n  ...\n# Subtest: does not let a shadowed unsafe alias inherit a registered outer key\nok 15 - does not let a shadowed unsafe alias inherit a registered outer key\n  ---\n  duration_ms: 0.702283\n  ...\n# Subtest: rejects multiline literals, indirect literals, and aliased storage objects\nok 16 - rejects multiline literals, indirect literals, and aliased storage objects\n  ---\n  duration_ms: 1.03505\n  ...\n1..16\n# tests 16\n# suites 0\n# pass 16\n# fail 0\n# cancelled 0\n# skipped 0\n# todo 0\n# duration_ms 7186.208301\n",
+                    "result": "PASS"
+                  }
+                ],
+                "reportingContext": {
+                  "runtime": {
+                    "node": "20.20.0",
+                    "platform": "linux",
+                    "arch": "x64",
+                    "osReleaseHash": "203f814aac15e67338ee001c847797bd5065f1b06cb807cd9e69e54c185fdd99",
+                    "dependencyLock": "8912c3757224466cc294b573ea4347a44d8008e35d5741911ca5435ba157ec6e",
+                    "implementation": "cc1721d601fda42cb17be538d3eefde9122c2dc2b762dfecf9eb079282dee890"
+                  },
+                  "dirty": true,
+                  "steps": [
+                    {
+                      "key": "26f3bcbc850934e4bf7fc57e8f09314d7335d81b30f6221aee76db6f54567be2",
+                      "label": "typecheck",
+                      "kind": "typecheck"
+                    },
+                    {
+                      "key": "4e6d944e7fe5744cd443b2f6f8d8bc4a22386f7b40bcad818ba846a3669c13b1",
+                      "label": "storage-lint",
+                      "kind": "lint"
+                    },
+                    {
+                      "key": "87c93c1725db927139241123a1f6e47113c8419d3a3ac9d3cd6c2d1632bacad0",
+                      "label": "storage-lint-contract",
+                      "kind": "test"
+                    }
+                  ],
+                  "omittedSteps": 0
+                },
+                "notReached": [],
+                "targetAfter": {
+                  "head": "546b35ba94f781533bd089eacd9f42a2ad8074ca",
+                  "filesHash": "a0fd135dfdbc61fa57ecfde6dd59c40457462c5fdae27d7edcbe9a9b66551bbc"
+                },
+                "finishedAt": "2026-11-06T21:18:25.714Z",
+                "interrupted": false
+              }
+            ],
+            "claim": "native-1082-production-photo-handoff-definition",
+            "spec": {
+              "title": "Create Photo Handoff Skill",
+              "scope": "Author only the canonical .agents/skills/production-photo-handoff package with a concise SKILL.md and required checklist/result template for Master Reel Counter. Preserve the approved archived production verification scope without executing it or editing its task. Require one generated non-sensitive JPEG and one uniquely labeled run-owned session on the exact authorized production origin, default https://master-reel-counter-ai.replit.app/. Cover normal existing-account authentication, current production-write authorization, fresh execution admission and supported guarded diagnostics, bounded private per-run evidence and resource manifests, visible Mobile Flow field interaction during a demonstrably pending real transfer, original Session and capture metadata preservation, upload/registration correlation, exactly one saved photo, queue clearance, protected image decode in Photos Reel and Reel IDs, persistence after reload and session reopening, and bounded positively owned cleanup including permanent removal. Report auth, authorization, local validation, live results and cleanup separately. Assess instructions against success, blocked access, pre-registration failure, partial upload/cleanup failure, proven overlap, too-fast upload, capture metadata and repeated-run scenarios without live execution. No production requests, account provisioning, runnable automation, application edits, gate changes, workload changes, mirrors, shared publication or resumption of archived task 1081. Deliver path, invocation, template, local results and explicit limits on runtime discovery and production claims.",
+              "tier": "test-fast",
+              "why": "Purely additive prose package; application and validation behavior remain unchanged. Content adequacy is assessed separately without live execution.",
+              "coverage": "docs/validation/manifest.json test-fast includes typecheck, storage-lint and storage-lint-contract; invoke the task-context-preserving gate:run after provision and Agent-first gate:guard. No production claim follows from local checks.",
+              "approval": {
+                "reference": "Assigned task 1082 and its approved definition-only scope in the active conversation",
+                "direction": "Create the app-specific canonical production-photo-handoff instruction package only",
+                "applicability": "Unchanged assigned scope, including local test-fast validation; excludes all live production verification and archived-task changes"
+              },
+              "ignoredBaselines": [],
+              "ownedBaselines": [],
+              "assertions": [
+                {
+                  "requirement": "Complete bounded production handoff instructions",
+                  "check": "Assess package text for all eight approved scenarios, real pending-transfer visible interaction, original metadata, exact-photo readback/decode and repeated persistence checks without live execution."
+                },
+                {
+                  "requirement": "Safe run boundaries and honest reporting",
+                  "check": "Assess current authorization/admission, private fresh manifests, positive cleanup ownership, partial-upload recovery, finite limits and separate blockers; confirm definition installation never claims live success or runtime discovery."
+                }
+              ],
+              "guardContract": "1e19c766f4eb453d7a123df93a10ea43925dc520a10f6fa078b9143d1d2bf4a3",
+              "regression": {
+                "form": "excluded",
+                "material": false,
+                "category": "additive",
+                "rationale": "Independent instruction package only; no existing application behavior, skill contract, execution admission or validation workload is replaced or materially changed."
+              },
+              "regressionGuard": null
+            },
+            "workloadHash": "ae2305e90fbc3dc0ce3a53588cf7081aa986c955aba4e270cb9fe4c205466010",
+            "amendmentReason": "initial complete plan and binding",
+            "plan": "# Create Photo Handoff Skill\n\n## Task identity\n**Task ID:** b965c43f-07ba-4c3d-8762-890d80e1489a\n**Revision:** 1\n**Skill pin:** 5ea3dd706f5b8ab94ab7d9a2ce95365ed678d8acccb7f64cc7b78e178bd0323b\n\n## Scope\nAuthor only the canonical .agents/skills/production-photo-handoff package with a concise SKILL.md and required checklist/result template for Master Reel Counter. Preserve the approved archived production verification scope without executing it or editing its task. Require one generated non-sensitive JPEG and one uniquely labeled run-owned session on the exact authorized production origin, default https://master-reel-counter-ai.replit.app/. Cover normal existing-account authentication, current production-write authorization, fresh execution admission and supported guarded diagnostics, bounded private per-run evidence and resource manifests, visible Mobile Flow field interaction during a demonstrably pending real transfer, original Session and capture metadata preservation, upload/registration correlation, exactly one saved photo, queue clearance, protected image decode in Photos Reel and Reel IDs, persistence after reload and session reopening, and bounded positively owned cleanup including permanent removal. Report auth, authorization, local validation, live results and cleanup separately. Assess instructions against success, blocked access, pre-registration failure, partial upload/cleanup failure, proven overlap, too-fast upload, capture metadata and repeated-run scenarios without live execution. No production requests, account provisioning, runnable automation, application edits, gate changes, workload changes, mirrors, shared publication or resumption of archived task 1081. Deliver path, invocation, template, local results and explicit limits on runtime discovery and production claims.\n\n## Regression classification\n**Guard contract:** 1e19c766f4eb453d7a123df93a10ea43925dc520a10f6fa078b9143d1d2bf4a3\n**Form:** excluded\n**Material scope:** false\n**Rationale:** Independent instruction package only; no existing application behavior, skill contract, execution admission or validation workload is replaced or materially changed.\n\n## Approval evidence\n**Reference:** Assigned task 1082 and its approved definition-only scope in the active conversation\n**Owner direction:** Create the app-specific canonical production-photo-handoff instruction package only\n**Applicability:** Unchanged assigned scope, including local test-fast validation; excludes all live production verification and archived-task changes\n\n## Pre-existing failures to ignore\nNone known at plan time. Treat every failure as a potential regression.\n\n**Flaky-test rule:** A passing retry establishes intermittency, not pre-existing provenance.\n\n## Validation\n**Command:** `test-fast`\n**Why:** Purely additive prose package; application and validation behavior remain unchanged. Content adequacy is assessed separately without live execution.\n**Coverage evidence:** docs/validation/manifest.json; docs/validation/manifest.json test-fast includes typecheck, storage-lint and storage-lint-contract; invoke the task-context-preserving gate:run after provision and Agent-first gate:guard. No production claim follows from local checks.; supported invocation: TASK_ID=b965c43f-07ba-4c3d-8762-890d80e1489a TASK_PLAN_FILE=.local/tasks/b965c43f-07ba-4c3d-8762-890d80e1489a.md npm run gate:run -- --id b965c43f-07ba-4c3d-8762-890d80e1489a --tier test-fast\n**Do not switch tiers:** This task ID is strictly bound to this tier. Other tiers will block execution; changes require a supported amendment.\n\n## Planned guard assertions\n- Complete bounded production handoff instructions — Assess package text for all eight approved scenarios, real pending-transfer visible interaction, original metadata, exact-photo readback/decode and repeated persistence checks without live execution.\n- Safe run boundaries and honest reporting — Assess current authorization/admission, private fresh manifests, positive cleanup ownership, partial-upload recovery, finite limits and separate blockers; confirm definition installation never claims live success or runtime discovery.\n",
+            "planHash": "dee37556ff5be50524975795ca78372760714bfc8ad06f9e8c4368753434d510",
+            "approvalHash": "72f877ef4cddb5705adbc1ca02811c7b813e92fb76038dd5b945f18604d4c3b7"
+          },
+          "digest": "e52c0862354cd80a2a92c73f89a367b02d83d783bb2924226f091f2d86f38529"
+        }
+      ]
     }
   },
   "tombstones": [
@@ -438750,6 +439108,7 @@
     "4104dde7-f9f8-4d67-8c3f-734d3f4a7dc9",
     "c6bb8b3f-b6a7-4bc9-95aa-536984ef06e9",
     "33fcd373-dcf7-40fb-87da-c6ba452fc2f7",
-    "b3c29938-56e5-45e3-98f8-c536f2b6905d"
+    "b3c29938-56e5-45e3-98f8-c536f2b6905d",
+    "b965c43f-07ba-4c3d-8762-890d80e1489a"
   ]
 }
