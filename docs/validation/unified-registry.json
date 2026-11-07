@@ -448784,6 +448784,926 @@
           "digest": "24adc7750f8ecad2435179d9940904b87f0c1f639b331a0fed74bc031fdb196b"
         }
       ]
+    },
+    "e6f0f9e4-8d6c-4cfd-b5f8-042a63fb96f0": {
+      "history": [
+        {
+          "op": "provision",
+          "at": "2026-11-07T05:23:34.367Z",
+          "previous": null,
+          "state": {
+            "id": "e6f0f9e4-8d6c-4cfd-b5f8-042a63fb96f0",
+            "createdAt": "2026-11-07T05:23:34.357Z",
+            "status": "reserved",
+            "revision": 0,
+            "tier": "test-standard",
+            "pin": "5ea3dd706f5b8ab94ab7d9a2ce95365ed678d8acccb7f64cc7b78e178bd0323b",
+            "planPath": ".local/tasks/e6f0f9e4-8d6c-4cfd-b5f8-042a63fb96f0.md",
+            "specHash": "c77d8fbe857ee219927a8b336eaef2f0cda62831593572e326df484e5ec1d18e",
+            "runs": [],
+            "claim": "clerk-script-request-document-attribution"
+          },
+          "digest": "f4a907021f5600486e9174a09577243907864fbb5f0a1477ba0f5de6dbc98935"
+        },
+        {
+          "op": "amend",
+          "at": "2026-11-07T05:24:04.282Z",
+          "previous": "f4a907021f5600486e9174a09577243907864fbb5f0a1477ba0f5de6dbc98935",
+          "state": {
+            "id": "e6f0f9e4-8d6c-4cfd-b5f8-042a63fb96f0",
+            "createdAt": "2026-11-07T05:23:34.357Z",
+            "status": "sealed",
+            "revision": 1,
+            "tier": "test-standard",
+            "pin": "5ea3dd706f5b8ab94ab7d9a2ce95365ed678d8acccb7f64cc7b78e178bd0323b",
+            "planPath": ".local/tasks/e6f0f9e4-8d6c-4cfd-b5f8-042a63fb96f0.md",
+            "specHash": "c77d8fbe857ee219927a8b336eaef2f0cda62831593572e326df484e5ec1d18e",
+            "runs": [],
+            "claim": "clerk-script-request-document-attribution",
+            "spec": {
+              "title": "Repair Clerk script release accounting from request-bound evidence",
+              "scope": "Inspect actual Clerk initialization and capture bounded sanitized frame, document, resource, timing and redirect metadata on a real local candidate before repairing accounting. Preserve exact candidate proxy and exactly one successful logical Clerk load per main-document boot. Attribute responses to initiating requests and documents, not the latest response-time boot. Add focused regressions for single/duplicate loads, child frames, reload/delayed responses, wrong proxy and redirects. Application initialization may change only if evidence proves a genuine duplicate. Keep production configuration, authorization and database schema unchanged; do not publish. Reuse the existing release runner, with explicit diagnostic selection only if necessary to run the focused candidate case.",
+              "tier": "test-standard",
+              "why": "The affected release assertion and focused regressions are covered by the existing standard release-contract and compiler steps; additionally run the actual local release-candidate through the required release:build runner.",
+              "coverage": "docs/validation/manifest.json clerk-release-contract and typecheck, plus separately requested actual focused candidate and full npm run release:build. Full standard tier remains required and no selected diagnostic substitutes for full release.",
+              "approval": {
+                "reference": "Owner's attached Clerk script-loading repair instructions in the current conversation",
+                "direction": "Investigate and repair the Clerk script-loading release check without weakening its guarantee, capture sanitized attribution evidence, add focused regression coverage and run local candidate plus full release validation. Do not publish.",
+                "applicability": "Authorizes request/frame/document accounting, bounded diagnostics, necessary evidence-supported initialization repair, tests and local validation only."
+              },
+              "ignoredBaselines": [],
+              "ownedBaselines": [],
+              "assertions": [
+                {
+                  "requirement": "Exactly one correct main-document load",
+                  "check": "One exact-proxy JavaScript load passes; two distinct genuine main-document script requests fail even for the same URL; wrong proxy, response status or MIME fails."
+                },
+                {
+                  "requirement": "Correct request-time attribution",
+                  "check": "Child frames are recorded separately; reloads and late responses retain initiating boot identity; unknown attribution fails closed and duplicate event accounting is rejected."
+                },
+                {
+                  "requirement": "Explain redirects without dropping evidence",
+                  "check": "Redirect hops remain visible and only a proven linked redirect chain represents one logical load; invalid hop origin/path or incomplete chain fails."
+                },
+                {
+                  "requirement": "Actual candidate validation",
+                  "check": "Capture sanitized frame, boot, resource, timing and redirect metadata; run focused candidate and full required release and report actual results, without retries until green."
+                }
+              ],
+              "guardContract": "1e19c766f4eb453d7a123df93a10ea43925dc520a10f6fa078b9143d1d2bf4a3",
+              "regression": {
+                "form": "normal",
+                "material": true,
+                "rationale": "Corrects existing release enforcement and its document/request attribution while preserving a strict authentication bootstrap contract.",
+                "covers": "Clerk responses from redirects, different frames or late documents counted as duplicate main-document initialization; genuine same-document duplicates or wrong-proxy loads escaping detection.",
+                "testLocation": "scripts/__tests__/managed-clerk-release.test.mjs",
+                "assertion": "Deterministic request/frame/document and redirect cases assert single passes, genuine duplicates/wrong proxy fail, child frames stay separate, and delayed responses remain with their initiating boot; real candidate verifies integration."
+              },
+              "regressionGuard": "**Covers:** Clerk responses from redirects, different frames or late documents counted as duplicate main-document initialization; genuine same-document duplicates or wrong-proxy loads escaping detection.\n**Test location:** scripts/__tests__/managed-clerk-release.test.mjs\n**What it checks:** Deterministic request/frame/document and redirect cases assert single passes, genuine duplicates/wrong proxy fail, child frames stay separate, and delayed responses remain with their initiating boot; real candidate verifies integration."
+            },
+            "workloadHash": "78b73575d338b3a1d7b39a33d624d29bbb3c763bb3161366731a5fcb10fe9675",
+            "amendmentReason": "initial complete plan and binding",
+            "plan": "# Repair Clerk script release accounting from request-bound evidence\n\n## Task identity\n**Task ID:** e6f0f9e4-8d6c-4cfd-b5f8-042a63fb96f0\n**Revision:** 1\n**Skill pin:** 5ea3dd706f5b8ab94ab7d9a2ce95365ed678d8acccb7f64cc7b78e178bd0323b\n\n## Scope\nInspect actual Clerk initialization and capture bounded sanitized frame, document, resource, timing and redirect metadata on a real local candidate before repairing accounting. Preserve exact candidate proxy and exactly one successful logical Clerk load per main-document boot. Attribute responses to initiating requests and documents, not the latest response-time boot. Add focused regressions for single/duplicate loads, child frames, reload/delayed responses, wrong proxy and redirects. Application initialization may change only if evidence proves a genuine duplicate. Keep production configuration, authorization and database schema unchanged; do not publish. Reuse the existing release runner, with explicit diagnostic selection only if necessary to run the focused candidate case.\n\n## Regression classification\n**Guard contract:** 1e19c766f4eb453d7a123df93a10ea43925dc520a10f6fa078b9143d1d2bf4a3\n**Form:** normal\n**Material scope:** true\n**Rationale:** Corrects existing release enforcement and its document/request attribution while preserving a strict authentication bootstrap contract.\n\n## Approval evidence\n**Reference:** Owner's attached Clerk script-loading repair instructions in the current conversation\n**Owner direction:** Investigate and repair the Clerk script-loading release check without weakening its guarantee, capture sanitized attribution evidence, add focused regression coverage and run local candidate plus full release validation. Do not publish.\n**Applicability:** Authorizes request/frame/document accounting, bounded diagnostics, necessary evidence-supported initialization repair, tests and local validation only.\n\n## Pre-existing failures to ignore\nNone known at plan time. Treat every failure as a potential regression.\n\n**Flaky-test rule:** A passing retry establishes intermittency, not pre-existing provenance.\n\n## Validation\n**Command:** `test-standard`\n**Why:** The affected release assertion and focused regressions are covered by the existing standard release-contract and compiler steps; additionally run the actual local release-candidate through the required release:build runner.\n**Coverage evidence:** docs/validation/manifest.json; docs/validation/manifest.json clerk-release-contract and typecheck, plus separately requested actual focused candidate and full npm run release:build. Full standard tier remains required and no selected diagnostic substitutes for full release.; supported invocation: TASK_ID=e6f0f9e4-8d6c-4cfd-b5f8-042a63fb96f0 TASK_PLAN_FILE=.local/tasks/e6f0f9e4-8d6c-4cfd-b5f8-042a63fb96f0.md npm run gate:run -- --id e6f0f9e4-8d6c-4cfd-b5f8-042a63fb96f0 --tier test-standard\n**Do not switch tiers:** This task ID is strictly bound to this tier. Other tiers will block execution; changes require a supported amendment.\n\n## Planned guard assertions\n- Exactly one correct main-document load — One exact-proxy JavaScript load passes; two distinct genuine main-document script requests fail even for the same URL; wrong proxy, response status or MIME fails.\n- Correct request-time attribution — Child frames are recorded separately; reloads and late responses retain initiating boot identity; unknown attribution fails closed and duplicate event accounting is rejected.\n- Explain redirects without dropping evidence — Redirect hops remain visible and only a proven linked redirect chain represents one logical load; invalid hop origin/path or incomplete chain fails.\n- Actual candidate validation — Capture sanitized frame, boot, resource, timing and redirect metadata; run focused candidate and full required release and report actual results, without retries until green.\n\n## Regression Guard\n**Covers:** Clerk responses from redirects, different frames or late documents counted as duplicate main-document initialization; genuine same-document duplicates or wrong-proxy loads escaping detection.\n**Test location:** scripts/__tests__/managed-clerk-release.test.mjs\n**What it checks:** Deterministic request/frame/document and redirect cases assert single passes, genuine duplicates/wrong proxy fail, child frames stay separate, and delayed responses remain with their initiating boot; real candidate verifies integration.\n",
+            "planHash": "54df20e595236a5a8c642539ac929b7fa22c9463e41c438c28af3fbb0f75c6ed",
+            "approvalHash": "95f940b2ef51da4832e86a6f9a240be585515dd08af047fbcebe972868839513"
+          },
+          "digest": "3c062429618e21e83c8940b64eb15f0a5ba1c33ca2062716275c68872261dab8"
+        },
+        {
+          "op": "run",
+          "at": "2026-11-07T05:31:12.160Z",
+          "previous": "3c062429618e21e83c8940b64eb15f0a5ba1c33ca2062716275c68872261dab8",
+          "state": {
+            "id": "e6f0f9e4-8d6c-4cfd-b5f8-042a63fb96f0",
+            "createdAt": "2026-11-07T05:23:34.357Z",
+            "status": "sealed",
+            "revision": 1,
+            "tier": "test-standard",
+            "pin": "5ea3dd706f5b8ab94ab7d9a2ce95365ed678d8acccb7f64cc7b78e178bd0323b",
+            "planPath": ".local/tasks/e6f0f9e4-8d6c-4cfd-b5f8-042a63fb96f0.md",
+            "specHash": "c77d8fbe857ee219927a8b336eaef2f0cda62831593572e326df484e5ec1d18e",
+            "runs": [
+              {
+                "id": "e3431741-d35d-4ed4-a840-327dd099728a",
+                "taskId": "e6f0f9e4-8d6c-4cfd-b5f8-042a63fb96f0",
+                "purpose": "diagnostic",
+                "nativeAuthorizationObservation": "NOT_OBSERVED",
+                "state": "RUNNING",
+                "revision": 1,
+                "pin": "5ea3dd706f5b8ab94ab7d9a2ce95365ed678d8acccb7f64cc7b78e178bd0323b",
+                "tier": "test-standard",
+                "planHash": "54df20e595236a5a8c642539ac929b7fa22c9463e41c438c28af3fbb0f75c6ed",
+                "workloadHash": "78b73575d338b3a1d7b39a33d624d29bbb3c763bb3161366731a5fcb10fe9675",
+                "target": {
+                  "head": "d7ae818f5829e3da52bef1a8319f557fbcfa1d09",
+                  "filesHash": "9683b59b9c891ce75e4b02f166437afb4ae97844359aff922d9fed07089c1153"
+                },
+                "startedAt": "2026-11-07T05:31:11.914Z",
+                "cleanupDeadline": "2026-11-07T05:36:14.916Z",
+                "evidencePath": ".local/failure-gate-unified/runs/e3431741-d35d-4ed4-a840-327dd099728a.jsonl",
+                "observations": [],
+                "reportingContext": {
+                  "runtime": {
+                    "node": "20.20.0",
+                    "platform": "linux",
+                    "arch": "x64",
+                    "osReleaseHash": "203f814aac15e67338ee001c847797bd5065f1b06cb807cd9e69e54c185fdd99",
+                    "dependencyLock": "8912c3757224466cc294b573ea4347a44d8008e35d5741911ca5435ba157ec6e",
+                    "implementation": "cc1721d601fda42cb17be538d3eefde9122c2dc2b762dfecf9eb079282dee890"
+                  },
+                  "dirty": true,
+                  "steps": [
+                    {
+                      "key": "70ae759d22f0e6c764ce052df200dc39278450f5adb328badb3c487a182669da",
+                      "label": "clerk-release-contract",
+                      "kind": "test"
+                    }
+                  ],
+                  "omittedSteps": 0
+                }
+              }
+            ],
+            "claim": "clerk-script-request-document-attribution",
+            "spec": {
+              "title": "Repair Clerk script release accounting from request-bound evidence",
+              "scope": "Inspect actual Clerk initialization and capture bounded sanitized frame, document, resource, timing and redirect metadata on a real local candidate before repairing accounting. Preserve exact candidate proxy and exactly one successful logical Clerk load per main-document boot. Attribute responses to initiating requests and documents, not the latest response-time boot. Add focused regressions for single/duplicate loads, child frames, reload/delayed responses, wrong proxy and redirects. Application initialization may change only if evidence proves a genuine duplicate. Keep production configuration, authorization and database schema unchanged; do not publish. Reuse the existing release runner, with explicit diagnostic selection only if necessary to run the focused candidate case.",
+              "tier": "test-standard",
+              "why": "The affected release assertion and focused regressions are covered by the existing standard release-contract and compiler steps; additionally run the actual local release-candidate through the required release:build runner.",
+              "coverage": "docs/validation/manifest.json clerk-release-contract and typecheck, plus separately requested actual focused candidate and full npm run release:build. Full standard tier remains required and no selected diagnostic substitutes for full release.",
+              "approval": {
+                "reference": "Owner's attached Clerk script-loading repair instructions in the current conversation",
+                "direction": "Investigate and repair the Clerk script-loading release check without weakening its guarantee, capture sanitized attribution evidence, add focused regression coverage and run local candidate plus full release validation. Do not publish.",
+                "applicability": "Authorizes request/frame/document accounting, bounded diagnostics, necessary evidence-supported initialization repair, tests and local validation only."
+              },
+              "ignoredBaselines": [],
+              "ownedBaselines": [],
+              "assertions": [
+                {
+                  "requirement": "Exactly one correct main-document load",
+                  "check": "One exact-proxy JavaScript load passes; two distinct genuine main-document script requests fail even for the same URL; wrong proxy, response status or MIME fails."
+                },
+                {
+                  "requirement": "Correct request-time attribution",
+                  "check": "Child frames are recorded separately; reloads and late responses retain initiating boot identity; unknown attribution fails closed and duplicate event accounting is rejected."
+                },
+                {
+                  "requirement": "Explain redirects without dropping evidence",
+                  "check": "Redirect hops remain visible and only a proven linked redirect chain represents one logical load; invalid hop origin/path or incomplete chain fails."
+                },
+                {
+                  "requirement": "Actual candidate validation",
+                  "check": "Capture sanitized frame, boot, resource, timing and redirect metadata; run focused candidate and full required release and report actual results, without retries until green."
+                }
+              ],
+              "guardContract": "1e19c766f4eb453d7a123df93a10ea43925dc520a10f6fa078b9143d1d2bf4a3",
+              "regression": {
+                "form": "normal",
+                "material": true,
+                "rationale": "Corrects existing release enforcement and its document/request attribution while preserving a strict authentication bootstrap contract.",
+                "covers": "Clerk responses from redirects, different frames or late documents counted as duplicate main-document initialization; genuine same-document duplicates or wrong-proxy loads escaping detection.",
+                "testLocation": "scripts/__tests__/managed-clerk-release.test.mjs",
+                "assertion": "Deterministic request/frame/document and redirect cases assert single passes, genuine duplicates/wrong proxy fail, child frames stay separate, and delayed responses remain with their initiating boot; real candidate verifies integration."
+              },
+              "regressionGuard": "**Covers:** Clerk responses from redirects, different frames or late documents counted as duplicate main-document initialization; genuine same-document duplicates or wrong-proxy loads escaping detection.\n**Test location:** scripts/__tests__/managed-clerk-release.test.mjs\n**What it checks:** Deterministic request/frame/document and redirect cases assert single passes, genuine duplicates/wrong proxy fail, child frames stay separate, and delayed responses remain with their initiating boot; real candidate verifies integration."
+            },
+            "workloadHash": "78b73575d338b3a1d7b39a33d624d29bbb3c763bb3161366731a5fcb10fe9675",
+            "amendmentReason": "initial complete plan and binding",
+            "plan": "# Repair Clerk script release accounting from request-bound evidence\n\n## Task identity\n**Task ID:** e6f0f9e4-8d6c-4cfd-b5f8-042a63fb96f0\n**Revision:** 1\n**Skill pin:** 5ea3dd706f5b8ab94ab7d9a2ce95365ed678d8acccb7f64cc7b78e178bd0323b\n\n## Scope\nInspect actual Clerk initialization and capture bounded sanitized frame, document, resource, timing and redirect metadata on a real local candidate before repairing accounting. Preserve exact candidate proxy and exactly one successful logical Clerk load per main-document boot. Attribute responses to initiating requests and documents, not the latest response-time boot. Add focused regressions for single/duplicate loads, child frames, reload/delayed responses, wrong proxy and redirects. Application initialization may change only if evidence proves a genuine duplicate. Keep production configuration, authorization and database schema unchanged; do not publish. Reuse the existing release runner, with explicit diagnostic selection only if necessary to run the focused candidate case.\n\n## Regression classification\n**Guard contract:** 1e19c766f4eb453d7a123df93a10ea43925dc520a10f6fa078b9143d1d2bf4a3\n**Form:** normal\n**Material scope:** true\n**Rationale:** Corrects existing release enforcement and its document/request attribution while preserving a strict authentication bootstrap contract.\n\n## Approval evidence\n**Reference:** Owner's attached Clerk script-loading repair instructions in the current conversation\n**Owner direction:** Investigate and repair the Clerk script-loading release check without weakening its guarantee, capture sanitized attribution evidence, add focused regression coverage and run local candidate plus full release validation. Do not publish.\n**Applicability:** Authorizes request/frame/document accounting, bounded diagnostics, necessary evidence-supported initialization repair, tests and local validation only.\n\n## Pre-existing failures to ignore\nNone known at plan time. Treat every failure as a potential regression.\n\n**Flaky-test rule:** A passing retry establishes intermittency, not pre-existing provenance.\n\n## Validation\n**Command:** `test-standard`\n**Why:** The affected release assertion and focused regressions are covered by the existing standard release-contract and compiler steps; additionally run the actual local release-candidate through the required release:build runner.\n**Coverage evidence:** docs/validation/manifest.json; docs/validation/manifest.json clerk-release-contract and typecheck, plus separately requested actual focused candidate and full npm run release:build. Full standard tier remains required and no selected diagnostic substitutes for full release.; supported invocation: TASK_ID=e6f0f9e4-8d6c-4cfd-b5f8-042a63fb96f0 TASK_PLAN_FILE=.local/tasks/e6f0f9e4-8d6c-4cfd-b5f8-042a63fb96f0.md npm run gate:run -- --id e6f0f9e4-8d6c-4cfd-b5f8-042a63fb96f0 --tier test-standard\n**Do not switch tiers:** This task ID is strictly bound to this tier. Other tiers will block execution; changes require a supported amendment.\n\n## Planned guard assertions\n- Exactly one correct main-document load — One exact-proxy JavaScript load passes; two distinct genuine main-document script requests fail even for the same URL; wrong proxy, response status or MIME fails.\n- Correct request-time attribution — Child frames are recorded separately; reloads and late responses retain initiating boot identity; unknown attribution fails closed and duplicate event accounting is rejected.\n- Explain redirects without dropping evidence — Redirect hops remain visible and only a proven linked redirect chain represents one logical load; invalid hop origin/path or incomplete chain fails.\n- Actual candidate validation — Capture sanitized frame, boot, resource, timing and redirect metadata; run focused candidate and full required release and report actual results, without retries until green.\n\n## Regression Guard\n**Covers:** Clerk responses from redirects, different frames or late documents counted as duplicate main-document initialization; genuine same-document duplicates or wrong-proxy loads escaping detection.\n**Test location:** scripts/__tests__/managed-clerk-release.test.mjs\n**What it checks:** Deterministic request/frame/document and redirect cases assert single passes, genuine duplicates/wrong proxy fail, child frames stay separate, and delayed responses remain with their initiating boot; real candidate verifies integration.\n",
+            "planHash": "54df20e595236a5a8c642539ac929b7fa22c9463e41c438c28af3fbb0f75c6ed",
+            "approvalHash": "95f940b2ef51da4832e86a6f9a240be585515dd08af047fbcebe972868839513"
+          },
+          "digest": "9bf2b27223656b49338903e729dbcfdd0a5ba0234d0299714c9cf5ca0f2b23f6"
+        },
+        {
+          "op": "run",
+          "at": "2026-11-07T05:32:30.249Z",
+          "previous": "9bf2b27223656b49338903e729dbcfdd0a5ba0234d0299714c9cf5ca0f2b23f6",
+          "state": {
+            "id": "e6f0f9e4-8d6c-4cfd-b5f8-042a63fb96f0",
+            "createdAt": "2026-11-07T05:23:34.357Z",
+            "status": "sealed",
+            "revision": 1,
+            "tier": "test-standard",
+            "pin": "5ea3dd706f5b8ab94ab7d9a2ce95365ed678d8acccb7f64cc7b78e178bd0323b",
+            "planPath": ".local/tasks/e6f0f9e4-8d6c-4cfd-b5f8-042a63fb96f0.md",
+            "specHash": "c77d8fbe857ee219927a8b336eaef2f0cda62831593572e326df484e5ec1d18e",
+            "runs": [
+              {
+                "id": "e3431741-d35d-4ed4-a840-327dd099728a",
+                "taskId": "e6f0f9e4-8d6c-4cfd-b5f8-042a63fb96f0",
+                "purpose": "diagnostic",
+                "nativeAuthorizationObservation": "NOT_OBSERVED",
+                "state": "INCOMPLETE",
+                "revision": 1,
+                "pin": "5ea3dd706f5b8ab94ab7d9a2ce95365ed678d8acccb7f64cc7b78e178bd0323b",
+                "tier": "test-standard",
+                "planHash": "54df20e595236a5a8c642539ac929b7fa22c9463e41c438c28af3fbb0f75c6ed",
+                "workloadHash": "78b73575d338b3a1d7b39a33d624d29bbb3c763bb3161366731a5fcb10fe9675",
+                "target": {
+                  "head": "d7ae818f5829e3da52bef1a8319f557fbcfa1d09",
+                  "filesHash": "9683b59b9c891ce75e4b02f166437afb4ae97844359aff922d9fed07089c1153"
+                },
+                "startedAt": "2026-11-07T05:31:11.914Z",
+                "cleanupDeadline": "2026-11-07T05:36:14.916Z",
+                "evidencePath": ".local/failure-gate-unified/runs/e3431741-d35d-4ed4-a840-327dd099728a.jsonl",
+                "observations": [
+                  {
+                    "name": "clerk-release-contract",
+                    "kind": "test",
+                    "command": [
+                      "npm",
+                      "run",
+                      "test:managed-clerk-release-contract"
+                    ],
+                    "purpose": "diagnostic",
+                    "code": 0,
+                    "signal": null,
+                    "cleanupComplete": true,
+                    "durationMs": 43589,
+                    "timedOut": false,
+                    "interrupted": false,
+                    "truncated": false,
+                    "outputBytes": 20600,
+                    "outputHash": "73f150902866fff3abc83286387a60a75bf7382e116a2d7539ad82d490ba3d67",
+                    "outputExcerpt": "gnostic values fail closed and cannot crowd out log tails\n  ---\n  duration_ms: 23.460641\n  ...\n# Subtest: Google role diagnostics expose bounded safe session transitions\nok 44 - Google role diagnostics expose bounded safe session transitions\n  ---\n  duration_ms: 23.605727\n  ...\n# Subtest: Google role diagnostic input rejects unsafe and oversized values\nok 45 - Google role diagnostic input rejects unsafe and oversized values\n  ---\n  duration_ms: 22.005959\n  ...\n# Subtest: maximum valid diagnostic input preserves every bounded section\nok 46 - maximum valid diagnostic input preserves every bounded section\n  ---\n  duration_ms: 19.570782\n  ...\n# Subtest: smoke proves proxy, cookie-only API, protected pages, and sign-out\nok 47 - smoke proves proxy, cookie-only API, protected pages, and sign-out\n  ---\n  duration_ms: 0.440468\n  ...\n# Subtest: Google role smoke requires an active Clerk session and emits only coarse state\nok 48 - Google role smoke requires an active Clerk session and emits only coarse state\n  ---\n  duration_ms: 0.43005\n  ...\n# Subtest: Clerk-only auth leaves no tester session or password machinery\nok 49 - Clerk-only auth leaves no tester session or password machinery\n  ---\n  duration_ms: 3.932234\n  ...\n# Subtest: legacy reconciliation retains one Admin and removes non-Admin-owned data\nok 50 - legacy reconciliation retains one Admin and removes non-Admin-owned data\n  ---\n  duration_ms: 0.214827\n  ...\n# Subtest: managed Clerk reset retains the selected Admin and removes every other account\nok 51 - managed Clerk reset retains the selected Admin and removes every other account\n  ---\n  duration_ms: 0.592053\n  ...\n# Subtest: managed Clerk object cleanup is retryable, verified, and path-safe\nok 52 - managed Clerk object cleanup is retryable, verified, and path-safe\n  ---\n  duration_ms: 1.713867\n  ...\n# Subtest: managed Clerk reset SQL filters both local and Clerk identity references\nok 53 - managed Clerk reset SQL filters both local and Clerk identity references\n  ---\n  duration_ms: 63.0268\n  ...\n# Subtest: workspace config does not pin Clerk credentials or a tenant\nok 54 - workspace config does not pin Clerk credentials or a tenant\n  ---\n  duration_ms: 0.200921\n  ...\n# Subtest: published release workflow passes protected inputs only through the environment\nok 55 - published release workflow passes protected inputs only through the environment\n  ---\n  duration_ms: 0.236777\n  ...\n# Subtest: post-merge rejects a closed-stdin Drizzle prompt even when push exits 0\nok 56 - post-merge rejects a closed-stdin Drizzle prompt even when push exits 0\n  ---\n  duration_ms: 838.589294\n  ...\n# Subtest: release target identity ignores credentials and equivalent URL spelling\nok 57 - release target identity ignores credentials and equivalent URL spelling\n  ---\n  duration_ms: 1.555043\n  ...\n# Subtest: schema contract rejects a source that Drizzle cannot load\nok 58 - schema contract rejects a source that Drizzle cannot load\n  ---\n  duration_ms: 2775.071784\n  ...\n# Subtest: migration contract rejects malformed SQL instead of accepting non-empty text\nok 59 - migration contract rejects malformed SQL instead of accepting non-empty text\n  ---\n  duration_ms: 24.89481\n  ...\n# Subtest: migration contract rejects duplicate journal identities\nok 60 - migration contract rejects duplicate journal identities\n  ---\n  duration_ms: 32.528162\n  ...\n# Subtest: migration contract rejects journal order that moves backward\nok 61 - migration contract rejects journal order that moves backward\n  ---\n  duration_ms: 42.269378\n  ...\n# Subtest: release target fails closed when endpoint aliases cannot be proven distinct\nok 62 - release target fails closed when endpoint aliases cannot be proven distinct\n  ---\n  duration_ms: 0.477328\n  ...\n# Subtest: release target must be explicit, valid, and a different database\nok 63 - release target must be explicit, valid, and a different database\n  ---\n  duration_ms: 0.379329\n  ...\n# Subtest: unsafe release target stops schema preparation before the first DDL command\nok 64 - unsafe release target stops schema preparation before the first DDL command\n  ---\n  duration_ms: 289.474555\n  ...\n# Subtest: schema preflight fails before release fixtures when users.role is absent\nok 65 - schema preflight fails before release fixtures when users.role is absent\n  ---\n  duration_ms: 19.657831\n  ...\n# Subtest: schema preflight fails before release fixtures when durable Clerk identity mapping is absent\nok 66 - schema preflight fails before release fixtures when durable Clerk identity mapping is absent\n  ---\n  duration_ms: 12.189917\n  ...\n# Subtest: schema preflight accepts the reviewed current auth schema\nok 67 - schema preflight accepts the reviewed current auth schema\n  ---\n  duration_ms: 21.702563\n  ...\n# Subtest: schema preflight rejects legacy tester objects and sessions\nok 68 - schema preflight rejects legacy tester objects and sessions\n  ---\n  duration_ms: 13.999997\n  ...\n# Subtest: publishing schema comparison reports structural drift\nok 69 - publishing schema comparison reports structural drift\n  ---\n  duration_ms: 34.452853\n  ...\n# Subtest: publication accepts an already-current schema without a transition\nok 70 - publication accepts an already-current schema without a transition\n  ---\n  duration_ms: 36.579394\n  ...\n# Subtest: publication fingerprint uses canonical index order, not the database collation\nok 71 - publication fingerprint uses canonical index order, not the database collation\n  ---\n  duration_ms: 0.650563\n  ...\n# Subtest: publication accepts only the exact reviewed legacy and candidate pair\nok 72 - publication accepts only the exact reviewed legacy and candidate pair\n  ---\n  duration_ms: 134.546638\n  ...\n# Subtest: release-critical migration SQL executes against an isolated PostgreSQL target\nok 73 - release-critical migration SQL executes against an isolated PostgreSQL target\n  ---\n  duration_ms: 4629.925198\n  ...\n1..73\n# tests 85\n# suites 0\n# pass 85\n# fail 0\n# cancelled 0\n# skipped 0\n# todo 0\n# duration_ms 41133.606384\nTAP version 13\n# Subtest: direct preview uses the configured tenant instead of deriving from preview host\nok 1 - direct preview uses the configured tenant instead of deriving from preview host\n  ---\n  duration_ms: 1.059695\n  ...\n# Subtest: production proxy keeps the configured tenant behind the exact bounded path\nok 2 - production proxy keeps the configured tenant behind the exact bounded path\n  ---\n  duration_ms: 0.280475\n  ...\n# Subtest: bootstrap reports missing and malformed fields without values\nok 3 - bootstrap reports missing and malformed fields without values\n  ---\n  duration_ms: 0.541356\n  ...\n# Subtest: server direct and proxy modes use the same environment contract\nok 4 - server direct and proxy modes use the same environment contract\n  ---\n  duration_ms: 0.591525\n  ...\n# Subtest: production proxy and release testing transport share the trusted Clerk origin\nok 5 - production proxy and release testing transport share the trusted Clerk origin\n  ---\n  duration_ms: 0.758777\n  ...\n# Subtest: production proxy and release testing transport share the canonical proxy path\nok 6 - production proxy and release testing transport share the canonical proxy path\n  ---\n  duration_ms: 0.117437\n  ...\n# Subtest: controlled upstream contract verifies Clerk path, headers, response, and streaming\nok 7 - controlled upstream contract verifies Clerk path, headers, response, and streaming\n  ---\n  duration_ms: 69.415063\n  ...\n# Subtest: testing-token transport covers the Clerk sign-in and client-trust sequence through the canonical candidate\nok 8 - testing-token transport covers the Clerk sign-in and client-trust sequence through the canonical candidate\n  ---\n  duration_ms: 33.51027\n  ...\n# Subtest: secret fill failures do not retain the supplied value\nok 9 - secret fill failures do not retain the supplied value\n  ---\n  duration_ms: 2.146608\n  ...\n1..9\n# tests 9\n# suites 0\n# pass 9\n# fail 0\n# cancelled 0\n# skipped 0\n# todo 0\n# duration_ms 1590.240243\n",
+                    "result": "PASS"
+                  }
+                ],
+                "reportingContext": {
+                  "runtime": {
+                    "node": "20.20.0",
+                    "platform": "linux",
+                    "arch": "x64",
+                    "osReleaseHash": "203f814aac15e67338ee001c847797bd5065f1b06cb807cd9e69e54c185fdd99",
+                    "dependencyLock": "8912c3757224466cc294b573ea4347a44d8008e35d5741911ca5435ba157ec6e",
+                    "implementation": "cc1721d601fda42cb17be538d3eefde9122c2dc2b762dfecf9eb079282dee890"
+                  },
+                  "dirty": true,
+                  "steps": [
+                    {
+                      "key": "70ae759d22f0e6c764ce052df200dc39278450f5adb328badb3c487a182669da",
+                      "label": "clerk-release-contract",
+                      "kind": "test"
+                    }
+                  ],
+                  "omittedSteps": 0
+                },
+                "notReached": [],
+                "targetAfter": {
+                  "head": "d7ae818f5829e3da52bef1a8319f557fbcfa1d09",
+                  "filesHash": "9683b59b9c891ce75e4b02f166437afb4ae97844359aff922d9fed07089c1153"
+                },
+                "reason": "filtered diagnostic cannot satisfy full-tier completion; a passing retry establishes intermittency only, not pre-existing provenance",
+                "finishedAt": "2026-11-07T05:32:30.249Z",
+                "interrupted": false
+              }
+            ],
+            "claim": "clerk-script-request-document-attribution",
+            "spec": {
+              "title": "Repair Clerk script release accounting from request-bound evidence",
+              "scope": "Inspect actual Clerk initialization and capture bounded sanitized frame, document, resource, timing and redirect metadata on a real local candidate before repairing accounting. Preserve exact candidate proxy and exactly one successful logical Clerk load per main-document boot. Attribute responses to initiating requests and documents, not the latest response-time boot. Add focused regressions for single/duplicate loads, child frames, reload/delayed responses, wrong proxy and redirects. Application initialization may change only if evidence proves a genuine duplicate. Keep production configuration, authorization and database schema unchanged; do not publish. Reuse the existing release runner, with explicit diagnostic selection only if necessary to run the focused candidate case.",
+              "tier": "test-standard",
+              "why": "The affected release assertion and focused regressions are covered by the existing standard release-contract and compiler steps; additionally run the actual local release-candidate through the required release:build runner.",
+              "coverage": "docs/validation/manifest.json clerk-release-contract and typecheck, plus separately requested actual focused candidate and full npm run release:build. Full standard tier remains required and no selected diagnostic substitutes for full release.",
+              "approval": {
+                "reference": "Owner's attached Clerk script-loading repair instructions in the current conversation",
+                "direction": "Investigate and repair the Clerk script-loading release check without weakening its guarantee, capture sanitized attribution evidence, add focused regression coverage and run local candidate plus full release validation. Do not publish.",
+                "applicability": "Authorizes request/frame/document accounting, bounded diagnostics, necessary evidence-supported initialization repair, tests and local validation only."
+              },
+              "ignoredBaselines": [],
+              "ownedBaselines": [],
+              "assertions": [
+                {
+                  "requirement": "Exactly one correct main-document load",
+                  "check": "One exact-proxy JavaScript load passes; two distinct genuine main-document script requests fail even for the same URL; wrong proxy, response status or MIME fails."
+                },
+                {
+                  "requirement": "Correct request-time attribution",
+                  "check": "Child frames are recorded separately; reloads and late responses retain initiating boot identity; unknown attribution fails closed and duplicate event accounting is rejected."
+                },
+                {
+                  "requirement": "Explain redirects without dropping evidence",
+                  "check": "Redirect hops remain visible and only a proven linked redirect chain represents one logical load; invalid hop origin/path or incomplete chain fails."
+                },
+                {
+                  "requirement": "Actual candidate validation",
+                  "check": "Capture sanitized frame, boot, resource, timing and redirect metadata; run focused candidate and full required release and report actual results, without retries until green."
+                }
+              ],
+              "guardContract": "1e19c766f4eb453d7a123df93a10ea43925dc520a10f6fa078b9143d1d2bf4a3",
+              "regression": {
+                "form": "normal",
+                "material": true,
+                "rationale": "Corrects existing release enforcement and its document/request attribution while preserving a strict authentication bootstrap contract.",
+                "covers": "Clerk responses from redirects, different frames or late documents counted as duplicate main-document initialization; genuine same-document duplicates or wrong-proxy loads escaping detection.",
+                "testLocation": "scripts/__tests__/managed-clerk-release.test.mjs",
+                "assertion": "Deterministic request/frame/document and redirect cases assert single passes, genuine duplicates/wrong proxy fail, child frames stay separate, and delayed responses remain with their initiating boot; real candidate verifies integration."
+              },
+              "regressionGuard": "**Covers:** Clerk responses from redirects, different frames or late documents counted as duplicate main-document initialization; genuine same-document duplicates or wrong-proxy loads escaping detection.\n**Test location:** scripts/__tests__/managed-clerk-release.test.mjs\n**What it checks:** Deterministic request/frame/document and redirect cases assert single passes, genuine duplicates/wrong proxy fail, child frames stay separate, and delayed responses remain with their initiating boot; real candidate verifies integration."
+            },
+            "workloadHash": "78b73575d338b3a1d7b39a33d624d29bbb3c763bb3161366731a5fcb10fe9675",
+            "amendmentReason": "initial complete plan and binding",
+            "plan": "# Repair Clerk script release accounting from request-bound evidence\n\n## Task identity\n**Task ID:** e6f0f9e4-8d6c-4cfd-b5f8-042a63fb96f0\n**Revision:** 1\n**Skill pin:** 5ea3dd706f5b8ab94ab7d9a2ce95365ed678d8acccb7f64cc7b78e178bd0323b\n\n## Scope\nInspect actual Clerk initialization and capture bounded sanitized frame, document, resource, timing and redirect metadata on a real local candidate before repairing accounting. Preserve exact candidate proxy and exactly one successful logical Clerk load per main-document boot. Attribute responses to initiating requests and documents, not the latest response-time boot. Add focused regressions for single/duplicate loads, child frames, reload/delayed responses, wrong proxy and redirects. Application initialization may change only if evidence proves a genuine duplicate. Keep production configuration, authorization and database schema unchanged; do not publish. Reuse the existing release runner, with explicit diagnostic selection only if necessary to run the focused candidate case.\n\n## Regression classification\n**Guard contract:** 1e19c766f4eb453d7a123df93a10ea43925dc520a10f6fa078b9143d1d2bf4a3\n**Form:** normal\n**Material scope:** true\n**Rationale:** Corrects existing release enforcement and its document/request attribution while preserving a strict authentication bootstrap contract.\n\n## Approval evidence\n**Reference:** Owner's attached Clerk script-loading repair instructions in the current conversation\n**Owner direction:** Investigate and repair the Clerk script-loading release check without weakening its guarantee, capture sanitized attribution evidence, add focused regression coverage and run local candidate plus full release validation. Do not publish.\n**Applicability:** Authorizes request/frame/document accounting, bounded diagnostics, necessary evidence-supported initialization repair, tests and local validation only.\n\n## Pre-existing failures to ignore\nNone known at plan time. Treat every failure as a potential regression.\n\n**Flaky-test rule:** A passing retry establishes intermittency, not pre-existing provenance.\n\n## Validation\n**Command:** `test-standard`\n**Why:** The affected release assertion and focused regressions are covered by the existing standard release-contract and compiler steps; additionally run the actual local release-candidate through the required release:build runner.\n**Coverage evidence:** docs/validation/manifest.json; docs/validation/manifest.json clerk-release-contract and typecheck, plus separately requested actual focused candidate and full npm run release:build. Full standard tier remains required and no selected diagnostic substitutes for full release.; supported invocation: TASK_ID=e6f0f9e4-8d6c-4cfd-b5f8-042a63fb96f0 TASK_PLAN_FILE=.local/tasks/e6f0f9e4-8d6c-4cfd-b5f8-042a63fb96f0.md npm run gate:run -- --id e6f0f9e4-8d6c-4cfd-b5f8-042a63fb96f0 --tier test-standard\n**Do not switch tiers:** This task ID is strictly bound to this tier. Other tiers will block execution; changes require a supported amendment.\n\n## Planned guard assertions\n- Exactly one correct main-document load — One exact-proxy JavaScript load passes; two distinct genuine main-document script requests fail even for the same URL; wrong proxy, response status or MIME fails.\n- Correct request-time attribution — Child frames are recorded separately; reloads and late responses retain initiating boot identity; unknown attribution fails closed and duplicate event accounting is rejected.\n- Explain redirects without dropping evidence — Redirect hops remain visible and only a proven linked redirect chain represents one logical load; invalid hop origin/path or incomplete chain fails.\n- Actual candidate validation — Capture sanitized frame, boot, resource, timing and redirect metadata; run focused candidate and full required release and report actual results, without retries until green.\n\n## Regression Guard\n**Covers:** Clerk responses from redirects, different frames or late documents counted as duplicate main-document initialization; genuine same-document duplicates or wrong-proxy loads escaping detection.\n**Test location:** scripts/__tests__/managed-clerk-release.test.mjs\n**What it checks:** Deterministic request/frame/document and redirect cases assert single passes, genuine duplicates/wrong proxy fail, child frames stay separate, and delayed responses remain with their initiating boot; real candidate verifies integration.\n",
+            "planHash": "54df20e595236a5a8c642539ac929b7fa22c9463e41c438c28af3fbb0f75c6ed",
+            "approvalHash": "95f940b2ef51da4832e86a6f9a240be585515dd08af047fbcebe972868839513"
+          },
+          "digest": "32c840ea4b2399537d9ee6cc139947a59db7a0f5d3b3bc9b656420be1e87a79d"
+        },
+        {
+          "op": "run",
+          "at": "2026-11-07T05:35:34.353Z",
+          "previous": "32c840ea4b2399537d9ee6cc139947a59db7a0f5d3b3bc9b656420be1e87a79d",
+          "state": {
+            "id": "e6f0f9e4-8d6c-4cfd-b5f8-042a63fb96f0",
+            "createdAt": "2026-11-07T05:23:34.357Z",
+            "status": "sealed",
+            "revision": 1,
+            "tier": "test-standard",
+            "pin": "5ea3dd706f5b8ab94ab7d9a2ce95365ed678d8acccb7f64cc7b78e178bd0323b",
+            "planPath": ".local/tasks/e6f0f9e4-8d6c-4cfd-b5f8-042a63fb96f0.md",
+            "specHash": "c77d8fbe857ee219927a8b336eaef2f0cda62831593572e326df484e5ec1d18e",
+            "runs": [
+              {
+                "id": "e3431741-d35d-4ed4-a840-327dd099728a",
+                "taskId": "e6f0f9e4-8d6c-4cfd-b5f8-042a63fb96f0",
+                "purpose": "diagnostic",
+                "nativeAuthorizationObservation": "NOT_OBSERVED",
+                "state": "INCOMPLETE",
+                "revision": 1,
+                "pin": "5ea3dd706f5b8ab94ab7d9a2ce95365ed678d8acccb7f64cc7b78e178bd0323b",
+                "tier": "test-standard",
+                "planHash": "54df20e595236a5a8c642539ac929b7fa22c9463e41c438c28af3fbb0f75c6ed",
+                "workloadHash": "78b73575d338b3a1d7b39a33d624d29bbb3c763bb3161366731a5fcb10fe9675",
+                "target": {
+                  "head": "d7ae818f5829e3da52bef1a8319f557fbcfa1d09",
+                  "filesHash": "9683b59b9c891ce75e4b02f166437afb4ae97844359aff922d9fed07089c1153"
+                },
+                "startedAt": "2026-11-07T05:31:11.914Z",
+                "cleanupDeadline": "2026-11-07T05:36:14.916Z",
+                "evidencePath": ".local/failure-gate-unified/runs/e3431741-d35d-4ed4-a840-327dd099728a.jsonl",
+                "observations": [
+                  {
+                    "name": "clerk-release-contract",
+                    "kind": "test",
+                    "command": [
+                      "npm",
+                      "run",
+                      "test:managed-clerk-release-contract"
+                    ],
+                    "purpose": "diagnostic",
+                    "code": 0,
+                    "signal": null,
+                    "cleanupComplete": true,
+                    "durationMs": 43589,
+                    "timedOut": false,
+                    "interrupted": false,
+                    "truncated": false,
+                    "outputBytes": 20600,
+                    "outputHash": "73f150902866fff3abc83286387a60a75bf7382e116a2d7539ad82d490ba3d67",
+                    "outputExcerpt": "gnostic values fail closed and cannot crowd out log tails\n  ---\n  duration_ms: 23.460641\n  ...\n# Subtest: Google role diagnostics expose bounded safe session transitions\nok 44 - Google role diagnostics expose bounded safe session transitions\n  ---\n  duration_ms: 23.605727\n  ...\n# Subtest: Google role diagnostic input rejects unsafe and oversized values\nok 45 - Google role diagnostic input rejects unsafe and oversized values\n  ---\n  duration_ms: 22.005959\n  ...\n# Subtest: maximum valid diagnostic input preserves every bounded section\nok 46 - maximum valid diagnostic input preserves every bounded section\n  ---\n  duration_ms: 19.570782\n  ...\n# Subtest: smoke proves proxy, cookie-only API, protected pages, and sign-out\nok 47 - smoke proves proxy, cookie-only API, protected pages, and sign-out\n  ---\n  duration_ms: 0.440468\n  ...\n# Subtest: Google role smoke requires an active Clerk session and emits only coarse state\nok 48 - Google role smoke requires an active Clerk session and emits only coarse state\n  ---\n  duration_ms: 0.43005\n  ...\n# Subtest: Clerk-only auth leaves no tester session or password machinery\nok 49 - Clerk-only auth leaves no tester session or password machinery\n  ---\n  duration_ms: 3.932234\n  ...\n# Subtest: legacy reconciliation retains one Admin and removes non-Admin-owned data\nok 50 - legacy reconciliation retains one Admin and removes non-Admin-owned data\n  ---\n  duration_ms: 0.214827\n  ...\n# Subtest: managed Clerk reset retains the selected Admin and removes every other account\nok 51 - managed Clerk reset retains the selected Admin and removes every other account\n  ---\n  duration_ms: 0.592053\n  ...\n# Subtest: managed Clerk object cleanup is retryable, verified, and path-safe\nok 52 - managed Clerk object cleanup is retryable, verified, and path-safe\n  ---\n  duration_ms: 1.713867\n  ...\n# Subtest: managed Clerk reset SQL filters both local and Clerk identity references\nok 53 - managed Clerk reset SQL filters both local and Clerk identity references\n  ---\n  duration_ms: 63.0268\n  ...\n# Subtest: workspace config does not pin Clerk credentials or a tenant\nok 54 - workspace config does not pin Clerk credentials or a tenant\n  ---\n  duration_ms: 0.200921\n  ...\n# Subtest: published release workflow passes protected inputs only through the environment\nok 55 - published release workflow passes protected inputs only through the environment\n  ---\n  duration_ms: 0.236777\n  ...\n# Subtest: post-merge rejects a closed-stdin Drizzle prompt even when push exits 0\nok 56 - post-merge rejects a closed-stdin Drizzle prompt even when push exits 0\n  ---\n  duration_ms: 838.589294\n  ...\n# Subtest: release target identity ignores credentials and equivalent URL spelling\nok 57 - release target identity ignores credentials and equivalent URL spelling\n  ---\n  duration_ms: 1.555043\n  ...\n# Subtest: schema contract rejects a source that Drizzle cannot load\nok 58 - schema contract rejects a source that Drizzle cannot load\n  ---\n  duration_ms: 2775.071784\n  ...\n# Subtest: migration contract rejects malformed SQL instead of accepting non-empty text\nok 59 - migration contract rejects malformed SQL instead of accepting non-empty text\n  ---\n  duration_ms: 24.89481\n  ...\n# Subtest: migration contract rejects duplicate journal identities\nok 60 - migration contract rejects duplicate journal identities\n  ---\n  duration_ms: 32.528162\n  ...\n# Subtest: migration contract rejects journal order that moves backward\nok 61 - migration contract rejects journal order that moves backward\n  ---\n  duration_ms: 42.269378\n  ...\n# Subtest: release target fails closed when endpoint aliases cannot be proven distinct\nok 62 - release target fails closed when endpoint aliases cannot be proven distinct\n  ---\n  duration_ms: 0.477328\n  ...\n# Subtest: release target must be explicit, valid, and a different database\nok 63 - release target must be explicit, valid, and a different database\n  ---\n  duration_ms: 0.379329\n  ...\n# Subtest: unsafe release target stops schema preparation before the first DDL command\nok 64 - unsafe release target stops schema preparation before the first DDL command\n  ---\n  duration_ms: 289.474555\n  ...\n# Subtest: schema preflight fails before release fixtures when users.role is absent\nok 65 - schema preflight fails before release fixtures when users.role is absent\n  ---\n  duration_ms: 19.657831\n  ...\n# Subtest: schema preflight fails before release fixtures when durable Clerk identity mapping is absent\nok 66 - schema preflight fails before release fixtures when durable Clerk identity mapping is absent\n  ---\n  duration_ms: 12.189917\n  ...\n# Subtest: schema preflight accepts the reviewed current auth schema\nok 67 - schema preflight accepts the reviewed current auth schema\n  ---\n  duration_ms: 21.702563\n  ...\n# Subtest: schema preflight rejects legacy tester objects and sessions\nok 68 - schema preflight rejects legacy tester objects and sessions\n  ---\n  duration_ms: 13.999997\n  ...\n# Subtest: publishing schema comparison reports structural drift\nok 69 - publishing schema comparison reports structural drift\n  ---\n  duration_ms: 34.452853\n  ...\n# Subtest: publication accepts an already-current schema without a transition\nok 70 - publication accepts an already-current schema without a transition\n  ---\n  duration_ms: 36.579394\n  ...\n# Subtest: publication fingerprint uses canonical index order, not the database collation\nok 71 - publication fingerprint uses canonical index order, not the database collation\n  ---\n  duration_ms: 0.650563\n  ...\n# Subtest: publication accepts only the exact reviewed legacy and candidate pair\nok 72 - publication accepts only the exact reviewed legacy and candidate pair\n  ---\n  duration_ms: 134.546638\n  ...\n# Subtest: release-critical migration SQL executes against an isolated PostgreSQL target\nok 73 - release-critical migration SQL executes against an isolated PostgreSQL target\n  ---\n  duration_ms: 4629.925198\n  ...\n1..73\n# tests 85\n# suites 0\n# pass 85\n# fail 0\n# cancelled 0\n# skipped 0\n# todo 0\n# duration_ms 41133.606384\nTAP version 13\n# Subtest: direct preview uses the configured tenant instead of deriving from preview host\nok 1 - direct preview uses the configured tenant instead of deriving from preview host\n  ---\n  duration_ms: 1.059695\n  ...\n# Subtest: production proxy keeps the configured tenant behind the exact bounded path\nok 2 - production proxy keeps the configured tenant behind the exact bounded path\n  ---\n  duration_ms: 0.280475\n  ...\n# Subtest: bootstrap reports missing and malformed fields without values\nok 3 - bootstrap reports missing and malformed fields without values\n  ---\n  duration_ms: 0.541356\n  ...\n# Subtest: server direct and proxy modes use the same environment contract\nok 4 - server direct and proxy modes use the same environment contract\n  ---\n  duration_ms: 0.591525\n  ...\n# Subtest: production proxy and release testing transport share the trusted Clerk origin\nok 5 - production proxy and release testing transport share the trusted Clerk origin\n  ---\n  duration_ms: 0.758777\n  ...\n# Subtest: production proxy and release testing transport share the canonical proxy path\nok 6 - production proxy and release testing transport share the canonical proxy path\n  ---\n  duration_ms: 0.117437\n  ...\n# Subtest: controlled upstream contract verifies Clerk path, headers, response, and streaming\nok 7 - controlled upstream contract verifies Clerk path, headers, response, and streaming\n  ---\n  duration_ms: 69.415063\n  ...\n# Subtest: testing-token transport covers the Clerk sign-in and client-trust sequence through the canonical candidate\nok 8 - testing-token transport covers the Clerk sign-in and client-trust sequence through the canonical candidate\n  ---\n  duration_ms: 33.51027\n  ...\n# Subtest: secret fill failures do not retain the supplied value\nok 9 - secret fill failures do not retain the supplied value\n  ---\n  duration_ms: 2.146608\n  ...\n1..9\n# tests 9\n# suites 0\n# pass 9\n# fail 0\n# cancelled 0\n# skipped 0\n# todo 0\n# duration_ms 1590.240243\n",
+                    "result": "PASS"
+                  }
+                ],
+                "reportingContext": {
+                  "runtime": {
+                    "node": "20.20.0",
+                    "platform": "linux",
+                    "arch": "x64",
+                    "osReleaseHash": "203f814aac15e67338ee001c847797bd5065f1b06cb807cd9e69e54c185fdd99",
+                    "dependencyLock": "8912c3757224466cc294b573ea4347a44d8008e35d5741911ca5435ba157ec6e",
+                    "implementation": "cc1721d601fda42cb17be538d3eefde9122c2dc2b762dfecf9eb079282dee890"
+                  },
+                  "dirty": true,
+                  "steps": [
+                    {
+                      "key": "70ae759d22f0e6c764ce052df200dc39278450f5adb328badb3c487a182669da",
+                      "label": "clerk-release-contract",
+                      "kind": "test"
+                    }
+                  ],
+                  "omittedSteps": 0
+                },
+                "notReached": [],
+                "targetAfter": {
+                  "head": "d7ae818f5829e3da52bef1a8319f557fbcfa1d09",
+                  "filesHash": "9683b59b9c891ce75e4b02f166437afb4ae97844359aff922d9fed07089c1153"
+                },
+                "reason": "filtered diagnostic cannot satisfy full-tier completion; a passing retry establishes intermittency only, not pre-existing provenance",
+                "finishedAt": "2026-11-07T05:32:30.249Z",
+                "interrupted": false
+              },
+              {
+                "id": "47a0ce64-3755-4a18-a6b4-e6f7017b8326",
+                "taskId": "e6f0f9e4-8d6c-4cfd-b5f8-042a63fb96f0",
+                "purpose": "bound-tier",
+                "nativeAuthorizationObservation": "NOT_OBSERVED",
+                "state": "RUNNING",
+                "revision": 1,
+                "pin": "5ea3dd706f5b8ab94ab7d9a2ce95365ed678d8acccb7f64cc7b78e178bd0323b",
+                "tier": "test-standard",
+                "planHash": "54df20e595236a5a8c642539ac929b7fa22c9463e41c438c28af3fbb0f75c6ed",
+                "workloadHash": "78b73575d338b3a1d7b39a33d624d29bbb3c763bb3161366731a5fcb10fe9675",
+                "target": {
+                  "head": "d7ae818f5829e3da52bef1a8319f557fbcfa1d09",
+                  "filesHash": "370a53c345c64f4f862756f14f09ba5ebf6e0d3a8f086d1c129c9543e8190a33"
+                },
+                "startedAt": "2026-11-07T05:35:34.338Z",
+                "cleanupDeadline": "2026-11-07T05:40:37.338Z",
+                "evidencePath": ".local/failure-gate-unified/runs/47a0ce64-3755-4a18-a6b4-e6f7017b8326.jsonl",
+                "observations": [],
+                "reportingContext": {
+                  "runtime": {
+                    "node": "20.20.0",
+                    "platform": "linux",
+                    "arch": "x64",
+                    "osReleaseHash": "203f814aac15e67338ee001c847797bd5065f1b06cb807cd9e69e54c185fdd99",
+                    "dependencyLock": "8912c3757224466cc294b573ea4347a44d8008e35d5741911ca5435ba157ec6e",
+                    "implementation": "cc1721d601fda42cb17be538d3eefde9122c2dc2b762dfecf9eb079282dee890"
+                  },
+                  "dirty": true,
+                  "steps": [
+                    {
+                      "key": "26f3bcbc850934e4bf7fc57e8f09314d7335d81b30f6221aee76db6f54567be2",
+                      "label": "typecheck",
+                      "kind": "typecheck"
+                    },
+                    {
+                      "key": "4e6d944e7fe5744cd443b2f6f8d8bc4a22386f7b40bcad818ba846a3669c13b1",
+                      "label": "storage-lint",
+                      "kind": "lint"
+                    },
+                    {
+                      "key": "2404b67ebab10dc1fde89a83511d40e500a79d1a6f3f3a0410f21f1fc0195f01",
+                      "label": "port-reference-scan",
+                      "kind": "lint"
+                    },
+                    {
+                      "key": "6d4cd3b918d4765ccf16b21f9142516c7d557130fabd3be836d8b942c01d133a",
+                      "label": "storage-lint-contract",
+                      "kind": "test"
+                    },
+                    {
+                      "key": "c9c8d20ae90ac03aca36dd2372b57e4a3698859de7320bd54d813a52412b2720",
+                      "label": "unit-tests",
+                      "kind": "test"
+                    },
+                    {
+                      "key": "e46f94fd7b1c6b3f98588f4a00ccc03dc3d5514b5839527db1732939861b8e1c",
+                      "label": "clerk-release-contract",
+                      "kind": "test"
+                    },
+                    {
+                      "key": "edbcb79d17713eb0bb48eaee14ab132f90c48366d6f26ec983f2214e66803c8d",
+                      "label": "vite-hmr-tests",
+                      "kind": "test"
+                    },
+                    {
+                      "key": "8d2522e86d6ed92f2bfa3e84e13be0cf49f7b9e493f1fff33432bad4069420f9",
+                      "label": "manifest-parity",
+                      "kind": "lint"
+                    }
+                  ],
+                  "omittedSteps": 0
+                }
+              }
+            ],
+            "claim": "clerk-script-request-document-attribution",
+            "spec": {
+              "title": "Repair Clerk script release accounting from request-bound evidence",
+              "scope": "Inspect actual Clerk initialization and capture bounded sanitized frame, document, resource, timing and redirect metadata on a real local candidate before repairing accounting. Preserve exact candidate proxy and exactly one successful logical Clerk load per main-document boot. Attribute responses to initiating requests and documents, not the latest response-time boot. Add focused regressions for single/duplicate loads, child frames, reload/delayed responses, wrong proxy and redirects. Application initialization may change only if evidence proves a genuine duplicate. Keep production configuration, authorization and database schema unchanged; do not publish. Reuse the existing release runner, with explicit diagnostic selection only if necessary to run the focused candidate case.",
+              "tier": "test-standard",
+              "why": "The affected release assertion and focused regressions are covered by the existing standard release-contract and compiler steps; additionally run the actual local release-candidate through the required release:build runner.",
+              "coverage": "docs/validation/manifest.json clerk-release-contract and typecheck, plus separately requested actual focused candidate and full npm run release:build. Full standard tier remains required and no selected diagnostic substitutes for full release.",
+              "approval": {
+                "reference": "Owner's attached Clerk script-loading repair instructions in the current conversation",
+                "direction": "Investigate and repair the Clerk script-loading release check without weakening its guarantee, capture sanitized attribution evidence, add focused regression coverage and run local candidate plus full release validation. Do not publish.",
+                "applicability": "Authorizes request/frame/document accounting, bounded diagnostics, necessary evidence-supported initialization repair, tests and local validation only."
+              },
+              "ignoredBaselines": [],
+              "ownedBaselines": [],
+              "assertions": [
+                {
+                  "requirement": "Exactly one correct main-document load",
+                  "check": "One exact-proxy JavaScript load passes; two distinct genuine main-document script requests fail even for the same URL; wrong proxy, response status or MIME fails."
+                },
+                {
+                  "requirement": "Correct request-time attribution",
+                  "check": "Child frames are recorded separately; reloads and late responses retain initiating boot identity; unknown attribution fails closed and duplicate event accounting is rejected."
+                },
+                {
+                  "requirement": "Explain redirects without dropping evidence",
+                  "check": "Redirect hops remain visible and only a proven linked redirect chain represents one logical load; invalid hop origin/path or incomplete chain fails."
+                },
+                {
+                  "requirement": "Actual candidate validation",
+                  "check": "Capture sanitized frame, boot, resource, timing and redirect metadata; run focused candidate and full required release and report actual results, without retries until green."
+                }
+              ],
+              "guardContract": "1e19c766f4eb453d7a123df93a10ea43925dc520a10f6fa078b9143d1d2bf4a3",
+              "regression": {
+                "form": "normal",
+                "material": true,
+                "rationale": "Corrects existing release enforcement and its document/request attribution while preserving a strict authentication bootstrap contract.",
+                "covers": "Clerk responses from redirects, different frames or late documents counted as duplicate main-document initialization; genuine same-document duplicates or wrong-proxy loads escaping detection.",
+                "testLocation": "scripts/__tests__/managed-clerk-release.test.mjs",
+                "assertion": "Deterministic request/frame/document and redirect cases assert single passes, genuine duplicates/wrong proxy fail, child frames stay separate, and delayed responses remain with their initiating boot; real candidate verifies integration."
+              },
+              "regressionGuard": "**Covers:** Clerk responses from redirects, different frames or late documents counted as duplicate main-document initialization; genuine same-document duplicates or wrong-proxy loads escaping detection.\n**Test location:** scripts/__tests__/managed-clerk-release.test.mjs\n**What it checks:** Deterministic request/frame/document and redirect cases assert single passes, genuine duplicates/wrong proxy fail, child frames stay separate, and delayed responses remain with their initiating boot; real candidate verifies integration."
+            },
+            "workloadHash": "78b73575d338b3a1d7b39a33d624d29bbb3c763bb3161366731a5fcb10fe9675",
+            "amendmentReason": "initial complete plan and binding",
+            "plan": "# Repair Clerk script release accounting from request-bound evidence\n\n## Task identity\n**Task ID:** e6f0f9e4-8d6c-4cfd-b5f8-042a63fb96f0\n**Revision:** 1\n**Skill pin:** 5ea3dd706f5b8ab94ab7d9a2ce95365ed678d8acccb7f64cc7b78e178bd0323b\n\n## Scope\nInspect actual Clerk initialization and capture bounded sanitized frame, document, resource, timing and redirect metadata on a real local candidate before repairing accounting. Preserve exact candidate proxy and exactly one successful logical Clerk load per main-document boot. Attribute responses to initiating requests and documents, not the latest response-time boot. Add focused regressions for single/duplicate loads, child frames, reload/delayed responses, wrong proxy and redirects. Application initialization may change only if evidence proves a genuine duplicate. Keep production configuration, authorization and database schema unchanged; do not publish. Reuse the existing release runner, with explicit diagnostic selection only if necessary to run the focused candidate case.\n\n## Regression classification\n**Guard contract:** 1e19c766f4eb453d7a123df93a10ea43925dc520a10f6fa078b9143d1d2bf4a3\n**Form:** normal\n**Material scope:** true\n**Rationale:** Corrects existing release enforcement and its document/request attribution while preserving a strict authentication bootstrap contract.\n\n## Approval evidence\n**Reference:** Owner's attached Clerk script-loading repair instructions in the current conversation\n**Owner direction:** Investigate and repair the Clerk script-loading release check without weakening its guarantee, capture sanitized attribution evidence, add focused regression coverage and run local candidate plus full release validation. Do not publish.\n**Applicability:** Authorizes request/frame/document accounting, bounded diagnostics, necessary evidence-supported initialization repair, tests and local validation only.\n\n## Pre-existing failures to ignore\nNone known at plan time. Treat every failure as a potential regression.\n\n**Flaky-test rule:** A passing retry establishes intermittency, not pre-existing provenance.\n\n## Validation\n**Command:** `test-standard`\n**Why:** The affected release assertion and focused regressions are covered by the existing standard release-contract and compiler steps; additionally run the actual local release-candidate through the required release:build runner.\n**Coverage evidence:** docs/validation/manifest.json; docs/validation/manifest.json clerk-release-contract and typecheck, plus separately requested actual focused candidate and full npm run release:build. Full standard tier remains required and no selected diagnostic substitutes for full release.; supported invocation: TASK_ID=e6f0f9e4-8d6c-4cfd-b5f8-042a63fb96f0 TASK_PLAN_FILE=.local/tasks/e6f0f9e4-8d6c-4cfd-b5f8-042a63fb96f0.md npm run gate:run -- --id e6f0f9e4-8d6c-4cfd-b5f8-042a63fb96f0 --tier test-standard\n**Do not switch tiers:** This task ID is strictly bound to this tier. Other tiers will block execution; changes require a supported amendment.\n\n## Planned guard assertions\n- Exactly one correct main-document load — One exact-proxy JavaScript load passes; two distinct genuine main-document script requests fail even for the same URL; wrong proxy, response status or MIME fails.\n- Correct request-time attribution — Child frames are recorded separately; reloads and late responses retain initiating boot identity; unknown attribution fails closed and duplicate event accounting is rejected.\n- Explain redirects without dropping evidence — Redirect hops remain visible and only a proven linked redirect chain represents one logical load; invalid hop origin/path or incomplete chain fails.\n- Actual candidate validation — Capture sanitized frame, boot, resource, timing and redirect metadata; run focused candidate and full required release and report actual results, without retries until green.\n\n## Regression Guard\n**Covers:** Clerk responses from redirects, different frames or late documents counted as duplicate main-document initialization; genuine same-document duplicates or wrong-proxy loads escaping detection.\n**Test location:** scripts/__tests__/managed-clerk-release.test.mjs\n**What it checks:** Deterministic request/frame/document and redirect cases assert single passes, genuine duplicates/wrong proxy fail, child frames stay separate, and delayed responses remain with their initiating boot; real candidate verifies integration.\n",
+            "planHash": "54df20e595236a5a8c642539ac929b7fa22c9463e41c438c28af3fbb0f75c6ed",
+            "approvalHash": "95f940b2ef51da4832e86a6f9a240be585515dd08af047fbcebe972868839513"
+          },
+          "digest": "35f247279578f73d087546a00b123fcff711816ff06beebca5b5debf63847fd6"
+        },
+        {
+          "op": "run",
+          "at": "2026-11-07T05:37:31.098Z",
+          "previous": "35f247279578f73d087546a00b123fcff711816ff06beebca5b5debf63847fd6",
+          "state": {
+            "id": "e6f0f9e4-8d6c-4cfd-b5f8-042a63fb96f0",
+            "createdAt": "2026-11-07T05:23:34.357Z",
+            "status": "sealed",
+            "revision": 1,
+            "tier": "test-standard",
+            "pin": "5ea3dd706f5b8ab94ab7d9a2ce95365ed678d8acccb7f64cc7b78e178bd0323b",
+            "planPath": ".local/tasks/e6f0f9e4-8d6c-4cfd-b5f8-042a63fb96f0.md",
+            "specHash": "c77d8fbe857ee219927a8b336eaef2f0cda62831593572e326df484e5ec1d18e",
+            "runs": [
+              {
+                "id": "e3431741-d35d-4ed4-a840-327dd099728a",
+                "taskId": "e6f0f9e4-8d6c-4cfd-b5f8-042a63fb96f0",
+                "purpose": "diagnostic",
+                "nativeAuthorizationObservation": "NOT_OBSERVED",
+                "state": "INCOMPLETE",
+                "revision": 1,
+                "pin": "5ea3dd706f5b8ab94ab7d9a2ce95365ed678d8acccb7f64cc7b78e178bd0323b",
+                "tier": "test-standard",
+                "planHash": "54df20e595236a5a8c642539ac929b7fa22c9463e41c438c28af3fbb0f75c6ed",
+                "workloadHash": "78b73575d338b3a1d7b39a33d624d29bbb3c763bb3161366731a5fcb10fe9675",
+                "target": {
+                  "head": "d7ae818f5829e3da52bef1a8319f557fbcfa1d09",
+                  "filesHash": "9683b59b9c891ce75e4b02f166437afb4ae97844359aff922d9fed07089c1153"
+                },
+                "startedAt": "2026-11-07T05:31:11.914Z",
+                "cleanupDeadline": "2026-11-07T05:36:14.916Z",
+                "evidencePath": ".local/failure-gate-unified/runs/e3431741-d35d-4ed4-a840-327dd099728a.jsonl",
+                "observations": [
+                  {
+                    "name": "clerk-release-contract",
+                    "kind": "test",
+                    "command": [
+                      "npm",
+                      "run",
+                      "test:managed-clerk-release-contract"
+                    ],
+                    "purpose": "diagnostic",
+                    "code": 0,
+                    "signal": null,
+                    "cleanupComplete": true,
+                    "durationMs": 43589,
+                    "timedOut": false,
+                    "interrupted": false,
+                    "truncated": false,
+                    "outputBytes": 20600,
+                    "outputHash": "73f150902866fff3abc83286387a60a75bf7382e116a2d7539ad82d490ba3d67",
+                    "outputExcerpt": "gnostic values fail closed and cannot crowd out log tails\n  ---\n  duration_ms: 23.460641\n  ...\n# Subtest: Google role diagnostics expose bounded safe session transitions\nok 44 - Google role diagnostics expose bounded safe session transitions\n  ---\n  duration_ms: 23.605727\n  ...\n# Subtest: Google role diagnostic input rejects unsafe and oversized values\nok 45 - Google role diagnostic input rejects unsafe and oversized values\n  ---\n  duration_ms: 22.005959\n  ...\n# Subtest: maximum valid diagnostic input preserves every bounded section\nok 46 - maximum valid diagnostic input preserves every bounded section\n  ---\n  duration_ms: 19.570782\n  ...\n# Subtest: smoke proves proxy, cookie-only API, protected pages, and sign-out\nok 47 - smoke proves proxy, cookie-only API, protected pages, and sign-out\n  ---\n  duration_ms: 0.440468\n  ...\n# Subtest: Google role smoke requires an active Clerk session and emits only coarse state\nok 48 - Google role smoke requires an active Clerk session and emits only coarse state\n  ---\n  duration_ms: 0.43005\n  ...\n# Subtest: Clerk-only auth leaves no tester session or password machinery\nok 49 - Clerk-only auth leaves no tester session or password machinery\n  ---\n  duration_ms: 3.932234\n  ...\n# Subtest: legacy reconciliation retains one Admin and removes non-Admin-owned data\nok 50 - legacy reconciliation retains one Admin and removes non-Admin-owned data\n  ---\n  duration_ms: 0.214827\n  ...\n# Subtest: managed Clerk reset retains the selected Admin and removes every other account\nok 51 - managed Clerk reset retains the selected Admin and removes every other account\n  ---\n  duration_ms: 0.592053\n  ...\n# Subtest: managed Clerk object cleanup is retryable, verified, and path-safe\nok 52 - managed Clerk object cleanup is retryable, verified, and path-safe\n  ---\n  duration_ms: 1.713867\n  ...\n# Subtest: managed Clerk reset SQL filters both local and Clerk identity references\nok 53 - managed Clerk reset SQL filters both local and Clerk identity references\n  ---\n  duration_ms: 63.0268\n  ...\n# Subtest: workspace config does not pin Clerk credentials or a tenant\nok 54 - workspace config does not pin Clerk credentials or a tenant\n  ---\n  duration_ms: 0.200921\n  ...\n# Subtest: published release workflow passes protected inputs only through the environment\nok 55 - published release workflow passes protected inputs only through the environment\n  ---\n  duration_ms: 0.236777\n  ...\n# Subtest: post-merge rejects a closed-stdin Drizzle prompt even when push exits 0\nok 56 - post-merge rejects a closed-stdin Drizzle prompt even when push exits 0\n  ---\n  duration_ms: 838.589294\n  ...\n# Subtest: release target identity ignores credentials and equivalent URL spelling\nok 57 - release target identity ignores credentials and equivalent URL spelling\n  ---\n  duration_ms: 1.555043\n  ...\n# Subtest: schema contract rejects a source that Drizzle cannot load\nok 58 - schema contract rejects a source that Drizzle cannot load\n  ---\n  duration_ms: 2775.071784\n  ...\n# Subtest: migration contract rejects malformed SQL instead of accepting non-empty text\nok 59 - migration contract rejects malformed SQL instead of accepting non-empty text\n  ---\n  duration_ms: 24.89481\n  ...\n# Subtest: migration contract rejects duplicate journal identities\nok 60 - migration contract rejects duplicate journal identities\n  ---\n  duration_ms: 32.528162\n  ...\n# Subtest: migration contract rejects journal order that moves backward\nok 61 - migration contract rejects journal order that moves backward\n  ---\n  duration_ms: 42.269378\n  ...\n# Subtest: release target fails closed when endpoint aliases cannot be proven distinct\nok 62 - release target fails closed when endpoint aliases cannot be proven distinct\n  ---\n  duration_ms: 0.477328\n  ...\n# Subtest: release target must be explicit, valid, and a different database\nok 63 - release target must be explicit, valid, and a different database\n  ---\n  duration_ms: 0.379329\n  ...\n# Subtest: unsafe release target stops schema preparation before the first DDL command\nok 64 - unsafe release target stops schema preparation before the first DDL command\n  ---\n  duration_ms: 289.474555\n  ...\n# Subtest: schema preflight fails before release fixtures when users.role is absent\nok 65 - schema preflight fails before release fixtures when users.role is absent\n  ---\n  duration_ms: 19.657831\n  ...\n# Subtest: schema preflight fails before release fixtures when durable Clerk identity mapping is absent\nok 66 - schema preflight fails before release fixtures when durable Clerk identity mapping is absent\n  ---\n  duration_ms: 12.189917\n  ...\n# Subtest: schema preflight accepts the reviewed current auth schema\nok 67 - schema preflight accepts the reviewed current auth schema\n  ---\n  duration_ms: 21.702563\n  ...\n# Subtest: schema preflight rejects legacy tester objects and sessions\nok 68 - schema preflight rejects legacy tester objects and sessions\n  ---\n  duration_ms: 13.999997\n  ...\n# Subtest: publishing schema comparison reports structural drift\nok 69 - publishing schema comparison reports structural drift\n  ---\n  duration_ms: 34.452853\n  ...\n# Subtest: publication accepts an already-current schema without a transition\nok 70 - publication accepts an already-current schema without a transition\n  ---\n  duration_ms: 36.579394\n  ...\n# Subtest: publication fingerprint uses canonical index order, not the database collation\nok 71 - publication fingerprint uses canonical index order, not the database collation\n  ---\n  duration_ms: 0.650563\n  ...\n# Subtest: publication accepts only the exact reviewed legacy and candidate pair\nok 72 - publication accepts only the exact reviewed legacy and candidate pair\n  ---\n  duration_ms: 134.546638\n  ...\n# Subtest: release-critical migration SQL executes against an isolated PostgreSQL target\nok 73 - release-critical migration SQL executes against an isolated PostgreSQL target\n  ---\n  duration_ms: 4629.925198\n  ...\n1..73\n# tests 85\n# suites 0\n# pass 85\n# fail 0\n# cancelled 0\n# skipped 0\n# todo 0\n# duration_ms 41133.606384\nTAP version 13\n# Subtest: direct preview uses the configured tenant instead of deriving from preview host\nok 1 - direct preview uses the configured tenant instead of deriving from preview host\n  ---\n  duration_ms: 1.059695\n  ...\n# Subtest: production proxy keeps the configured tenant behind the exact bounded path\nok 2 - production proxy keeps the configured tenant behind the exact bounded path\n  ---\n  duration_ms: 0.280475\n  ...\n# Subtest: bootstrap reports missing and malformed fields without values\nok 3 - bootstrap reports missing and malformed fields without values\n  ---\n  duration_ms: 0.541356\n  ...\n# Subtest: server direct and proxy modes use the same environment contract\nok 4 - server direct and proxy modes use the same environment contract\n  ---\n  duration_ms: 0.591525\n  ...\n# Subtest: production proxy and release testing transport share the trusted Clerk origin\nok 5 - production proxy and release testing transport share the trusted Clerk origin\n  ---\n  duration_ms: 0.758777\n  ...\n# Subtest: production proxy and release testing transport share the canonical proxy path\nok 6 - production proxy and release testing transport share the canonical proxy path\n  ---\n  duration_ms: 0.117437\n  ...\n# Subtest: controlled upstream contract verifies Clerk path, headers, response, and streaming\nok 7 - controlled upstream contract verifies Clerk path, headers, response, and streaming\n  ---\n  duration_ms: 69.415063\n  ...\n# Subtest: testing-token transport covers the Clerk sign-in and client-trust sequence through the canonical candidate\nok 8 - testing-token transport covers the Clerk sign-in and client-trust sequence through the canonical candidate\n  ---\n  duration_ms: 33.51027\n  ...\n# Subtest: secret fill failures do not retain the supplied value\nok 9 - secret fill failures do not retain the supplied value\n  ---\n  duration_ms: 2.146608\n  ...\n1..9\n# tests 9\n# suites 0\n# pass 9\n# fail 0\n# cancelled 0\n# skipped 0\n# todo 0\n# duration_ms 1590.240243\n",
+                    "result": "PASS"
+                  }
+                ],
+                "reportingContext": {
+                  "runtime": {
+                    "node": "20.20.0",
+                    "platform": "linux",
+                    "arch": "x64",
+                    "osReleaseHash": "203f814aac15e67338ee001c847797bd5065f1b06cb807cd9e69e54c185fdd99",
+                    "dependencyLock": "8912c3757224466cc294b573ea4347a44d8008e35d5741911ca5435ba157ec6e",
+                    "implementation": "cc1721d601fda42cb17be538d3eefde9122c2dc2b762dfecf9eb079282dee890"
+                  },
+                  "dirty": true,
+                  "steps": [
+                    {
+                      "key": "70ae759d22f0e6c764ce052df200dc39278450f5adb328badb3c487a182669da",
+                      "label": "clerk-release-contract",
+                      "kind": "test"
+                    }
+                  ],
+                  "omittedSteps": 0
+                },
+                "notReached": [],
+                "targetAfter": {
+                  "head": "d7ae818f5829e3da52bef1a8319f557fbcfa1d09",
+                  "filesHash": "9683b59b9c891ce75e4b02f166437afb4ae97844359aff922d9fed07089c1153"
+                },
+                "reason": "filtered diagnostic cannot satisfy full-tier completion; a passing retry establishes intermittency only, not pre-existing provenance",
+                "finishedAt": "2026-11-07T05:32:30.249Z",
+                "interrupted": false
+              },
+              {
+                "id": "47a0ce64-3755-4a18-a6b4-e6f7017b8326",
+                "taskId": "e6f0f9e4-8d6c-4cfd-b5f8-042a63fb96f0",
+                "purpose": "bound-tier",
+                "nativeAuthorizationObservation": "NOT_OBSERVED",
+                "state": "PASS",
+                "revision": 1,
+                "pin": "5ea3dd706f5b8ab94ab7d9a2ce95365ed678d8acccb7f64cc7b78e178bd0323b",
+                "tier": "test-standard",
+                "planHash": "54df20e595236a5a8c642539ac929b7fa22c9463e41c438c28af3fbb0f75c6ed",
+                "workloadHash": "78b73575d338b3a1d7b39a33d624d29bbb3c763bb3161366731a5fcb10fe9675",
+                "target": {
+                  "head": "d7ae818f5829e3da52bef1a8319f557fbcfa1d09",
+                  "filesHash": "370a53c345c64f4f862756f14f09ba5ebf6e0d3a8f086d1c129c9543e8190a33"
+                },
+                "startedAt": "2026-11-07T05:35:34.338Z",
+                "cleanupDeadline": "2026-11-07T05:40:37.338Z",
+                "evidencePath": ".local/failure-gate-unified/runs/47a0ce64-3755-4a18-a6b4-e6f7017b8326.jsonl",
+                "observations": [
+                  {
+                    "name": "typecheck",
+                    "kind": "typecheck",
+                    "command": [
+                      "npm",
+                      "run",
+                      "typecheck"
+                    ],
+                    "purpose": "bound-tier",
+                    "code": 0,
+                    "signal": null,
+                    "cleanupComplete": true,
+                    "durationMs": 13919,
+                    "timedOut": false,
+                    "interrupted": false,
+                    "truncated": false,
+                    "outputBytes": 2817,
+                    "outputHash": "3bb5c4e9d15c982a32398890fa5cd9c68320334104e52d15e33031dd38bf7806",
+                    "outputExcerpt": "\n> rest-express@1.0.0 typecheck\n> npm run check:playwright-configs && tsc --noEmit && tsc --project tsconfig.tests.json --noEmit && tsc --project tsconfig.playwright.json --noEmit\n\n\n> rest-express@1.0.0 check:playwright-configs\n> node scripts/check-playwright-config-coverage.mjs && node --test scripts/__tests__/playwright-config-coverage.test.mjs\n\n[playwright-config] PASS: 3 executable TypeScript configuration(s) are compiler-covered.\nTAP version 13\n# Subtest: all current Playwright configurations are compiler-covered\nok 1 - all current Playwright configurations are compiler-covered\n  ---\n  duration_ms: 201.367337\n  ...\n# Subtest: a package script config cannot bypass compiler coverage\nok 2 - a package script config cannot bypass compiler coverage\n  ---\n  duration_ms: 0.690158\n  ...\n# Subtest: a direct Playwright CLI package script config cannot bypass coverage\nok 3 - a direct Playwright CLI package script config cannot bypass coverage\n  ---\n  duration_ms: 0.364381\n  ...\n# Subtest: a package command cannot hide an untyped Playwright launch in nested helpers\nok 4 - a package command cannot hide an untyped Playwright launch in nested helpers\n  ---\n  duration_ms: 0.771155\n  ...\n# Subtest: transitive guarded retries keep the shared compiler boundary without hiding config discovery\nok 5 - transitive guarded retries keep the shared compiler boundary without hiding config discovery\n  ---\n  duration_ms: 11.004851\n  ...\n# Subtest: Playwright configs passed by a helper are added to compiler coverage\nok 6 - Playwright configs passed by a helper are added to compiler coverage\n  ---\n  duration_ms: 0.9951\n  ...\n# Subtest: a tier-invoked config cannot bypass compiler coverage\nok 7 - a tier-invoked config cannot bypass compiler coverage\n  ---\n  duration_ms: 4.782326\n  ...\n# Subtest: browser package scripts must run typecheck before Playwright\nok 8 - browser package scripts must run typecheck before Playwright\n  ---\n  duration_ms: 0.7931\n  ...\n# Subtest: the shared Playwright runner typechecks before launching the browser CLI\nok 9 - the shared Playwright runner typechecks before launching the browser CLI\n  ---\n  duration_ms: 0.609853\n  ...\n# Subtest: browser validation tiers must run typecheck before their browser step\nok 10 - browser validation tiers must run typecheck before their browser step\n  ---\n  duration_ms: 4.002643\n  ...\n# Subtest: documented browser commands use the compiler-gated package script\nok 11 - documented browser commands use the compiler-gated package script\n  ---\n  duration_ms: 1.08758\n  ...\n# Subtest: standard recursive include patterns cover nested configs\nok 12 - standard recursive include patterns cover nested configs\n  ---\n  duration_ms: 0.564263\n  ...\n1..12\n# tests 12\n# suites 0\n# pass 12\n# fail 0\n# cancelled 0\n# skipped 0\n# todo 0\n# duration_ms 300.86895\n",
+                    "result": "PASS"
+                  },
+                  {
+                    "name": "storage-lint",
+                    "kind": "lint",
+                    "command": [
+                      "npm",
+                      "run",
+                      "lint:storage"
+                    ],
+                    "purpose": "bound-tier",
+                    "code": 0,
+                    "signal": null,
+                    "cleanupComplete": true,
+                    "durationMs": 1697,
+                    "timedOut": false,
+                    "interrupted": false,
+                    "truncated": false,
+                    "outputBytes": 122,
+                    "outputHash": "f9eb26eb369a1530e2e0a39d6565c5c99a89001dfb94c185bc807879bb304d02",
+                    "outputExcerpt": "\n> rest-express@1.0.0 lint:storage\n> node scripts/lint-storage.mjs --strict\n\n\nNo unregistered storage key literals found.\n",
+                    "result": "PASS"
+                  },
+                  {
+                    "name": "port-reference-scan",
+                    "kind": "lint",
+                    "command": [
+                      "npm",
+                      "run",
+                      "check:port-references"
+                    ],
+                    "purpose": "bound-tier",
+                    "code": 0,
+                    "signal": null,
+                    "cleanupComplete": true,
+                    "durationMs": 269,
+                    "timedOut": false,
+                    "interrupted": false,
+                    "truncated": false,
+                    "outputBytes": 149,
+                    "outputHash": "634af76430f713def18b3d10b368a89c51e5d7cf111045cd41181a300ee932e4",
+                    "outputExcerpt": "\n> rest-express@1.0.0 check:port-references\n> node scripts/port-reference-scan.mjs\n\n[port-reference-scan] PASS: 240 executable source files scanned.\n",
+                    "result": "PASS"
+                  },
+                  {
+                    "name": "storage-lint-contract",
+                    "kind": "test",
+                    "command": [
+                      "npm",
+                      "run",
+                      "test:storage-lint-contract"
+                    ],
+                    "purpose": "bound-tier",
+                    "code": 0,
+                    "signal": null,
+                    "cleanupComplete": true,
+                    "durationMs": 5610,
+                    "timedOut": false,
+                    "interrupted": false,
+                    "truncated": false,
+                    "outputBytes": 3114,
+                    "outputHash": "679ba20ff48122c36606a0a17d0c12eac8e980859ddae456189a6781c742d50d",
+                    "outputExcerpt": "\n> rest-express@1.0.0 test:storage-lint-contract\n> node --test scripts/__tests__/lint-storage.test.mjs\n\nTAP version 13\n# Subtest: report-only mode reports direct and multiline executable calls\nok 1 - report-only mode reports direct and multiline executable calls\n  ---\n  duration_ms: 609.189982\n  ...\n# Subtest: strict mode returns a failure when executable calls violate the registry\nok 2 - strict mode returns a failure when executable calls violate the registry\n  ---\n  duration_ms: 616.200985\n  ...\n# Subtest: raw indirect keys and local storage aliases cannot bypass strict mode\nok 3 - raw indirect keys and local storage aliases cannot bypass strict mode\n  ---\n  duration_ms: 593.425596\n  ...\n# Subtest: registry imports, namespace imports, and aliases are accepted\nok 4 - registry imports, namespace imports, and aliases are accepted\n  ---\n  duration_ms: 621.662917\n  ...\n# Subtest: comments, strings, and template contents are not treated as calls\nok 5 - comments, strings, and template contents are not treated as calls\n  ---\n  duration_ms: 588.589817\n  ...\n# Subtest: dash-prefixed raw keys are not a broad exemption\nok 6 - dash-prefixed raw keys are not a broad exemption\n  ---\n  duration_ms: 552.588645\n  ...\n# Subtest: malformed source fails closed without crashing the linter\nok 7 - malformed source fails closed without crashing the linter\n  ---\n  duration_ms: 566.81832\n  ...\n# Subtest: malformed source fails strict mode\nok 8 - malformed source fails strict mode\n  ---\n  duration_ms: 582.006445\n  ...\n# Subtest: accepts multiline registry constants, factories, and local aliases\nok 9 - accepts multiline registry constants, factories, and local aliases\n  ---\n  duration_ms: 4.320611\n  ...\n# Subtest: rejects unknown registry exports and expression-built keys\nok 10 - rejects unknown registry exports and expression-built keys\n  ---\n  duration_ms: 1.648737\n  ...\n# Subtest: accepts only the documented identity-scoped dashboard factory shape\nok 11 - accepts only the documented identity-scoped dashboard factory shape\n  ---\n  duration_ms: 1.387451\n  ...\n# Subtest: does not treat shadowed storage globals as browser storage\nok 12 - does not treat shadowed storage globals as browser storage\n  ---\n  duration_ms: 0.471081\n  ...\n# Subtest: rejects shadowed registry factories and namespace aliases\nok 13 - rejects shadowed registry factories and namespace aliases\n  ---\n  duration_ms: 0.64905\n  ...\n# Subtest: accepts namespace imports and window storage aliases for registry keys\nok 14 - accepts namespace imports and window storage aliases for registry keys\n  ---\n  duration_ms: 0.484611\n  ...\n# Subtest: does not let a shadowed unsafe alias inherit a registered outer key\nok 15 - does not let a shadowed unsafe alias inherit a registered outer key\n  ---\n  duration_ms: 0.579528\n  ...\n# Subtest: rejects multiline literals, indirect literals, and aliased storage objects\nok 16 - rejects multiline literals, indirect literals, and aliased storage objects\n  ---\n  duration_ms: 0.905725\n  ...\n1..16\n# tests 16\n# suites 0\n# pass 16\n# fail 0\n# cancelled 0\n# skipped 0\n# todo 0\n# duration_ms 5390.939148\n",
+                    "result": "PASS"
+                  },
+                  {
+                    "name": "unit-tests",
+                    "kind": "test",
+                    "command": [
+                      "npm",
+                      "run",
+                      "test:unit"
+                    ],
+                    "purpose": "bound-tier",
+                    "code": 0,
+                    "signal": null,
+                    "cleanupComplete": true,
+                    "durationMs": 51445,
+                    "timedOut": false,
+                    "interrupted": false,
+                    "truncated": false,
+                    "outputBytes": 83736,
+                    "outputHash": "fd9fa75d598c7ac67b7b70617c9e3b55ee8f44c8a04200dbb0e021e51b701d76",
+                    "outputExcerpt": "tion_ms: 28.578087\n      ...\n    # Subtest: entries with regular, null, or omitted photos remain supported\n    ok 8 - entries with regular, null, or omitted photos remain supported\n      ---\n      duration_ms: 44.585623\n      ...\n    1..8\nok 98 - Detail-shot references — production session isolation\n  ---\n  duration_ms: 1576.210661\n  type: 'suite'\n  ...\n# Subtest: PATCH production routes — body validation returns 400, not 500\n    # Subtest: PATCH /api/photos/:id — no body → 400\n    ok 1 - PATCH /api/photos/:id — no body → 400\n      ---\n      duration_ms: 4.00706\n      ...\n    # Subtest: PATCH /api/photos/:id — wrong Content-Type (text/plain) → 400\n    ok 2 - PATCH /api/photos/:id — wrong Content-Type (text/plain) → 400\n      ---\n      duration_ms: 6.738656\n      ...\n    # Subtest: PATCH /api/photos/:id — invalid field type → 400\n    ok 3 - PATCH /api/photos/:id — invalid field type → 400\n      ---\n      duration_ms: 2.975999\n      ...\n    # Subtest: PATCH /api/photos/:id — valid partial body → 200\n    ok 4 - PATCH /api/photos/:id — valid partial body → 200\n      ---\n      duration_ms: 5.54352\n      ...\n    # Subtest: PATCH /api/pins/:id — no body → 400\n    ok 5 - PATCH /api/pins/:id — no body → 400\n      ---\n      duration_ms: 3.244714\n      ...\n    # Subtest: PATCH /api/pins/:id — wrong Content-Type → 400\n    ok 6 - PATCH /api/pins/:id — wrong Content-Type → 400\n      ---\n      duration_ms: 2.938519\n      ...\n    # Subtest: PATCH /api/pins/:id — invalid field type → 400\n    ok 7 - PATCH /api/pins/:id — invalid field type → 400\n      ---\n      duration_ms: 3.563996\n      ...\n    # Subtest: PATCH /api/pins/:id — valid partial body → 200\n    ok 8 - PATCH /api/pins/:id — valid partial body → 200\n      ---\n      duration_ms: 7.336921\n      ...\n    # Subtest: PATCH /api/pins/:pinId/flag — no body → 400\n    ok 9 - PATCH /api/pins/:pinId/flag — no body → 400\n      ---\n      duration_ms: 3.217997\n      ...\n    # Subtest: PATCH /api/pins/:pinId/flag — wrong Content-Type → 400\n    ok 10 - PATCH /api/pins/:pinId/flag — wrong Content-Type → 400\n      ---\n      duration_ms: 2.922088\n      ...\n    # Subtest: PATCH /api/pins/:pinId/flag — invalid flagged type → 400\n    ok 11 - PATCH /api/pins/:pinId/flag — invalid flagged type → 400\n      ---\n      duration_ms: 3.395912\n      ...\n    # Subtest: PATCH /api/pins/:pinId/flag — valid flag body → 200\n    ok 12 - PATCH /api/pins/:pinId/flag — valid flag body → 200\n      ---\n      duration_ms: 6.464597\n      ...\n    # Subtest: PATCH /api/entries/:id — no body → 400\n    ok 13 - PATCH /api/entries/:id — no body → 400\n      ---\n      duration_ms: 3.39878\n      ...\n    # Subtest: PATCH /api/entries/:id — wrong Content-Type → 400\n    ok 14 - PATCH /api/entries/:id — wrong Content-Type → 400\n      ---\n      duration_ms: 2.815747\n      ...\n    # Subtest: PATCH /api/entries/:id — invalid footage type → 400\n    ok 15 - PATCH /api/entries/:id — invalid footage type → 400\n      ---\n      duration_ms: 2.730367\n      ...\n    # Subtest: PATCH /api/entries/:id — valid partial body → 200\n    ok 16 - PATCH /api/entries/:id — valid partial body → 200\n      ---\n      duration_ms: 9.134444\n      ...\n    1..16\nok 99 - PATCH production routes — body validation returns 400, not 500\n  ---\n  duration_ms: 1216.542988\n  type: 'suite'\n  ...\n# Subtest: account capability route guard\n    # Subtest: requires AI scanning for both label-analysis URLs and photo management for photo writes\n    ok 1 - requires AI scanning for both label-analysis URLs and photo management for photo writes\n      ---\n      duration_ms: 8.704402\n      ...\n    # Subtest: duplication capability matrix keeps photo management separate from session creation\n    ok 2 - duplication capability matrix keeps photo management separate from session creation\n      ---\n      duration_ms: 17.895744\n      ...\n    1..2\nok 100 - account capability route guard\n  ---\n  duration_ms: 28.720302\n  type: 'suite'\n  ...\n# Subtest: authenticated Poe route contracts\n    # Subtest: does not invoke the provider through unauthenticated, pending, or viewer gates\n    ok 1 - does not invoke the provider through unauthenticated, pending, or viewer gates\n      ---\n      duration_ms: 10.865617\n      ...\n    # Subtest: streams the existing SSE wire format and terminates with done\n    ok 2 - streams the existing SSE wire format and terminates with done\n      ---\n      duration_ms: 5.41522\n      ...\n# Error in help chat: upstream\n    # Subtest: normalizes an upstream stream failure as an SSE error frame\n    ok 3 - normalizes an upstream stream failure as an SSE error frame\n      ---\n      duration_ms: 5.031514\n      ...\n    # Subtest: does not invoke the provider for a rate-limited request\n    ok 4 - does not invoke the provider for a rate-limited request\n      ---\n      duration_ms: 33.776584\n      ...\n    # Subtest: aborts the provider and does not write a late frame after client disconnect\n    ok 5 - aborts the provider and does not write a late frame after client disconnect\n      ---\n      duration_ms: 29.269966\n      ...\n    # Subtest: rejects malformed scanner output before persistence and preserves pin order\n    ok 6 - rejects malformed scanner output before persistence and preserves pin order\n      ---\n      duration_ms: 0.297406\n      ...\n    1..6\nok 101 - authenticated Poe route contracts\n  ---\n  duration_ms: 84.917473\n  type: 'suite'\n  ...\n# Subtest: Admin AI health route contract\n    # Subtest: returns independent API and exact supported-model health\n    ok 1 - returns independent API and exact supported-model health\n      ---\n      duration_ms: 0.346468\n      ...\n    # Subtest: returns both supported models unavailable when the provider fails\n    ok 2 - returns both supported models unavailable when the provider fails\n      ---\n      duration_ms: 0.195441\n      ...\n    1..2\nok 102 - Admin AI health route contract\n  ---\n  duration_ms: 0.615547\n  type: 'suite'\n  ...\n# Subtest: page-view persistence receives only coarse labels, not sensitive URL content\nok 103 - page-view persistence receives only coarse labels, not sensitive URL content\n  ---\n  duration_ms: 3.533685\n  ...\n# Subtest: page-view malformed paths never reach the sink\nok 104 - page-view malformed paths never reach the sink\n  ---\n  duration_ms: 0.342571\n  ...\n# Subtest: visitor IDs are domain-separated HMACs using the server key and daily scope\nok 105 - visitor IDs are domain-separated HMACs using the server key and daily scope\n  ---\n  duration_ms: 0.445037\n  ...\n# Subtest: missing or unreadable secret and missing IP fail closed without persistence\nok 106 - missing or unreadable secret and missing IP fail closed without persistence\n  ---\n  duration_ms: 0.228786\n  ...\n# Subtest: dedupe uses minimized routes and preserves the 30-second window\nok 107 - dedupe uses minimized routes and preserves the 30-second window\n  ---\n  duration_ms: 0.344402\n  ...\n# Subtest: stalled, rejecting and synchronously failing sinks cannot block the response\nok 108 - stalled, rejecting and synchronously failing sinks cannot block the response\n  ---\n  duration_ms: 4.649898\n  ...\n# Subtest: installed public collector keeps the limiter and parameterized adapter around the tested handler\nok 109 - installed public collector keeps the limiter and parameterized adapter around the tested handler\n  ---\n  duration_ms: 2.257221\n  ...\n# Subtest: support help is versioned and app-only\nok 110 - support help is versioned and app-only\n  ---\n  duration_ms: 0.283826\n  ...\n# Subtest: owner boundary denies missing and non-owner identities without disclosure\nok 111 - owner boundary denies missing and non-owner identities without disclosure\n  ---\n  duration_ms: 0.311631\n  ...\n# Subtest: port scanner rejects fixed service fixtures but allows canonical allocation\nok 112 - port scanner rejects fixed service fixtures but allows canonical allocation\n  ---\n  duration_ms: 0.857677\n  ...\n1..112\n# tests 320\n# suites 41\n# pass 320\n# fail 0\n# cancelled 0\n# skipped 0\n# todo 0\n# duration_ms 51177.492459\n",
+                    "result": "PASS"
+                  },
+                  {
+                    "name": "clerk-release-contract",
+                    "kind": "test",
+                    "command": [
+                      "npm",
+                      "run",
+                      "test:managed-clerk-release-contract"
+                    ],
+                    "purpose": "bound-tier",
+                    "code": 0,
+                    "signal": null,
+                    "cleanupComplete": true,
+                    "durationMs": 15584,
+                    "timedOut": false,
+                    "interrupted": false,
+                    "truncated": false,
+                    "outputBytes": 20573,
+                    "outputHash": "8418992ea6005b410b1708c8a4bc1ab5aabc95f23718c78198ce8b9e4654b915",
+                    "outputExcerpt": "browser diagnostic values fail closed and cannot crowd out log tails\n  ---\n  duration_ms: 3.725245\n  ...\n# Subtest: Google role diagnostics expose bounded safe session transitions\nok 44 - Google role diagnostics expose bounded safe session transitions\n  ---\n  duration_ms: 4.146035\n  ...\n# Subtest: Google role diagnostic input rejects unsafe and oversized values\nok 45 - Google role diagnostic input rejects unsafe and oversized values\n  ---\n  duration_ms: 3.629432\n  ...\n# Subtest: maximum valid diagnostic input preserves every bounded section\nok 46 - maximum valid diagnostic input preserves every bounded section\n  ---\n  duration_ms: 4.104524\n  ...\n# Subtest: smoke proves proxy, cookie-only API, protected pages, and sign-out\nok 47 - smoke proves proxy, cookie-only API, protected pages, and sign-out\n  ---\n  duration_ms: 0.369912\n  ...\n# Subtest: Google role smoke requires an active Clerk session and emits only coarse state\nok 48 - Google role smoke requires an active Clerk session and emits only coarse state\n  ---\n  duration_ms: 0.227574\n  ...\n# Subtest: Clerk-only auth leaves no tester session or password machinery\nok 49 - Clerk-only auth leaves no tester session or password machinery\n  ---\n  duration_ms: 0.679388\n  ...\n# Subtest: legacy reconciliation retains one Admin and removes non-Admin-owned data\nok 50 - legacy reconciliation retains one Admin and removes non-Admin-owned data\n  ---\n  duration_ms: 0.117404\n  ...\n# Subtest: managed Clerk reset retains the selected Admin and removes every other account\nok 51 - managed Clerk reset retains the selected Admin and removes every other account\n  ---\n  duration_ms: 0.470547\n  ...\n# Subtest: managed Clerk object cleanup is retryable, verified, and path-safe\nok 52 - managed Clerk object cleanup is retryable, verified, and path-safe\n  ---\n  duration_ms: 1.319198\n  ...\n# Subtest: managed Clerk reset SQL filters both local and Clerk identity references\nok 53 - managed Clerk reset SQL filters both local and Clerk identity references\n  ---\n  duration_ms: 39.323836\n  ...\n# Subtest: workspace config does not pin Clerk credentials or a tenant\nok 54 - workspace config does not pin Clerk credentials or a tenant\n  ---\n  duration_ms: 0.326439\n  ...\n# Subtest: published release workflow passes protected inputs only through the environment\nok 55 - published release workflow passes protected inputs only through the environment\n  ---\n  duration_ms: 0.293162\n  ...\n# Subtest: post-merge rejects a closed-stdin Drizzle prompt even when push exits 0\nok 56 - post-merge rejects a closed-stdin Drizzle prompt even when push exits 0\n  ---\n  duration_ms: 117.407354\n  ...\n# Subtest: release target identity ignores credentials and equivalent URL spelling\nok 57 - release target identity ignores credentials and equivalent URL spelling\n  ---\n  duration_ms: 1.098039\n  ...\n# Subtest: schema contract rejects a source that Drizzle cannot load\nok 58 - schema contract rejects a source that Drizzle cannot load\n  ---\n  duration_ms: 717.177715\n  ...\n# Subtest: migration contract rejects malformed SQL instead of accepting non-empty text\nok 59 - migration contract rejects malformed SQL instead of accepting non-empty text\n  ---\n  duration_ms: 6.777125\n  ...\n# Subtest: migration contract rejects duplicate journal identities\nok 60 - migration contract rejects duplicate journal identities\n  ---\n  duration_ms: 3.713021\n  ...\n# Subtest: migration contract rejects journal order that moves backward\nok 61 - migration contract rejects journal order that moves backward\n  ---\n  duration_ms: 4.281446\n  ...\n# Subtest: release target fails closed when endpoint aliases cannot be proven distinct\nok 62 - release target fails closed when endpoint aliases cannot be proven distinct\n  ---\n  duration_ms: 0.469178\n  ...\n# Subtest: release target must be explicit, valid, and a different database\nok 63 - release target must be explicit, valid, and a different database\n  ---\n  duration_ms: 0.325244\n  ...\n# Subtest: unsafe release target stops schema preparation before the first DDL command\nok 64 - unsafe release target stops schema preparation before the first DDL command\n  ---\n  duration_ms: 120.971805\n  ...\n# Subtest: schema preflight fails before release fixtures when users.role is absent\nok 65 - schema preflight fails before release fixtures when users.role is absent\n  ---\n  duration_ms: 2.442664\n  ...\n# Subtest: schema preflight fails before release fixtures when durable Clerk identity mapping is absent\nok 66 - schema preflight fails before release fixtures when durable Clerk identity mapping is absent\n  ---\n  duration_ms: 1.519193\n  ...\n# Subtest: schema preflight accepts the reviewed current auth schema\nok 67 - schema preflight accepts the reviewed current auth schema\n  ---\n  duration_ms: 3.303878\n  ...\n# Subtest: schema preflight rejects legacy tester objects and sessions\nok 68 - schema preflight rejects legacy tester objects and sessions\n  ---\n  duration_ms: 1.767894\n  ...\n# Subtest: publishing schema comparison reports structural drift\nok 69 - publishing schema comparison reports structural drift\n  ---\n  duration_ms: 9.953711\n  ...\n# Subtest: publication accepts an already-current schema without a transition\nok 70 - publication accepts an already-current schema without a transition\n  ---\n  duration_ms: 3.755879\n  ...\n# Subtest: publication fingerprint uses canonical index order, not the database collation\nok 71 - publication fingerprint uses canonical index order, not the database collation\n  ---\n  duration_ms: 0.670548\n  ...\n# Subtest: publication accepts only the exact reviewed legacy and candidate pair\nok 72 - publication accepts only the exact reviewed legacy and candidate pair\n  ---\n  duration_ms: 10.988975\n  ...\n# Subtest: release-critical migration SQL executes against an isolated PostgreSQL target\nok 73 - release-critical migration SQL executes against an isolated PostgreSQL target\n  ---\n  duration_ms: 3218.110306\n  ...\n1..73\n# tests 85\n# suites 0\n# pass 85\n# fail 0\n# cancelled 0\n# skipped 0\n# todo 0\n# duration_ms 14838.070028\nTAP version 13\n# Subtest: direct preview uses the configured tenant instead of deriving from preview host\nok 1 - direct preview uses the configured tenant instead of deriving from preview host\n  ---\n  duration_ms: 1.681698\n  ...\n# Subtest: production proxy keeps the configured tenant behind the exact bounded path\nok 2 - production proxy keeps the configured tenant behind the exact bounded path\n  ---\n  duration_ms: 0.554145\n  ...\n# Subtest: bootstrap reports missing and malformed fields without values\nok 3 - bootstrap reports missing and malformed fields without values\n  ---\n  duration_ms: 0.976083\n  ...\n# Subtest: server direct and proxy modes use the same environment contract\nok 4 - server direct and proxy modes use the same environment contract\n  ---\n  duration_ms: 1.049757\n  ...\n# Subtest: production proxy and release testing transport share the trusted Clerk origin\nok 5 - production proxy and release testing transport share the trusted Clerk origin\n  ---\n  duration_ms: 0.704312\n  ...\n# Subtest: production proxy and release testing transport share the canonical proxy path\nok 6 - production proxy and release testing transport share the canonical proxy path\n  ---\n  duration_ms: 0.125951\n  ...\n# Subtest: controlled upstream contract verifies Clerk path, headers, response, and streaming\nok 7 - controlled upstream contract verifies Clerk path, headers, response, and streaming\n  ---\n  duration_ms: 51.428359\n  ...\n# Subtest: testing-token transport covers the Clerk sign-in and client-trust sequence through the canonical candidate\nok 8 - testing-token transport covers the Clerk sign-in and client-trust sequence through the canonical candidate\n  ---\n  duration_ms: 18.115542\n  ...\n# Subtest: secret fill failures do not retain the supplied value\nok 9 - secret fill failures do not retain the supplied value\n  ---\n  duration_ms: 2.242725\n  ...\n1..9\n# tests 9\n# suites 0\n# pass 9\n# fail 0\n# cancelled 0\n# skipped 0\n# todo 0\n# duration_ms 471.530388\n",
+                    "result": "PASS"
+                  },
+                  {
+                    "name": "vite-hmr-tests",
+                    "kind": "test",
+                    "command": [
+                      "npm",
+                      "run",
+                      "test:vite-hmr"
+                    ],
+                    "purpose": "bound-tier",
+                    "code": 0,
+                    "signal": null,
+                    "cleanupComplete": true,
+                    "durationMs": 6731,
+                    "timedOut": false,
+                    "interrupted": false,
+                    "truncated": false,
+                    "outputBytes": 2190,
+                    "outputHash": "f529851e37c3f7d9c8255a6be3bada59eede8317f2e7caa5ae3b43400d4489ae",
+                    "outputExcerpt": "\n> rest-express@1.0.0 test:vite-hmr\n> node --import tsx/esm --test server/__tests__/vite.test.ts\n\nTAP version 13\n# Subtest: uses the secure public HMR endpoint in a Replit preview\nok 1 - uses the secure public HMR endpoint in a Replit preview\n  ---\n  duration_ms: 1.363429\n  ...\n# Subtest: keeps Vite's inferred connection settings for direct local preview\nok 2 - keeps Vite's inferred connection settings for direct local preview\n  ---\n  duration_ms: 0.192397\n  ...\n# Subtest: the application WebSocket server leaves Vite HMR upgrades unclaimed\nok 3 - the application WebSocket server leaves Vite HMR upgrades unclaimed\n  ---\n  duration_ms: 0.41494\n  ...\n# Subtest: recognized WebSocket upgrades reserve capacity before allocating a connection\nok 4 - recognized WebSocket upgrades reserve capacity before allocating a connection\n  ---\n  duration_ms: 0.897994\n  ...\n# Subtest: concurrent unknown upgrades are rejected before admission without blocking the API\nok 5 - concurrent unknown upgrades are rejected before admission without blocking the API\n  ---\n  duration_ms: 55.825984\n  ...\n# Subtest: a real browser client receives a live Vite module update\nok 6 - a real browser client receives a live Vite module update\n  ---\n  duration_ms: 1396.510313\n  ...\n# Subtest: a browser connected through the Replit preview origin receives a live Vite update\nok 7 - a browser connected through the Replit preview origin receives a live Vite update\n  ---\n  duration_ms: 1432.198595\n  ...\n# Subtest: a failed Replit preview check removes its owned process group and fixture\nok 8 - a failed Replit preview check removes its owned process group and fixture\n  ---\n  duration_ms: 1229.744127\n  ...\n# Subtest: an interrupted live preview check cleans its owned server process group\nok 9 - an interrupted live preview check cleans its owned server process group\n  ---\n  duration_ms: 1809.305973\n  ...\n# Subtest: the same browser client reconnects to a new supervised Vite process\nok 10 - the same browser client reconnects to a new supervised Vite process # SKIP\n  ---\n  duration_ms: 0.240147\n  ...\n1..10\n# tests 10\n# suites 0\n# pass 9\n# fail 0\n# cancelled 0\n# skipped 1\n# todo 0\n# duration_ms 6496.243501\n",
+                    "result": "PASS"
+                  },
+                  {
+                    "name": "manifest-parity",
+                    "kind": "lint",
+                    "command": [
+                      "node",
+                      "scripts/validate-validation-manifest.mjs"
+                    ],
+                    "purpose": "bound-tier",
+                    "code": 0,
+                    "signal": null,
+                    "cleanupComplete": true,
+                    "durationMs": 93,
+                    "timedOut": false,
+                    "interrupted": false,
+                    "truncated": false,
+                    "outputBytes": 72,
+                    "outputHash": "cd96f8238b586100aead650c3a3fbd512953e88c19c3ae0304ea95801dd0eacc",
+                    "outputExcerpt": "[validation-manifest] PASS: 4 tiers and package-script parity verified.\n",
+                    "result": "PASS"
+                  }
+                ],
+                "reportingContext": {
+                  "runtime": {
+                    "node": "20.20.0",
+                    "platform": "linux",
+                    "arch": "x64",
+                    "osReleaseHash": "203f814aac15e67338ee001c847797bd5065f1b06cb807cd9e69e54c185fdd99",
+                    "dependencyLock": "8912c3757224466cc294b573ea4347a44d8008e35d5741911ca5435ba157ec6e",
+                    "implementation": "cc1721d601fda42cb17be538d3eefde9122c2dc2b762dfecf9eb079282dee890"
+                  },
+                  "dirty": true,
+                  "steps": [
+                    {
+                      "key": "26f3bcbc850934e4bf7fc57e8f09314d7335d81b30f6221aee76db6f54567be2",
+                      "label": "typecheck",
+                      "kind": "typecheck"
+                    },
+                    {
+                      "key": "4e6d944e7fe5744cd443b2f6f8d8bc4a22386f7b40bcad818ba846a3669c13b1",
+                      "label": "storage-lint",
+                      "kind": "lint"
+                    },
+                    {
+                      "key": "2404b67ebab10dc1fde89a83511d40e500a79d1a6f3f3a0410f21f1fc0195f01",
+                      "label": "port-reference-scan",
+                      "kind": "lint"
+                    },
+                    {
+                      "key": "6d4cd3b918d4765ccf16b21f9142516c7d557130fabd3be836d8b942c01d133a",
+                      "label": "storage-lint-contract",
+                      "kind": "test"
+                    },
+                    {
+                      "key": "c9c8d20ae90ac03aca36dd2372b57e4a3698859de7320bd54d813a52412b2720",
+                      "label": "unit-tests",
+                      "kind": "test"
+                    },
+                    {
+                      "key": "e46f94fd7b1c6b3f98588f4a00ccc03dc3d5514b5839527db1732939861b8e1c",
+                      "label": "clerk-release-contract",
+                      "kind": "test"
+                    },
+                    {
+                      "key": "edbcb79d17713eb0bb48eaee14ab132f90c48366d6f26ec983f2214e66803c8d",
+                      "label": "vite-hmr-tests",
+                      "kind": "test"
+                    },
+                    {
+                      "key": "8d2522e86d6ed92f2bfa3e84e13be0cf49f7b9e493f1fff33432bad4069420f9",
+                      "label": "manifest-parity",
+                      "kind": "lint"
+                    }
+                  ],
+                  "omittedSteps": 0
+                },
+                "notReached": [],
+                "targetAfter": {
+                  "head": "d7ae818f5829e3da52bef1a8319f557fbcfa1d09",
+                  "filesHash": "370a53c345c64f4f862756f14f09ba5ebf6e0d3a8f086d1c129c9543e8190a33"
+                },
+                "finishedAt": "2026-11-07T05:37:31.098Z",
+                "interrupted": false
+              }
+            ],
+            "claim": "clerk-script-request-document-attribution",
+            "spec": {
+              "title": "Repair Clerk script release accounting from request-bound evidence",
+              "scope": "Inspect actual Clerk initialization and capture bounded sanitized frame, document, resource, timing and redirect metadata on a real local candidate before repairing accounting. Preserve exact candidate proxy and exactly one successful logical Clerk load per main-document boot. Attribute responses to initiating requests and documents, not the latest response-time boot. Add focused regressions for single/duplicate loads, child frames, reload/delayed responses, wrong proxy and redirects. Application initialization may change only if evidence proves a genuine duplicate. Keep production configuration, authorization and database schema unchanged; do not publish. Reuse the existing release runner, with explicit diagnostic selection only if necessary to run the focused candidate case.",
+              "tier": "test-standard",
+              "why": "The affected release assertion and focused regressions are covered by the existing standard release-contract and compiler steps; additionally run the actual local release-candidate through the required release:build runner.",
+              "coverage": "docs/validation/manifest.json clerk-release-contract and typecheck, plus separately requested actual focused candidate and full npm run release:build. Full standard tier remains required and no selected diagnostic substitutes for full release.",
+              "approval": {
+                "reference": "Owner's attached Clerk script-loading repair instructions in the current conversation",
+                "direction": "Investigate and repair the Clerk script-loading release check without weakening its guarantee, capture sanitized attribution evidence, add focused regression coverage and run local candidate plus full release validation. Do not publish.",
+                "applicability": "Authorizes request/frame/document accounting, bounded diagnostics, necessary evidence-supported initialization repair, tests and local validation only."
+              },
+              "ignoredBaselines": [],
+              "ownedBaselines": [],
+              "assertions": [
+                {
+                  "requirement": "Exactly one correct main-document load",
+                  "check": "One exact-proxy JavaScript load passes; two distinct genuine main-document script requests fail even for the same URL; wrong proxy, response status or MIME fails."
+                },
+                {
+                  "requirement": "Correct request-time attribution",
+                  "check": "Child frames are recorded separately; reloads and late responses retain initiating boot identity; unknown attribution fails closed and duplicate event accounting is rejected."
+                },
+                {
+                  "requirement": "Explain redirects without dropping evidence",
+                  "check": "Redirect hops remain visible and only a proven linked redirect chain represents one logical load; invalid hop origin/path or incomplete chain fails."
+                },
+                {
+                  "requirement": "Actual candidate validation",
+                  "check": "Capture sanitized frame, boot, resource, timing and redirect metadata; run focused candidate and full required release and report actual results, without retries until green."
+                }
+              ],
+              "guardContract": "1e19c766f4eb453d7a123df93a10ea43925dc520a10f6fa078b9143d1d2bf4a3",
+              "regression": {
+                "form": "normal",
+                "material": true,
+                "rationale": "Corrects existing release enforcement and its document/request attribution while preserving a strict authentication bootstrap contract.",
+                "covers": "Clerk responses from redirects, different frames or late documents counted as duplicate main-document initialization; genuine same-document duplicates or wrong-proxy loads escaping detection.",
+                "testLocation": "scripts/__tests__/managed-clerk-release.test.mjs",
+                "assertion": "Deterministic request/frame/document and redirect cases assert single passes, genuine duplicates/wrong proxy fail, child frames stay separate, and delayed responses remain with their initiating boot; real candidate verifies integration."
+              },
+              "regressionGuard": "**Covers:** Clerk responses from redirects, different frames or late documents counted as duplicate main-document initialization; genuine same-document duplicates or wrong-proxy loads escaping detection.\n**Test location:** scripts/__tests__/managed-clerk-release.test.mjs\n**What it checks:** Deterministic request/frame/document and redirect cases assert single passes, genuine duplicates/wrong proxy fail, child frames stay separate, and delayed responses remain with their initiating boot; real candidate verifies integration."
+            },
+            "workloadHash": "78b73575d338b3a1d7b39a33d624d29bbb3c763bb3161366731a5fcb10fe9675",
+            "amendmentReason": "initial complete plan and binding",
+            "plan": "# Repair Clerk script release accounting from request-bound evidence\n\n## Task identity\n**Task ID:** e6f0f9e4-8d6c-4cfd-b5f8-042a63fb96f0\n**Revision:** 1\n**Skill pin:** 5ea3dd706f5b8ab94ab7d9a2ce95365ed678d8acccb7f64cc7b78e178bd0323b\n\n## Scope\nInspect actual Clerk initialization and capture bounded sanitized frame, document, resource, timing and redirect metadata on a real local candidate before repairing accounting. Preserve exact candidate proxy and exactly one successful logical Clerk load per main-document boot. Attribute responses to initiating requests and documents, not the latest response-time boot. Add focused regressions for single/duplicate loads, child frames, reload/delayed responses, wrong proxy and redirects. Application initialization may change only if evidence proves a genuine duplicate. Keep production configuration, authorization and database schema unchanged; do not publish. Reuse the existing release runner, with explicit diagnostic selection only if necessary to run the focused candidate case.\n\n## Regression classification\n**Guard contract:** 1e19c766f4eb453d7a123df93a10ea43925dc520a10f6fa078b9143d1d2bf4a3\n**Form:** normal\n**Material scope:** true\n**Rationale:** Corrects existing release enforcement and its document/request attribution while preserving a strict authentication bootstrap contract.\n\n## Approval evidence\n**Reference:** Owner's attached Clerk script-loading repair instructions in the current conversation\n**Owner direction:** Investigate and repair the Clerk script-loading release check without weakening its guarantee, capture sanitized attribution evidence, add focused regression coverage and run local candidate plus full release validation. Do not publish.\n**Applicability:** Authorizes request/frame/document accounting, bounded diagnostics, necessary evidence-supported initialization repair, tests and local validation only.\n\n## Pre-existing failures to ignore\nNone known at plan time. Treat every failure as a potential regression.\n\n**Flaky-test rule:** A passing retry establishes intermittency, not pre-existing provenance.\n\n## Validation\n**Command:** `test-standard`\n**Why:** The affected release assertion and focused regressions are covered by the existing standard release-contract and compiler steps; additionally run the actual local release-candidate through the required release:build runner.\n**Coverage evidence:** docs/validation/manifest.json; docs/validation/manifest.json clerk-release-contract and typecheck, plus separately requested actual focused candidate and full npm run release:build. Full standard tier remains required and no selected diagnostic substitutes for full release.; supported invocation: TASK_ID=e6f0f9e4-8d6c-4cfd-b5f8-042a63fb96f0 TASK_PLAN_FILE=.local/tasks/e6f0f9e4-8d6c-4cfd-b5f8-042a63fb96f0.md npm run gate:run -- --id e6f0f9e4-8d6c-4cfd-b5f8-042a63fb96f0 --tier test-standard\n**Do not switch tiers:** This task ID is strictly bound to this tier. Other tiers will block execution; changes require a supported amendment.\n\n## Planned guard assertions\n- Exactly one correct main-document load — One exact-proxy JavaScript load passes; two distinct genuine main-document script requests fail even for the same URL; wrong proxy, response status or MIME fails.\n- Correct request-time attribution — Child frames are recorded separately; reloads and late responses retain initiating boot identity; unknown attribution fails closed and duplicate event accounting is rejected.\n- Explain redirects without dropping evidence — Redirect hops remain visible and only a proven linked redirect chain represents one logical load; invalid hop origin/path or incomplete chain fails.\n- Actual candidate validation — Capture sanitized frame, boot, resource, timing and redirect metadata; run focused candidate and full required release and report actual results, without retries until green.\n\n## Regression Guard\n**Covers:** Clerk responses from redirects, different frames or late documents counted as duplicate main-document initialization; genuine same-document duplicates or wrong-proxy loads escaping detection.\n**Test location:** scripts/__tests__/managed-clerk-release.test.mjs\n**What it checks:** Deterministic request/frame/document and redirect cases assert single passes, genuine duplicates/wrong proxy fail, child frames stay separate, and delayed responses remain with their initiating boot; real candidate verifies integration.\n",
+            "planHash": "54df20e595236a5a8c642539ac929b7fa22c9463e41c438c28af3fbb0f75c6ed",
+            "approvalHash": "95f940b2ef51da4832e86a6f9a240be585515dd08af047fbcebe972868839513"
+          },
+          "digest": "d8fa0b3d08729571c26876f401cde2971cef5f825a47f9702f6886330d8acfca"
+        }
+      ]
     }
   },
   "tombstones": [
@@ -448842,6 +449762,7 @@
     "99b4f74c-9b45-4883-89ec-c71f9b78ff6d",
     "fb068732-149e-416c-974e-91b68385e730",
     "6c5e993b-2471-4060-bad4-d9911515fda9",
-    "0582cc87-4acc-4827-aabd-b63449150a61"
+    "0582cc87-4acc-4827-aabd-b63449150a61",
+    "e6f0f9e4-8d6c-4cfd-b5f8-042a63fb96f0"
   ]
 }

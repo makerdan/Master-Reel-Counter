@@ -1,6 +1,15 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+release_filter=()
+if [[ "$#" -gt 0 ]]; then
+  if [[ "$#" -ne 2 || "$1" != "--grep" || -z "$2" ]]; then
+    echo "Usage: npm run release:build -- [--grep <focused-test-pattern>]" >&2
+    exit 2
+  fi
+  release_filter=(-- --grep "$2")
+  echo "[release] FOCUSED DIAGNOSTIC — does not certify the full release suite."
+fi
 
 candidate_port="${RELEASE_SMOKE_PORT:-$(node -e 'const s=require("net").createServer();s.listen(0,"127.0.0.1",()=>{console.log(s.address().port);s.close()})')}"
 candidate_host="${RELEASE_SMOKE_PUBLIC_HOST:-master-reel-counter-ai.replit.app}"
@@ -216,8 +225,12 @@ RELEASE_SMOKE_DATABASE_URL="$selected_smoke_database_url" \
 RELEASE_PUBLICATION_DATABASE_URL="$DATABASE_URL" \
 DATABASE_URL="$selected_smoke_database_url" \
 PRODUCTION_BASE_URL="$candidate_url" \
-  npm run verify:managed-clerk-release
+  npm run verify:managed-clerk-release "${release_filter[@]}"
 kill -0 "$server_pid"
 kill -0 "$proxy_pid"
 
-echo "Managed Clerk production-candidate release gate passed."
+if [[ "${#release_filter[@]}" -gt 0 ]]; then
+  echo "Managed Clerk focused candidate diagnostic passed; full release validation still required."
+else
+  echo "Managed Clerk production-candidate release gate passed."
+fi

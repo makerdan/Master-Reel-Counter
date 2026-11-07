@@ -1,20 +1,38 @@
+import type { Frame, Request, Response } from "@playwright/test";
+
 export interface ClerkScriptBootTracker {
-  recordDocument(path: string): void;
-  recordScript(url: string, status: number, contentType: string): void;
+  observeRequest(request: Request, mainFrame: Frame): void;
+  observeResponse(response: Response): void;
+  observeFailure(request: Request): void;
   assertValid(): void;
   diagnostic(): {
-    unassignedScriptCount: number;
+    errors: string[];
+    overflow: boolean;
+    observations: Array<{
+      request: number;
+      frame: number | null;
+      mainFrame: boolean;
+      boot: number | null;
+      resourceType: string;
+      path: string;
+      candidateOrigin: boolean;
+      expectedPath: boolean;
+      redirectedFrom: number | null;
+      redirectedTo: number | null;
+      requestedMs: number;
+      respondedMs: number | null;
+      status: number | null;
+      javascript: boolean;
+      failed: boolean;
+      scope: string;
+    }>;
     boots: Array<{
-      document: string;
-      scripts: Array<{
-        path: string;
-        candidateOrigin: boolean;
-        expectedPath: boolean;
-        status: number;
-        javascript: boolean;
-      }>;
-      scriptCount: number;
       boot: number;
+      frame: number | null;
+      mainFrame: boolean;
+      document: string;
+      scriptCount: number;
+      scriptRequests: number[];
     }>;
   };
 }

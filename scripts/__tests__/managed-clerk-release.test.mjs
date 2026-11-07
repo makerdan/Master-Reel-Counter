@@ -1352,11 +1352,10 @@ test("smoke uses Clerk's supported testing sign-in and keeps safe failure eviden
     /waitForCompletedSignIn\(page, routeStates\);\s*await page\.goto\("\/settings"\);\s*await expect\(page\)\.toHaveURL\(`\$\{baseURL\}\/settings`\);\s*await expect\(page\.getByTestId\("text-settings-title"\)\)/,
   );
   assert.doesNotMatch(smoke, /history\.replaceState/);
-  assert.match(smoke, /request\.isNavigationRequest\(\)/);
-  assert.match(smoke, /request\.resourceType\(\) === "document"/);
-  assert.match(smoke, /request\.frame\(\) === page\.mainFrame\(\)/);
-  assert.match(smoke, /clerkScriptBoots\.recordDocument\(safeDiagnosticPath\(response\.url\(\)\)\)/);
-  assert.match(smoke, /clerkScriptBoots\.recordScript\(response\.url\(\), response\.status\(\), response\.headers\(\)\["content-type"\]/);
+  assert.match(smoke, /page\.on\("request", \(request\) => clerkScriptBoots\.observeRequest\(request, page\.mainFrame\(\)\)\)/);
+  assert.match(smoke, /clerkScriptBoots\.observeResponse\(response\)/);
+  assert.match(smoke, /clerkScriptBoots\.observeFailure\(request\)/);
+  assert.doesNotMatch(smoke, /clerkScriptBoots\.record(?:Document|Script)/);
   assert.match(smoke, /clerkScriptBoots\.assertValid\(\)/);
   assert.match(smoke, /clerkScriptBoots: clerkScriptBoots\.diagnostic\(\)/);
   assert.match(smoke, /managed-clerk-browser-trace/);
@@ -1385,60 +1384,148 @@ test("smoke uses Clerk's supported testing sign-in and keeps safe failure eviden
   assert.match(workflow, /test-results\//);
 });
 
-test("Clerk release scripts are checked once per completed document boot, not once per page", () => {
+test("Clerk release scripts retain exact proxy, frame, request and document attribution", async (t) => {
   const origin = "https://candidate.example";
   const proxy = "/api/__clerk";
-  const script = `${origin}${proxy}/npm/@clerk/clerk-js@5.0.0/dist/clerk.browser.js`;
-  const create = () => createClerkScriptBootTracker(origin, proxy);
-  const valid = (tracker) => tracker.recordScript(script, 200, "application/javascript; charset=utf-8");
-
-  const single = create();
-  single.recordDocument("/settings");
-  valid(single);
-  assert.doesNotThrow(() => single.assertValid());
-
-  const navigated = create();
-  navigated.recordDocument("/settings");
-  valid(navigated);
-  navigated.recordDocument("/sign-in");
-  valid(navigated);
-  navigated.recordDocument("/settings");
-  valid(navigated);
-  assert.doesNotThrow(() => navigated.assertValid());
-  assert.deepEqual(navigated.diagnostic().boots.map(({ document, scriptCount }) => [document, scriptCount]), [
-    ["/settings", 1], ["/sign-in", 1], ["/settings", 1],
-  ]);
-
-  const duplicate = create();
-  duplicate.recordDocument("/settings");
-  valid(duplicate);
-  duplicate.recordScript(script, 200, "text/javascript");
-  assert.throws(() => duplicate.assertValid(), /document boot 1 \(observed 2\)/);
-
-  const missing = create();
-  missing.recordDocument("/settings");
-  assert.throws(() => missing.assertValid(), /document boot 1 \(observed 0\)/);
-  const missingAfterNavigation = create();
-  missingAfterNavigation.recordDocument("/settings");
-  valid(missingAfterNavigation);
-  missingAfterNavigation.recordDocument("/sign-in");
-  assert.throws(() => missingAfterNavigation.assertValid(), /document boot 2 \(observed 0\)/);
-
-  for (const [url, status, mime] of [
-    [script.replace(origin, "https://other.example"), 200, "application/javascript"],
-    [script.replace(proxy, "/other-proxy"), 200, "application/javascript"],
-    [script.replace("/npm/", "/other/npm/"), 200, "application/javascript"],
-    [script, 404, "application/javascript"],
-    [script, 200, "text/html"],
-  ]) {
-    const invalid = create();
-    invalid.recordDocument("/settings");
-    invalid.recordScript(url, status, mime);
-    assert.throws(() => invalid.assertValid(), /200 JavaScript response from the exact candidate proxy/);
+  const script = `${origin}${proxy}/npm/@clerk/clerk-js@6/dist/clerk.browser.js`;
+  const versioned = script.replace("@6/", "@6.41.0/");
+  function harness() {
+    const tracker = createClerkScriptBootTracker(origin, proxy);
+    const main = {};
+    function request({ url = script, frame = main, document = false, from = null, resource = "script" } = {}) {
+      const req = { url: () => url, frame: () => frame, resourceType: () => document ? "document" : resource,
+        isNavigationRequest: () => document, redirectedFrom: () => from };
+      tracker.observeRequest(req, main);
+      return req;
+    }
+    function response(req, status = 200, mime = "application/javascript") {
+      tracker.observeResponse({ request: () => req, status: () => status, headers: () => ({ "content-type": mime }) });
+    }
+    function document(path = "/settings", frame = main) {
+      const req = request({ url: `${origin}${path}`, frame, document: true });
+      response(req, 200, "text/html");
+      return req;
+    }
+    function load(options) { const req = request(options); response(req); return req; }
+    return { tracker, main, request, response, document, load };
   }
-  const orphan = create();
-  orphan.recordScript(script, 200, "application/javascript");
-  assert.throws(() => orphan.assertValid(), /completed candidate document boot/);
+  await t.test("one intended main-document load passes", () => {
+    const h = harness(); h.document(); h.load();
+    assert.doesNotThrow(() => h.tracker.assertValid());
+  });
+  await t.test("two genuine requests to the identical URL in the same boot fail", () => {
+    const h = harness(); h.document(); h.load(); h.load();
+    assert.throws(() => h.tracker.assertValid(), /document boot 1 \(observed 2\)/);
+  });
+  await t.test("a proven 307 version redirect is one load with both hops retained", () => {
+    const h = harness(); h.document();
+    const first = h.request(); h.response(first, 307, "text/plain");
+    h.load({ url: versioned, from: first });
+    assert.doesNotThrow(() => h.tracker.assertValid());
+    const d = h.tracker.diagnostic();
+    assert.equal(d.boots[0].scriptCount, 1);
+    assert.deepEqual(d.observations.map((r) => [r.request, r.redirectedFrom, r.redirectedTo, r.status]),
+      [[1, null, null, 200], [2, null, 3, 307], [3, 2, null, 200]]);
+  });
+  await t.test("a redirect never merges a second independent load by URL", () => {
+    const h = harness(); h.document();
+    const first = h.request(); h.response(first, 307);
+    h.load({ url: versioned, from: first }); h.load({ url: versioned });
+    assert.throws(() => h.tracker.assertValid(), /observed 2/);
+  });
+  await t.test("child-frame requests are explicitly separate from the main document", () => {
+    const h = harness(); h.document(); h.load();
+    const child = {}; h.document("/frame", child); h.load({ frame: child }); h.load({ frame: child });
+    assert.doesNotThrow(() => h.tracker.assertValid());
+    assert.deepEqual(h.tracker.diagnostic().boots.map((b) => [b.mainFrame, b.scriptCount]), [[true, 1], [false, 2]]);
+    assert.equal(h.tracker.diagnostic().observations.at(-1).scope, "child-frame");
+  });
+  await t.test("reload and late redirect responses retain the initiating document", () => {
+    const h = harness(); h.document();
+    const oldScript = h.request();
+    const navigation = h.request({ url: `${origin}/settings`, document: true });
+    h.response(navigation, 200, "text/html"); h.load();
+    h.response(oldScript, 307);
+    h.load({ url: versioned, from: oldScript });
+    assert.doesNotThrow(() => h.tracker.assertValid());
+    const d = h.tracker.diagnostic();
+    assert.deepEqual(d.boots.map((b) => b.scriptCount), [1, 1]);
+    assert.equal(d.observations.at(-1).boot, 1);
+    assert.equal(d.observations.at(-1).redirectedFrom, 2);
+    assert.equal(d.observations[3].boot, 2);
+  });
+  await t.test("late old-document duplicates still fail in the original boot", () => {
+    const h = harness(); h.document(); const old1 = h.request(); const old2 = h.request();
+    h.document("/sign-in"); h.load(); h.response(old1); h.response(old2);
+    assert.throws(() => h.tracker.assertValid(), /document boot 1 \(observed 2\)/);
+  });
+  await t.test("wrong proxy, origin, resource type, status and MIME still fail", () => {
+    for (const [url, status, mime, resource] of [
+      [script.replace(origin, "https://other.example"), 200, "application/javascript", "script"],
+      [script.replace(proxy, "/other-proxy"), 200, "application/javascript", "script"],
+      [script.replace("/npm/", "/other/npm/"), 200, "application/javascript", "script"],
+      [script, 404, "application/javascript", "script"],
+      [script, 200, "text/html", "script"],
+      [script, 200, "application/javascript", "fetch"],
+    ]) {
+      const h = harness(); h.document(); const req = h.request({ url, resource }); h.response(req, status, mime);
+      assert.throws(() => h.tracker.assertValid(), /200 JavaScript response from the exact candidate proxy/);
+    }
+  });
+  await t.test("wrong-proxy redirect hops and non-Clerk redirect destinations fail", () => {
+    for (const [firstUrl, finalUrl] of [
+      [script.replace(proxy, "/wrong"), versioned],
+      [script, versioned.replace(proxy, "/wrong")],
+      [script, `${origin}/unexpected.js`],
+    ]) {
+      const h = harness(); h.document(); const first = h.request({ url: firstUrl }); h.response(first, 307);
+      h.load({ url: finalUrl, from: first });
+      assert.throws(() => h.tracker.assertValid(), /exact candidate proxy/);
+    }
+  });
+  await t.test("unlinked, incomplete, failed and orphaned observations fail closed", () => {
+    const incomplete = harness(); incomplete.document(); incomplete.response(incomplete.request(), 307);
+    assert.throws(() => incomplete.tracker.assertValid(), /redirect chain is incomplete/);
+    const pending = harness(); pending.document(); pending.request();
+    assert.throws(() => pending.tracker.assertValid(), /200 JavaScript response/);
+    const failed = harness(); failed.document(); const req = failed.request(); failed.tracker.observeFailure(req);
+    assert.throws(() => failed.tracker.assertValid(), /200 JavaScript response/);
+    const orphan = harness(); orphan.load();
+    assert.throws(() => orphan.tracker.assertValid(), /script-without-document/);
+    const missing = harness(); missing.document(); missing.load(); missing.document();
+    assert.throws(() => missing.tracker.assertValid(), /document boot 2 \(observed 0\)/);
+    const unlinked = harness(); unlinked.document(); unlinked.load({ from: {} });
+    assert.throws(() => unlinked.tracker.assertValid(), /unknown-redirect-parent/);
+  });
+  await t.test("duplicate tracker callbacks are errors, not extra loads or silent deduplication", () => {
+    const h = harness(); h.document(); const req = h.load();
+    h.tracker.observeRequest(req, h.main); h.response(req);
+    assert.throws(() => h.tracker.assertValid(), /duplicate-request-event.*duplicate-response-event/);
+  });
+  await t.test("bounded diagnostics redact all URL parameters and unknown document paths", () => {
+    const secret = "private-token-that-must-not-be-logged";
+    const h = harness(); h.document(`/private/${secret}?token=${secret}`);
+    h.load({ url: `${script}?token=${secret}` });
+    const d = h.tracker.diagnostic();
+    assert(!JSON.stringify(d).includes(secret));
+    assert(d.observations.every((r) => Number.isInteger(r.requestedMs) && Number.isInteger(r.respondedMs)));
+    for (let i = 0; i < 85; i++) h.load();
+    assert.equal(h.tracker.diagnostic().observations.length, 80);
+    assert.throws(() => h.tracker.assertValid(), /diagnostic-overflow/);
+  });
+});
+
+test("focused release selection is explicit and cannot certify the full release gate", () => {
+  assert.match(candidateBuild, /release_filter=\(\)/);
+  assert.match(candidateBuild, /"\$#" -ne 2 \|\| "\$1" != "--grep" \|\| -z "\$2"/);
+  assert.match(candidateBuild, /npm run verify:managed-clerk-release "\$\{release_filter\[@\]\}"/);
+  assert.match(candidateBuild, /focused candidate diagnostic passed; full release validation still required/);
+  assert.match(candidateBuild, /else\s+echo "Managed Clerk production-candidate release gate passed\."/);
+  const invalid = execFileSync("bash", ["-c",
+    'set +e; bash scripts/build-and-verify-release.sh --skip-auth 2>&1; code=$?; test "$code" -eq 2',
+  ], { cwd: root, encoding: "utf8" });
+  assert.match(invalid, /Usage:/);
+  assert.doesNotMatch(invalid, /release-database/);
 });
 
 test("failed EXIT cleanup keeps the release status and removes its fixtures", async () => {

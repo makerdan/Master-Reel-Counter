@@ -223,29 +223,21 @@ test("managed Clerk sign-in preserves local authorization and protected navigati
   const pageErrors: string[] = [];
   let databaseConnected = false;
 
+  page.on("request", (request) => clerkScriptBoots.observeRequest(request, page.mainFrame()));
   page.on("requestfailed", (request) => {
+    clerkScriptBoots.observeFailure(request);
     requestFailures.push(
       `${request.method()} ${safeDiagnosticPath(request.url())} ${normalizedFailureClass(request.failure()?.errorText)}`,
     );
   });
   page.on("response", (response) => {
+    clerkScriptBoots.observeResponse(response);
     const request = response.request();
     const url = new URL(response.url());
-    if (
-      request.isNavigationRequest() &&
-      request.resourceType() === "document" &&
-      request.frame() === page.mainFrame() &&
-      response.status() === 200
-    ) {
-      clerkScriptBoots.recordDocument(safeDiagnosticPath(response.url()));
-    }
     if (url.origin === baseURL && url.pathname.startsWith(CLERK_PROXY_PATH)) {
       proxyRequests.push(
         `${request.method()} ${safeDiagnosticPath(response.url())} ${response.status()}`,
       );
-    }
-    if (url.pathname.endsWith("/dist/clerk.browser.js")) {
-      clerkScriptBoots.recordScript(response.url(), response.status(), response.headers()["content-type"] ?? "");
     }
   });
   page.on("pageerror", (error) => {
@@ -408,6 +400,8 @@ test("managed Clerk sign-in preserves local authorization and protected navigati
       return response.status;
     });
     expect(signedOutStatus).toBe(401);
+    // Also cover later Stats/dashboard loads and the completed signed-out boot.
+    clerkScriptBoots.assertValid();
   } catch (error) {
     primaryError = error;
   } finally {
