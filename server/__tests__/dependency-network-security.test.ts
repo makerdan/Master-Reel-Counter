@@ -6,6 +6,7 @@ import { createRequire } from "node:module";
 import type { AddressInfo } from "node:net";
 import { dirname, join } from "node:path";
 import { describe, test } from "node:test";
+import { runInNewContext } from "node:vm";
 
 const require = createRequire(import.meta.url);
 // Resolve from the consumer, not from an unrelated hoisted root copy.
@@ -17,7 +18,7 @@ const limiterRequire = createRequire(require.resolve("express-rate-limit"));
 const consumers = [
   { name: "body-parser", minimum: "2.4.0", consumer: expressRequire },
   { name: "proxy-addr", minimum: "2.0.8", consumer: expressRequire },
-  { name: "follow-redirects", minimum: "1.16.1", consumer: proxyRequire },
+  { name: "follow-redirects", minimum: "1.16.2", consumer: proxyRequire },
   { name: "ip-address", minimum: "10.7.4", consumer: limiterRequire },
 ];
 
@@ -239,8 +240,10 @@ describe("consumer-resolved network dependency security", { timeout: 20_000 }, (
     assert.equal(output.toString(), "bounded");
   });
 
-  for (const arrayHeaders of [true, false]) {
-    test(`cross-origin redirects strip credentials with ${arrayHeaders ? "array" : "metacharacter object"} headers`, async () => {
+  for (const [foreignRealm, arrayHeaders] of [
+    [false, true], [false, false], [true, true], [true, false],
+  ]) {
+    test(`cross-origin redirects strip credentials with ${arrayHeaders ? "array" : "metacharacter object"} headers and ${foreignRealm ? "foreign" : "same"}-realm sensitive names`, async () => {
       const redirects = proxyRequire("follow-redirects");
       const protectedNames = ["Authorization", "Proxy-Authorization", "Cookie", "X-Control-Key", "X-Api^Key", "X-Token|Secret"];
       const entries = [
@@ -267,6 +270,10 @@ describe("consumer-resolved network dependency security", { timeout: 20_000 }, (
         targetOrigin = await listen(target);
         const sourceOrigin = await listen(source);
         const headers = arrayHeaders ? entries.flat() : Object.fromEntries(entries);
+        const names = ["X-Control-Key", "X-Api^Key", "X-Token|Secret"];
+        const sensitiveHeaders = foreignRealm ? runInNewContext(JSON.stringify(names)) : names;
+        assert.equal(Array.isArray(sensitiveHeaders), true);
+        assert.equal(sensitiveHeaders instanceof Array, !foreignRealm);
         await new Promise<void>((resolve, reject) => {
           let request: http.ClientRequest | undefined;
           const timer = setTimeout(() => request?.destroy(new Error("local redirect fixture deadline")), 2_500);
@@ -278,7 +285,7 @@ describe("consumer-resolved network dependency security", { timeout: 20_000 }, (
             request = redirects.http.get(sourceOrigin, {
               headers,
               maxRedirects: 2,
-              sensitiveHeaders: ["X-Control-Key", "X-Api^Key", "X-Token|Secret"],
+              sensitiveHeaders,
             }, (res: http.IncomingMessage) => {
               assert.equal(res.statusCode, 200);
               res.resume();

@@ -71,6 +71,8 @@ const tailwind = from(from(require, "@tailwindcss/vite"), "@tailwindcss/node");
 const selectorConsumers = ["tailwindcss", "@tailwindcss/typography", "postcss-nested"]
   .map(name => from(require, name));
 const consumers = [
+  ["glob", "14.0.2", from(from(require, "gaxios"), "rimraf")],
+  ["minimatch", "11.0.1", readdir],
   ["vite", "7.3.7", require],
   ["vite", "7.3.7", from(require, "@vitejs/plugin-react")],
   ["vite", "7.3.7", from(require, "@tailwindcss/vite")],
@@ -93,7 +95,8 @@ const floors = new Map([
   ["source-map-js", "1.2.2"],
   ["brace-expansion", "5.0.12"],
   ["browserslist", "4.28.9"],
-  ["follow-redirects", "1.16.1"],
+  ["follow-redirects", "1.16.2"],
+  ["minimatch", "11.0.1"],
   ["lodash", "4.18.0"],
   ["sharp", "0.35.5"],
   ["multer", "2.5.0"],
@@ -163,6 +166,14 @@ test("portable locked installs retain fixed Zod and compatible adapters", { time
         patched(metadata(from(installed, name).resolve("zod"), "zod").version, "4.6.6");
       }
       patched(metadata(installed.resolve("zod"), "zod").version, "4.6.6");
+      if (!base) {
+        const rimraf = from(from(installed, "gaxios"), "rimraf");
+        patched(metadata(rimraf.resolve("glob"), "glob").version, "14.0.2");
+        const installedReaddir = from(from(from(installed, "exceljs"), "archiver"), "readdir-glob");
+        patched(metadata(installedReaddir.resolve("minimatch"), "minimatch").version, "11.0.1");
+        const proxy = from(from(installed, "http-proxy-middleware"), "http-proxy");
+        patched(metadata(proxy.resolve("follow-redirects"), "follow-redirects").version, "1.16.2");
+      }
     }
   } finally {
     clearTimeout(timer);
@@ -171,6 +182,11 @@ test("portable locked installs retain fixed Zod and compatible adapters", { time
 });
 
 function assignedPatched(name, version) {
+  if (name === "glob") {
+    // Legacy glob 7 is outside GHSA-3g3m-2fjr-6pw4 and has callback consumers.
+    if (/^7\.\d+\.\d+$/.test(version)) return;
+    return patched(version, "14.0.2");
+  }
   if (name === "esbuild") {
     assert.match(version, /^0\.\d+\.\d+$/, "require a stable esbuild release");
     const [, minor, patch] = version.split(".").map(Number);
@@ -236,8 +252,9 @@ test("tooling consumers and every installed lockfile copy exclude affected versi
       path === `node_modules/${name}` || path.endsWith(`/node_modules/${name}`));
     assert.ok(copies.length, `missing ${name} from lock`);
     for (const [path, pkg] of copies) {
-      patched(pkg.version, minimum);
-      patched(JSON.parse(readFileSync(new URL(`${path}/package.json`, root), "utf8")).version, minimum);
+      const check = version => name === "glob" ? assignedPatched(name, version) : patched(version, minimum);
+      check(pkg.version);
+      check(JSON.parse(readFileSync(new URL(`${path}/package.json`, root), "utf8")).version);
     }
   }
 });
@@ -258,7 +275,9 @@ test("assigned advisory guards reject every original active package/version find
     ["picomatch", ["2.3.1", "4.0.3"]],
     ["browserslist", ["4.28.1"]],
     ["vite", ["7.3.1", "7.3.6"]],
-    ["follow-redirects", ["1.16.0"]],
+    ["follow-redirects", ["1.16.0", "1.16.1"]],
+    ["glob", ["9.0.0", "10.5.0", "13.0.6", "14.0.1"]],
+    ["minimatch", ["10.2.5", "10.2.6", "11.0.0"]],
     ["brace-expansion", ["5.0.9"]],
     ["postcss", ["8.5.8"]],
     ["lodash", ["4.17.23"]],
@@ -279,6 +298,7 @@ test("assigned advisory guards reject every original active package/version find
     ...[...floors].map(([name, minimum]) => [name, [minimum]]),
     ["picomatch", ["2.3.2", "3.0.2", "4.0.4"]],
     ["nanoid", ["3.3.18", "5.1.16"]],
+    ["glob", ["7.2.3", "14.0.2", "14.0.4"]],
     ["esbuild", ["0.25.12", "0.27.2", "0.28.1", "0.28.2"]],
   ]) {
     for (const version of versions) assert.doesNotThrow(() => assignedPatched(name, version));
@@ -301,7 +321,7 @@ for (const base of ["", "artifacts/mockup-sandbox/"]) {
     const seen = new Set();
     for (const [path, pkg] of Object.entries(lock.packages)) {
       const name = path.split("node_modules/").at(-1);
-      if (!floors.has(name) && !releaseLines.has(name) && name !== "esbuild") continue;
+      if (!floors.has(name) && !releaseLines.has(name) && name !== "esbuild" && name !== "glob") continue;
       seen.add(name);
       assignedPatched(name, pkg.version);
       if (!base || sandboxInstalled) {
@@ -383,6 +403,62 @@ for (const [label, consumer] of [
     `);
   });
 }
+
+test("modern glob stops filesystem traversal after cancellation", { timeout: 15_000 }, () => {
+  const modern = from(from(require, "gaxios"), "rimraf");
+  boundedFixture(`
+    const assert = require("node:assert/strict");
+    const fs = require("node:fs");
+    const path = require("node:path");
+    const { glob } = require(${JSON.stringify(modern.resolve("glob"))});
+    const directory = fs.mkdtempSync(path.join(require("node:os").tmpdir(), "glob-abort-"));
+    (async () => {
+      try {
+        for (let i = 0; i < 8; i++)
+          fs.mkdirSync(path.join(directory, "branch-" + i, "nested"), { recursive: true });
+        const normal = await glob("**/nested", { cwd: directory });
+        assert.equal(normal.length, 8, "positive control must traverse the fixture");
+        const controller = new AbortController();
+        const reason = new Error("fixture abort");
+        let reads = 0;
+        const instrumented = {
+          ...fs,
+          readdir(...args) {
+            reads++;
+            const cb = args.pop();
+            fs.readdir(...args, (error, entries) => {
+              if (!controller.signal.aborted) controller.abort(reason);
+              cb(error, entries);
+            });
+          },
+        };
+        await assert.rejects(glob("**/*", {
+          cwd: directory, fs: instrumented, signal: controller.signal,
+        }), error => error === reason);
+        const atRejection = reads;
+        await new Promise(resolve => setTimeout(resolve, 50));
+        assert.equal(atRejection, 1, "abort on first completed read");
+        assert.equal(reads, atRejection, "no recursive reads after rejection");
+        console.log("fixture passed");
+      } finally {
+        fs.rmSync(directory, { recursive: true, force: true });
+      }
+    })().catch(error => { console.error(error); process.exitCode = 1; });
+  `);
+});
+
+test("minimatch bounds globparts amplification at optimization level two", { timeout: 15_000 }, () => {
+  boundedFixture(`
+    const assert = require("node:assert/strict");
+    const { Minimatch, minimatch } = require(${JSON.stringify(readdir.resolve("minimatch"))});
+    assert.equal(minimatch("reports/reel.xlsx", "**/*.xlsx", { optimizationLevel: 2 }), true);
+    assert.equal(minimatch("reports/reel.txt", "**/*.xlsx", { optimizationLevel: 2 }), false);
+    const pattern = "a/" + "**/../".repeat(32) + "target";
+    const compiled = new Minimatch(pattern, { optimizationLevel: 2 });
+    assert.ok(compiled.globParts.length <= 64, "preprocessing must not amplify globparts exponentially");
+    console.log("fixture passed");
+  `);
+});
 
 test("export-resolved brace parser bounds deep nesting, long chains and rewrite work", { timeout: 15_000 }, () => {
   boundedFixture(`

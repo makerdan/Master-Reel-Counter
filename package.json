@@ -168,8 +168,11 @@
       "@esbuild-kit/esm-loader": "npm:tsx@^4.20.4"
     },
     "minimatch": {
-      ".": ">=10.2.3",
+      ".": "^11.0.5",
       "brace-expansion": "^5.0.12"
+    },
+    "rimraf@5": {
+      "glob": "^14.0.4"
     },
     "postcss": {
       "source-map-js": "^1.2.2"
@@ -184,7 +187,7 @@
       "body-parser": "^2.4.0"
     },
     "http-proxy": {
-      "follow-redirects": "^1.16.1"
+      "follow-redirects": "^1.16.2"
     },
     "express-rate-limit": {
       "ip-address": "^10.7.4"

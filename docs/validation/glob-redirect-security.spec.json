@@ -1,0 +1,28 @@
+{
+  "claim": "glob-minimatch-redirect-security",
+  "title": "Fix glob, minimatch and follow-redirects vulnerabilities",
+  "scope": "Patch the three assigned dependency advisories in the main app dependency graph. Preserve legacy glob 7 consumers, update the modern glob and minimatch overrides and follow-redirects patch, and extend existing dependency tests. No product features, gate changes or unrelated updates.",
+  "tier": "test-heavy",
+  "why": "The existing heavy tier covers dependency audit, installed-consumer guards, clean installs, production builds and runtime compatibility.",
+  "coverage": "docs/validation/manifest.json test-heavy security-audit and unit-tests include scripts/__tests__/dependency-tooling-security.test.mjs and server/__tests__/dependency-network-security.test.ts, production builds and clean locked installs.",
+  "approval": {
+    "reference": "Assigned task 1099 in active conversation",
+    "direction": "Fix the three specified dependency vulnerabilities",
+    "applicability": "Dependency resolution changes and concrete recurrence coverage for the three advisories"
+  },
+  "ignoredBaselines": [],
+  "ownedBaselines": [],
+  "assertions": [
+    {"requirement": "R1 safe dependency resolution", "check": "Lockfiles, installed consumers and clean installs reject affected glob, minimatch and follow-redirects versions."},
+    {"requirement": "R2 bounded glob traversal", "check": "Aborting an async glob walk stops further directory traversal while ordinary glob and archive consumers still work."},
+    {"requirement": "R3 redirect confidentiality", "check": "Cross-realm sensitiveHeaders arrays strip custom credentials across origins for object and array headers while public headers survive."}
+  ],
+  "regression": {
+    "form": "normal",
+    "material": true,
+    "rationale": "Repairs resource exhaustion and credential exposure vulnerabilities in existing dependencies.",
+    "covers": "R1 affected versions returning; R2 cancelled glob traversal continuing; R3 cross-realm custom sensitive headers leaking on redirects",
+    "testLocation": "scripts/__tests__/dependency-tooling-security.test.mjs and server/__tests__/dependency-network-security.test.ts",
+    "assertion": "Require patched versions with vulnerable-version negative controls and clean installation checks; assert abort stops filesystem reads and cross-origin targets never receive custom sensitive headers from a foreign-realm array."
+  }
+}
