@@ -49,7 +49,7 @@ import fs from "fs/promises";
 import { createReadStream } from "node:fs";
 import { PassThrough } from "stream";
 import {
-  acquireLabelScanSlot, LabelScanResourceError, prepareLabelScan, readBoundedScanImage,
+  acquireLabelScanSlot, LabelScanResourceError, prepareLabelScan, readBoundedScanImage, LABEL_SCAN_LIMITS,
 } from "./lib/labelScanResources";
 import ExcelJS from "exceljs";
 import { taskTracker } from "./lib/taskTracker";
@@ -622,6 +622,7 @@ const resourceRateLimiter = rateLimit({
 
 const excelProtection = createResourceProtection(resolveUserId, 5, 2);
 const backfillProtection = createResourceProtection(resolveUserId, 2, 2);
+const samplePixelProtection = createResourceProtection(resolveUserId, 10, 2);
 
 const MAX_PINS_PER_CROP_REQUEST = 50;
 
@@ -3016,7 +3017,7 @@ export async function registerRoutes(
     }
   });
 
-  app.post("/api/photos/:photoId/sample-pixel", isAuthenticated, async (req: any, res) => {
+  app.post("/api/photos/:photoId/sample-pixel", isAuthenticated, samplePixelProtection.limiter, samplePixelProtection.wrap(async (req: any, res) => {
     try {
       const photoId = parseInt(req.params.photoId);
       const photo = await storage.getPhoto(photoId);
@@ -3029,12 +3030,14 @@ export async function registerRoutes(
         return res.status(400).json({ message: "xPercent and yPercent required" });
       }
 
-      const photoBuffer = await loadPhotoBuffer(photo.objectStorageKey);
-      let pipeline = sharp(photoBuffer).rotate();
+      // Match OCR's input bounds before native decoding. The pixel cap also
+      // bounds the raw output; concurrency protection bounds simultaneous work.
+      const photoBuffer = await loadPhotoBuffer(photo.objectStorageKey, LABEL_SCAN_LIMITS.inputBytes);
+      let pipeline = sharp(photoBuffer, { limitInputPixels: LABEL_SCAN_LIMITS.photoPixels }).rotate();
       const manualRotation = (photo.rotation ?? 0) % 360;
       if (manualRotation !== 0) pipeline = pipeline.rotate(manualRotation);
 
-      const { data, info } = await pipeline.raw().toBuffer({ resolveWithObject: true });
+      const { data, info } = await pipeline.timeout({ seconds: 10 }).raw().toBuffer({ resolveWithObject: true });
       const { width, height, channels } = info;
 
       const px = Math.round((xPercent / 100) * (width - 1));
@@ -3063,10 +3066,16 @@ export async function registerRoutes(
       console.log(`[sample-pixel] (${xPercent.toFixed(1)}%, ${yPercent.toFixed(1)}%) → exact rgb(${r},${g},${b}) | 5x5 avg rgb(${avg.r},${avg.g},${avg.b})`);
       res.json({ exact: { r, g, b }, avg, width, height, px, py });
     } catch (error) {
+      if (error instanceof LabelScanResourceError) {
+        return res.status(error.statusCode).json({ message: "Photo is too large or unavailable for pixel sampling." });
+      }
+      if (error instanceof Error && /pixel limit/i.test(error.message)) {
+        return res.status(413).json({ message: "Photo exceeds the 20 million pixel sampling limit." });
+      }
       console.error("Error sampling pixel:", error);
       res.status(500).json({ message: "Failed to sample pixel" });
     }
-  });
+  }));
 
   app.post("/api/photos/:photoId/detect-received", isAuthenticated, async (req: any, res) => {
     try {
