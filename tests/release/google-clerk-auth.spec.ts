@@ -14,6 +14,7 @@ import {
   assertReleaseSchema,
 } from "../../scripts/release-schema-preflight.mjs";
 import { assertClerkTestPermissions } from "../support/clerk-test-permissions";
+import { RESTRICTED_USER_CAPABILITIES } from "../../shared/models/auth";
 
 const { Client } = pg;
 const SMOKE_ID_PREFIX = "google-release-smoke-";
@@ -85,8 +86,9 @@ const requiredEnvironment = [
 ] as const;
 
 const roleCases = [
-  { role: "Admin", label: "approved Admin" },
-  { role: "User", label: "approved User" },
+  { role: "Admin", label: "approved Admin", statistics: true },
+  { role: "User", label: "approved User with explicit statistics permission", statistics: true },
+  { role: "User", label: "approved User without statistics permission", statistics: false },
 ] as const;
 
 function requireReleaseEnvironment(): void {
@@ -260,6 +262,7 @@ async function createDisposableAccount(
   database: InstanceType<typeof Client>,
   clerk: ReturnType<typeof createClerkClient>,
   role: "Admin" | "User",
+  statistics: boolean,
 ): Promise<{
   localUserId: string;
   email: string;
@@ -282,6 +285,16 @@ async function createDisposableAccount(
      VALUES ($1, $2, 'Google', $3, true, false, $4)`,
     [localUserId, email, role, role],
   );
+
+  // Use this fixture's isolated database/unique identity, never a shared User
+  // or global default. The restricted case deliberately keeps the DB default.
+  if (role === "User" && statistics) {
+    await database.query(
+      `UPDATE users SET capabilities = jsonb_set(capabilities, '{statistics}', 'true'::jsonb)
+       WHERE id = $1`,
+      [localUserId],
+    );
+  }
 
   return { localUserId, email, clerkUserId: clerkUser.id };
 }
@@ -405,6 +418,16 @@ test.describe("Google-backed Clerk application boundary", () => {
       await database.connect();
       try {
         await removeStaleSmokeUsers(database, clerk);
+        account = await createDisposableAccount(database, clerk, roleCase.role, roleCase.statistics);
+        if (roleCase.role === "User") {
+          const fixturePermissions = await database.query(
+            "SELECT capabilities FROM users WHERE id = $1",
+            [account.localUserId],
+          );
+          expect(fixturePermissions.rows).toEqual([{
+            capabilities: { ...RESTRICTED_USER_CAPABILITIES, statistics: roleCase.statistics },
+          }]);
+        }
         await page.goto("/settings");
         await page.getByTestId("button-login").click();
         await expect(page).toHaveURL(/\/sign-in(?:\?|$)/);
@@ -414,7 +437,6 @@ test.describe("Google-backed Clerk application boundary", () => {
           "Clerk sign-in must expose the Google provider",
         ).toBeVisible();
 
-        account = await createDisposableAccount(database, clerk, roleCase.role);
         const testingToken = await clerk.testingTokens.createTestingToken();
         process.env.CLERK_TESTING_TOKEN = testingToken.token;
         await setupCandidateClerkTestingToken({
@@ -480,8 +502,45 @@ test.describe("Google-backed Clerk application boundary", () => {
           );
         } else {
           await expect(page.getByTestId("tab-trigger-admin")).toHaveCount(0);
+          // Observe the real page request as well as a direct authenticated API
+          // read; neither success nor denial is inferred from fixture data.
+          const pageStatsResponse = page.waitForResponse((response) =>
+            new URL(response.url()).pathname === "/api/stats" &&
+            response.request().method() === "GET",
+          );
           await page.goto("/stats");
-          await expect(page.getByTestId("text-stats-title")).toBeVisible();
+          const statsResponse = await pageStatsResponse;
+          const directStatsResponse = await page.evaluate(async () => {
+            const response = await fetch("/api/stats", {
+              credentials: "same-origin",
+              headers: { accept: "application/json" },
+            });
+            return { status: response.status, body: await response.json() };
+          });
+          if (roleCase.statistics) {
+            expect(statsResponse.status()).toBe(200);
+            expect(directStatsResponse.status).toBe(200);
+            expect(directStatsResponse.body).toMatchObject({
+              currentUserId: account.localUserId,
+              totalSessions: 0,
+              totalEntries: 0,
+            });
+            await expect(page.getByTestId("text-stats-title")).toBeVisible();
+            await expect(page.getByText("No data yet. Start counting reels to see your stats here.", { exact: true })).toBeVisible();
+            await expect(page.getByText("Unable to load stats", { exact: true })).toHaveCount(0);
+          } else {
+            const denial = { message: "capability_denied", capability: "statistics" };
+            expect(statsResponse.status()).toBe(403);
+            expect(await statsResponse.json()).toEqual(denial);
+            expect(directStatsResponse).toEqual({ status: 403, body: denial });
+            await expect(page.getByText("Unable to load stats", { exact: true })).toBeVisible();
+            await expect(page.getByTestId("button-back-stats-error")).toBeVisible();
+            await expect(page.getByTestId("text-stats-title")).toHaveCount(0);
+            await expect(page.locator('[data-testid^="stat-"], [data-testid^="section-"], [role="tabpanel"]')).toHaveCount(0);
+            await expect(page.getByText("No data yet. Start counting reels to see your stats here.", { exact: true })).toHaveCount(0);
+          }
+          await page.goto("/settings");
+          await expect(page.getByTestId("text-settings-title")).toBeVisible();
         }
 
         await page.getByTestId("button-logout").click();
@@ -520,6 +579,16 @@ test.describe("Google-backed Clerk application boundary", () => {
           body: Buffer.from(JSON.stringify(diagnosticPayload, null, 2)),
           contentType: "application/json",
         });
+        // Retain both User outcomes; keep the legacy path for the existing
+        // release diagnostic printer while preventing one case overwriting
+        // the other's permission-specific evidence.
+        if (roleCase.role === "User") {
+          await writeFile(
+            `${diagnosticsDirectory}/google-user-statistics-${roleCase.statistics ? "permitted" : "denied"}.json`,
+            JSON.stringify(diagnosticPayload, null, 2),
+            { encoding: "utf8", mode: 0o600 },
+          );
+        }
 
         const cleanupErrors: Error[] = [];
         if (account) {
