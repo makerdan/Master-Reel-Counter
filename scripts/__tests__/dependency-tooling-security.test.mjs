@@ -263,7 +263,7 @@ test("version guards reject the previously installed vulnerable versions", () =>
   for (const [old, minimum] of [
     ["7.3.1", "7.3.7"], ["7.3.6", "7.3.7"], ["5.0.9", "5.0.12"],
     ["1.2.1", "1.2.2"], ["8.5.8", "8.5.28"], ["4.28.1", "4.28.9"],
-    ["1.16.0", "1.16.1"],
+    ["1.16.0", "1.16.2"], ["1.16.1", "1.16.2"],
   ]) {
     assert.throws(() => patched(old, minimum), /require .*found/);
     assert.doesNotThrow(() => patched(minimum, minimum));

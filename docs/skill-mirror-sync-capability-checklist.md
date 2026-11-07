@@ -1,5 +1,12 @@
 # Skill Mirror Sync capability checklist
 
+> **Historical evidence — superseded by the scoped retirement.** The results
+> below describe the former projection implementation, not current capabilities,
+> current instructions or proof of platform loading. Recorded results are
+> preserved unchanged. For the surviving optional diagnostic and actual new
+> checks, see `skill-mirror-sync.md` and
+> `validation/skill-projection-retirement.md`.
+
 Evidence uses the focused contract suite
 `npm run test:workspace-skill` unless another command is shown.
 

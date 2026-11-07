@@ -237,16 +237,12 @@ The application focuses on practical warehouse usage: mobile capture, industrial
 
 - **Scripts & Validation**
   - `scripts/run-tier.mjs` executes independent application-check workloads, not task admission.
-  - `scripts/workspace-skill-sync.mjs` for workspace-managed skill projections.
+  - `scripts/workspace-skill-sync.mjs` for optional read-only metadata status.
   - Validation-related commands:
-    - `workspace-skill:refresh`
-    - `workspace-skill:validate`
-    - `workspace-skill:audit`
-    - `workspace-skill:load`
     - `workspace-skill:status`
     - `npm run maintain:validation-baseline`
   - Task plan files in `.local/tasks/<name>.md`.
-  - Skill mirror projections in `.agents/skills/.workspace-projections/` (ignored from VCS).
+  - Existing private skill projections in `.agents/skills/.workspace-projections/` remain ignored and untouched.
   - Runtime mirror in `.local/custom_skills` (platform-owned, repo does not write to it).
 
 - **Docs & Validation Baseline**
@@ -287,15 +283,12 @@ approval, cancellation and scope changes. Historical records are under
 `docs/validation/archive/legacy-failure-gate/`.
 
 - **Workspace Skills & Mirrors**
-  - `scripts/workspace-skill-sync.mjs` implements **Skill Mirror Sync**.
-  - Requires explicit `WORKSPACE_SKILLS_SOURCE` for every operation; **no fallback source**.
-  - Commands:
-    - `workspace-skill:refresh` — generates `.agents/skills/.workspace-projections/` (ignored in VCS, may contain private instructions).
-    - `workspace-skill:validate` — uses recursive SHA-256 manifests and `.workspace-revision`; refuses stale or partial projections.
-    - `workspace-skill:audit`
-    - `workspace-skill:load`
-    - `workspace-skill:status -- --skill <slug>` — read-only; reports only `pass`, `mismatch`, `unavailable-source`, or `missing-mirror`.
+  - Select canonical custom packages directly under `.agents/skills/`; Replit-provided system skills under `.local/skills/` need no projection.
+  - `scripts/workspace-skill-sync.mjs` retains only optional `workspace-skill:status -- --skill <slug> [--json]`.
+  - Only that diagnostic requires explicit `WORKSPACE_SKILLS_SOURCE` and its `.workspace-revision`; there is no fallback source.
+  - Status reports bounded `pass`, `mismatch`, `unavailable-source`, or `missing-mirror` outcomes without writing anything. It compares metadata, not runtime bodies or effective Agent loading.
+  - Missing diagnostic inputs never block ordinary canonical or system skill use. Projection lifecycle operations are retired; existing private generated state and ignore rules remain untouched.
   - `.local/custom_skills` is a platform-owned, disposable runtime mirror; **the repository never writes** to it or its `.workspace-skill-metadata.json` sidecars.
-  - Mirror repair and source publication belong to the **workspace owner**; only projection implementation defects belong in this repository.
+  - Source publication belongs to its **workspace owner**, mirror provisioning to its **platform owner**; repository diagnostic defects belong here.
 
-By following these conventions, contributors maintain consistent validation, reliable skill projections, and stable CI behavior for Master Reel Counter.
+By following these conventions, contributors maintain canonical skill sources, consistent validation, and stable CI behavior for Master Reel Counter.

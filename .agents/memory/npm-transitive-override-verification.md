@@ -30,3 +30,16 @@ rejected these sources because clean external CI cannot rely on that host.
 **How to apply:** Keep the existing unconditional root/sandbox portability guards,
 normalize only affected registry URLs, and rerun those guards. Never suppress
 the portability check or treat a local successful install as portable evidence.
+
+## Applying an override through the managed installer
+
+The managed package installer requires a nonempty package list. To apply a
+changed transitive override without adding a new direct dependency, reapply the
+existing direct consumer at its current version and verify its declaration and
+all unrelated lock entries remain unchanged.
+
+**Why:** The installer rejects an empty list before executing; reinstalling the
+unchanged direct consumer successfully applied the compatible leaf override.
+
+**How to apply:** Keep the direct dependency's existing range, resolve the leaf
+from that actual consumer, and check the lock diff and portable URLs afterward.

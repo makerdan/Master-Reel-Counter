@@ -56,24 +56,28 @@ The application is built with a React frontend, an Express.js backend, and Postg
 - **ExcelJS:** For generating Excel (.xlsx) exports.
 - **PWA Support:** Web app manifest, service worker (caches app shell and static assets), offline photo/entry queue via IndexedDB, network status indicator with auto-sync on reconnect. Service worker registered in production only. Session data cached in React Query with 30-minute gc time for offline viewing.
 
-## Workspace-managed skill projections
+## Canonical skill sources and optional metadata status
 
-The tracked Skill Mirror Sync capability is implemented by
-`scripts/workspace-skill-sync.mjs`. It requires an explicit `WORKSPACE_SKILLS_SOURCE`
-for every operation; there is no fallback source. Use the discoverable npm
-commands `workspace-skill:refresh`, `workspace-skill:validate`,
-`workspace-skill:audit`, `workspace-skill:load`, and `workspace-skill:status`.
-Refresh generates only `.agents/skills/.workspace-projections/`, which is
-ignored because it can contain private workspace instructions. Validation uses
-recursive SHA-256 manifests and an opaque `.workspace-revision`, and refuses
-stale or partial projections.
+Read project customizations directly from their canonical `.agents/skills/`
+packages and required references. Replit-provided system skills under
+`.local/skills/` remain usable under platform instructions. Ordinary skill use
+requires neither `WORKSPACE_SKILLS_SOURCE` nor generated projections.
 
-`.local/custom_skills` is a platform-owned, disposable runtime mirror. The
-repository never writes it or its `.workspace-skill-metadata.json` sidecars.
-`workspace-skill:status -- --skill <slug>` is read-only and reports only bounded
-`pass`, `mismatch`, `unavailable-source`, or `missing-mirror` outcomes. Mirror
-repair and source publication belong to the workspace owner; only
-projection implementation defects belong in this repository.
+The sole optional diagnostic in `scripts/workspace-skill-sync.mjs` is
+`npm run workspace-skill:status -- --skill <slug> [--json]`. It requires an
+explicit `WORKSPACE_SKILLS_SOURCE`, nonempty `.workspace-revision` and valid
+recursive SHA-256 source inventory for its own metadata comparison only.
+It reports bounded `pass`, `mismatch`, `unavailable-source`, or `missing-mirror`
+outcomes without exposing private values or changing any state. It neither
+loads skill bodies nor proves runtime-body equality or effective Agent selection.
+Missing source/sidecars do not block ordinary canonical or system skill use.
+
+Projection lifecycle tooling is retired. Existing generated projections, staging,
+backups and uncertain locks remain private and untouched; ignore rules remain.
+`.local/custom_skills` and its metadata sidecars are platform-owned: never edit
+or fabricate them. Source publication belongs to its workspace owner, runtime
+provisioning to its platform owner. See `docs/skill-mirror-sync.md` and the
+revision-bound retirement handoff in `docs/validation/skill-projection-retirement.md`.
 
 ## Failure Gate Unified
 

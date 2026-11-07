@@ -1,538 +1,263 @@
 import assert from "node:assert/strict";
-import { execFileSync, spawn, spawnSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import {
-  chmodSync,
-  existsSync,
-  lstatSync,
-  mkdirSync,
-  mkdtempSync,
-  readFileSync,
-  readdirSync,
-  rmSync,
-  symlinkSync,
-  utimesSync,
-  writeFileSync,
+  existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync,
+  readlinkSync, rmSync, symlinkSync, writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import {
-  WorkspaceSkillSyncError,
-  loadSkills,
-  mirrorStatus,
-  readSourceSnapshot,
-  refreshProjection,
-  validateProjection,
-} from "./workspace-skill-sync.mjs";
+import * as helper from "./workspace-skill-sync.mjs";
 
 const SCRIPT = join(process.cwd(), "scripts/workspace-skill-sync.mjs");
-const APP_SUPPORT_OPS = join(process.cwd(), ".agents", "skills", "app-support-ops");
-const PACKAGE_JSON = join(process.cwd(), "package.json");
-const MAX_CLI_OUTPUT_BYTES = 1024;
+const retired = ["refresh", "validate", "audit", "load"];
+const sha = (bytes) => createHash("sha256").update(bytes).digest("hex");
+const body = "private fixture instruction\n";
+const revision = "private-fixture-revision";
+// Independent encoding oracle: path NUL bytes NUL, in locale-sorted path order.
+const fingerprint = sha(`references/private.md\0nested private text\n\0SKILL.md\0${body}\0`);
 
-function fixture(t, { revision = "revision-private-7" } = {}) {
-  const root = mkdtempSync(join(tmpdir(), "workspace-skill-sync-"));
+function snapshot(root) {
+  const rows = [];
+  function walk(path, name) {
+    const stat = lstatSync(path);
+    const entry = { name, mode: stat.mode, size: stat.size, mtimeMs: stat.mtimeMs };
+    if (stat.isSymbolicLink()) rows.push({ ...entry, link: readlinkSync(path) });
+    else if (stat.isDirectory()) {
+      rows.push(entry);
+      for (const child of readdirSync(path).sort()) walk(join(path, child), `${name}/${child}`);
+    } else if (stat.isFile()) rows.push({ ...entry, hash: sha(readFileSync(path)) });
+    else rows.push(entry);
+  }
+  walk(root, "");
+  return rows;
+}
+function fixture(t) {
+  const root = mkdtempSync(join(tmpdir(), "skill-status-private-"));
   const source = join(root, "source");
-  const projection = join(root, "projection");
   const mirror = join(root, "mirror");
-  const lock = join(root, "refresh.lock");
-  mkdirSync(source, { recursive: true });
+  const projection = join(root, "projection");
+  mkdirSync(join(source, "safe-skill", "references"), { recursive: true });
   writeFileSync(join(source, ".workspace-revision"), `${revision}\n`);
-  const previous = {
-    WORKSPACE_SKILLS_SOURCE: process.env.WORKSPACE_SKILLS_SOURCE,
-    WORKSPACE_SKILLS_PROJECTION_DIR: process.env.WORKSPACE_SKILLS_PROJECTION_DIR,
-    WORKSPACE_SKILLS_MIRROR_DIR: process.env.WORKSPACE_SKILLS_MIRROR_DIR,
-    WORKSPACE_SKILLS_LOCK_FILE: process.env.WORKSPACE_SKILLS_LOCK_FILE,
-    WORKSPACE_SKILLS_LOCK_WAIT_MS: process.env.WORKSPACE_SKILLS_LOCK_WAIT_MS,
-    WORKSPACE_SKILLS_LOCK_POLL_MS: process.env.WORKSPACE_SKILLS_LOCK_POLL_MS,
-    WORKSPACE_SKILLS_LOCK_STALE_MS: process.env.WORKSPACE_SKILLS_LOCK_STALE_MS,
+  writeFileSync(join(source, "safe-skill", "SKILL.md"), body);
+  writeFileSync(join(source, "safe-skill", "references", "private.md"), "nested private text\n");
+  const overrides = {
+    WORKSPACE_SKILLS_SOURCE: source, WORKSPACE_SKILLS_MIRROR_DIR: mirror,
+    // These obsolete options must neither be used nor cause a write.
+    WORKSPACE_SKILLS_PROJECTION_DIR: projection,
+    WORKSPACE_SKILLS_LOCK_FILE: join(root, "uncertain.lock"),
   };
-  process.env.WORKSPACE_SKILLS_SOURCE = source;
-  process.env.WORKSPACE_SKILLS_PROJECTION_DIR = projection;
-  process.env.WORKSPACE_SKILLS_MIRROR_DIR = mirror;
-  process.env.WORKSPACE_SKILLS_LOCK_FILE = lock;
-  process.env.WORKSPACE_SKILLS_LOCK_WAIT_MS = "250";
-  process.env.WORKSPACE_SKILLS_LOCK_POLL_MS = "1";
-  process.env.WORKSPACE_SKILLS_LOCK_STALE_MS = "25";
+  const previous = Object.fromEntries(Object.keys(overrides).map((key) => [key, process.env[key]]));
+  Object.assign(process.env, overrides);
   t.after(() => {
     for (const [key, value] of Object.entries(previous)) {
-      if (value === undefined) delete process.env[key];
-      else process.env[key] = value;
+      if (value === undefined) delete process.env[key]; else process.env[key] = value;
     }
     rmSync(root, { recursive: true, force: true });
   });
-  return { root, source, projection, mirror, lock };
-}
-
-function addSkill(source, skillId, files = { "SKILL.md": `# ${skillId}\n` }) {
-  const directory = join(source, skillId);
-  mkdirSync(directory, { recursive: true });
-  for (const [path, content] of Object.entries(files)) {
-    const destination = join(directory, ...path.split("/"));
-    mkdirSync(join(destination, ".."), { recursive: true });
-    writeFileSync(destination, content);
+  const sidecar = join(mirror, "safe-skill", ".workspace-skill-metadata.json");
+  function metadata(changes = {}) {
+    mkdirSync(join(mirror, "safe-skill"), { recursive: true });
+    writeFileSync(sidecar, JSON.stringify({
+      format: "workspace-skill-metadata/v1", skillId: "safe-skill",
+      sourceRevision: revision, fingerprint, ...changes,
+    }));
   }
-}
-
-function errorCode(callback) {
-  try {
-    callback();
-    return null;
-  } catch (error) {
-    assert.ok(error instanceof WorkspaceSkillSyncError);
-    return error.code;
+  function unchanged(action) {
+    const before = snapshot(root);
+    const result = action();
+    assert.deepEqual(snapshot(root), before, "diagnostic must not alter any entry or byte");
+    return result;
   }
+  return { root, source, mirror, projection, sidecar, metadata, unchanged };
 }
-
-function npmCommand(fixturePaths, script, args = [], { source = fixturePaths.source, unsetSource = false } = {}) {
+function cli(f, args, { npm = false, unsetSource = false } = {}) {
   const env = { ...process.env };
   if (unsetSource) delete env.WORKSPACE_SKILLS_SOURCE;
-  else env.WORKSPACE_SKILLS_SOURCE = source;
-  env.WORKSPACE_SKILLS_PROJECTION_DIR = fixturePaths.projection;
-  env.WORKSPACE_SKILLS_MIRROR_DIR = fixturePaths.mirror;
-  env.WORKSPACE_SKILLS_LOCK_FILE = fixturePaths.lock;
-  const result = spawnSync("npm", ["run", "--silent", script, "--", ...args], {
-    env,
-    encoding: "utf8",
-    stdio: ["ignore", "pipe", "pipe"],
-    timeout: 300_000,
-  });
-  if (result.error) throw result.error;
-  const stdout = result.stdout || "";
-  const stderr = result.stderr || "";
-  assert.ok(Buffer.byteLength(stdout, "utf8") <= MAX_CLI_OUTPUT_BYTES);
-  assert.ok(Buffer.byteLength(stderr, "utf8") <= MAX_CLI_OUTPUT_BYTES);
-  return { status: result.status, stdout, stderr };
+  const result = f.unchanged(() => spawnSync(
+    npm ? "npm" : process.execPath,
+    npm ? ["run", "--silent", "workspace-skill:status", "--", ...args] : [SCRIPT, ...args],
+    { env, encoding: "utf8", timeout: 10_000, maxBuffer: 4096, stdio: ["ignore", "pipe", "pipe"] },
+  ));
+  assert.ifError(result.error);
+  assert.equal(result.signal, null);
+  const output = `${result.stdout}${result.stderr}`;
+  assert.ok(Buffer.byteLength(output) <= 1024);
+  for (const privateValue of [f.root, f.source, f.mirror, revision, fingerprint, body.trim(), "nested private text"]) {
+    assert.ok(!output.includes(privateValue), "private values must not appear in CLI output");
+  }
+  return result;
 }
-
-test("refreshes a complete recursive projection and loads selected or all skills", (t) => {
-  const fixturePaths = fixture(t);
-  addSkill(fixturePaths.source, "alpha-skill", {
-    "SKILL.md": "# alpha\n",
-    "references/nested.md": "nested support\n",
-  });
-  addSkill(fixturePaths.source, "beta-skill");
-
-  const refreshed = refreshProjection();
-  assert.deepEqual(refreshed.skills, ["alpha-skill", "beta-skill"]);
-  assert.deepEqual(validateProjection().skills, ["alpha-skill", "beta-skill"]);
-  assert.equal(loadSkills(["alpha-skill"])[0].files["references/nested.md"], "nested support\n");
-  assert.equal(loadSkills().length, 2);
-  assert.equal(readFileSync(join(fixturePaths.projection, "manifest.json"), "utf8").includes("nested.md"), true);
-});
-
-test("discovers and validates the tracked App Support Ops package recursively", (t) => {
-  const fixturePaths = fixture(t, { revision: "tracked-app-support-ops" });
-  const skill = readFileSync(join(APP_SUPPORT_OPS, "SKILL.md"), "utf8");
-  const evals = readFileSync(join(APP_SUPPORT_OPS, "evals", "evals.json"), "utf8");
-  addSkill(fixturePaths.source, "app-support-ops", {
-    "SKILL.md": skill,
-    "evals/evals.json": evals,
-  });
-
-  const parsed = JSON.parse(evals);
-  assert.equal(parsed.skill_name, "app-support-ops");
-  assert.deepEqual(parsed.evals.map(({ id }) => id), [
-    1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19,
-  ]);
-  assert.equal(parsed.evals.every(({ expectations }) => expectations.length >= 2), true);
-
-  refreshProjection();
-  assert.deepEqual(validateProjection().skills, ["app-support-ops"]);
-  const [loaded] = loadSkills(["app-support-ops"]);
-  assert.equal(loaded.files["SKILL.md"], skill);
-  assert.equal(loaded.files["evals/evals.json"], evals);
-});
-
-test("supports arbitrary future skill counts without touching workspace-authored skills", (t) => {
-  const fixturePaths = fixture(t);
-  for (let index = 0; index < 12; index += 1) addSkill(fixturePaths.source, `skill-${String(index).padStart(2, "0")}`);
-  const authored = join(fixturePaths.root, "workspace-authored-skill");
-  mkdirSync(authored);
-  writeFileSync(join(authored, "SKILL.md"), "workspace content\n");
-  refreshProjection();
-  assert.equal(loadSkills().length, 12);
-  assert.equal(readFileSync(join(authored, "SKILL.md"), "utf8"), "workspace content\n");
-});
-
-test("fails closed for missing source, revision, malformed entries, and unsafe files", (t) => {
-  const fixturePaths = fixture(t);
-  rmSync(fixturePaths.source, { recursive: true, force: true });
-  assert.equal(errorCode(readSourceSnapshot), "unavailable-source");
-  mkdirSync(fixturePaths.source);
-  writeFileSync(join(fixturePaths.source, ".workspace-revision"), "\n");
-  assert.equal(errorCode(readSourceSnapshot), "unavailable-source");
-
-  writeFileSync(join(fixturePaths.source, ".workspace-revision"), "revision\n");
-  writeFileSync(join(fixturePaths.source, "not-a-skill.txt"), "unexpected\n");
-  assert.equal(errorCode(readSourceSnapshot), "unexpected-source-entry");
-  rmSync(join(fixturePaths.source, "not-a-skill.txt"));
-  mkdirSync(join(fixturePaths.source, "BadSlug"));
-  writeFileSync(join(fixturePaths.source, "BadSlug", "SKILL.md"), "bad\n");
-  assert.equal(errorCode(readSourceSnapshot), "invalid-skill-id");
-  rmSync(join(fixturePaths.source, "BadSlug"), { recursive: true, force: true });
-  mkdirSync(join(fixturePaths.source, "safe-skill"));
-  symlinkSync(join(fixturePaths.source, ".workspace-revision"), join(fixturePaths.source, "safe-skill", "SKILL.md"));
-  assert.equal(errorCode(readSourceSnapshot), "unsafe-file");
-});
-
-test("rejects missing, extra, changed, reordered, and symlinked projection entries", (t) => {
-  const fixturePaths = fixture(t);
-  addSkill(fixturePaths.source, "another-skill");
-  addSkill(fixturePaths.source, "safe-skill", {
-    "SKILL.md": "safe\n",
-    "docs/a.md": "a\n",
-  });
-  refreshProjection();
-  rmSync(join(fixturePaths.projection, "safe-skill", "docs", "a.md"));
-  assert.equal(errorCode(validateProjection), "file-set-mismatch");
-  refreshProjection();
-  writeFileSync(join(fixturePaths.projection, "safe-skill", "extra.md"), "extra\n");
-  assert.equal(errorCode(validateProjection), "file-set-mismatch");
-  refreshProjection();
-  writeFileSync(join(fixturePaths.projection, "safe-skill", "SKILL.md"), "changed\n");
-  assert.equal(errorCode(validateProjection), "fingerprint-mismatch");
-  refreshProjection();
-  const manifestPath = join(fixturePaths.projection, "manifest.json");
-  const manifest = JSON.parse(readFileSync(manifestPath, "utf8"));
-  manifest.skills.reverse();
-  writeFileSync(manifestPath, JSON.stringify(manifest));
-  assert.equal(errorCode(validateProjection), "invalid-manifest");
-  refreshProjection();
-  symlinkSync(join(fixturePaths.projection, "safe-skill", "SKILL.md"), join(fixturePaths.projection, "linked-skill"));
-  assert.equal(errorCode(validateProjection), "unexpected-projection-entry");
-});
-
-test("rejects special source files and cleans only owned interrupted artifacts", (t) => {
-  const fixturePaths = fixture(t);
-  addSkill(fixturePaths.source, "special-skill");
-  const special = join(fixturePaths.source, "special-skill", "pipe");
-  execFileSync("mkfifo", [special]);
-  assert.equal(errorCode(readSourceSnapshot), "unsafe-file");
-  rmSync(special);
-  const parent = join(fixturePaths.root, "projection-parent");
-  process.env.WORKSPACE_SKILLS_PROJECTION_DIR = join(parent, "projection");
-  process.env.WORKSPACE_SKILLS_LOCK_FILE = join(parent, "lock");
-  mkdirSync(parent, { recursive: true });
-  mkdirSync(join(parent, ".workspace-skill-staging-0123456789abcdef"));
-  mkdirSync(join(parent, ".workspace-skill-backup-fedcba9876543210"));
-  mkdirSync(join(parent, ".workspace-skill-staging-not-owned"));
-  refreshProjection();
-  assert.equal(existsSync(join(parent, ".workspace-skill-staging-0123456789abcdef")), false);
-  assert.equal(existsSync(join(parent, ".workspace-skill-backup-fedcba9876543210")), false);
-  assert.equal(existsSync(join(parent, ".workspace-skill-staging-not-owned")), true);
-});
-
-test("detects source changes during staging and restores a prior projection on install failure", (t) => {
-  const fixturePaths = fixture(t);
-  addSkill(fixturePaths.source, "transactional-skill", { "SKILL.md": "old\n" });
-  refreshProjection();
-  assert.equal(errorCode(() => refreshProjection({
-    maxAttempts: 1,
-    afterStage: () => writeFileSync(join(fixturePaths.source, "transactional-skill", "SKILL.md"), "changed during copy\n"),
-  })), "source-changed");
-  assert.equal(readFileSync(join(fixturePaths.projection, "transactional-skill", "SKILL.md"), "utf8"), "old\n");
-  writeFileSync(join(fixturePaths.source, "transactional-skill", "SKILL.md"), "new valid\n");
-  assert.equal(errorCode(() => refreshProjection({
-    maxAttempts: 1,
-    afterInstall: () => { throw new Error("simulated install validation failure"); },
-  })), "install-failed");
-  assert.equal(readFileSync(join(fixturePaths.projection, "transactional-skill", "SKILL.md"), "utf8"), "old\n");
-  assert.equal(readdirSync(fixturePaths.root).some((name) => name.includes("workspace-skill-")), false);
-});
-
-test("serializes concurrent refreshes of the same projection", async (t) => {
-  const fixturePaths = fixture(t);
-  addSkill(fixturePaths.source, "race-skill");
-  const env = { ...process.env };
-  env.WORKSPACE_SKILLS_SOURCE = fixturePaths.source;
-  env.WORKSPACE_SKILLS_PROJECTION_DIR = fixturePaths.projection;
-  env.WORKSPACE_SKILLS_LOCK_FILE = fixturePaths.lock;
-  env.WORKSPACE_SKILLS_LOCK_WAIT_MS = "5000";
-  env.WORKSPACE_SKILLS_LOCK_POLL_MS = "2";
-  const run = () => new Promise((resolvePromise, reject) => {
-    const child = spawn(process.execPath, [SCRIPT, "refresh"], { env, stdio: "pipe" });
-    let output = "";
-    child.stdout.on("data", (chunk) => { output += chunk; });
-    child.stderr.on("data", (chunk) => { output += chunk; });
-    child.on("error", reject);
-    child.on("close", (code) => resolvePromise({ code, output }));
-  });
-  const results = await Promise.all([run(), run()]);
-  assert.deepEqual(results.map((result) => result.code), [0, 0]);
-  assert.deepEqual(validateProjection().skills, ["race-skill"]);
-});
-
-test("recovers only abandoned locks and leaves live work busy", (t) => {
-  const fixturePaths = fixture(t);
-  addSkill(fixturePaths.source, "locked-skill");
-  writeFileSync(fixturePaths.lock, JSON.stringify({
-    format: "workspace-skill-lock/v1",
-    pid: 999999999,
-    token: "dead-owner",
-    acquiredAt: Date.now(),
-  }));
-  refreshProjection();
-  assert.equal(lstatSync(fixturePaths.projection).isDirectory(), true);
-
-  writeFileSync(fixturePaths.lock, JSON.stringify({
-    format: "workspace-skill-lock/v1",
-    pid: process.pid,
-    token: "live-owner",
-    acquiredAt: Date.now(),
-  }));
-  assert.equal(errorCode(refreshProjection), "busy");
-  rmSync(fixturePaths.lock, { force: true });
-  writeFileSync(fixturePaths.lock, "legacy lock");
-  const old = new Date(Date.now() - 1000);
-  utimesSync(fixturePaths.lock, old, old);
-  refreshProjection();
-
-  writeFileSync(fixturePaths.lock, JSON.stringify({
-    format: "workspace-skill-lock/v1",
-    pid: 0,
-    token: "invalid-pid",
-    acquiredAt: Date.now(),
-  }));
-  utimesSync(fixturePaths.lock, old, old);
-  refreshProjection();
-});
-
-test("does not reclaim a replacement lock observed during stale recovery", (t) => {
-  const fixturePaths = fixture(t);
-  addSkill(fixturePaths.source, "replacement-lock-skill");
-  const replacement = {
-    format: "workspace-skill-lock/v1",
-    pid: process.pid,
-    token: "replacement-owner",
-    acquiredAt: Date.now(),
-  };
-  writeFileSync(fixturePaths.lock, JSON.stringify({
-    format: "workspace-skill-lock/v1",
-    pid: 999999999,
-    token: "stale-owner",
-    acquiredAt: Date.now(),
-  }));
-  const old = new Date(Date.now() - 1000);
-  utimesSync(fixturePaths.lock, old, old);
-
-  let replaced = false;
-  assert.equal(errorCode(() => refreshProjection({
-    maxAttempts: 1,
-    beforeReclaim: ({ lock }) => {
-      if (replaced) return;
-      replaced = true;
-      rmSync(lock);
-      writeFileSync(lock, JSON.stringify(replacement));
-    },
-  })), "busy");
-  assert.deepEqual(JSON.parse(readFileSync(fixturePaths.lock, "utf8")), replacement);
-});
-
-test("keeps source-change and stale projection failures fail-closed", (t) => {
-  const fixturePaths = fixture(t);
-  addSkill(fixturePaths.source, "changing-skill", { "SKILL.md": "before\n" });
-  refreshProjection();
-  writeFileSync(join(fixturePaths.source, "changing-skill", "SKILL.md"), "after\n");
-  assert.equal(errorCode(() => loadSkills(["changing-skill"])), "fingerprint-mismatch");
-  assert.equal(errorCode(validateProjection), "fingerprint-mismatch");
-});
-
-test("rolls back when the source changes after projection installation", (t) => {
-  const fixturePaths = fixture(t);
-  addSkill(fixturePaths.source, "post-install-skill", { "SKILL.md": "before\n" });
-  refreshProjection();
-
-  assert.equal(errorCode(() => refreshProjection({
-    maxAttempts: 1,
-    afterInstall: () => writeFileSync(
-      join(fixturePaths.source, "post-install-skill", "SKILL.md"),
-      "changed after install\n",
-    ),
-  })), "source-changed");
-  assert.equal(
-    readFileSync(join(fixturePaths.projection, "post-install-skill", "SKILL.md"), "utf8"),
-    "before\n",
-  );
-});
-
-test("loads the validated projection generation even if its path is swapped afterward", (t) => {
-  const fixturePaths = fixture(t);
-  addSkill(fixturePaths.source, "immutable-generation-skill", { "SKILL.md": "validated\n" });
-  refreshProjection();
-  const outside = join(fixturePaths.root, "outside.md");
-  writeFileSync(outside, "outside\n");
-
-  const loaded = loadSkills(["immutable-generation-skill"], {
-    afterValidation: () => {
-      rmSync(fixturePaths.projection, { recursive: true, force: true });
-      mkdirSync(join(fixturePaths.projection, "immutable-generation-skill"), { recursive: true });
-      symlinkSync(outside, join(fixturePaths.projection, "immutable-generation-skill", "SKILL.md"));
-    },
-  });
-  assert.equal(loaded[0].files["SKILL.md"], "validated\n");
-});
-
-test("status has exact parity outcomes and does not mutate source, projection, or mirror", (t) => {
-  const fixturePaths = fixture(t, { revision: "opaque-private-revision" });
-  addSkill(fixturePaths.source, "status-skill");
-  refreshProjection();
-  mkdirSync(join(fixturePaths.mirror, "status-skill"), { recursive: true });
-  const snapshot = readSourceSnapshot();
-  const skill = snapshot.skills[0];
-  const sidecar = join(fixturePaths.mirror, "status-skill", ".workspace-skill-metadata.json");
-  const metadata = {
-    format: "workspace-skill-metadata/v1",
-    skillId: "status-skill",
-    sourceRevision: snapshot.sourceRevision,
-    fingerprint: skill.fingerprint,
-  };
-  writeFileSync(sidecar, JSON.stringify(metadata));
-  assert.deepEqual(mirrorStatus("status-skill"), { outcome: "pass", code: 0 });
-  writeFileSync(sidecar, JSON.stringify({ ...metadata, fingerprint: "0".repeat(64) }));
-  assert.deepEqual(mirrorStatus("status-skill"), { outcome: "mismatch", code: 1 });
-  rmSync(sidecar);
-  assert.deepEqual(mirrorStatus("status-skill"), { outcome: "missing-mirror", code: 3 });
-  const before = readFileSync(join(fixturePaths.source, ".workspace-revision"), "utf8");
+test("status has exact outcomes without any projection and never writes", (t) => {
+  const f = fixture(t);
+  assert.equal(existsSync(f.projection), false);
+  assert.deepEqual(f.unchanged(() => helper.mirrorStatus("safe-skill")), { outcome: "missing-mirror", code: 3 });
+  f.metadata();
+  assert.deepEqual(f.unchanged(() => helper.mirrorStatus("safe-skill")), { outcome: "pass", code: 0 });
+  // Metadata only: even a different runtime body cannot prove or disprove Agent loading.
+  writeFileSync(join(f.mirror, "safe-skill", "SKILL.md"), "not the source body\n");
+  assert.deepEqual(f.unchanged(() => helper.mirrorStatus("safe-skill")), { outcome: "pass", code: 0 });
+  f.metadata({ fingerprint: "0".repeat(64) });
+  assert.deepEqual(f.unchanged(() => helper.mirrorStatus("safe-skill")), { outcome: "mismatch", code: 1 });
   delete process.env.WORKSPACE_SKILLS_SOURCE;
-  assert.deepEqual(mirrorStatus("status-skill"), { outcome: "unavailable-source", code: 2 });
-  process.env.WORKSPACE_SKILLS_SOURCE = fixturePaths.source;
-  assert.equal(readFileSync(join(fixturePaths.source, ".workspace-revision"), "utf8"), before);
+  assert.deepEqual(f.unchanged(() => helper.mirrorStatus("safe-skill")), { outcome: "unavailable-source", code: 2 });
+  assert.equal(existsSync(f.projection), false);
 });
-
-test("status rejects symlinked mirror roots, ancestors, and skill directories", (t) => {
-  const fixturePaths = fixture(t);
-  addSkill(fixturePaths.source, "boundary-skill");
-  const snapshot = readSourceSnapshot();
-  const metadata = JSON.stringify({
-    format: "workspace-skill-metadata/v1",
-    skillId: "boundary-skill",
-    sourceRevision: snapshot.sourceRevision,
-    fingerprint: snapshot.skills[0].fingerprint,
-  });
-  const outside = join(fixturePaths.root, "outside-mirror");
-  mkdirSync(outside);
-  mkdirSync(join(outside, "boundary-skill"));
-  writeFileSync(join(outside, "boundary-skill", ".workspace-skill-metadata.json"), metadata);
-  mkdirSync(fixturePaths.mirror);
-  symlinkSync(join(outside, "boundary-skill"), join(fixturePaths.mirror, "boundary-skill"));
-  assert.deepEqual(mirrorStatus("boundary-skill"), { outcome: "mismatch", code: 1 });
-
-  rmSync(fixturePaths.mirror, { recursive: true, force: true });
-  symlinkSync(outside, fixturePaths.mirror);
-  assert.deepEqual(mirrorStatus("boundary-skill"), { outcome: "mismatch", code: 1 });
-
-  rmSync(fixturePaths.mirror, { force: true });
-  const redirectedParent = join(fixturePaths.root, "redirected-parent");
-  symlinkSync(outside, redirectedParent);
-  process.env.WORKSPACE_SKILLS_MIRROR_DIR = join(redirectedParent, "mirror");
-  assert.deepEqual(mirrorStatus("boundary-skill"), { outcome: "mismatch", code: 1 });
-});
-
-test("status CLI returns documented codes and redacts private values", (t) => {
-  const fixturePaths = fixture(t, { revision: "do-not-print-this-revision" });
-  addSkill(fixturePaths.source, "cli-skill", { "SKILL.md": "private skill body\n" });
-  const env = { ...process.env };
-  const run = () => execFileSync(process.execPath, [SCRIPT, "status", "--skill", "cli-skill"], {
-    env,
-    encoding: "utf8",
-  });
-  env.WORKSPACE_SKILLS_SOURCE = fixturePaths.source;
-  env.WORKSPACE_SKILLS_PROJECTION_DIR = fixturePaths.projection;
-  env.WORKSPACE_SKILLS_MIRROR_DIR = fixturePaths.mirror;
-  env.WORKSPACE_SKILLS_LOCK_FILE = fixturePaths.lock;
-  assert.throws(run, (error) => error.status === 3 && !error.stdout.includes("do-not-print-this-revision"));
-  mkdirSync(join(fixturePaths.mirror, "cli-skill"), { recursive: true });
-  writeFileSync(join(fixturePaths.mirror, "cli-skill", ".workspace-skill-metadata.json"), "{}");
-  assert.throws(run, (error) => error.status === 1 && !error.stdout.includes("private skill body"));
-  chmodSync(join(fixturePaths.source, ".workspace-revision"), 0o600);
-});
-
-test("public workspace-skill npm commands run against isolated fixtures", (t) => {
-  const fixturePaths = fixture(t, { revision: "private-cli-revision" });
-  addSkill(fixturePaths.source, "cli-alpha", {
-    "SKILL.md": "private cli skill body\n",
-    "references/private.md": "private cli reference\n",
-  });
-  addSkill(fixturePaths.source, "cli-beta");
-
-  const refresh = npmCommand(fixturePaths, "workspace-skill:refresh", ["--json"]);
-  assert.equal(refresh.status, 0);
-  assert.deepEqual(JSON.parse(refresh.stdout), {
-    command: "refresh",
-    outcome: "pass",
-    skills: ["cli-alpha", "cli-beta"],
-  });
-  assert.doesNotMatch(refresh.stdout, /private-cli-revision|private cli skill body|private cli reference/);
-  assert.doesNotMatch(refresh.stdout, /workspace-skill-sync-[^/]+/);
-  const successfulCommands = [
-    ["workspace-skill:validate", ["--json"], ["cli-alpha", "cli-beta"]],
-    ["workspace-skill:audit", ["--json"], ["cli-alpha", "cli-beta"]],
-    ["workspace-skill:load", ["--skill", "cli-alpha", "--json"], ["cli-alpha"]],
-  ];
-  for (const [script, args, skills] of successfulCommands) {
-    const result = npmCommand(fixturePaths, script, args);
-    assert.equal(result.status, 0, `${script} should succeed: ${result.stderr}`);
-    const payload = JSON.parse(result.stdout);
-    assert.deepEqual(payload.skills, skills);
-    assert.equal(payload.outcome, "pass");
-    assert.doesNotMatch(result.stdout, /private-cli-revision|private cli skill body|private cli reference/);
-    assert.doesNotMatch(result.stdout, /workspace-skill-sync-[^/]+/);
+test("all status outcomes preserve existing projection, backups, staging and uncertain locks", (t) => {
+  const f = fixture(t);
+  for (const name of ["projection", ".workspace-skill-staging-0123456789abcdef",
+    ".workspace-skill-backup-fedcba9876543210"]) {
+    mkdirSync(join(f.root, name));
+    writeFileSync(join(f.root, name, "private-state"), "preserve\n");
   }
-
-  const snapshot = readSourceSnapshot();
-  const skill = snapshot.skills.find(({ skillId }) => skillId === "cli-alpha");
-  mkdirSync(join(fixturePaths.mirror, "cli-alpha"), { recursive: true });
-  writeFileSync(
-    join(fixturePaths.mirror, "cli-alpha", ".workspace-skill-metadata.json"),
-    JSON.stringify({
-      format: "workspace-skill-metadata/v1",
-      skillId: "cli-alpha",
-      sourceRevision: snapshot.sourceRevision,
-      fingerprint: skill.fingerprint,
-    }),
-  );
-  const status = npmCommand(fixturePaths, "workspace-skill:status", ["--skill", "cli-alpha", "--json"]);
-  assert.equal(status.status, 0);
-  assert.deepEqual(JSON.parse(status.stdout), { skill: "cli-alpha", outcome: "pass" });
-  assert.doesNotMatch(status.stdout, /private-cli-revision|private cli skill body|private cli reference/);
-  assert.doesNotMatch(status.stdout, /workspace-skill-sync-[^/]+/);
-});
-
-test("workspace-skill npm commands fail closed for unavailable and invalid inputs", (t) => {
-  const fixturePaths = fixture(t);
-  addSkill(fixturePaths.source, "cli-skill");
-
-  for (const script of [
-    "workspace-skill:refresh",
-    "workspace-skill:validate",
-    "workspace-skill:audit",
-    "workspace-skill:load",
-  ]) {
-    const result = npmCommand(fixturePaths, script, ["--json"], { unsetSource: true });
-    assert.notEqual(result.status, 0, `${script} must reject an unavailable source`);
-    assert.match(result.stderr, /\[workspace-skill\] FAIL unavailable-source\./);
+  writeFileSync(join(f.root, "uncertain.lock"), "unknown live owner\n");
+  f.metadata();
+  for (const args of [["status", "--skill", "safe-skill"], ["status", "--skill", "safe-skill", "--json"]]) {
+    assert.equal(cli(f, args).status, 0);
+    f.metadata({ extra: "unexpected" });
+    assert.equal(cli(f, args).status, 1);
+    rmSync(f.sidecar);
+    assert.equal(cli(f, args).status, 3);
+    assert.equal(cli(f, args, { unsetSource: true }).status, 2);
+    f.metadata();
   }
-
-  const refresh = npmCommand(fixturePaths, "workspace-skill:refresh");
-  assert.equal(refresh.status, 0);
-  const missingSkill = npmCommand(fixturePaths, "workspace-skill:load", ["--skill", "missing-skill"]);
-  assert.equal(missingSkill.status, 1);
-  assert.match(missingSkill.stderr, /\[workspace-skill\] FAIL missing-skill\./);
-
-  const missingMirror = npmCommand(fixturePaths, "workspace-skill:status", ["--skill", "cli-skill"]);
-  assert.equal(missingMirror.status, 3);
-  assert.match(missingMirror.stdout, /\[workspace-skill\] missing-mirror: cli-skill/);
-
-  const unavailableStatus = npmCommand(fixturePaths, "workspace-skill:status", ["--skill", "cli-skill"], {
-    unsetSource: true,
-  });
-  assert.equal(unavailableStatus.status, 2);
-  assert.match(unavailableStatus.stdout, /\[workspace-skill\] unavailable-source: cli-skill/);
 });
-
-test("package scripts do not register retired account-managed skill aliases", () => {
-  const packageJson = JSON.parse(readFileSync(PACKAGE_JSON, "utf8"));
-  const retiredAliases = Object.keys(packageJson.scripts).filter((name) => /^account-skill(?::|$)/.test(name));
-  assert.deepEqual(retiredAliases, []);
+test("public npm status has exact text and JSON outcomes with bounded redacted reporting", (t) => {
+  const f = fixture(t);
+  for (const json of [false, true]) {
+    const args = ["--skill", "safe-skill", ...(json ? ["--json"] : [])];
+    for (const [outcome, code] of [["missing-mirror", 3], ["pass", 0], ["mismatch", 1], ["unavailable-source", 2]]) {
+      if (outcome === "pass") f.metadata();
+      if (outcome === "mismatch") f.metadata({ sourceRevision: "wrong" });
+      const result = cli(f, args, { npm: true, unsetSource: outcome === "unavailable-source" });
+      assert.equal(result.status, code);
+      assert.equal(result.stderr, "");
+      if (json) assert.deepEqual(JSON.parse(result.stdout), { skill: "safe-skill", outcome });
+      else assert.equal(result.stdout, `[workspace-skill] ${outcome}: safe-skill\n`);
+    }
+    rmSync(f.mirror, { recursive: true });
+  }
+});
+for (const boundary of ["root", "ancestor", "skill", "sidecar"]) {
+  test(`status rejects symlinked mirror ${boundary} without mutation`, (t) => {
+    const f = fixture(t);
+    f.metadata();
+    const outside = join(f.root, "outside");
+    mkdirSync(outside);
+    writeFileSync(join(outside, "metadata"), readFileSync(f.sidecar));
+    if (boundary === "root") {
+      rmSync(f.mirror, { recursive: true });
+      symlinkSync(outside, f.mirror);
+    } else if (boundary === "ancestor") {
+      symlinkSync(outside, join(f.root, "redirect"));
+      process.env.WORKSPACE_SKILLS_MIRROR_DIR = join(f.root, "redirect", "missing");
+    } else if (boundary === "skill") {
+      rmSync(join(f.mirror, "safe-skill"), { recursive: true });
+      symlinkSync(outside, join(f.mirror, "safe-skill"));
+    } else {
+      rmSync(f.sidecar);
+      symlinkSync(join(outside, "metadata"), f.sidecar);
+    }
+    assert.deepEqual(f.unchanged(() => helper.mirrorStatus("safe-skill")), { outcome: "mismatch", code: 1 });
+    assert.equal(cli(f, ["status", "--skill", "safe-skill", "--json"]).status, 1);
+  });
+}
+test("invalid slugs, arguments, metadata and missing skills fail closed with no input echo", (t) => {
+  const f = fixture(t);
+  f.metadata();
+  for (const slug of ["../private", "/private", "BadSlug", "a\\b", "x".repeat(4096), "secret\nvalue"]) {
+    assert.deepEqual(f.unchanged(() => helper.mirrorStatus(slug)), { outcome: "mismatch", code: 1 });
+    const result = cli(f, ["status", "--skill", slug]);
+    assert.equal(result.status, 1);
+    assert.equal(result.stdout, "");
+    assert.equal(result.stderr, "[workspace-skill] FAIL invalid-skill-id.\n");
+  }
+  for (const args of [[], ["status"], ["status", "--all"], ["status", "--skill", "safe-skill", "--unsafe"],
+    ["status", "--skill", "safe-skill", "--skill", "safe-skill"]]) {
+    assert.equal(cli(f, args).status, 1);
+  }
+  for (const bytes of ["{}", "{", "null", "[]", "x".repeat(20_000)]) {
+    writeFileSync(f.sidecar, bytes);
+    assert.deepEqual(f.unchanged(() => helper.mirrorStatus("safe-skill")), { outcome: "mismatch", code: 1 });
+  }
+  f.metadata();
+  assert.deepEqual(f.unchanged(() => helper.mirrorStatus("unknown-skill")), { outcome: "mismatch", code: 1 });
+  writeFileSync(join(f.source, "safe-skill", "references", "private.md"), "changed nested bytes\n");
+  assert.deepEqual(f.unchanged(() => helper.mirrorStatus("safe-skill")), { outcome: "mismatch", code: 1 });
+});
+for (const boundary of ["revision", "source", "ancestor", "nested", "special", "missing-entry", "unexpected"]) {
+  test(`unsafe or unavailable source (${boundary}) stays unavailable and unchanged`, (t) => {
+    const f = fixture(t);
+    f.metadata();
+    const revisionPath = join(f.source, ".workspace-revision");
+    if (boundary === "revision") writeFileSync(revisionPath, "\n");
+    if (boundary === "source") {
+      process.env.WORKSPACE_SKILLS_SOURCE = join(f.root, "source-link");
+      symlinkSync(f.source, process.env.WORKSPACE_SKILLS_SOURCE);
+    }
+    if (boundary === "ancestor") {
+      symlinkSync(f.root, join(f.root, "ancestor-link"));
+      process.env.WORKSPACE_SKILLS_SOURCE = join(f.root, "ancestor-link", "source");
+    }
+    if (boundary === "nested") {
+      symlinkSync(revisionPath, join(f.source, "safe-skill", "references", "link"));
+    }
+    if (boundary === "special") execFileSync("mkfifo", [join(f.source, "safe-skill", "pipe")]);
+    if (boundary === "missing-entry") rmSync(join(f.source, "safe-skill", "SKILL.md"));
+    if (boundary === "unexpected") writeFileSync(join(f.source, "unexpected"), "private\n");
+    assert.deepEqual(f.unchanged(() => helper.mirrorStatus("safe-skill")), { outcome: "unavailable-source", code: 2 });
+    assert.equal(cli(f, ["status", "--skill", "safe-skill"]).status, 2);
+  });
+}
+test("retired operations have no aliases or exports and cannot create or clean any state", (t) => {
+  const f = fixture(t);
+  f.metadata();
+  writeFileSync(join(f.root, "uncertain.lock"), "preserve\n");
+  const scripts = JSON.parse(readFileSync("package.json")).scripts;
+  for (const operation of retired) {
+    assert.equal(scripts[`workspace-skill:${operation}`], undefined);
+    const result = cli(f, [operation, "--json"]);
+    assert.equal(result.status, 1);
+    assert.equal(result.stdout, "");
+    assert.equal(result.stderr, "[workspace-skill] FAIL invalid-command.\n");
+  }
+  for (const name of ["refreshProjection", "validateProjection", "loadSkills"]) assert.equal(helper[name], undefined);
+  assert.deepEqual(Object.keys(scripts).filter((name) => /^account-skill(?::|$)/.test(name)), []);
+  assert.equal(existsSync(f.projection), false);
+});
+test("active repository callers and instructions do not invoke retired operations", () => {
+  const pattern = /workspace-skill:(?:refresh|validate|audit|load)\b|\b(?:refreshProjection|validateProjection|loadSkills)\b/;
+  function walk(path) {
+    for (const name of readdirSync(path)) {
+      const file = join(path, name);
+      const stat = lstatSync(file);
+      if (stat.isDirectory()) walk(file);
+      else if (/\.(?:mjs|[jt]sx?|json|ya?ml|sh)$/.test(name) &&
+               file !== "scripts/workspace-skill-sync.test.mjs") {
+        assert.doesNotMatch(readFileSync(file, "utf8"), pattern, file);
+      }
+    }
+  }
+  for (const path of ["scripts", "client", "server", ".github"]) walk(path);
+  for (const path of ["README.md", "replit.md", "AGENTS.md", "docs/skill-mirror-sync.md"]) {
+    assert.doesNotMatch(readFileSync(path, "utf8"), pattern, path);
+  }
+});
+test("all unrelated scripts, validation order/budgets and private-state ignore bytes are preserved", () => {
+  // Exact authorized delta: four retired aliases only. Future intentional policy
+  // amendments must update these boundary assertions explicitly, not evade them.
+  assert.equal(sha(JSON.stringify(JSON.parse(readFileSync("package.json")).scripts)),
+    "8623eaaf2e0e200d9413d2ad07518a512b4f7697166725809304f054f81d3f1d");
+  for (const [path, hash] of [
+    ["docs/validation/manifest.json", "14b37021cc6c4dd7dea237ef953004c02dc483a70974e52cdf0c9846127dccfa"],
+    [".gitignore", "bf0957e64dddaab8c18caeac8b9da5e975059598f3b1c4159fee2050b9ff869f"],
+    [".replitignore", "201ae5654f40fb151fe08baf32dda4d323d8514cdc9e91d8f3fc82a6750b566d"],
+  ]) assert.equal(sha(readFileSync(path)), hash, path);
+  const steps = JSON.parse(readFileSync("docs/validation/manifest.json")).tiers["test-heavy"];
+  assert.equal(steps.priority, 3);
+  assert.equal(steps.timeoutMs, 900000);
+  assert.deepEqual(steps.steps.filter(({ name }) => name === "workspace-skill-contract"), [
+    { name: "workspace-skill-contract", kind: "test", command: ["npm", "run", "test:workspace-skill"] },
+  ]);
 });
