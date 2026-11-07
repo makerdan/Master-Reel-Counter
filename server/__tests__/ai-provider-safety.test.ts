@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import "./ai-resource-abuse-cases";
 import http from "node:http";
 import { once } from "node:events";
 import express, { type RequestHandler } from "express";
@@ -21,7 +22,7 @@ import type { PoeProvider } from "../providers/poe.js";
 
 const authenticatedUser: RequestHandler = (req, _res, next) => {
   (req as typeof req & { user: { claims: { sub: string } } }).user = {
-    claims: { sub: "ai-safety-test-user" },
+    claims: { sub: req.get("x-ai-safety-user") ?? "ai-safety-test-user" },
   };
   next();
 };
@@ -225,7 +226,7 @@ describe("AI provider API safety", () => {
 
       const acceptedImage = await fetch(`${baseUrl}/api/generate-image`, {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: { "Content-Type": "application/json", "x-ai-safety-user": "accepted-image-user" },
         body: JSON.stringify({
           prompt: "approved image prompt",
           model: REPLIT_AI_MODELS.imageGeneration,

@@ -72,15 +72,18 @@ export function createResourceProtection(
   userKey: (req: Request) => string,
   requests: number,
   maxConcurrent: number,
+  windowMs = 60_000,
 ) {
   const activeUsers = new Set<string>();
   const limiter = rateLimit({
-    windowMs: 60_000,
+    windowMs,
     limit: requests,
     keyGenerator: userKey,
     standardHeaders: true,
     legacyHeaders: false,
-    message: { message: "Too many requests. Please wait a minute before trying again." },
+    message: { message: windowMs === 60_000
+      ? "Too many requests. Please wait a minute before trying again."
+      : "Too many requests. Please try again after the indicated retry time." },
   });
   return {
     limiter,

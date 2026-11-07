@@ -19,6 +19,7 @@ import {
 } from "./client";
 import { isAuthenticated } from "../auth/replitAuth";
 import { isApprovedReplitAiModel, REPLIT_AI_MODELS } from "../../providers/approved-models";
+import { getAiResourceProtection } from "../ai-resource-protection";
 
 // Leave only a small JSON envelope beyond the maximum base64-encoded upload.
 const audioBodyParser = express.json({ limit: MAX_AUDIO_BASE64_LENGTH + 1024 });
@@ -85,6 +86,7 @@ export function registerAudioRoutes(
     ...overrides,
   };
   const { authenticate, storage } = dependencies;
+  const protection = getAiResourceProtection(app);
 
   app.get("/api/conversations", authenticate, async (req: Request, res: Response) => {
     try {
@@ -131,9 +133,11 @@ export function registerAudioRoutes(
   app.post(
     "/api/conversations/:id/messages",
     authenticate,
+    protection.audio,
+    protection.work.limiter,
     audioBodyParser,
     audioBodyParserErrorHandler,
-    async (req: Request, res: Response) => {
+    protection.work.wrap(async (req: Request, res: Response) => {
       const requestAbort = new AbortController();
       const abortForDisconnect = () => {
         if (res.writableEnded) return;
@@ -255,6 +259,6 @@ export function registerAudioRoutes(
         res.removeListener("close", abortForDisconnect);
         requestAbort.abort();
       }
-    },
+    }),
   );
 }

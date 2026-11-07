@@ -1,0 +1,28 @@
+{
+  "claim": "audio-image-resource-abuse",
+  "title": "Bound authenticated audio and image AI resource use",
+  "scope": "Harden existing production audio-message and image-generation routes with account-keyed endpoint rate limits, a shared daily request allowance, and shared nonqueued concurrency protection. Retain approval and existing access rules, body validation and provider behavior. Reuse existing resource protection; no UI, role, deployment or database changes. Limits are process-local as in existing limiters, not durable billing quotas.",
+  "tier": "test-standard",
+  "why": "Backend middleware and route changes need HTTP regression tests and compiler checks.",
+  "coverage": "docs/validation/manifest.json test-standard runs typecheck and unit-tests including server/__tests__/ai-provider-safety.test.ts and imported resource-abuse cases.",
+  "approval": {
+    "reference": "Assigned task 1097 in active conversation",
+    "direction": "Patch authenticated AI audio/image resource and cost abuse without new product flows",
+    "applicability": "Existing security-hardening scope covers limits and regression tests; no independent verification selected"
+  },
+  "ignoredBaselines": [],
+  "ownedBaselines": [],
+  "assertions": [
+    {"requirement": "R1 account rate and usage limits", "check": "HTTP requests exceeding endpoint or shared daily limits return 429 and Retry-After with no additional conversion or paid provider calls, regardless of conversation, forwarded IP or test header."},
+    {"requirement": "R2 shared nonqueued concurrency", "check": "Held provider operations reject same-account cross-endpoint overlap and third global operation; another account can use the second slot."},
+    {"requirement": "R3 cleanup and compatibility", "check": "Successful, failed and disconnected operations release slots only after work settles; normal authenticated requests and existing validation paths still work."}
+  ],
+  "regression": {
+    "form": "normal",
+    "material": true,
+    "rationale": "Repairs authenticated resource and paid-provider exhaustion on existing endpoints.",
+    "covers": "R1 per-account endpoint and daily limits; R2 cross-endpoint account and server concurrency; R3 slot lifecycle and permitted traffic",
+    "testLocation": "server/__tests__/ai-resource-abuse-cases.ts imported by server/__tests__/ai-provider-safety.test.ts",
+    "assertion": "Real HTTP route tests use counted providers and held promises to assert 429 with Retry-After, no paid/conversion side effects for blocked work, independent account access, and no early slot release on disconnect."
+  }
+}

@@ -2,6 +2,7 @@ import type { Express, Request, RequestHandler, Response } from "express";
 import { openai } from "./client";
 import { isAuthenticated } from "../auth/replitAuth";
 import { isApprovedReplitAiModel, REPLIT_AI_MODELS } from "../../providers/approved-models";
+import { getAiResourceProtection } from "../ai-resource-protection";
 
 const IMAGE_SIZES = new Set(["1024x1024", "512x512", "256x256"]);
 type ImageSize = "1024x1024" | "512x512" | "256x256";
@@ -32,7 +33,10 @@ export function registerImageRoutes(
     ...overrides,
   };
 
-  app.post("/api/generate-image", dependencies.authenticate, async (req: Request, res: Response) => {
+  const protection = getAiResourceProtection(app);
+  app.post("/api/generate-image", dependencies.authenticate,
+    protection.image, protection.work.limiter,
+    protection.work.wrap(async (req: Request, res: Response) => {
     try {
       const { prompt, size = "1024x1024", model } = req.body ?? {};
       if (model !== undefined &&
@@ -66,5 +70,5 @@ export function registerImageRoutes(
     } catch {
       res.status(500).json({ error: "Failed to generate image" });
     }
-  });
+  }));
 }
