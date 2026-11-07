@@ -754,7 +754,7 @@ function MobileCaptureView({ sessionId, photos, initialAisle, initialSection, de
           <input ref={fileInputRef} type="file" accept="image/*" multiple className="hidden" onChange={handleCapture} data-testid="input-mobile-file" />
           <input ref={cameraInputRef} type="file" accept="image/*" capture="environment" className="hidden" onChange={handleCapture} data-testid="input-mobile-camera" />
 
-          <form onSubmit={(e) => e.preventDefault()} className={`grid grid-cols-3 gap-2 items-start justify-items-center transition-opacity${showQuickEntry ? " opacity-40 pointer-events-none select-none" : ""}`}>
+          <form onSubmit={(e) => e.preventDefault()} className={`grid grid-cols-3 gap-2 max-[359px]:-mx-2 max-[359px]:gap-x-4 items-start justify-items-center transition-opacity${showQuickEntry ? " opacity-40 pointer-events-none select-none" : ""}`}>
             <div className="flex flex-col items-center gap-1 w-full">
               <Label className={`text-2xl self-start${!aisle.trim() ? " !text-[hsl(18,85%,40%)]" : ""}`}><span className="underline">Aisle:</span> <span className="text-red-500 font-bold">✱</span></Label>
               <Input
