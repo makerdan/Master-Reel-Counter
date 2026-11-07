@@ -2808,6 +2808,186 @@ async function buildProductionPatchRouteContext(
   }
 }
 
+describe("restore and invite authorization — production HTTP and PostgreSQL", () => {
+  let context: PatchRouteTestContext;
+  let localPhoto: databaseSchema.Photo;
+  let callerId: string;
+  before(async () => {
+    context = await buildProductionPatchRouteContext(false, true);
+    localPhoto = (await storage.getPhoto(context.photoId))!;
+    callerId = localPhoto.userId;
+  });
+  after(async () => { await context?.cleanup(); });
+
+  const post = (endpoint: string, body = {}) => fetch(`${context.baseUrl}${endpoint}`, {
+    method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body),
+  });
+  const restore = (body: object) => post(`/api/sessions/${localPhoto.sessionId}/photos/restore`, body);
+
+  test("foreign, unclaimed, and registered keys cannot be restored even by an editor", async () => {
+    const victimId = `victim-${randomUUID()}`;
+    const victim = await storage.createSession({ userId: victimId, name: "Private victim session" });
+    const key = `/uploads/${randomUUID()}.jpg`;
+    const original = await storage.createPhoto({ sessionId: victim.id, userId: victimId, objectStorageKey: key });
+    const beforePhotos = await storage.getSessionPhotos(localPhoto.sessionId);
+    const beforeEntries = await storage.getSessionEntries(localPhoto.sessionId);
+    // Both a consumed registration and a still-pending foreign upload must fail.
+    for (const pending of [false, true]) {
+      if (pending) await storage.createUploadIntent(key, victimId);
+      for (const alias of [key, `/objects${key}`]) {
+        const response = await restore({
+          objectStorageKey: alias, userId: victimId, sessionId: victim.id, oldPhotoId: original.id,
+          entries: [{ id: 42, aisle: "A", section: "1", photoId: original.id }],
+          pins: [{ xPercent: 1, yPercent: 2, entryId: 42 }],
+        });
+        assert.equal(response.status, 400);
+      }
+    }
+    assert.equal((await restore({ objectStorageKey: `/uploads/${randomUUID()}.jpg` })).status, 400);
+    assert.equal((await restore({ objectStorageKey: localPhoto.objectStorageKey })).status, 400);
+    assert.deepEqual(await storage.getSessionPhotos(localPhoto.sessionId), beforePhotos);
+    assert.deepEqual(await storage.getSessionEntries(localPhoto.sessionId), beforeEntries);
+    assert.deepEqual(await storage.getPhoto(original.id), original);
+    assert.equal((await db.select().from(databaseSchema.uploadIntents)
+      .where(eq(databaseSchema.uploadIntents.objectPath, key)))[0].userId, victimId);
+  });
+
+  test("authorized keep-file deletion and Undo preserve entries and pins and consume ownership proof", async () => {
+    const key = `/uploads/${randomUUID()}.jpg`;
+    await storage.createUploadIntent(key, callerId);
+    const createdResponse = await restore({ objectStorageKey: `/objects${key}`, aisle: "A", section: "1" });
+    assert.equal(createdResponse.status, 200);
+    const created = await createdResponse.json();
+    assert.equal(created.objectStorageKey, key);
+    const [entry] = await db.insert(databaseSchema.entries).values({
+      sessionId: localPhoto.sessionId, userId: callerId, photoId: created.id, aisle: "A", section: "1",
+    }).returning();
+    const [pin] = await db.insert(databaseSchema.pins).values({
+      photoId: created.id, entryId: entry.id, xPercent: 3, yPercent: 4, label: "undo-proof",
+    }).returning();
+    const deleted = await fetch(`${context.baseUrl}/api/photos/${created.id}?keepFile=1`, { method: "DELETE" });
+    assert.equal(deleted.status, 200);
+    assert.equal(await storage.getPhoto(created.id), undefined);
+    const [intent] = await db.select().from(databaseSchema.uploadIntents)
+      .where(eq(databaseSchema.uploadIntents.objectPath, key));
+    assert.equal(intent.userId, callerId);
+
+    // A different account cannot consume the deleter's proof.
+    await assert.rejects(storage.atomicCreatePhoto({
+      sessionId: localPhoto.sessionId, userId: "other-account", objectStorageKey: key,
+    }, ".jpg"), /upload intent is invalid/i);
+    const response = await restore({
+      ...created, objectStorageKey: `/objects${key}`, oldPhotoId: created.id, entries: [entry], pins: [pin],
+    });
+    assert.equal(response.status, 200);
+    const restored = await response.json();
+    const restoredPins = await storage.getPhotoPins(restored.id);
+    assert.equal(restoredPins.length, 1);
+    assert.equal(restoredPins[0].label, pin.label);
+    const restoredEntry = await storage.getEntry(restoredPins[0].entryId!);
+    assert.equal(restoredEntry?.photoId, restored.id);
+    assert.equal(restoredEntry?.sessionId, localPhoto.sessionId);
+    assert.deepEqual(await db.select().from(databaseSchema.uploadIntents)
+      .where(eq(databaseSchema.uploadIntents.objectPath, key)), []);
+    assert.equal((await restore({ objectStorageKey: key })).status, 400, "proof is single use");
+  });
+
+  test("failed restore rolls back proof consumption and concurrent restores cannot reuse it", async () => {
+    const key = `/uploads/${randomUUID()}.jpg`;
+    await storage.createUploadIntent(key, callerId);
+    assert.equal((await restore({ objectStorageKey: key, entries: [{ aisle: 123 }] })).status, 500);
+    const responses = await Promise.all([restore({ objectStorageKey: key }), restore({ objectStorageKey: `/objects${key}` })]);
+    assert.deepEqual(responses.map(r => r.status).sort(), [200, 400]);
+    assert.equal((await storage.getSessionPhotos(localPhoto.sessionId)).filter(p => p.objectStorageKey === key).length, 1);
+  });
+
+  async function inviteFixture() {
+    const session = await storage.createSession({ userId: `owner-${randomUUID()}`, name: "Private invite target" });
+    const link = await storage.createInviteLink({
+      sessionId: session.id, createdBy: session.userId, token: randomUUID(),
+      isActive: true, expiresAt: new Date(Date.now() + 60_000),
+    });
+    return { session, link };
+  }
+
+  test("trashed invites disclose no session and enroll nobody, including owner and existing-member paths", async () => {
+    for (const role of ["new", "owner", "member"]) {
+      const { session, link } = await inviteFixture();
+      if (role === "owner") await storage.updateSession(session.id, { userId: callerId });
+      if (role === "member") await storage.addCollaborator({ sessionId: session.id, userId: callerId, role: "viewer" });
+      const before = await storage.getSessionCollaborators(session.id);
+      await storage.softDeleteSession(session.id);
+      const response = await post(`/api/join/${link.token}`);
+      assert.equal(response.status, 404);
+      assert.deepEqual(await response.json(), { message: "Session no longer exists" });
+      assert.deepEqual(await storage.getSessionCollaborators(session.id), before);
+      assert.equal((await storage.getInviteLinkById(link.id))?.usedCount, 0);
+      await storage.restoreSession(session.id);
+      assert.deepEqual(await storage.getSessionCollaborators(session.id), before, "restore must not reveal a new collaborator");
+      if (role === "new") {
+        assert.equal((await fetch(`${context.baseUrl}/api/sessions/${session.id}`)).status, 404);
+      }
+    }
+  });
+
+  test("active invites retain owner/member handling and only count new enrollment once", async () => {
+    const { session, link } = await inviteFixture();
+    const responses = await Promise.all([post(`/api/join/${link.token}`), post(`/api/join/${link.token}`)]);
+    assert.deepEqual(responses.map(r => r.status), [200, 200]);
+    const bodies = await Promise.all(responses.map(r => r.json()));
+    assert.deepEqual(bodies.map(b => b.alreadyMember).sort(), [false, true]);
+    assert.equal((await storage.getSessionCollaborators(session.id)).length, 1);
+    assert.equal((await storage.getCollaborator(session.id, callerId))?.role, "editor");
+    assert.equal((await storage.getInviteLinkById(link.id))?.usedCount, 1);
+    await storage.updateSession(session.id, { userId: callerId });
+    const ownerResponse = await post(`/api/join/${link.token}`);
+    assert.equal(ownerResponse.status, 200);
+    assert.equal((await ownerResponse.json()).message, "You own this session");
+    await storage.revokeInviteLink(link.id);
+    assert.equal((await post(`/api/join/${link.token}`)).status, 404);
+    const expired = await storage.createInviteLink({
+      sessionId: session.id, createdBy: callerId, token: randomUUID(), isActive: true, expiresAt: new Date(0),
+    });
+    assert.equal((await post(`/api/join/${expired.token}`)).status, 410);
+    assert.equal((await post(`/api/join/${randomUUID()}`)).status, 404);
+  });
+
+  test("invite enrollment waits for an in-flight soft deletion and rejects the committed trash state", { timeout: 15_000 }, async () => {
+    const { session, link } = await inviteFixture();
+    let release!: () => void;
+    let locked!: () => void;
+    const hold = new Promise<void>(resolve => { release = resolve; });
+    const ready = new Promise<void>(resolve => { locked = resolve; });
+    const deletion = db.transaction(async tx => {
+      await tx.update(databaseSchema.countingSessions).set({ deletedAt: new Date() })
+        .where(eq(databaseSchema.countingSessions.id, session.id));
+      locked();
+      await hold;
+    });
+    await ready;
+    const joining = post(`/api/join/${link.token}`);
+    try {
+      let blocked = false;
+      for (let i = 0; i < 100 && !blocked; i++) {
+        const rows = await pool.query(
+          "SELECT 1 FROM pg_stat_activity WHERE datname = current_database() AND wait_event_type = 'Lock' AND query LIKE 'select%counting_sessions%for update%'",
+        );
+        blocked = rows.rowCount! > 0;
+        if (!blocked) await new Promise(resolve => setTimeout(resolve, 25));
+      }
+      assert.equal(blocked, true, "join must lock and reread the session before enrollment");
+    } finally {
+      release();
+      await deletion;
+    }
+    const response = await joining;
+    assert.equal(response.status, 404);
+    assert.equal((await response.json()).session, undefined);
+    assert.deepEqual(await storage.getSessionCollaborators(session.id), []);
+    assert.equal((await storage.getInviteLinkById(link.id))?.usedCount, 0);
+  });
+});
+
 describe("label scan object authorization — production HTTP and PostgreSQL", () => {
   let context: PatchRouteTestContext;
   let localPhoto: databaseSchema.Photo;

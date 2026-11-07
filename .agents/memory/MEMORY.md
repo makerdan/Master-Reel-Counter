@@ -69,3 +69,4 @@
 - [Playwright rejection formatting](playwright-rejection-formatting.md) — assertion messages can contain internal ANSI styling; match stable method text or strip controls.
 - [Mobile browser approval fixtures](playwright-mobile-approval.md) — a `pending_approval` API failure before mobile UI loads is a browser-fixture admission issue, not evidence of a product-flow defect.
 - [Playwright toast exact matching](playwright-toast-exact-matching.md) — toast text may also appear in the live announcement region; use exact text to avoid strict locator ambiguity.
+- [Photo Undo authority](photo-undo-authority.md) — fail closed for old client snapshots without server ownership proof; never grandfather storage keys as restore authorization.

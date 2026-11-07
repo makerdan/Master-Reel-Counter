@@ -243,6 +243,32 @@ describe("executePhotoDeletion — storage failure after successful DB delete", 
     await pool.end().catch(() => {});
   });
 
+  test("ordinary deletion issues no restore proof; keep-file deletion binds proof to the authenticated deleter", async () => {
+    await withPhotoFixture("no-restore-proof", async ({ photo }) => {
+      await storage.deletePhoto(photo.id);
+      assert.deepEqual(await db.select().from(uploadIntents)
+        .where(eq(uploadIntents.objectPath, photo.objectStorageKey)), []);
+    });
+    await withPhotoFixture("restore-proof", async ({ photo, sessionId }) => {
+      const deleter = `photo-undo-editor-${randomUUID()}`;
+      try {
+        await storage.deletePhoto(photo.id, deleter);
+        const [intent] = await db.select().from(uploadIntents)
+          .where(eq(uploadIntents.objectPath, photo.objectStorageKey));
+        assert.equal(intent.userId, deleter, "an editor may undo their deletion of another uploader's photo");
+        await assert.rejects(storage.atomicCreatePhoto({
+          sessionId, userId: "unrelated-user", objectStorageKey: `/objects${photo.objectStorageKey}`,
+        }, ".jpg"), /upload intent is invalid/i);
+        const restored = await storage.atomicCreatePhoto({
+          sessionId, userId: deleter, objectStorageKey: `/objects${photo.objectStorageKey}`,
+        }, ".jpg");
+        assert.equal(restored.userId, deleter);
+      } finally {
+        await db.delete(uploadIntents).where(eq(uploadIntents.userId, deleter));
+      }
+    });
+  });
+
   test("resolves without throwing even when deleteStorageFile throws", async () => {
     await withPhotoFixture("storage-failure", async ({ photo }) => {
       let storageDeleteAttempted = false;

@@ -56,6 +56,25 @@ export function physicalObjectKeyAliases(objectPath: string): [string, string] {
   return [physicalKey, `/objects${physicalKey}`];
 }
 
+/** Consume server-issued ownership proof in the same transaction as registration. */
+export async function consumePhotoUploadIntent(
+  tx: Parameters<Parameters<typeof db.transaction>[0]>[0],
+  objectPath: string,
+  userId: string,
+): Promise<void> {
+  const [intent] = await tx.select({ id: uploadIntents.id }).from(uploadIntents)
+    .where(and(
+      inArray(uploadIntents.objectPath, physicalObjectKeyAliases(objectPath)),
+      eq(uploadIntents.userId, userId),
+    )).for("update").limit(1);
+  if (!intent) throw new InvalidPhotoUploadIntentError();
+  await tx.delete(uploadIntents).where(eq(uploadIntents.id, intent.id));
+}
+
+export type InviteJoinResult =
+  | { kind: "invalid" | "expired" | "missing_session" }
+  | { kind: "joined" | "owner" | "member"; session: Session };
+
 /**
  * Promote direct children and clear folder snapshots before removal. This
  * helper is exported so the destructive database operation can be exercised
@@ -146,7 +165,7 @@ export interface IStorage {
    * NOTE: object-storage cleanup (deleting the actual file) is the caller's
    * responsibility and happens outside this method.
    */
-  deletePhoto(id: number): Promise<void>;
+  deletePhoto(id: number, restoreUserId?: string): Promise<void>;
   isObjectKeyShared(key: string, excludePhotoIds: number | number[]): Promise<boolean>;
   /**
    * Returns a paginated slice of ALL photo rows across all sessions, ordered by
@@ -214,6 +233,7 @@ export interface IStorage {
   getSessionWireTypes(sessionIds: number[]): Promise<Map<number, string[]>>;
 
   addCollaborator(data: InsertCollaborator): Promise<Collaborator>;
+  joinSessionByInvite(token: string, userId: string, username: string): Promise<InviteJoinResult>;
   getSessionCollaborators(sessionId: number): Promise<Collaborator[]>;
   getCollaborator(sessionId: number, userId: string): Promise<Collaborator | undefined>;
   removeCollaborator(id: number, sessionId: number): Promise<Collaborator | undefined>;
@@ -571,25 +591,13 @@ export class DatabaseStorage implements IStorage {
       // A photo row may only claim an upload that this user created. Locking
       // the matching intent prevents the same upload from being registered
       // concurrently in multiple sessions.
-      const [uploadIntent] = await tx.select({ id: uploadIntents.id })
-        .from(uploadIntents)
-        .where(and(
-          inArray(uploadIntents.objectPath, physicalObjectKeyAliases(photo.objectStorageKey)),
-          eq(uploadIntents.userId, photo.userId),
-        ))
-        .for("update")
-        .limit(1);
-      if (!uploadIntent) throw new InvalidPhotoUploadIntentError();
+      await consumePhotoUploadIntent(tx, photo.objectStorageKey, photo.userId);
 
       const uniqueFilename = `S${inserted.sessionId}_P${String(inserted.id).padStart(4, "0")}${ext}`;
       const [updated] = await tx.update(photos)
         .set({ originalFilename: uniqueFilename })
         .where(eq(photos.id, inserted.id))
         .returning();
-      // Resolve the upload intent so the orphan-cleanup job won't delete this file.
-      if (photo.objectStorageKey) {
-        await tx.delete(uploadIntents).where(eq(uploadIntents.id, uploadIntent.id));
-      }
       return updated;
     });
   }
@@ -654,8 +662,18 @@ export class DatabaseStorage implements IStorage {
     return rows.length > 0;
   }
 
-  async deletePhoto(id: number): Promise<void> {
+  async deletePhoto(id: number, restoreUserId?: string): Promise<void> {
     await db.transaction(async (tx) => {
+      const [photo] = await tx.select().from(photos).where(eq(photos.id, id)).for("update");
+      if (!photo) return;
+      // Undo retains the bytes, so retain server-issued ownership proof too.
+      // The caller supplies the authenticated deleter, never a body field.
+      if (restoreUserId) {
+        await tx.insert(uploadIntents).values({
+          objectPath: canonicalPhysicalObjectKey(photo.objectStorageKey),
+          userId: restoreUserId,
+        }).onConflictDoNothing();
+      }
       await tx.update(photos).set({ isDetailShot: false, parentPhotoId: null }).where(eq(photos.parentPhotoId, id));
       const committedPinRows = await tx.select({ entryId: pins.entryId }).from(pins)
         .where(and(eq(pins.photoId, id), sql`${pins.entryId} IS NOT NULL`));
@@ -1182,6 +1200,31 @@ export class DatabaseStorage implements IStorage {
   async addCollaborator(data: InsertCollaborator): Promise<Collaborator> {
     const [result] = await db.insert(sessionCollaborators).values(data).returning();
     return result;
+  }
+
+  async joinSessionByInvite(token: string, userId: string, username: string): Promise<InviteJoinResult> {
+    return db.transaction(async (tx) => {
+      const [link] = await tx.select().from(sessionInviteLinks)
+        .where(eq(sessionInviteLinks.token, token)).for("update");
+      if (!link || !link.isActive) return { kind: "invalid" };
+      if (link.expiresAt && link.expiresAt < new Date()) return { kind: "expired" };
+
+      // Serialize enrollment with soft deletion (and restoration). A prior
+      // getSession check alone can become stale before collaborator insertion.
+      const [session] = await tx.select().from(countingSessions)
+        .where(eq(countingSessions.id, link.sessionId)).for("update");
+      if (!session || session.deletedAt) return { kind: "missing_session" };
+      if (session.userId === userId) return { kind: "owner", session };
+      const [existing] = await tx.select().from(sessionCollaborators).where(and(
+        eq(sessionCollaborators.sessionId, session.id),
+        eq(sessionCollaborators.userId, userId),
+      ));
+      if (existing) return { kind: "member", session };
+      await tx.insert(sessionCollaborators).values({ sessionId: session.id, userId, username, role: "editor" });
+      await tx.update(sessionInviteLinks).set({ usedCount: sql`${sessionInviteLinks.usedCount} + 1` })
+        .where(eq(sessionInviteLinks.id, link.id));
+      return { kind: "joined", session };
+    });
   }
 
   async getSessionCollaborators(sessionId: number): Promise<Collaborator[]> {

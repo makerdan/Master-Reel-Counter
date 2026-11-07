@@ -4,7 +4,7 @@ import { WebSocketServer, WebSocket, type RawData } from "ws";
 import { LiveConnectionTracker, type LiveConnectionLease } from "./lib/live-connections";
 import { attachWebSocketServerAtPath } from "./websocket-upgrade";
 import rateLimit, { ipKeyGenerator } from "express-rate-limit";
-import { storage, pinRetryStats, getPinRetryBuckets, InvalidPhotoUploadIntentError } from "./storage";
+import { storage, pinRetryStats, getPinRetryBuckets, InvalidPhotoUploadIntentError, consumePhotoUploadIntent } from "./storage";
 import { getTimezoneConsistentStats } from "./activity-statistics";
 import { createPageViewHandler } from "./pageview-tracking";
 import {
@@ -932,6 +932,108 @@ export function createSessionHandler(
     } catch (error) {
       console.error("Error creating session:", error);
       return res.status(500).json({ message: "Failed to create session" });
+    }
+  };
+}
+
+export function createInviteJoinHandler(): RequestHandler {
+  return async (req: any, res) => {
+    try {
+      const userId = resolveUserId(req as AuthenticatedRequest);
+      const username = req.user.claims.username || req.user.claims.first_name || userId;
+      const result = await storage.joinSessionByInvite(req.params.token, userId, username);
+      if (result.kind === "invalid") return res.status(404).json({ message: "Invalid or expired invite link" });
+      if (result.kind === "expired") return res.status(410).json({ message: "This invite link has expired" });
+      if (result.kind === "missing_session") return res.status(404).json({ message: "Session no longer exists" });
+      if (!("session" in result)) throw new Error("Unexpected invite result");
+      res.json({
+        session: result.session,
+        message: result.kind === "owner" ? "You own this session"
+          : result.kind === "member" ? "You are already a collaborator" : "Successfully joined session",
+        alreadyMember: result.kind !== "joined",
+      });
+    } catch (error) {
+      console.error("Error joining session:", error);
+      res.status(500).json({ message: "Failed to join session" });
+    }
+  };
+}
+
+export function createPhotoRestoreHandler(
+  uploadsDir: string,
+): RequestHandler {
+  return async (req: any, res) => {
+    try {
+      const userId = (req as AuthenticatedRequest).user.claims.sub;
+      const access = await verifySessionAccess(parseInt(req.params.id), userId, getTesterOwner(req as AuthenticatedRequest));
+      if (!access) return res.status(404).json({ message: "Session not found" });
+      if (!canEdit(access.role)) return res.status(403).json({ message: "You don't have permission to restore photos" });
+      const lockMsg = checkLocked(access.session, access.role);
+      if (lockMsg) return res.status(403).json({ message: lockMsg });
+
+      const body = req.body;
+      if (!body.objectStorageKey || typeof body.objectStorageKey !== "string") {
+        return res.status(400).json({ message: "objectStorageKey is required" });
+      }
+      if (!resolveLocalUploadPath(uploadsDir, body.objectStorageKey)) {
+        return res.status(400).json({ message: "objectStorageKey must identify a file in /uploads" });
+      }
+      const safePhotoData: any = {
+        sessionId: access.session.id,
+        userId,
+        objectStorageKey: canonicalPhysicalObjectKey(body.objectStorageKey),
+      };
+      const allowedFields = [
+        "uploadedBy", "originalFilename", "mimeType", "width", "height",
+        "exifTimestamp", "exifGps", "rotation", "aisle", "section", "notes",
+        "isDetailShot", "parentPhotoId", "linkReason", "linkedPinLabel",
+        "pinScale", "fileSize",
+      ];
+      for (const field of allowedFields) {
+        if (body[field] !== undefined) safePhotoData[field] = body[field];
+      }
+
+      const oldPhotoId = body.oldPhotoId ? parseInt(body.oldPhotoId) : null;
+      const [lk1, lk2] = deriveAdvisoryLockKeys(access.session.userId);
+      const { photo } = await db.transaction(async (tx) => {
+        await acquireSharedEncodingLock(tx, lk1, lk2);
+        await consumePhotoUploadIntent(tx, body.objectStorageKey, userId);
+        const encKey = await getEncryptionKey(access.session.userId);
+        const [insertedPhoto] = await tx.insert(photos).values(safePhotoData).returning();
+        const idMap = new Map<number, number>();
+        if (body.entries && Array.isArray(body.entries)) {
+          for (const entryData of body.entries) {
+            const { id: oldId, createdAt: _ca, updatedAt: _ua, ...entryFields } = entryData;
+            let safeEntryData: any = {
+              ...entryFields,
+              sessionId: access.session.id,
+              userId,
+              photoId: (oldPhotoId && entryFields.photoId === oldPhotoId) ? insertedPhoto.id : (entryFields.photoId || null),
+            };
+            if (encKey) safeEntryData = encryptEntry(safeEntryData, encKey) as any;
+            const parsed = insertEntrySchema.parse(safeEntryData);
+            const [newEntry] = await tx.insert(entries).values(parsed).returning();
+            if (oldId) idMap.set(oldId, newEntry.id);
+          }
+        }
+        if (body.pins && Array.isArray(body.pins)) {
+          for (const pinData of body.pins) {
+            const { id: _id, createdAt: _ca, updatedAt: _ua, ...pinFields } = pinData;
+            const restoredEntryId = pinFields.entryId ? (idMap.get(pinFields.entryId) ?? null) : null;
+            await tx.insert(pins).values({ ...pinFields, photoId: insertedPhoto.id, entryId: restoredEntryId });
+          }
+        }
+        return { photo: insertedPhoto };
+      });
+      res.json(photo);
+    } catch (error) {
+      if (error instanceof InvalidPhotoUploadIntentError) {
+        return res.status(400).json({ message: "Photo upload is invalid or has already been registered" });
+      }
+      if (error instanceof Error && error.message === "ENCODING_TOGGLE_IN_PROGRESS") {
+        return res.status(503).json({ message: "Encryption is being reconfigured — please retry in a moment." });
+      }
+      res.status(500).json({ message: "Failed to restore photo" });
     }
   };
 }
@@ -1955,7 +2057,7 @@ export async function registerRoutes(
       const keepFile = req.query.keepFile === "1";
 
       await executePhotoDeletion(photo, {
-        deletePhotoFromDb: (id) => storage.deletePhoto(id),
+        deletePhotoFromDb: (id) => storage.deletePhoto(id, keepFile ? (req as AuthenticatedRequest).user.claims.sub : undefined),
         isObjectKeyShared: (key, excludeId) => storage.isObjectKeyShared(key, excludeId),
         deleteStorageFile: async (key) => {
           const physicalKey = canonicalPhysicalObjectKey(key);
@@ -1973,84 +2075,7 @@ export async function registerRoutes(
     }
   });
 
-  app.post("/api/sessions/:id/photos/restore", isAuthenticated, async (req: any, res) => {
-    try {
-      const userId = (req as AuthenticatedRequest).user.claims.sub;
-      const access = await verifySessionAccess(parseInt(req.params.id), userId, getTesterOwner(req as AuthenticatedRequest));
-      if (!access) return res.status(404).json({ message: "Session not found" });
-      if (!canEdit(access.role)) return res.status(403).json({ message: "You don't have permission to restore photos" });
-      const lockMsg = checkLocked(access.session, access.role);
-      if (lockMsg) return res.status(403).json({ message: lockMsg });
-
-      const body = req.body;
-      if (!body.objectStorageKey || typeof body.objectStorageKey !== "string") {
-        return res.status(400).json({ message: "objectStorageKey is required" });
-      }
-      if (!resolveLocalUploadPath(UPLOADS_DIR, body.objectStorageKey)) {
-        return res.status(400).json({ message: "objectStorageKey must identify a file in /uploads" });
-      }
-
-      const safePhotoData: any = {
-        sessionId: access.session.id,
-        userId,
-        objectStorageKey: body.objectStorageKey,
-      };
-      const allowedFields = [
-        "uploadedBy", "originalFilename", "mimeType", "width", "height",
-        "exifTimestamp", "exifGps", "rotation", "aisle", "section", "notes",
-        "isDetailShot", "parentPhotoId", "linkReason", "linkedPinLabel",
-        "pinScale", "fileSize",
-      ];
-      for (const field of allowedFields) {
-        if (body[field] !== undefined) {
-          safePhotoData[field] = body[field];
-        }
-      }
-
-      const oldPhotoId = body.oldPhotoId ? parseInt(body.oldPhotoId) : null;
-      const [lk1, lk2] = deriveAdvisoryLockKeys(access.session.userId);
-
-      const { photo } = await db.transaction(async (tx) => {
-        await acquireSharedEncodingLock(tx, lk1, lk2);
-        const encKey = await getEncryptionKey(access.session.userId);
-        const [insertedPhoto] = await tx.insert(photos).values(safePhotoData).returning();
-        const idMap = new Map<number, number>();
-
-        if (body.entries && Array.isArray(body.entries)) {
-          for (const entryData of body.entries) {
-            const { id: oldId, createdAt: _ca, updatedAt: _ua, ...entryFields } = entryData;
-            let safeEntryData: any = {
-              ...entryFields,
-              sessionId: access.session.id,
-              userId,
-              photoId: (oldPhotoId && entryFields.photoId === oldPhotoId) ? insertedPhoto.id : (entryFields.photoId || null),
-            };
-            if (encKey) safeEntryData = encryptEntry(safeEntryData, encKey) as any;
-            const parsed = insertEntrySchema.parse(safeEntryData);
-            const [newEntry] = await tx.insert(entries).values(parsed).returning();
-            if (oldId) idMap.set(oldId, newEntry.id);
-          }
-        }
-
-        if (body.pins && Array.isArray(body.pins)) {
-          for (const pinData of body.pins) {
-            const { id: _id, createdAt: _ca, ...pinFields } = pinData;
-            const restoredEntryId = pinFields.entryId ? (idMap.get(pinFields.entryId) ?? null) : null;
-            await tx.insert(pins).values({ ...pinFields, photoId: insertedPhoto.id, entryId: restoredEntryId });
-          }
-        }
-
-        return { photo: insertedPhoto, entryIdMap: idMap };
-      });
-
-      res.json(photo);
-    } catch (error) {
-      if (error instanceof Error && error.message === "ENCODING_TOGGLE_IN_PROGRESS") {
-        return res.status(503).json({ message: "Encryption is being reconfigured — please retry in a moment." });
-      }
-      res.status(500).json({ message: "Failed to restore photo" });
-    }
-  });
+  app.post("/api/sessions/:id/photos/restore", isAuthenticated, createPhotoRestoreHandler(UPLOADS_DIR));
 
   app.get("/api/sessions/:sessionId/pins", isAuthenticated, async (req: any, res) => {
     try {
@@ -3602,33 +3627,7 @@ export async function registerRoutes(
   });
 
   // Join via invite token
-  app.post("/api/join/:token", isAuthenticated, async (req: any, res) => {
-    try {
-      const userId = resolveUserId(req as AuthenticatedRequest);
-      const username = (req as AuthenticatedRequest).user.claims.username || (req as AuthenticatedRequest).user.claims.first_name || userId;
-      const link = await storage.getInviteLinkByToken(req.params.token);
-      if (!link || !link.isActive) return res.status(404).json({ message: "Invalid or expired invite link" });
-      if (link.expiresAt && new Date(link.expiresAt) < new Date()) {
-        return res.status(410).json({ message: "This invite link has expired" });
-      }
-      const session = await storage.getSession(link.sessionId);
-      if (!session) return res.status(404).json({ message: "Session no longer exists" });
-      if (session.userId === userId) return res.json({ session, message: "You own this session", alreadyMember: true });
-      const existing = await storage.getCollaborator(link.sessionId, userId);
-      if (existing) return res.json({ session, message: "You are already a collaborator", alreadyMember: true });
-      await storage.addCollaborator({
-        sessionId: link.sessionId,
-        userId,
-        username,
-        role: "editor",
-      });
-      await storage.incrementInviteLinkUsedCount(link.id);
-      res.json({ session, message: "Successfully joined session", alreadyMember: false });
-    } catch (error) {
-      console.error("Error joining session:", error);
-      res.status(500).json({ message: "Failed to join session" });
-    }
-  });
+  app.post("/api/join/:token", isAuthenticated, createInviteJoinHandler());
 
   app.get("/api/sessions/:id/active-tasks", isAuthenticated, async (req: any, res) => {
     try {
