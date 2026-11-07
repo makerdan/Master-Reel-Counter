@@ -8,6 +8,138 @@
 import { test, expect, createSessionViaApi } from "./fixtures";
 import type { Page } from "@playwright/test";
 
+async function floorLabelMetrics(page: Page) {
+  return page.getByTestId("checkbox-on-floor").evaluate((label) => {
+    const text = label.querySelector("span");
+    const checkbox = label.querySelector('[role="checkbox"]');
+    const receiving = document.querySelector('[data-testid="checkbox-receiving"]');
+    if (!text || !checkbox || !receiving) throw new Error("Missing floor-label controls");
+    const range = document.createRange();
+    range.selectNodeContents(text);
+    const rect = (element: Element) => {
+      const { left, right, top, bottom, width, height } = element.getBoundingClientRect();
+      return { left, right, top, bottom, width, height };
+    };
+    const textBounds = range.getBoundingClientRect();
+    const textRect = rect(text);
+    const labelRect = rect(label);
+    const intersects = (a: DOMRect, b: DOMRect) =>
+      Math.min(a.right, b.right) > Math.max(a.left, b.left) &&
+      Math.min(a.bottom, b.bottom) > Math.max(a.top, b.top);
+    const form = label.closest("form");
+    if (!form) throw new Error("Missing capture form");
+    const intersectingControls = Array.from(form.querySelectorAll("button, input, textarea"))
+      .filter(control => !label.contains(control) && control.getBoundingClientRect().width > 0)
+      .filter(control => intersects(label.getBoundingClientRect(), control.getBoundingClientRect()))
+      .map(control => control.getAttribute("data-testid") || control.getAttribute("role") || control.tagName);
+    return {
+      text: text.textContent,
+      fontSize: getComputedStyle(text).fontSize,
+      // Range rectangles measure actual text lines, not a fixed-height wrapper.
+      lines: new Set(Array.from(range.getClientRects(), line => line.top)).size,
+      textFits: textBounds.left >= textRect.left && textBounds.right <= textRect.right + 0.5 &&
+        textBounds.top >= textRect.top && textBounds.bottom <= textRect.bottom + 0.5 &&
+        textBounds.left >= labelRect.left && textBounds.right <= labelRect.right + 0.5 &&
+        textBounds.left >= 0 && textBounds.right <= document.documentElement.clientWidth,
+      textClearsCheckbox: textBounds.left >= checkbox.getBoundingClientRect().right,
+      checkbox: rect(checkbox),
+      receiving: rect(receiving),
+      label: labelRect,
+      intersectingControls,
+      pageWidth: Math.max(document.documentElement.scrollWidth, document.body.scrollWidth),
+      viewportWidth: document.documentElement.clientWidth,
+    };
+  });
+}
+
+for (const browserMode of ["desktop", "touch @mobile-image-orientation"]) {
+test.describe(`floor label regression ${browserMode}`, () => {
+  for (const width of [320, 390, 1280]) {
+    test(`floor label remains horizontal and toggles notes at ${width}px`, async ({
+      page, request, cleanupIds, hasTouch,
+    }) => {
+      await page.setViewportSize({ width, height: 844 });
+      const session = await createSessionViaApi(request, `Floor label ${width} ${Date.now()}`);
+      cleanupIds.push(session.id);
+      await page.goto(`/session/${session.id}`);
+      const toggle = page.getByTestId("button-toggle-mobile");
+      await expect(toggle).toBeEnabled();
+      await expect(toggle).toHaveText(/^(Mobile Flow|Reel IDs)$/);
+      if ((await toggle.textContent())?.trim() === "Mobile Flow") await toggle.click();
+      await expect(page.getByTestId("header-mobile-flow")).toBeVisible();
+      await page.getByTestId("input-mobile-aisle").fill("12");
+      await page.getByTestId("input-mobile-section").fill("7");
+      const notes = page.getByTestId("input-mobile-capture-notes");
+      await notes.fill("Keep this user note.");
+      const label = page.getByTestId("checkbox-on-floor");
+      const labelText = label.getByText("On Floor, In Front Of", { exact: true });
+      const checkbox = label.getByRole("checkbox");
+      await expect(labelText).toBeVisible();
+      await expect(checkbox).not.toBeChecked();
+
+      const metrics = await floorLabelMetrics(page);
+      expect(metrics.text).toBe("On Floor, In Front Of");
+      expect(metrics.lines, "full floor label must occupy exactly one text line").toBe(1);
+      expect(metrics.fontSize).toBe("14px");
+      expect(metrics.textFits, "full label must not be clipped or leave the viewport").toBe(true);
+      expect(metrics.textClearsCheckbox, "label text must not intersect its checkbox").toBe(true);
+      expect(metrics.checkbox.width).toBe(32);
+      expect(metrics.checkbox.height).toBe(32);
+      expect(metrics.checkbox.top).toBeGreaterThanOrEqual(metrics.receiving.bottom);
+      expect(metrics.label.top).toBeGreaterThanOrEqual(metrics.receiving.bottom);
+      expect(metrics.intersectingControls, "floor label must not intersect neighboring controls").toEqual([]);
+      expect(metrics.pageWidth, "page must not scroll horizontally").toBe(metrics.viewportWidth);
+
+      // Click/tap the text, not the checkbox: protect the label's hit target too.
+      if (hasTouch) await labelText.tap(); else await labelText.click();
+      await expect(checkbox).toBeChecked();
+      await expect(notes).toHaveValue(
+        "Keep this user note.\nThis reel is on the floor in front of aisle 12, section 7.",
+      );
+      if (hasTouch) await labelText.tap(); else await labelText.click();
+      await expect(checkbox).not.toBeChecked();
+      await expect(notes).toHaveValue("Keep this user note.");
+    });
+  }
+
+  test("old floor-label styling is detected at 320px", async ({ page, request, cleanupIds }) => {
+    await page.setViewportSize({ width: 320, height: 844 });
+    const session = await createSessionViaApi(request, `Floor label negative control ${Date.now()}`);
+    cleanupIds.push(session.id);
+    await page.goto(`/session/${session.id}`);
+    const toggle = page.getByTestId("button-toggle-mobile");
+    await expect(toggle).toBeEnabled();
+    await expect(toggle).toHaveText(/^(Mobile Flow|Reel IDs)$/);
+    if ((await toggle.textContent())?.trim() === "Mobile Flow") await toggle.click();
+    await expect(page.getByTestId("checkbox-on-floor")).toBeVisible();
+    expect((await floorLabelMetrics(page)).lines).toBe(1);
+
+    // Recreate only the two old class strings in this disposable browser DOM.
+    // Never change production source or relax the positive layout assertions.
+    const originalClasses = await page.getByTestId("checkbox-on-floor").evaluate(label => {
+      const stack = label.parentElement!;
+      const text = label.querySelector("span")!;
+      const original = { stack: stack.className, text: text.className };
+      stack.classList.remove("w-max", "self-start");
+      stack.classList.add("w-full");
+      text.classList.remove("whitespace-nowrap");
+      return original;
+    });
+    try {
+      const old = await floorLabelMetrics(page);
+      expect(old.fontSize).toBe("14px");
+      expect(old.lines, "the same one-line measurement must reject old wrapping").toBeGreaterThan(1);
+    } finally {
+      await page.getByTestId("checkbox-on-floor").evaluate((label, original) => {
+        label.parentElement!.className = original.stack;
+        label.querySelector("span")!.className = original.text;
+      }, originalClasses);
+    }
+    expect((await floorLabelMetrics(page)).lines).toBe(1);
+  });
+});
+}
+
 type AdmissionSocket = {
   readyState: number;
   createdAt: number;

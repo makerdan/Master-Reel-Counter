@@ -75,3 +75,100 @@ The revision-bound run result, target fingerprint, and individual observed
 outcomes are recorded by this command in `docs/validation/unified-registry.json`
 under this identity. This document does not predeclare a validation PASS.
 No deployment is included.
+
+## Browser regression delivery
+
+This section supplements, rather than replaces, the historical styling evidence
+above. The current assignment is pure test/guard work, with no production changes.
+The approved scope remains proportionate under Unified Light: retain the real
+Mobile Flow, its existing browser fixtures, the manifest and heavy workload.
+No new dependency, backend, artifact, validation workload or review is introduced.
+
+### Admission and target
+
+- Execution identity: `6c5e993b-2471-4060-bad4-d9911515fda9`, sealed revision 1.
+- Plan SHA-256: `766f68da4c355b54ed7b1e78086367481ef8b610b8c0198c75d3772608fc6c6a`.
+- Unified and Regression Guard full-contract pins remain those recorded above.
+- Form: self-satisfying; material scope false, because only browser assertions
+  for unchanged application behavior are added.
+- Preflight: supported `gate:new` provisioned one identity with the stable local
+  retry claim; `TASK_ID` / `TASK_PLAN_FILE` `gate:guard -- --tier test-heavy`
+  returned ADMITTED before implementation. Baseline catalog is valid and empty.
+- Delivered source: `tests/mobile-layout.spec.ts`, describe groups
+  `floor label regression desktop` and `floor label regression touch`.
+  Both navigate to a real API-created session using the existing browser fixtures.
+  The touch marker preserves the project's existing browser-project selection;
+  each enabled project checks 320, 390 and 1280px.
+- Separate read-only verification: not selected.
+
+### Requirement-to-delivery map
+
+| Label | Expected outcome | Delivered guard | Evidence / disposition |
+| --- | --- | --- | --- |
+| FL1 | Full one-line label at 320, 390 and desktop width without shrinking or clipping | Actual text Range line count equals one, exact text and 14px font, full text fits span, row and viewport | Bound browser result recorded under the execution identity below; no result is predeclared here |
+| FL2 | 32px checkbox below Receiving; unobstructed label and no horizontal overflow | Checkbox width/height 32, row/control below Receiving, text clears checkbox, row intersects no other visible capture-form controls, document width equals viewport width | Same bound browser evidence |
+| FL3 | Label taps/clicks check and uncheck without losing user notes | Real text hit target via tap on touch projects / click on desktop; checked state and exact inserted floor note, then unchecked state and original user note | Same bound browser evidence |
+| FL4 | Assertions detect old label wrapping | Browser-only removal of `w-max self-start` and `whitespace-nowrap`, restoring old `w-full` stack; same Range measurement must become multiline at 320px while font stays 14px; restore classes in finally and assert one line again | Negative control is a permanent case in the same bound workload, not a production mutation |
+
+### Validation and evidence retrieval
+
+Only `test-heavy` is bound for this regression assignment. Its canonical
+`docs/validation/manifest.json` definition includes typecheck and browser-tests
+within 900000ms. Filtered browser diagnostics are not the full-tier result.
+
+```sh
+TASK_ID=6c5e993b-2471-4060-bad4-d9911515fda9 \
+TASK_PLAN_FILE=.local/tasks/6c5e993b-2471-4060-bad4-d9911515fda9.md \
+npm run gate:run -- --id 6c5e993b-2471-4060-bad4-d9911515fda9 --tier test-heavy
+```
+
+The authoritative observed result, tested source fingerprint, plan revision/hash,
+step outputs and reporter outcomes are the run entries for this identity in
+`docs/validation/unified-registry.json`. Their `evidencePath`,
+`executionEvidencePath` (filtered diagnostics) and generated local summaries
+provide retrievable detail. This handoff is finalized before the full-tier
+dispatch so editing it does not invalidate the tested target.
+
+An initial diagnostic was stopped before workload dispatch when pre-existing
+managed validation processes were discovered. It produced no run entry or test
+result. Existing validation must finish before the task's browser checks to avoid
+shared saved-login interference; no unrelated process is stopped.
+
+Focused guarded browser evidence:
+`aae2af2b-22e0-427b-adf6-68e215dfc45f` completed on 2026-11-06 with diagnostic
+outcome SUCCEEDED: all 8 selected cases executed and passed, zero failures,
+skips or cancellations. Both Chromium desktop and mobile-Chromium touch
+projects passed all three widths and their old-style negative controls.
+The tested source fingerprint was
+`fc53b70ebaeff8da280041d149619bac111aa904f49450103c3f40de7f93186e`.
+The run intentionally remains INCOMPLETE for overall task validation because it
+is filtered diagnostic evidence, not a full heavy-tier PASS. This subsequent
+documentation-only addition does not change the tested assertions.
+
+### Full-tier outcome
+
+Run `82abbba0-1caf-4add-a99a-0993933d7b62`, completed 2026-11-06:
+**FAIL**, not PASS. Both startup checks passed. The required
+`security-audit` (`npm audit --audit-level=high`) exited 1 with
+`follow-redirects` advisory `GHSA-mrwp-f3q8-3g9p` (high), plus four moderate
+findings in the dependency tree. The remaining 16 steps, including the full
+browser workload, were not reached. The source fingerprint was unchanged during
+this run: `effd2dedb666fcefdf071069649e55f514c5d6c075a3ef7df1fa317e857b04a9`.
+
+The audit finding is self-classified pre-existing based on the identical
+earlier independent heavy-workflow result and the empty task diff for
+`package.json`, `package-lock.json`, and all production/dependency code.
+This does not create an ignored baseline, waive the audit, or turn the failed
+aggregate into PASS. Guarded per-test isolation supports registered test steps,
+not the audit-kind step; no unguarded audit retry was substituted. The failed
+run itself reproduced the earlier exact audit failure.
+
+FL1–FL4 are delivered and supported by all eight executed browser cases above.
+Full-tier acceptance remains unresolved until the dependency advisory is fixed
+under appropriate scope and the same bound heavy tier succeeds. No dependency
+repair was folded into this test-only assignment. This final reporting addition
+changes documentation only, not the tested browser assertions.
+
+The public landing-page screenshot rendered correctly; its unauthenticated
+401 for the protected user endpoint is expected. Signed-in Mobile Flow was
+verified through the actual authenticated browser cases, not that screenshot.
