@@ -208,3 +208,92 @@ The bounded live `npm run gate:merge-guard` maintenance check also exited 0
 with `READY`, preserving the existing 61 task identities and 61 tombstones.
 `git diff --check` was clean. No application workflow restart was needed because
 no application or runtime configuration changes were delivered.
+
+## Unsafe staged and merge-parent entry regression
+
+### Scope, preflight, and tested target
+
+Owner-directed gate maintenance adds only test coverage in
+`scripts/__tests__/unified-gate.test.mjs` and this handoff. The existing
+`assertRegularGitFiles` implementation in
+`scripts/lib/unified-gate/registry-v2.mjs` is unchanged. The selected plan remains
+current and proportionate under Unified Light: retain the existing streaming
+scan and use the existing disposable Git fixture, with no new framework.
+No live identities, bindings, seals, registry data, historical records,
+application code, tier workloads, baseline records, or runtime activation change.
+No ordinary task admission or tier PASS is claimed.
+
+Preflight verified both full canonical package identities against project pins:
+
+- Failure Gate Unified:
+  `5ea3dd706f5b8ab94ab7d9a2ce95365ed678d8acccb7f64cc7b78e178bd0323b`.
+- Regression Guard:
+  `1e19c766f4eb453d7a123df93a10ea43925dc520a10f6fa078b9143d1d2bf4a3`.
+
+**Regression Guard:** self-satisfying pure test/guard work; no material
+production behavior change. Separate read-only verification was not selected.
+The baseline catalog was reread and contains zero records; no failures may be
+ignored on that basis. Tests run against base commit
+`cd9b84f0095578f6d323cee7d7d787106847e606` plus the delivered test-only diff.
+
+### Requirement-to-delivery map
+
+The new test is named `partitioned merge guard rejects unsupported staged and
+merge-parent Git entries before extraction`. Its eight disposable-repository
+subcases cross staged/merge-parent location, nested event/object path, and
+symlink (`120000 blob`)/gitlink (`160000 commit`) mode.
+
+| Requirement | Delivered case and detecting assertion | Disposition |
+| --- | --- | --- |
+| Reject unsafe staged entries independently of working bytes | Stage an actual filesystem symlink to an outside sentinel, then restore valid working bytes without restaging; alternatively install a gitlink through `update-index --cacheinfo`. Assert the Git tree has the intended mode, working validation succeeds, and staged validation throws the exact `unsupported Git registry entry: <path>` error | Covered for both event and object paths |
+| Scan the unsafe merge parent even when the candidate is clean | Create a divergent parent containing the unsafe tree, start an actual two-parent merge, and repair/stage only the candidate path. Assert `MERGE_HEAD` names the unsafe parent, the candidate index has regular mode and global working-store validation succeeds; both staged and working merge guards must reject the unsafe parent | Covered for both modes and paths |
+| Reject before archiving/extracting the unsafe tree | Instrument the actual built-in subprocess boundary during each guard call. Fail immediately if `git archive` receives the unsafe tree/parent. Require zero archive/extraction calls for staged rejection; require only the clean candidate and/or `HEAD` archive/extraction calls before second-parent rejection | Covered; instrumentation restored in `finally` |
+| Preserve outside data and regular controls | Keep a sentinel outside each repository, assert its exact bytes and the restored working bytes after rejection, clear the unsafe index or abort the merge, and require both regular working/staged checks to return the original report | Covered before and after unsafe cases |
+
+The fixture's whole temporary repository and separate outside-sentinel directory
+are removed by test cleanup. Gitlinks use disposable local commit objects and
+do not initialize or fetch submodules. No generated store or archive is committed.
+
+### Maintenance commands and observations
+
+Focused development check:
+
+```sh
+timeout --signal=TERM --kill-after=5s 90s \
+  node --test --test-name-pattern='unsupported staged and merge-parent' \
+  scripts/__tests__/unified-gate.test.mjs
+```
+
+Observed exit 0: eight subcases plus their enclosing test passed, zero failures,
+47 unrelated tests skipped, in 5.8 seconds. A subsequent assertion-only cleanup
+removed an unused alternative from the regular index-mode matcher; the final
+full-suite run below checks that delivered form.
+
+Required final maintenance checks:
+
+```sh
+timeout --signal=TERM --kill-after=5s 240s \
+  node --test scripts/__tests__/unified-gate.test.mjs \
+  scripts/__tests__/unified-gate-retry.test.mjs \
+  scripts/__tests__/unified-gate-summaries.test.mjs
+timeout --signal=TERM --kill-after=5s 180s npm run gate:merge-guard
+git diff --check
+```
+
+Final observed results:
+
+- Full required suite: **exit 0; 80 passed, 0 failed, 0 skipped,
+  0 cancelled**, in **190.5 seconds**. This includes all eight new subcases.
+  The existing scale regression also passed (149.2 seconds). Raw local output
+  is retained at `.local/task-1110-maintenance-tests.log` (not committed).
+- Bounded `gate:merge-guard`: **exit 0; READY**, with **62 tasks, 62
+  tombstones, 0 objects** in this checkout. Those are the observed current
+  counts, not the older 61-identity observation above; this work did not
+  provision or change live records.
+- `git diff --check`: **exit 0**.
+
+**Maintenance assessment: PASS.** Guard delivery is complete; no failures were
+waived, no ordinary tier was run, and no activation state changed. Application
+browser verification and workflow restarts are not applicable to this test-only
+change. Native task completion is handled separately from these maintenance
+observations.

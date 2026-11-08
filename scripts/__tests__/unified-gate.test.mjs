@@ -6,6 +6,8 @@ import { tmpdir } from "node:os";
 import { resolve, join, dirname } from "node:path";
 import { pathToFileURL } from "node:url";
 import { spawnSync, spawn } from "node:child_process";
+import childProcess from "node:child_process";
+import { syncBuiltinESMExports } from "node:module";
 import { once } from "node:events";
 import { setTimeout as delay } from "node:timers/promises";
 import { emptyRegistry, readRegistry, taskState, pins, hash, TIERS, compareRegistry,
@@ -993,6 +995,118 @@ test("partitioned merge guard rejects changed events, tombstones, objects and st
   git(root, ["rm", "--cached", "-r",
     `docs/validation/unified-registry-v2/tasks/${state.id.slice(0, 2)}/${state.id}`]);
   assert.throws(() => mergeGuard(root, undefined, true), /disappeared|missing|catalog mismatch/);
+});
+
+test("partitioned merge guard rejects unsupported staged and merge-parent Git entries before extraction",
+  { timeout: 60_000 }, async (t) => {
+  for (const location of ["staged", "merge-parent"]) {
+    for (const kind of ["event", "object"]) {
+      for (const mode of ["120000", "160000"]) {
+        await t.test(`${location} ${kind} ${mode}`, async (t) => {
+          const root = fixture(t);
+          const outside = mkdtempSync(join(tmpdir(), "unified-gate-sentinel-"));
+          t.after(() => rmSync(outside, { recursive: true, force: true }));
+          const sentinel = join(outside, "sentinel.json");
+          const sentinelBytes = "outside registry: do not read as registry data or overwrite\n";
+          writeFileSync(sentinel, sentinelBytes);
+          await migrateRegistryStorage(root);
+          const state = await provision(root, spec());
+          git(root, ["add", "docs/validation"]);
+          git(root, ["commit", "-qm", "regular partitioned registry"]);
+          const eventPath = `${V2_DIRECTORY}/tasks/${state.id.slice(0, 2)}/${state.id}/events/00000001.json`;
+          const event = JSON.parse(readFileSync(join(root, eventPath)));
+          const digest = event.objectRefs.plan;
+          const path = kind === "event" ? eventPath
+            : `${V2_DIRECTORY}/objects/${digest.slice(0, 2)}/${digest}.json`;
+          const bytes = readFileSync(join(root, path));
+          const regular = mergeGuard(root);
+          assert.equal(regular.tasks, 1);
+          assert.deepEqual(mergeGuard(root, undefined, true), regular);
+
+          if (mode === "120000") {
+            rmSync(join(root, path));
+            symlinkSync(sentinel, join(root, path));
+            git(root, ["add", "--", path]);
+            rmSync(join(root, path));
+            writeFileSync(join(root, path), bytes);
+          } else {
+            // A gitlink is a commit entry, not a blob. Keep valid working bytes.
+            const commit = git(root, ["rev-parse", "HEAD"]).stdout.trim();
+            git(root, ["update-index", "--add", "--cacheinfo", mode, commit, path]);
+          }
+          const unsafeTree = git(root, ["write-tree"]).stdout.trim();
+          assert.match(git(root, ["ls-tree", unsafeTree, "--", path]).stdout,
+            new RegExp(`^${mode} ${mode === "120000" ? "blob" : "commit"} `));
+          assert.deepEqual(readFileSync(join(root, path)), bytes);
+
+          let unsafeParent;
+          if (location === "merge-parent") {
+            // Make a real divergent merge, then repair only the candidate.
+            unsafeParent = git(root, ["commit-tree", unsafeTree, "-p", "HEAD",
+              "-m", "unsupported registry parent"]).stdout.trim();
+            git(root, ["branch", "unsafe-registry-parent", unsafeParent]);
+            git(root, ["restore", "--staged", "--", path]);
+            write(root, "left-branch.txt", "independent left commit\n");
+            git(root, ["add", "left-branch.txt"]);
+            git(root, ["commit", "-qm", "safe left parent"]);
+            git(root, ["merge", "--no-commit", "--no-ff", "unsafe-registry-parent"]);
+            assert.equal(git(root, ["rev-parse", "MERGE_HEAD"]).stdout.trim(), unsafeParent);
+            rmSync(join(root, path), { recursive: true, force: true });
+            writeFileSync(join(root, path), bytes);
+            git(root, ["add", "--", path]);
+            assert.match(git(root, ["ls-files", "--stage", "--", path]).stdout, /^100644 /);
+            assert.deepEqual(validateV2Store(root), regular);
+          } else {
+            // Working-tree validation must not be mistaken for staged validation.
+            assert.deepEqual(mergeGuard(root), regular);
+          }
+
+          const reject = (staged) => {
+            const archives = [], extractions = [];
+            const original = childProcess.spawnSync;
+            childProcess.spawnSync = (command, args, options) => {
+              if (options?.cwd === root && command === "git" && args[0] === "archive") {
+                const ref = args[2];
+                // Fail loudly if extraction is ever attempted for the unsafe tree.
+                assert.notEqual(ref, unsafeParent ?? unsafeTree, "unsafe tree reached git archive");
+                archives.push(ref);
+              }
+              if (options?.cwd === root && command === "tar") extractions.push(args);
+              return original(command, args, options);
+            };
+            syncBuiltinESMExports();
+            try {
+              assert.throws(() => mergeGuard(root, undefined, staged), (error) => {
+                assert.equal(error.message, `unsupported Git registry entry: ${path}`);
+                return true;
+              });
+            } finally {
+              childProcess.spawnSync = original;
+              syncBuiltinESMExports();
+            }
+            // A staged candidate is scanned first; a clean candidate and HEAD
+            // may be extracted, but MERGE_HEAD must be scanned before archiving.
+            const expected = location === "staged" ? []
+              : staged ? [git(root, ["write-tree"]).stdout.trim(), "HEAD"] : ["HEAD"];
+            assert.deepEqual(archives, expected);
+            assert.equal(extractions.length, expected.length);
+            assert.equal(readFileSync(sentinel, "utf8"), sentinelBytes);
+            assert.deepEqual(readFileSync(join(root, path)), bytes);
+          };
+          reject(true);
+          if (location === "merge-parent") {
+            reject(false);
+            git(root, ["merge", "--abort"]);
+          } else {
+            git(root, ["restore", "--staged", "--", path]);
+          }
+          assert.deepEqual(mergeGuard(root), regular);
+          assert.deepEqual(mergeGuard(root, undefined, true), regular);
+          assert.equal(readFileSync(sentinel, "utf8"), sentinelBytes);
+        });
+      }
+    }
+  }
 });
 
 test("partitioned merge protection checks both parents and accepts independent task identities", async (t) => {
