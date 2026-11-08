@@ -297,3 +297,105 @@ waived, no ordinary tier was run, and no activation state changed. Application
 browser verification and workflow restarts are not applicable to this test-only
 change. Native task completion is handled separately from these maintenance
 observations.
+
+## Failed snapshot cleanup maintenance
+
+### Scope, preflight and governing revisions
+
+This owner-directed repair is gate maintenance outside ordinary admission.
+Classification is **material reliability/lifecycle work**, with normal Regression
+Guard coverage. The assigned scope and declaration remain adequate: remove only
+the snapshot directory created by a failed `archiveTree` invocation, preserve the
+original failure and successful-return ownership, and retain working/index
+history checks against both parents.
+
+The canonical full normative package fingerprints were recomputed and matched
+their independently stored project pins before implementation:
+
+- Failure Gate Unified: `5ea3dd706f5b8ab94ab7d9a2ce95365ed678d8acccb7f64cc7b78e178bd0323b`.
+- Regression Guard: `1e19c766f4eb453d7a123df93a10ea43925dc520a10f6fa078b9143d1d2bf4a3`.
+
+The baseline catalog was reread and has zero records; no failures are ignored.
+The execution environment is the assigned project checkout, using disposable
+repository fixtures. No live identity, seal, baseline, binding, contract pin,
+registry history, application file, tier workload or activation state is changed.
+Light disposition: **retain** the existing snapshot/caller ownership mechanism;
+add only local failure cleanup, without new infrastructure. Separate read-only
+verification was not selected.
+
+### Delivery and requirement map
+
+The delivered diff is limited to `scripts/lib/unified-gate/registry-v2.mjs`,
+`scripts/__tests__/unified-gate.test.mjs`, and this handoff. `archiveTree` now
+owns its directory until it returns successfully. Its outer failure handler
+covers opening the archive as well as validation, archive creation, extraction
+and descriptor closure. The descriptor closes before removal. Cleanup failures
+are surfaced alongside the original error through an `AggregateError`, with the
+original message and cause preserved; they are not silently swallowed.
+
+| Label | Required outcome / planned guard | Actual assertion and evidence | Disposition |
+| --- | --- | --- | --- |
+| SNAPSHOT-FAILURE | Normal guard: failed creation must not retain a newly owned directory | `failed registry snapshots remove only their owned directory`: real symlink Git entries fail in staged and committed-parent snapshots; injected archive-open, recursive tree-scan, Git archive and tar extraction failures run in fresh bounded child processes | Delivered |
+| SNAPSHOT-ERROR | Preserve original rejection while removing partial files | Archive and extraction inject nonzero exit, timeout-shaped result, and thrown exception; partial archive/listing bytes or extracted data are written first. Tests assert the expected message and strict identity for thrown errors. Each child has a 5-second bound and asserts the production subprocess timeout remains 30 seconds | Delivered |
+| SNAPSHOT-ISOLATION | Remove only the just-created snapshot, not other checks or live registry data | Each probe creates an unrelated snapshot directory with a sentinel archive, compares exact before/after snapshot names, and asserts unchanged sentinel bytes and contents. Cleanup uses only the exact `mkdtempSync` result, never a prefix scan | Delivered |
+| SNAPSHOT-SUCCESS | Keep successful-return ownership and both-parent history protection | Existing `partitioned merge protection checks both parents and accepts independent task identities` checks the real divergent-branch union in working and staged modes, preserves both identities, and now asserts no snapshot directory remains. Existing scale, corruption and staged-deletion checks remain unchanged | Delivered |
+
+The directory-set assertion detects the original defect directly: an exception
+before successful return previously left the newly created prefix directory
+outside every caller's cleanup ownership. No live negative-control mutation was
+used. OS-level timeout behavior is represented at the synchronous child-process
+result boundary; no deliberate 30-second hang or claim of host-restart acceptance
+is needed for this cleanup repair.
+
+### Bounded checks and results
+
+Focused development check:
+
+```sh
+timeout --signal=TERM --kill-after=5s 75s node --test \
+  --test-name-pattern='failed registry snapshots|partitioned merge protection checks both parents' \
+  scripts/__tests__/unified-gate.test.mjs
+```
+
+Observed exit 0: 2 passed, 46 nonmatching tests skipped, 0 failed (2.3 seconds).
+The failure-cleanup case covers 18 disposable-process probes. This focused
+result is not a replacement for the required complete maintenance suite.
+
+Required final maintenance commands:
+
+```sh
+timeout --signal=TERM --kill-after=5s 240s node --test \
+  scripts/__tests__/unified-gate.test.mjs \
+  scripts/__tests__/unified-gate-retry.test.mjs \
+  scripts/__tests__/unified-gate-summaries.test.mjs
+timeout --signal=TERM --kill-after=5s 180s npm run gate:merge-guard
+```
+
+Observed complete-suite result: **exit 0, 72 passed, 0 failed, 0 skipped,
+0 cancelled**, in **150.5 seconds**. This includes the failure-cleanup case,
+successful working/staged two-parent checks, and the existing scale and staged
+history-preservation cases. The bounded `gate:merge-guard` exited 0 with
+**READY**, preserving **62 task identities, 62 tombstones and 0 v2 objects**.
+`git diff --check` passed. No failing check was waived or classified as
+pre-existing.
+
+These are passing maintenance checks, not ordinary task-tier admission or a tier
+PASS. No application workflow restart or signed-in UI verification is applicable
+to this scripts-only change. Acceptance of this scoped repair is supported by
+the executed fixtures and merge guard; previously unobserved workspace restart
+and restore boundaries remain unobserved, with existing activation states intact.
+
+During validation the host removed the inactive port 5001 `exposeLocalhost`
+flag from `.replit`. No port mapping or command was edited by this maintenance.
+The host-managed change was left alone rather than re-enabling an inactive port.
+
+### Integration with unsafe-entry coverage
+
+Rebase resolution retained both the unsafe staged/merge-parent entry test and
+the snapshot failure-cleanup test, along with both historical handoffs above.
+The combined focused command used the pattern
+`unsupported staged and merge-parent|failed registry snapshots|partitioned merge protection checks both parents`
+under a 90-second outer timeout. It exited 0: **11 passed, 0 failed,
+46 nonmatching cases skipped**, in **7.2 seconds**. The test file also passed
+`node --check`, and `git diff --check` was clean. This is integration evidence,
+not a new claim that the earlier complete-suite observations ran after rebase.

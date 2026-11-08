@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, rmSync, copyFileSync,
-  cpSync, symlinkSync, existsSync, chmodSync } from "node:fs";
+  cpSync, symlinkSync, existsSync, chmodSync, readdirSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { resolve, join, dirname } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -1109,6 +1109,98 @@ test("partitioned merge guard rejects unsupported staged and merge-parent Git en
   }
 });
 
+test("failed registry snapshots remove only their owned directory", { timeout: 60_000 }, async (t) => {
+  const root = fixture(t);
+  await migrateRegistryStorage(root);
+  const paths = ["docs/validation/unified-registry.json",
+    "docs/validation/unified-registry.json.v1.json", V2_DIRECTORY];
+  git(root, ["add", ...paths]);
+  git(root, ["commit", "-qm", "snapshot cleanup base"]);
+  const base = git(root, ["rev-parse", "HEAD"]).stdout.trim();
+  const unsupported = `${V2_DIRECTORY}/unsupported-link`;
+  symlinkSync("manifest.json", join(root, unsupported));
+  git(root, ["add", unsupported]);
+
+  // Fresh child processes keep boundary injection out of the other gate tests.
+  const probe = (mode, staged, expected) => {
+    const result = spawnSync(process.execPath, ["--input-type=module", "-e", `
+      import assert from "node:assert/strict";
+      import fs from "node:fs";
+      import childProcess from "node:child_process";
+      import { syncBuiltinESMExports } from "node:module";
+      import { join } from "node:path";
+      const root = ${JSON.stringify(root)};
+      const mode = ${JSON.stringify(mode)};
+      const prefix = "unified-registry-parent-";
+      const local = join(root, ".local");
+      const snapshots = () => fs.readdirSync(local).filter(n => n.startsWith(prefix)).sort();
+      const unrelated = fs.mkdtempSync(join(local, prefix + "unrelated-"));
+      const sentinel = join(unrelated, "tree.tar");
+      fs.writeFileSync(sentinel, "another check owns this archive");
+      const before = snapshots();
+      const originalSpawn = childProcess.spawnSync;
+      const originalOpen = fs.openSync;
+      const injected = new Error("injected snapshot failure: " + mode);
+      let hits = 0;
+      fs.openSync = function(path, ...args) {
+        if (mode === "open" && String(path).endsWith("/tree.tar")) {
+          hits++;
+          throw injected;
+        }
+        return originalOpen.call(this, path, ...args);
+      };
+      childProcess.spawnSync = function(command, args, options) {
+        const boundary = mode.startsWith("archive") ? command === "git" && args[0] === "archive"
+          : mode.startsWith("extract") ? command === "tar"
+          : mode === "scan" ? command === "git" && args[0] === "ls-tree" && args.includes("-r")
+          : false;
+        if (!boundary) return originalSpawn(command, args, options);
+        hits++;
+        assert.equal(options.timeout, 30_000);
+        if (command === "tar") {
+          fs.mkdirSync(join(args[3], "partial"), { recursive: true });
+          fs.writeFileSync(join(args[3], "partial", "registry"), "partially extracted data");
+        } else {
+          fs.writeSync(options.stdio[1], "partial archive or listing");
+        }
+        if (mode.endsWith("-throw")) throw injected;
+        return { status: mode.endsWith("-timeout") ? null : 2,
+          error: mode.endsWith("-timeout") ? Object.assign(new Error("timeout"), { code: "ETIMEDOUT" }) : undefined };
+      };
+      syncBuiltinESMExports();
+      const { mergeGuard } = await import(${JSON.stringify(pathToFileURL(join(project, "scripts/lib/unified-gate/store.mjs")).href)});
+      try {
+        let caught;
+        try { mergeGuard(root, undefined, ${staged}); } catch (failure) { caught = failure; }
+        assert.ok(caught, "injected failure must remain visible");
+        assert.match(caught.message, new RegExp(${JSON.stringify(expected)}));
+        if (mode === "open" || mode.endsWith("-throw")) assert.equal(caught, injected);
+        assert.equal(hits, mode === "unsupported" ? 0 : 1);
+        assert.deepEqual(snapshots(), before, "failed snapshot leaked an owned directory");
+        assert.equal(fs.readFileSync(sentinel, "utf8"), "another check owns this archive");
+        assert.deepEqual(fs.readdirSync(unrelated), ["tree.tar"]);
+      } finally { fs.rmSync(unrelated, { recursive: true, force: true }); }
+    `], { encoding: "utf8", timeout: 5000 });
+    assert.equal(result.status, 0, `${mode} staged=${staged}\n${result.stderr}`);
+  };
+  probe("unsupported", true, "unsupported Git registry entry");
+  git(root, ["commit", "-qm", "unsupported parent entry"]);
+  rmSync(join(root, unsupported));
+  probe("unsupported", false, "unsupported Git registry entry");
+  git(root, ["reset", "--hard", base]);
+  for (const staged of [false, true]) {
+    probe("open", staged, "injected snapshot failure");
+    probe("scan", staged, "Git registry tree scan failed");
+    for (const boundary of ["archive", "extract"]) {
+      for (const failure of ["status", "timeout", "throw"]) {
+        probe(`${boundary}-${failure}`, staged, failure === "throw"
+          ? "injected snapshot failure" : boundary === "archive"
+            ? "git registry archive failed" : "registry archive extraction failed");
+      }
+    }
+  }
+});
+
 test("partitioned merge protection checks both parents and accepts independent task identities", async (t) => {
   const root = fixture(t);
   await migrateRegistryStorage(root);
@@ -1142,6 +1234,9 @@ test("partitioned merge protection checks both parents and accepts independent t
   assert.ok(readRegistry(root, { taskId: left.id }).tasks[left.id]);
   assert.ok(readRegistry(root, { taskId: right.id }).tasks[right.id]);
   assert.deepEqual(validateV2Store(root), report);
+  assert.deepEqual(readdirSync(join(root, ".local"))
+    .filter(name => name.startsWith("unified-registry-parent-")), [],
+  "successful working and staged checks must clean up both parent snapshots");
 });
 
 test("scaled partitioned registries bound memory and preserve both parents and staged history",

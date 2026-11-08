@@ -741,22 +741,31 @@ export function validateV2Store(root, { verifySource = true, verifyPins = true }
 function archiveTree(root, ref) {
   mkdirSync(resolve(root, ".local"), { recursive: true });
   const directory = mkdtempSync(resolve(root, ".local/unified-registry-parent-"));
-  const archive = join(directory, "tree.tar");
-  const fd = openSync(archive, "wx", 0o600);
   try {
-  const paths = [REGISTRY, V1_SOURCE, V2_DIRECTORY]
-    .filter((path) => git(root, ["ls-tree", ref, "--", path], true).stdout.trim());
-  invariant(paths.includes(REGISTRY), "registry missing from merge parent");
-  assertRegularGitFiles(root, ref, directory, paths);
-  const result = spawnSync("git", ["archive", "--format=tar", ref, ...paths],
-    { cwd: root, timeout: 30_000, stdio: ["ignore", fd, "pipe"] });
-    invariant(result.status === 0, `git registry archive failed for ${ref}`);
-    const extracted = spawnSync("tar", ["-xf", archive, "-C", directory], {
-      cwd: root, timeout: 30_000, encoding: "utf8", maxBuffer: 1_000_000,
-    });
-    invariant(extracted.status === 0, `registry archive extraction failed for ${ref}`);
-  } finally { closeSync(fd); }
-  return directory;
+    const archive = join(directory, "tree.tar");
+    const fd = openSync(archive, "wx", 0o600);
+    try {
+      const paths = [REGISTRY, V1_SOURCE, V2_DIRECTORY]
+        .filter((path) => git(root, ["ls-tree", ref, "--", path], true).stdout.trim());
+      invariant(paths.includes(REGISTRY), "registry missing from merge parent");
+      assertRegularGitFiles(root, ref, directory, paths);
+      const result = spawnSync("git", ["archive", "--format=tar", ref, ...paths],
+        { cwd: root, timeout: 30_000, stdio: ["ignore", fd, "pipe"] });
+      invariant(result.status === 0, `git registry archive failed for ${ref}`);
+      const extracted = spawnSync("tar", ["-xf", archive, "-C", directory], {
+        cwd: root, timeout: 30_000, encoding: "utf8", maxBuffer: 1_000_000,
+      });
+      invariant(extracted.status === 0, `registry archive extraction failed for ${ref}`);
+    } finally { closeSync(fd); }
+    return directory;
+  } catch (error) {
+    try {
+      rmSync(directory, { recursive: true, force: true });
+    } catch (cleanupError) {
+      throw new AggregateError([error, cleanupError], error.message, { cause: error });
+    }
+    throw error;
+  }
 }
 
 function compareLegacyParent(parentRoot, candidateRoot) {
