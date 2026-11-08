@@ -41,6 +41,7 @@
     "gate:run": "node scripts/unified-gate.mjs run",
     "gate:history": "node scripts/unified-gate.mjs history",
     "gate:classify": "node scripts/unified-gate.mjs classify",
+    "gate:migrate-storage": "node scripts/unified-gate.mjs migrate-storage",
     "gate:merge-guard": "node scripts/unified-gate.mjs merge-guard",
     "gate:status": "node scripts/unified-gate.mjs status",
     "gate:baseline-warnings": "node scripts/unified-gate.mjs baseline-warnings",

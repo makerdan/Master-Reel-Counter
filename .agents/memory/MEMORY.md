@@ -70,3 +70,4 @@
 - [Mobile browser approval fixtures](playwright-mobile-approval.md) — a `pending_approval` API failure before mobile UI loads is a browser-fixture admission issue, not evidence of a product-flow defect.
 - [Playwright toast exact matching](playwright-toast-exact-matching.md) — toast text may also appear in the live announcement region; use exact text to avoid strict locator ambiguity.
 - [Photo Undo authority](photo-undo-authority.md) — fail closed for old client snapshots without server ownership proof; never grandfather storage keys as restore authorization.
+- [Staged snapshots for sharded registries](staged-sharded-registry-snapshots.md) — use the staged tree object for nested registry merge checks, not a working-tree copy or directory checkout-index pathspec.

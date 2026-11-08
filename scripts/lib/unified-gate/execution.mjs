@@ -12,9 +12,12 @@ import { reportingContext, reportRun } from "./summaries.mjs";
 // and environment-local outputs. Ignored build/test outputs do not change it.
 export function target(root) {
   const head = git(root, ["rev-parse", "HEAD"]).stdout.trim();
+  const registryPath = (path) => path === "docs/validation/unified-registry.json" ||
+    path === "docs/validation/unified-registry.json.v1.json" ||
+    path.startsWith("docs/validation/unified-registry-v2/");
   const paths = [...new Set(git(root,
     ["ls-files", "--cached", "--others", "--exclude-standard", "-z"]).stdout.split("\0")
-    .filter(Boolean).filter((p) => p !== "docs/validation/unified-registry.json"))].sort();
+    .filter(Boolean).filter((p) => !registryPath(p)))].sort();
   const files = paths.map((path) => {
     const file = safePath(root, path);
     return { path, hash: existsSync(file) ? hash(readFileSync(file)) : "deleted" };
@@ -187,7 +190,7 @@ export async function run(root, context, options = {}) {
     append(registry, { ...state, runs: [...state.runs, entry] }, "run"); saveRegistry(root, registry);
     reportRun(root, entry);
     return entry;
-  });
+  }, { taskId: context.id });
 }
 export async function classificationLog(root, context, observation, evidence) {
   return withWriter(root, (registry) => {
@@ -202,5 +205,5 @@ export async function classificationLog(root, context, observation, evidence) {
     append(registry, { ...state, runs: [...state.runs, finished] }, "run"); saveRegistry(root, registry);
     if (result.log) console.log(result.log);
     return finished;
-  });
+  }, { taskId: context.id });
 }

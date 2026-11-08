@@ -9,7 +9,9 @@ import { spawnSync, spawn } from "node:child_process";
 import { once } from "node:events";
 import { setTimeout as delay } from "node:timers/promises";
 import { emptyRegistry, readRegistry, taskState, pins, hash, TIERS, compareRegistry,
-  mergeGuard, withWriter, validateRegistry, git, environmentAvailability } from "../lib/unified-gate/store.mjs";
+  mergeGuard, withWriter, validateRegistry, git, environmentAvailability, migrateRegistryStorage }
+  from "../lib/unified-gate/store.mjs";
+import { V2_DIRECTORY, validateV2Store } from "../lib/unified-gate/registry-v2.mjs";
 import { provision, amend, guard, restorePlan, cancel, classifyFailure, prepareDraft,
   baselineWarnings } from "../lib/unified-gate/plans.mjs";
 import { run, classificationLog } from "../lib/unified-gate/execution.mjs";
@@ -752,6 +754,180 @@ test("abrupt runner loss leaves bounded supervision; recovery waits, records INC
   assert.equal(summary.steps[0].outcome, "NOT_REACHED", "uncommitted observations stay unknown");
   assert.notEqual(eligibility(summary), null);
   assert.equal(guard(root, ctx(state)).planHash, state.planHash);
+});
+
+test("registry migration preserves the exact v1 source and recovers interrupted staging fail-closed", async (t) => {
+  const root = fixture(t);
+  const state = await provision(root, spec());
+  const source = readFileSync(join(root, "docs/validation/unified-registry.json"));
+  const original = readRegistry(root).tasks[state.id];
+  await assert.rejects(migrateRegistryStorage(root, {
+    beforeSwitch() { throw new Error("fixture interruption before active-manifest switch"); },
+  }), /fixture interruption/);
+  assert.deepEqual(readFileSync(join(root, "docs/validation/unified-registry.json")), source);
+  assert.deepEqual(readFileSync(join(root, "docs/validation/unified-registry.json.v1.json")), source);
+  await assert.rejects(withWriter(root, () => {}), /migration is incomplete/);
+
+  const result = await migrateRegistryStorage(root);
+  assert.equal(result.status, "MIGRATED");
+  assert.match(result.check, /maintenance migration/);
+  assert.deepEqual(readFileSync(join(root, "docs/validation/unified-registry.json.v1.json")), source);
+  assert.deepEqual(readRegistry(root, { taskId: state.id }).tasks[state.id], original);
+  assert.deepEqual(
+    readRegistry(root, { taskId: state.id }).tasks[state.id].history.map((event) => event.digest),
+    original.history.map((event) => event.digest),
+  );
+  assert.equal(guard(root, ctx(state)).planHash, state.planHash);
+  assert.deepEqual(validateV2Store(root), { tasks: 1, tombstones: 1, objects: 0 });
+});
+
+test("corrupt v1 input cannot activate a partial partitioned migration", async (t) => {
+  const root = fixture(t);
+  const state = await provision(root, spec());
+  const registryPath = join(root, "docs/validation/unified-registry.json");
+  const corrupted = JSON.parse(readFileSync(registryPath, "utf8"));
+  corrupted.tasks[state.id].history[0].state.planHash = "0".repeat(64);
+  writeFileSync(registryPath, `${JSON.stringify(corrupted, null, 2)}\n`);
+  const source = readFileSync(registryPath);
+  await assert.rejects(migrateRegistryStorage(root), /digest|event|history/i);
+  assert.deepEqual(readFileSync(registryPath), source);
+  assert.deepEqual(readFileSync(join(root, "docs/validation/unified-registry.json.v1.json")), source);
+  assert.throws(() => readRegistry(root), /digest|event|history/i);
+  await assert.rejects(withWriter(root, () => {}), /migration is incomplete/);
+});
+
+test("partitioned writes keep task operations scoped and store plan/evidence once by verified digest", async (t) => {
+  const root = fixture(t);
+  const source = readFileSync(join(root, "docs/validation/unified-registry.json"));
+  await migrateRegistryStorage(root);
+  const input = { ...spec(), claim: "stable-v2-fixture-claim" };
+  const state = await provision(root, input);
+  const first = readRegistry(root, { taskId: state.id }).tasks[state.id].history.at(-1);
+  const wirePath = join(root, V2_DIRECTORY, "tasks", state.id.slice(0, 2), state.id,
+    "events", "00000001.json");
+  const wire = JSON.parse(readFileSync(wirePath, "utf8"));
+  assert.equal(wire.format, 2);
+  assert.ok(wire.objectRefs.spec);
+  assert.ok(wire.objectRefs.plan);
+  assert.deepEqual(wire.state.runs, undefined);
+  for (const key of [wire.objectRefs.spec, wire.objectRefs.plan]) {
+    const objectPath = join(root, V2_DIRECTORY, "objects", key.slice(0, 2), `${key}.json`);
+    const bytes = readFileSync(objectPath);
+    assert.equal(hash(bytes), key);
+  }
+  assert.equal(first.digest, wire.digest);
+  assert.deepEqual(readFileSync(join(root, "docs/validation/unified-registry.json.v1.json")), source);
+
+  const completed = await run(root, ctx(state));
+  assert.equal(completed.state, "PASS");
+  const finishedWire = JSON.parse(readFileSync(join(root, V2_DIRECTORY, "tasks",
+    state.id.slice(0, 2), state.id, "events", "00000003.json"), "utf8"));
+  assert.equal(finishedWire.state.runs, undefined);
+  assert.equal(finishedWire.objectRefs.runs.length, 1);
+  for (const key of finishedWire.objectRefs.runs) {
+    const evidencePath = join(root, V2_DIRECTORY, "objects", key.slice(0, 2), `${key}.json`);
+    assert.equal(hash(readFileSync(evidencePath)), key);
+  }
+  const scoped = readRegistry(root, { taskId: state.id });
+  assert.deepEqual(Object.keys(scoped.tasks), [state.id]);
+  assert.equal(taskState(scoped.tasks[state.id]).runs.at(-1).state, "PASS");
+  assert.ok(validateV2Store(root).objects >= 4);
+  assert.equal((await provision(root, input)).id, state.id);
+
+  const unrelated = await provision(root, { ...spec(), claim: "unrelated-v2-fixture-claim" });
+  const unrelatedWire = JSON.parse(readFileSync(join(root, V2_DIRECTORY, "tasks",
+    unrelated.id.slice(0, 2), unrelated.id, "events", "00000001.json"), "utf8"));
+  assert.equal(unrelatedWire.objectRefs.spec, wire.objectRefs.spec);
+  const unrelatedEvent = join(root, V2_DIRECTORY, "tasks", unrelated.id.slice(0, 2), unrelated.id,
+    "events", "00000000.json");
+  writeFileSync(unrelatedEvent, `${readFileSync(unrelatedEvent, "utf8")}tampered`);
+  const next = await provision(root, { ...spec(), claim: "next-v2-fixture-claim" });
+  assert.notEqual(next.id, state.id);
+  await amend(root, state.id, { ...input, scope: "A scoped write ignores unrelated task history." },
+    "Confirm target-only registry access");
+  assert.throws(() => validateV2Store(root), /changed partitioned event chain|JSON/);
+});
+
+test("partitioned merge guard rejects changed events, tombstones, objects and staged deletions", async (t) => {
+  const root = fixture(t);
+  await migrateRegistryStorage(root);
+  const state = await provision(root, { ...spec(), claim: "stable-tamper-fixture-claim" });
+  git(root, ["add", "docs/validation/unified-registry.json",
+    "docs/validation/unified-registry.json.v1.json", V2_DIRECTORY]);
+  git(root, ["commit", "-qm", "partitioned integrity base"]);
+  assert.equal(mergeGuard(root).tasks, 1);
+
+  const eventPath = join(root, V2_DIRECTORY, "tasks", state.id.slice(0, 2), state.id,
+    "events", "00000001.json");
+  const eventBytes = readFileSync(eventPath);
+  const event = JSON.parse(eventBytes);
+  event.state.tier = "test-heavy";
+  writeFileSync(eventPath, JSON.stringify(event) + "\n");
+  assert.throws(() => mergeGuard(root), /changed partitioned event chain/);
+  writeFileSync(eventPath, eventBytes);
+
+  const planObject = JSON.parse(eventBytes).objectRefs.plan;
+  const objectPath = join(root, V2_DIRECTORY, "objects", planObject.slice(0, 2), `${planObject}.json`);
+  const objectBytes = readFileSync(objectPath);
+  writeFileSync(objectPath, "rewritten immutable object\n");
+  assert.throws(() => mergeGuard(root), /immutable object hash mismatch/);
+  writeFileSync(objectPath, objectBytes);
+
+  const stonePath = join(root, V2_DIRECTORY, "identities", state.id.slice(0, 2), `${state.id}.json`);
+  const stoneBytes = readFileSync(stonePath);
+  rmSync(stonePath);
+  assert.throws(() => mergeGuard(root), /permanent tombstone missing/);
+  writeFileSync(stonePath, stoneBytes);
+
+  const manifestPath = join(root, V2_DIRECTORY, "manifest.json");
+  const manifestBytes = readFileSync(manifestPath);
+  const manifest = JSON.parse(manifestBytes);
+  manifest.migratedAt = "2000-01-01T00:00:00.000Z";
+  writeFileSync(manifestPath, `${JSON.stringify(manifest)}\n`);
+  assert.throws(() => mergeGuard(root), /partitioned migration manifest changed/);
+  writeFileSync(manifestPath, manifestBytes);
+
+  git(root, ["add", "docs/validation/unified-registry.json",
+    "docs/validation/unified-registry.json.v1.json", V2_DIRECTORY]);
+  assert.equal(mergeGuard(root, undefined, true).tasks, 1);
+  git(root, ["rm", "--cached", "-r",
+    `docs/validation/unified-registry-v2/tasks/${state.id.slice(0, 2)}/${state.id}`]);
+  assert.throws(() => mergeGuard(root, undefined, true), /disappeared|missing|catalog mismatch/);
+});
+
+test("partitioned merge protection checks both parents and accepts independent task identities", async (t) => {
+  const root = fixture(t);
+  await migrateRegistryStorage(root);
+  git(root, ["add", "docs/validation/unified-registry.json",
+    "docs/validation/unified-registry.json.v1.json", V2_DIRECTORY]);
+  git(root, ["commit", "-qm", "partitioned fixture base"]);
+  const base = git(root, ["rev-parse", "HEAD"]).stdout.trim();
+
+  git(root, ["checkout", "-qb", "partition-left"]);
+  const left = await provision(root, spec());
+  git(root, ["add", "docs/validation/unified-registry.json",
+    "docs/validation/unified-registry.json.v1.json", V2_DIRECTORY]);
+  git(root, ["commit", "-qm", "left independent identity"]);
+  const leftBranch = git(root, ["rev-parse", "--abbrev-ref", "HEAD"]).stdout.trim();
+
+  git(root, ["checkout", "-q", base]);
+  git(root, ["checkout", "-qb", "partition-right"]);
+  const right = await provision(root, spec());
+  assert.notEqual(left.id, right.id);
+  git(root, ["add", "docs/validation/unified-registry.json",
+    "docs/validation/unified-registry.json.v1.json", V2_DIRECTORY]);
+  git(root, ["commit", "-qm", "right independent identity"]);
+  git(root, ["checkout", "-q", leftBranch]);
+  const merge = git(root, ["merge", "--no-commit", "--no-ff", "partition-right"], true);
+  assert.equal(merge.status, 0, merge.stderr);
+
+  const report = mergeGuard(root);
+  assert.equal(report.tasks, 2);
+  assert.equal(report.tombstones, 2);
+  assert.deepEqual(mergeGuard(root, undefined, true), report);
+  assert.ok(readRegistry(root, { taskId: left.id }).tasks[left.id]);
+  assert.ok(readRegistry(root, { taskId: right.id }).tasks[right.id]);
+  assert.deepEqual(validateV2Store(root), report);
 });
 
 test("SIGTERM is propagated, cleans the child and never reports PASS", async (t) => {

@@ -1,3 +1,33 @@
+# Current partitioned registry storage
+
+The active `docs/validation/unified-registry.json` is now a small v2 descriptor.
+The exact prior v1 bytes remain in
+`docs/validation/unified-registry.json.v1.json`; task histories, permanent
+identity/tombstone records, and claim indexes are partitioned under
+`docs/validation/unified-registry-v2/`. Two-hex-prefix buckets distribute task,
+identity, claim, and object files. New-format events reference immutable,
+SHA-256-addressed plan/specification/run-evidence objects. Historical v1 event
+digests and logical contents remain unchanged; no historical plans or evidence
+were normalized or pruned.
+
+Task operations load only their task history and any directly-addressed claim
+index. Global integrity, status, and staged/committed/two-parent merge checks
+walk shards incrementally. Merge protection preserves the immutable migration
+descriptor/source, all existing task histories and objects, and permits only
+compatible additions of independent task identities.
+
+`npm run gate:migrate-storage` is an owner-directed maintenance command, not
+ordinary task admission. It builds and verifies staging from the active v1
+fingerprint before changing the active descriptor. An interrupted or mismatched
+migration leaves v1 authoritative and blocks writes; do not manually remove
+staging data or replace the archived v1 bytes. Run `npm run gate:merge-guard`
+for a global preservation check. These maintenance checks do not produce an
+ordinary task-tier PASS. The storage layout retains all history without a total
+disk-usage cap or retention pruning.
+
+For requirement mapping and observed migration/check results, see
+[Bounded registry storage maintenance](unified-registry-storage-update.md).
+
 # Current reporting extension
 
 For automatic derived local history, safe step-level comparisons, retention,

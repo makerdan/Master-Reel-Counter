@@ -7,6 +7,10 @@ import { spawnSync } from "node:child_process";
 import Database from "better-sqlite3";
 import { verifyContract } from "./contract.mjs";
 import { contract as regressionContract } from "./regression.mjs";
+import {
+  appendV2, findClaim, hasIdentity, isV2, mergeV2Guard, migrateV1, readV2Registry,
+  saveV2Registry,
+} from "./registry-v2.mjs";
 
 export const REGISTRY = "docs/validation/unified-registry.json";
 export const PIN = "docs/validation/unified-pin.json";
@@ -90,7 +94,8 @@ export function environmentAvailability(root) {
     "scripts/unified-gate.mjs", "scripts/unified-step.mjs", "scripts/run-tier.mjs",
     "scripts/lib/baseline.mjs", "scripts/lib/tiers.mjs", "scripts/lib/owned-process-group.mjs",
     ...["store", "contract", "plans", "execution", "regression", "retry",
-      "retry-dispatch", "retry-node-reporter", "retry-browser-reporter", "summaries"]
+      "retry-dispatch", "retry-node-reporter", "retry-browser-reporter", "summaries",
+      "registry-v2"]
       .map((name) => `scripts/lib/unified-gate/${name}.mjs`),
   ].map((path) => {
     const file = safePath(root, path);
@@ -147,7 +152,9 @@ export function validateRegistry(registry) {
     let prev;
     for (const event of record.history) {
       const state = event.state;
-      invariant(event.digest === digest(without(event, ["digest"])) &&
+      invariant(event.digest === (event._wire
+        ? digest(without(event._wire, ["digest"]))
+        : digest(without(event, ["digest"]))) &&
         event.previous === (prev?.digest ?? null), "changed event chain");
       invariant(state.id === id && TIERS.includes(state.tier) &&
         /^[a-f0-9]{64}$/.test(state.pin), "invalid task binding");
@@ -198,8 +205,18 @@ export function validateRegistry(registry) {
   }
   return registry;
 }
-export function readRegistry(root) { return validateRegistry(readJson(root, REGISTRY)); }
+export function readRegistry(root, { taskId, taskScoped = taskId !== undefined } = {}) {
+  if (isV2(root)) return readV2Registry(root, taskId, taskScoped);
+  const registry = validateRegistry(readJson(root, REGISTRY));
+  if (taskId) {
+    const record = registry.tasks[taskId];
+    return { schemaVersion: 1, tasks: record ? { [taskId]: record } : {},
+      tombstones: registry.tombstones.includes(taskId) ? [taskId] : [] };
+  }
+  return registry;
+}
 export function append(registry, state, op) {
+  if (registry?._storage?.kind === "v2") return appendV2(registry, state, op);
   const history = registry.tasks[state.id]?.history ?? [];
   const event = { op, at: new Date().toISOString(), previous: history.at(-1)?.digest ?? null,
     state: structuredClone(state) };
@@ -207,6 +224,11 @@ export function append(registry, state, op) {
   registry.tasks[state.id] = { history: [...history, event] };
   if (!registry.tombstones.includes(state.id)) registry.tombstones.push(state.id);
   validateRegistry(registry);
+}
+export function hasTombstone(root, registry, id) {
+  return registry?._storage?.kind === "v2"
+    ? hasIdentity(root, id)
+    : registry.tombstones.includes(id);
 }
 export function compareRegistry(base, candidate) {
   validateRegistry(base); validateRegistry(candidate);
@@ -252,6 +274,9 @@ function committedRegistry(root, ref) {
   return listing ? gitRegistry(root, ref) : emptyRegistry();
 }
 export function mergeGuard(root, candidate, staged = false) {
+  if (isV2(root)) {
+    return mergeV2Guard(root, staged);
+  }
   git(root, ["rev-parse", "--verify", "HEAD"]);
   if (staged) {
     const indexed = git(root, ["ls-files", "--stage", "--", REGISTRY]).stdout.trim();
@@ -270,6 +295,7 @@ export function mergeGuard(root, candidate, staged = false) {
   return candidate;
 }
 export function saveRegistry(root, registry) {
+  if (registry?._storage?.kind === "v2") return saveV2Registry(root, registry);
   mergeGuard(root, registry);
   atomicWrite(root, REGISTRY, `${JSON.stringify(registry, null, 2)}\n`);
 }
@@ -277,7 +303,7 @@ export function saveRegistry(root, registry) {
 // SQLite is ONLY a local mutual-exclusion primitive. The portable JSON registry
 // is authoritative. OS transaction locks release on process death/restart.
 // No PID/host/workspace receipt is part of task admission.
-export async function withWriter(root, work) {
+export async function withWriter(root, work, { taskId, claim } = {}) {
   const directory = safePath(root, ".local/failure-gate-unified");
   mkdirSync(directory, { recursive: true });
   const lockPath = safePath(root, ".local/failure-gate-unified/writer.sqlite");
@@ -285,9 +311,43 @@ export async function withWriter(root, work) {
   try {
     db.exec("BEGIN IMMEDIATE");
     pins(root);
-    const registry = readRegistry(root);
-    mergeGuard(root, registry);
+    if (existsSync(safePath(root, `${REGISTRY}.stage`)) ||
+      existsSync(safePath(root, "docs/validation/unified-registry-v2.stage")) ||
+      existsSync(safePath(root, "docs/validation/unified-registry-v2"))) {
+      invariant(isV2(root), "BLOCKED: registry migration is incomplete; v1 remains authoritative");
+    }
+    const registry = isV2(root)
+      ? readV2Registry(root, taskId, true)
+      : readRegistry(root);
+    if (isV2(root)) {
+      if (claim) {
+        const found = findClaim(root, claim);
+        if (found) {
+          registry.tasks[found.id] = found.record;
+          if (!registry.tombstones.includes(found.id)) registry.tombstones.push(found.id);
+          registry._storage.loaded.set(found.id, found.record.history.length);
+        }
+      }
+    } else mergeGuard(root, registry);
     return await work(registry);
+  } catch (error) {
+    if (error.code === "SQLITE_BUSY") throw new Error("BLOCKED: gate writer/run already active (single flight)");
+    throw error;
+  } finally {
+    if (db.inTransaction) db.exec("ROLLBACK");
+    db.close();
+  }
+}
+
+export async function migrateRegistryStorage(root, options) {
+  const directory = safePath(root, ".local/failure-gate-unified");
+  mkdirSync(directory, { recursive: true });
+  const lockPath = safePath(root, ".local/failure-gate-unified/writer.sqlite");
+  const db = new Database(lockPath, { timeout: 500 });
+  try {
+    db.exec("BEGIN IMMEDIATE");
+    pins(root);
+    return migrateV1(root, options);
   } catch (error) {
     if (error.code === "SQLITE_BUSY") throw new Error("BLOCKED: gate writer/run already active (single flight)");
     throw error;

@@ -1,0 +1,13 @@
+{
+  "schemaVersion": 2,
+  "format": "partitioned",
+  "shardScheme": "two-hex-prefix",
+  "source": {
+    "path": "docs/validation/unified-registry.json.v1.json",
+    "sha256": "e8aae85678fa139144d33d7a1bcafcf749d0f8d3230b381c27736afa55612f53",
+    "bytes": 49133017
+  },
+  "taskCount": 61,
+  "tombstoneCount": 61,
+  "migratedAt": "2026-11-08T17:30:12.008Z"
+}

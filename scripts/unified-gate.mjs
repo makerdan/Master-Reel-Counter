@@ -2,7 +2,9 @@
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { invariant, pins, readRegistry, taskState, tierDefinition, TIERS, mergeGuard, git, environmentAvailability } from "./lib/unified-gate/store.mjs";
+import { invariant, pins, readRegistry, taskState, tierDefinition, TIERS, mergeGuard, git,
+  environmentAvailability, migrateRegistryStorage } from "./lib/unified-gate/store.mjs";
+import { forEachTask, isV2 } from "./lib/unified-gate/registry-v2.mjs";
 import { provision, amend, guard, restorePlan, cancel, catalog, baselineWarnings, prepareDraft } from "./lib/unified-gate/plans.mjs";
 import { run, classificationLog } from "./lib/unified-gate/execution.mjs";
 import { parseInput } from "./lib/unified-gate/regression.mjs";
@@ -54,10 +56,12 @@ try {
       break;
     }
     case "draft": result = prepareDraft(root, input()); break;
+    case "migrate-storage": result = await migrateRegistryStorage(root); break;
     case "new": result = await provision(root, input(), option("resume")); break;
     case "amend": result = await amend(root, id, input(), option("reason")); break;
     case "guard": {
-      const registry = readRegistry(root); mergeGuard(root, registry);
+      invariant(id, "task ID required");
+      const registry = readRegistry(root, { taskId: id, taskScoped: true });
       result = { status: "ADMITTED", id: guard(root, context, registry).id, revision: taskState(registry.tasks[id]).revision };
       break;
     }
@@ -79,20 +83,26 @@ try {
       result = await classificationLog(root, context, observation.failure, observation.evidence); break;
     }
     case "merge-guard":
-      mergeGuard(root, readRegistry(root), args.includes("--staged"));
-      result = { status: "READY", check: "task/tombstone and committed-history preservation" }; break;
+      const report = mergeGuard(root, isV2(root) ? undefined : readRegistry(root), args.includes("--staged"));
+      result = { status: "READY", check: "task/tombstone and committed-history preservation", ...report }; break;
     case "baseline-warnings": result = { warnings: baselineWarnings(root) }; break;
     case "status": {
-      const registry = readRegistry(root); mergeGuard(root, registry);
+      const registry = isV2(root) ? null : readRegistry(root);
+      mergeGuard(root, registry);
       for (const name of TIERS) tierDefinition(root, name);
       const historicalBlockers = [];
-      for (const record of Object.values(registry.tasks)) {
+      let taskCount = 0;
+      const inspect = (id, record) => {
+        taskCount++;
         const state = taskState(record); pins(root, state.pin);
         if (state.status === "sealed") {
-          try { guard(root, { id: state.id, tier: state.tier, planFile: state.planPath }, registry); }
+          const taskRegistry = registry ?? { schemaVersion: 1, tasks: { [id]: record }, tombstones: [id] };
+          try { guard(root, { id: state.id, tier: state.tier, planFile: state.planPath }, taskRegistry); }
           catch (error) { historicalBlockers.push({ id: state.id, reason: error.message }); }
         }
-      }
+      };
+      if (isV2(root)) forEachTask(root, ({ id, record }) => inspect(id, record));
+      else for (const [id, record] of Object.entries(registry.tasks)) inspect(id, record);
       const executionEnvironment = environmentAvailability(root);
       result = { status: historicalBlockers.length ? "BLOCKED" : "CHECKS_AVAILABLE",
         historicalBlockers,
@@ -101,14 +111,14 @@ try {
         runtimeAcceptance: pin.acceptance ?? "historical single-file contract",
         nativeAuthorizationObservation: "NOT_OBSERVED",
         check: "gate setup status, not a tier PASS", pin: pin.current,
-        tasks: Object.keys(registry.tasks).length, baselines: catalog(root).records.length,
+        tasks: taskCount, baselines: catalog(root).records.length,
         localHooks: git(root, ["config", "--get", "core.hooksPath"], true).stdout.trim() === ".githooks"
           ? "configured at .githooks" : "not configured in this clone",
         warnings: baselineWarnings(root), enforcement:
           "local sealed-plan and assigned-tier checks only; Agent tracks native approval, cancellation and scope; platform actions are not intercepted" };
       break;
     }
-    default: throw new Error("supported operations: draft, new, amend, guard, restore-plan, cancel, run, classify, merge-guard, baseline-warnings, status, history");
+    default: throw new Error("supported operations: draft, new, amend, guard, restore-plan, cancel, run, classify, migrate-storage, merge-guard, baseline-warnings, status, history");
   }
   console.log(JSON.stringify(result, null, 2));
   if (operation === "run" && result.state !== "PASS") process.exitCode = 1;

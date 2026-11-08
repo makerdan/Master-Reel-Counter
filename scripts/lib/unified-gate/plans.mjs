@@ -4,7 +4,8 @@ import { relative, resolve } from "node:path";
 import { loadCatalog, maintenanceFindings, isReferenceable } from "../baseline.mjs";
 import { contract as regressionContract, declaration as regressionDeclaration } from "./regression.mjs";
 import { MANIFEST, UUID, invariant, stable, digest, hash, pins, tierDefinition,
-  readRegistry, taskState, safePath, atomicWrite, append, saveRegistry, withWriter, admissionReady } from "./store.mjs";
+  readRegistry, taskState, safePath, atomicWrite, append, saveRegistry, withWriter, admissionReady,
+  hasTombstone } from "./store.mjs";
 
 export function catalog(root) {
   return loadCatalog(safePath(root, "docs/validation/failure-baseline.json"));
@@ -148,7 +149,7 @@ export async function provision(root, input, resumeId) {
         "reservation retry cannot assign the identity to different work");
     } else {
       let id;
-      do { id = randomUUID(); } while (registry.tombstones.includes(id));
+      do { id = randomUUID(); } while (hasTombstone(root, registry, id));
       state = { id, createdAt: new Date().toISOString(), status: "reserved", revision: 0,
         tier: spec.tier, pin: pins(root).current, planPath: `.local/tasks/${id}.md`,
         specHash: digest(spec), runs: [] };
@@ -157,7 +158,7 @@ export async function provision(root, input, resumeId) {
       saveRegistry(root, registry); // Durable reservation survives generation failure.
     }
     return publish(root, registry, state, spec, "initial complete plan and binding");
-  });
+  }, { ...(resumeId ? { taskId: resumeId } : {}), ...(input.claim ? { claim: input.claim } : {}) });
 }
 export async function amend(root, id, input, reason) {
   admissionReady(root);
@@ -169,7 +170,7 @@ export async function amend(root, id, input, reason) {
     invariant(state.status === "sealed" && state.runs.at(-1)?.state !== "RUNNING",
       "amend requires a sealed quiescent task");
     return publish(root, registry, state, spec, reason);
-  });
+  }, { taskId: id });
 }
 export function prepareDraft(root, input) {
   pins(root);
@@ -184,7 +185,8 @@ export function prepareDraft(root, input) {
   return { status: "UNADMITTED_NATIVE_DRAFT", nativeAuthorizationObservation: "NOT_OBSERVED",
     plan: `${plan}\n## First execution action\nRespect ordinary approval and current scope; reuse the stable local claim with gate:new, then gate:guard before implementation or validation. Missing write capability blocks execution, not this draft.\n` };
 }
-export function guard(root, { id, tier, planFile }, registry = readRegistry(root), { allowUnresolvedRun = false } = {}) {
+export function guard(root, { id, tier, planFile },
+  registry = readRegistry(root, { taskId: id, taskScoped: true }), { allowUnresolvedRun = false } = {}) {
   invariant(UUID.test(id ?? "") && registry.tasks[id], "unknown/unprovisioned Unified task ID");
   const state = taskState(registry.tasks[id]);
   const pin = pins(root, state.pin);
@@ -217,7 +219,7 @@ export async function restorePlan(root, id) {
     atomicWrite(root, `.local/tasks/${id}.stubs.json`,
       JSON.stringify({ id, revision: state.revision, assertions: state.spec.assertions }, null, 2) + "\n");
     return guard(root, { id, tier: state.tier, planFile: state.planPath }, registry);
-  });
+  }, { taskId: id });
 }
 export async function cancel(root, id, closure) {
   return withWriter(root, (registry) => {
@@ -228,7 +230,7 @@ export async function cancel(root, id, closure) {
       closure: { reason: text(closure.reason, "closure reason"), ...closure, state: "INCOMPLETE" } };
     append(registry, next, "cancel"); saveRegistry(root, registry);
     return next;
-  });
+  }, { taskId: id });
 }
 export function classifyFailure(root, state, observation, evidence) {
   const record = catalog(root).records.find((r) =>

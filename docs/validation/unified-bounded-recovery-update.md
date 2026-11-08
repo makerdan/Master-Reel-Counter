@@ -1,5 +1,9 @@
 # Unified bounded-recovery maintenance update
 
+This is the historical recovery-maintenance report for its original scope. The
+subsequent registry storage migration and its current preservation evidence are
+documented in [Bounded registry storage maintenance](unified-registry-storage-update.md).
+
 ## Scope and outcome
 
 Owner-directed gate maintenance in the original Master Reel Counter only, using

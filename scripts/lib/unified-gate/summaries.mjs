@@ -40,11 +40,17 @@ export function reportingContext(root, definition) {
       node: process.versions.node, platform: process.platform, arch: process.arch,
       osReleaseHash: hash(release()), dependencyLock,
       // A changed runner is not assumed to have equivalent comparison semantics.
-      implementation: digest(["execution.mjs", "summaries.mjs", "retry.mjs"].map((name) =>
+      implementation: digest(["execution.mjs", "summaries.mjs", "retry.mjs", "store.mjs", "registry-v2.mjs"].map((name) =>
         hash(readFileSync(safePath(root, `scripts/lib/unified-gate/${name}`))))),
     },
     dirty: git(root, ["status", "--porcelain", "--untracked-files=normal"]).stdout
-      .split("\n").some((line) => line && line.slice(3) !== "docs/validation/unified-registry.json"),
+      .split("\n").some((line) => {
+        if (!line) return false;
+        const path = line.slice(3);
+        return path !== "docs/validation/unified-registry.json" &&
+          path !== "docs/validation/unified-registry.json.v1.json" &&
+          !path.startsWith("docs/validation/unified-registry-v2/");
+      }),
     steps: stepsOf(definition.steps), omittedSteps: Math.max(0, definition.steps.length - MAX_STEPS),
   };
 }
