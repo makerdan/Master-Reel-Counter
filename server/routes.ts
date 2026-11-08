@@ -39,7 +39,14 @@ import {
 } from "./lib/boundedResourceWork";
 import { authorizeLabelScanPins } from "./lib/labelScanAuthorization";
 import { generateSalt, generateDataKey, deriveKEK, wrapKey, unwrapKey, encryptEntry, decryptEntry, UNREADABLE_SENTINEL } from "./encryption";
-import { createImageUpload } from "./lib/imageUpload";
+import {
+  createImageUpload,
+  IMAGE_DECODE_MAX_PIXELS,
+  IMAGE_DECODE_TIMEOUT_SECONDS,
+  INVALID_IMAGE_CONTENT_MESSAGE,
+  InvalidImageContentError,
+  validateImageContent,
+} from "./lib/imageUpload";
 import PDFDocument from "pdfkit";
 import { toDisplayUnit, unitLabel, type UnitType } from "./unit-conversion";
 import sharp from "sharp";
@@ -1161,19 +1168,18 @@ export async function registerRoutes(
     try {
       if (!authedReq.file) {
         if (authedReq._rejectedMimetype) {
-          return res.status(400).json({ error: `Invalid file type: ${authedReq._rejectedMimetype}. Allowed: image/jpeg, image/png, image/webp.` });
+          return res.status(400).json({ error: INVALID_IMAGE_CONTENT_MESSAGE });
         }
         return res.status(400).json({ error: "No file provided" });
       }
 
-      const requestedExt = path.extname(authedReq.file.originalname);
-      const ext = /^\.[A-Za-z0-9_-]{1,16}$/.test(requestedExt) ? requestedExt : "";
-      const objectId = `${randomUUID()}${ext}`;
+      const verifiedImage = await validateImageContent(authedReq.file.buffer, authedReq.file.mimetype);
+      const objectId = `${randomUUID()}${verifiedImage.extension}`;
       const objectPath = `/uploads/${objectId}`;
       const objectName = toStorageObjectName(objectPath);
       const localFallback = path.join(UPLOADS_DIR, objectId);
-      await putToObjectStorage(BUCKET_NAME, objectName, authedReq.file.buffer, authedReq.file.mimetype, localFallback);
-      console.log(`Upload success: file="${objectId}", size=${authedReq.file.size}, type=${authedReq.file.mimetype}`);
+      await putToObjectStorage(BUCKET_NAME, objectName, authedReq.file.buffer, verifiedImage.contentType, localFallback);
+      console.log(`Upload success: file="${objectId}", size=${authedReq.file.size}, type=${verifiedImage.contentType}`);
 
       // Track the pending upload so orphan cleanup can delete the file if the
       // client never completes the photo-registration step.
@@ -1195,10 +1201,13 @@ export async function registerRoutes(
         metadata: {
           name: authedReq.file.originalname,
           size: authedReq.file.size,
-          contentType: authedReq.file.mimetype,
+          contentType: verifiedImage.contentType,
         },
       });
     } catch (error: any) {
+      if (error instanceof InvalidImageContentError) {
+        return res.status(400).json({ error: INVALID_IMAGE_CONTENT_MESSAGE });
+      }
       console.error("Error uploading file:", error?.message || error, error?.stack);
       res.status(500).json({ error: "Failed to upload file" });
     } finally {
@@ -6129,12 +6138,17 @@ export async function registerRoutes(
   // Upload user avatar
   app.post("/api/user/profile/avatar", isAuthenticated, upload.single("file"), async (req: any, res) => {
     try {
-      if (!req.file) return res.status(400).json({ message: req._rejectedMimetype ? `Invalid file type: ${req._rejectedMimetype}. Allowed: image/jpeg, image/png, image/webp.` : "No file provided" });
+      if (!req.file) return res.status(400).json({ message: req._rejectedMimetype ? INVALID_IMAGE_CONTENT_MESSAGE : "No file provided" });
+      await validateImageContent(req.file.buffer, req.file.mimetype);
       const userId = resolveUserId(req as AuthenticatedRequest);
-      const resizedBuffer = await sharp(req.file.buffer)
+      const resizedBuffer = await sharp(req.file.buffer, {
+        failOn: "warning",
+        limitInputPixels: IMAGE_DECODE_MAX_PIXELS,
+      })
         .rotate()
         .resize(256, 256, { fit: "cover", position: "center" })
         .jpeg({ quality: 85 })
+        .timeout({ seconds: IMAGE_DECODE_TIMEOUT_SECONDS })
         .toBuffer();
       const filename = `avatar-${randomUUID()}.jpg`;
       const avatarKey = `/uploads/${filename}`;
@@ -6145,6 +6159,9 @@ export async function registerRoutes(
       const user = await authStorage.updateUserAvatar(userId, avatarKey);
       res.json(user);
     } catch (error) {
+      if (error instanceof InvalidImageContentError) {
+        return res.status(400).json({ message: INVALID_IMAGE_CONTENT_MESSAGE });
+      }
       console.error("Avatar upload error:", error);
       res.status(500).json({ message: "Failed to upload avatar" });
     }
@@ -6169,7 +6186,8 @@ export async function registerRoutes(
 
   app.post("/api/settings/logo", isAuthenticated, upload.single("file"), async (req: any, res) => {
     try {
-      if (!req.file) return res.status(400).json({ message: req._rejectedMimetype ? `Invalid file type: ${req._rejectedMimetype}. Allowed: image/jpeg, image/png, image/webp.` : "No file provided" });
+      if (!req.file) return res.status(400).json({ message: req._rejectedMimetype ? INVALID_IMAGE_CONTENT_MESSAGE : "No file provided" });
+      await validateImageContent(req.file.buffer, req.file.mimetype);
       const userId = resolveUserId(req as AuthenticatedRequest);
       const existing = await storage.getUserSettings(userId);
       if (existing?.companyLogoKey) {
@@ -6178,10 +6196,14 @@ export async function registerRoutes(
         const oldFilename = existing.companyLogoKey.startsWith("/uploads/") ? existing.companyLogoKey.slice("/uploads/".length) : existing.companyLogoKey;
         await fs.unlink(path.join(UPLOADS_DIR, oldFilename)).catch(() => {});
       }
-      const resizedBuffer = await sharp(req.file.buffer)
+      const resizedBuffer = await sharp(req.file.buffer, {
+        failOn: "warning",
+        limitInputPixels: IMAGE_DECODE_MAX_PIXELS,
+      })
         .rotate()
         .resize(300, 80, { fit: "inside", withoutEnlargement: true })
         .png()
+        .timeout({ seconds: IMAGE_DECODE_TIMEOUT_SECONDS })
         .toBuffer();
       const filename = `logo-${randomUUID()}.png`;
       const logoKey = `/uploads/${filename}`;
@@ -6191,6 +6213,9 @@ export async function registerRoutes(
       const result = await storage.upsertUserSettings(userId, { companyLogoKey: logoKey });
       res.json(result);
     } catch (error) {
+      if (error instanceof InvalidImageContentError) {
+        return res.status(400).json({ message: INVALID_IMAGE_CONTENT_MESSAGE });
+      }
       console.error("Logo upload error:", error);
       res.status(500).json({ message: "Failed to upload logo" });
     }

@@ -40,3 +40,9 @@ guard failures. Synchronizing its own locked install resolved those checks.
 **Why:** Package-only work with an admitted fast-tier PASS was still refused completion when the independently launched heavy tier failed its dependency audit.
 
 **How to apply:** Inspect registered completion checks before claiming the only remaining step is administrative. Keep independent results separate from admitted-tier evidence. Do not silently remove checks, switch the bound tier, waive a failure, or expand into dependency changes; report the exact mismatch and obtain authorization for changes outside the task scope.
+
+An automatic completion rebase can also time out while its entity-merge driver processes a very large validation ledger. The managed continuation may stage generated `.merge_file_*` outputs and still fail; do not retry blindly or let those temporary files become part of the task commit.
+
+**Why:** A completion attempt stalled while reconciling the 50 MB unified validation registry. The rebase had no tracked conflict paths, but the continuation staged only merge-driver temporary files and could not advance.
+
+**How to apply:** After this failure, inspect Git state before any retry. Use only the managed continue/abort path; if continuation cannot safely progress, abort it and ask for a separately authorized fix to the ledger merge path.

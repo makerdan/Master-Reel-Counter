@@ -8,6 +8,8 @@ import
 import assert from "node:assert/strict"
 ;
 import sharp from "sharp";
+import { deflateSync } from "node:zlib";
+import { INVALID_IMAGE_CONTENT_MESSAGE } from "../lib/imageUpload";
 import { committedPinFootagePatch } from "../../shared/committed-pin-footage";
 
 test("committed pin metadata/count-only edits omit rounded footage; explicit edits retain null and zero", () => {
@@ -2807,6 +2809,218 @@ async function buildProductionPatchRouteContext(
     throw error;
   }
 }
+
+function uploadMultipart(bytes: Buffer, mime: string, filename: string): Buffer {
+  const boundary = "upload-route-fixture";
+  return Buffer.concat([
+    Buffer.from(`--${boundary}\r\nContent-Disposition: form-data; name="file"; filename="${filename}"\r\nContent-Type: ${mime}\r\n\r\n`),
+    bytes,
+    Buffer.from(`\r\n--${boundary}--\r\n`),
+  ]);
+}
+
+function testPngChunk(type: string, data: Buffer): Buffer {
+  const chunk = Buffer.concat([Buffer.from(type), data]);
+  let crc = 0xffffffff;
+  for (const byte of chunk) {
+    crc ^= byte;
+    for (let bit = 0; bit < 8; bit++) crc = (crc >>> 1) ^ (crc & 1 ? 0xedb88320 : 0);
+  }
+  const length = Buffer.alloc(4);
+  length.writeUInt32BE(data.length);
+  const checksum = Buffer.alloc(4);
+  checksum.writeUInt32BE((crc ^ 0xffffffff) >>> 0);
+  return Buffer.concat([length, chunk, checksum]);
+}
+
+function testPngWithDimensions(width: number, height: number): Buffer {
+  const header = Buffer.alloc(13);
+  header.writeUInt32BE(width, 0);
+  header.writeUInt32BE(height, 4);
+  header[8] = 8;
+  header[9] = 6;
+  return Buffer.concat([
+    Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]),
+    testPngChunk("IHDR", header),
+    testPngChunk("IDAT", deflateSync(Buffer.from([0, 255, 0, 0, 255]))),
+    testPngChunk("IEND", Buffer.alloc(0)),
+  ]);
+}
+
+test("production upload routes validate image content before all persistence and replacement effects", { timeout: 60_000 }, async () => {
+  const context = await buildProductionPatchRouteContext();
+  const mutableStorage = storage as any;
+  const mutableAuthStorage = authStorage as any;
+  const mutableObjectStorage = objectStorageClient as any;
+  const originals = {
+    createUploadIntent: mutableStorage.createUploadIntent,
+    getUserSettings: mutableStorage.getUserSettings,
+    upsertUserSettings: mutableStorage.upsertUserSettings,
+    updateUserAvatar: mutableAuthStorage.updateUserAvatar,
+    bucket: mutableObjectStorage.bucket,
+    fetch: globalThis.fetch,
+  };
+  const writes: Array<{ objectName: string; contentType: string; bytes: Buffer }> = [];
+  const intents: Array<{ key: string; userId: string }> = [];
+  const deletes: string[] = [];
+  const objects = new Map<string, Buffer>();
+  const avatarChanges: Array<string | null> = [];
+  const logoChanges: Array<string | null> = [];
+  let directUploadCount = 0;
+  let avatarKey: string | null = "/uploads/previous-avatar.jpg";
+  let settings: { companyLogoKey: string | null } = { companyLogoKey: null };
+
+  try {
+    mutableStorage.createUploadIntent = async (key: string, userId: string) => {
+      intents.push({ key, userId });
+    };
+    mutableStorage.getUserSettings = async () => ({ ...settings });
+    mutableStorage.upsertUserSettings = async (_userId: string, patch: { companyLogoKey: string | null }) => {
+      settings = { ...settings, ...patch };
+      logoChanges.push(settings.companyLogoKey);
+      return { ...settings };
+    };
+    mutableAuthStorage.updateUserAvatar = async (_userId: string, key: string | null) => {
+      avatarKey = key;
+      avatarChanges.push(key);
+      return { customAvatarKey: key };
+    };
+    mutableObjectStorage.bucket = (_bucketName: string) => ({
+      file: (objectName: string) => ({
+        delete: async () => {
+          deletes.push(objectName);
+          objects.delete(objectName.split("/").at(-1)!);
+        },
+      }),
+    });
+
+    const originalFetch = originals.fetch;
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url === "http://127.0.0.1:1106/object-storage/signed-object-url") {
+        return new Response(JSON.stringify({ signed_url: "https://upload-fixture.invalid/object" }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      if (url === "https://upload-fixture.invalid/object" && init?.method === "PUT") {
+        const body = init.body;
+        const bytes = Buffer.isBuffer(body)
+          ? Buffer.from(body)
+          : body instanceof Uint8Array
+            ? Buffer.from(body)
+            : Buffer.from(await new Response(body as BodyInit).arrayBuffer());
+        const contentType = (init.headers as Record<string, string>)["Content-Type"];
+        const objectName = writes.length ? `captured-${writes.length}` : "captured-0";
+        writes.push({ objectName, contentType, bytes });
+        objects.set(objectName.split("/").at(-1)!, bytes);
+        return new Response(null, { status: 200 });
+      }
+      return originalFetch(input, init);
+    }) as typeof fetch;
+
+    const postImage = async (route: string, bytes: Buffer, mime: string, filename: string) => {
+      const boundary = "upload-route-fixture";
+      return fetch(`${context.baseUrl}${route}`, {
+        method: "POST",
+        headers: { "Content-Type": `multipart/form-data; boundary=${boundary}` },
+        body: uploadMultipart(bytes, mime, filename),
+      });
+    };
+
+    const validImages = [];
+    for (const format of ["jpeg", "png", "webp"] as const) {
+      validImages.push({
+        format,
+        contentType: `image/${format}`,
+        bytes: await sharp({
+          create: { width: 18, height: 12, channels: 3, background: "#8a4632" },
+        })[format]().toBuffer(),
+      });
+    }
+
+    for (const image of validImages) {
+      const direct = await postImage("/api/uploads/direct", image.bytes, image.contentType, "not-the-real-type.svg");
+      assert.equal(direct.status, 200);
+      directUploadCount++;
+      const directBody = await direct.json() as { objectPath: string; metadata: { name: string; contentType: string } };
+      assert.equal(directBody.metadata.name, "not-the-real-type.svg");
+      assert.equal(directBody.metadata.contentType, image.contentType);
+      assert.match(directBody.objectPath, new RegExp(`${image.format === "jpeg" ? "\\.jpg" : `\\.${image.format}`}\\s*$`));
+      assert.deepEqual(writes.at(-1)?.bytes, image.bytes, "direct uploads keep original bytes");
+      assert.equal(writes.at(-1)?.contentType, image.contentType);
+      assert.equal(intents.length, directUploadCount, "each stored direct photo gets an intent");
+
+      const avatar = await postImage("/api/user/profile/avatar", image.bytes, image.contentType, "avatar-misleading.gif");
+      assert.equal(avatar.status, 200);
+      assert.match(avatarKey!, /^\/uploads\/avatar-.*\.jpg$/);
+      assert.equal(writes.at(-1)?.contentType, "image/jpeg");
+      assert.equal((await sharp(writes.at(-1)!.bytes).metadata()).format, "jpeg");
+
+      settings = { companyLogoKey: null };
+      const logo = await postImage("/api/settings/logo", image.bytes, image.contentType, "logo-misleading.webp");
+      assert.equal(logo.status, 200);
+      assert.match(settings.companyLogoKey!, /^\/uploads\/logo-.*\.png$/);
+      assert.equal(writes.at(-1)?.contentType, "image/png");
+      assert.equal((await sharp(writes.at(-1)!.bytes).metadata()).format, "png");
+    }
+
+    const png = validImages.find(image => image.format === "png")!.bytes;
+    const jpeg = validImages.find(image => image.format === "jpeg")!.bytes;
+    const svg = Buffer.from('<svg xmlns="http://www.w3.org/2000/svg" width="4" height="3"/>');
+    const gif = Buffer.from("GIF89a\x01\x00\x01\x00\x80\x00\x00");
+    const rejected = [
+      ["arbitrary bytes", Buffer.from("not an image"), "image/png"],
+      ["SVG disguised as PNG", svg, "image/png"],
+      ["GIF disguised as PNG", gif, "image/png"],
+      ["conflicting MIME", jpeg, "image/png"],
+      ["zero bytes", Buffer.alloc(0), "image/png"],
+      ["truncated PNG", png.subarray(0, png.length - 8), "image/png"],
+      ["pixel-limit PNG", testPngWithDimensions(5_000, 5_000), "image/png"],
+    ] as const;
+
+    avatarKey = "/uploads/previous-avatar.jpg";
+    settings = { companyLogoKey: "/uploads/legacy-logo.png" };
+    const existingLogo = Buffer.from("existing logo bytes");
+    objects.set("legacy-logo.png", existingLogo);
+    const before = {
+      writes: writes.length,
+      intents: intents.length,
+      avatarChanges: avatarChanges.length,
+      logoChanges: logoChanges.length,
+      deletes: deletes.length,
+      objects: [...objects.entries()].map(([key, bytes]) => [key, Buffer.from(bytes)]),
+    };
+    const routes = [
+      ["/api/uploads/direct", "error"],
+      ["/api/user/profile/avatar", "message"],
+      ["/api/settings/logo", "message"],
+    ] as const;
+    for (const [label, bytes, mime] of rejected) {
+      for (const [route, envelope] of routes) {
+        const response = await postImage(route, bytes, mime, "renamed-valid.png");
+        assert.equal(response.status, 400, `${label} at ${route}`);
+        assert.deepEqual(await response.json(), { [envelope]: INVALID_IMAGE_CONTENT_MESSAGE }, `${label} at ${route}`);
+      }
+    }
+    assert.equal(writes.length, before.writes, "invalid files never reach cloud or local-fallback persistence");
+    assert.equal(intents.length, before.intents, "invalid direct photos create no upload intents");
+    assert.equal(avatarKey, "/uploads/previous-avatar.jpg");
+    assert.equal(avatarChanges.length, before.avatarChanges, "rejected avatars do not change the profile reference");
+    assert.deepEqual(settings, { companyLogoKey: "/uploads/legacy-logo.png" });
+    assert.equal(logoChanges.length, before.logoChanges, "rejected logos do not update settings");
+    assert.equal(deletes.length, before.deletes, "rejected logos do not delete the existing object");
+    assert.deepEqual([...objects.entries()], before.objects, "existing stored logo bytes remain unchanged");
+  } finally {
+    globalThis.fetch = originals.fetch;
+    mutableStorage.createUploadIntent = originals.createUploadIntent;
+    mutableStorage.getUserSettings = originals.getUserSettings;
+    mutableStorage.upsertUserSettings = originals.upsertUserSettings;
+    mutableAuthStorage.updateUserAvatar = originals.updateUserAvatar;
+    mutableObjectStorage.bucket = originals.bucket;
+    await context.cleanup();
+  }
+});
 
 describe("restore and invite authorization — production HTTP and PostgreSQL", () => {
   let context: PatchRouteTestContext;

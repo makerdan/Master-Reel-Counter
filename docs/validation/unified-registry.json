@@ -1,9 +1,3 @@
-{
-  "schemaVersion": 2,
-  "format": "partitioned",
-  "manifest": "docs/validation/unified-registry-v2/manifest.json",
-  "source": {
-    "sha256": "e8aae85678fa139144d33d7a1bcafcf749d0f8d3230b381c27736afa55612f53",
-    "bytes": 49133017
-  }
-}
+version https://git-lfs.github.com/spec/v1
+oid sha256:1d80918ae8edd5f42a5040ce0915abd67984920c437c9b761c0c545cc190c619
+size 242

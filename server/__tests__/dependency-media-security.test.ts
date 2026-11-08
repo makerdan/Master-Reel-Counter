@@ -8,11 +8,19 @@ import type { AddressInfo } from "node:net";
 import { dirname, join } from "node:path";
 import { describe, test } from "node:test";
 import { PassThrough } from "node:stream";
+import { deflateSync } from "node:zlib";
 import express from "express";
 import multer from "multer";
 import sharp from "sharp";
 import { cropPhoto } from "../lib/cropPhoto";
-import { createImageUpload, IMAGE_UPLOAD_MAX_BYTES } from "../lib/imageUpload";
+import {
+  createImageUpload,
+  IMAGE_DECODE_MAX_PIXELS,
+  IMAGE_UPLOAD_MAX_BYTES,
+  INVALID_IMAGE_CONTENT_MESSAGE,
+  InvalidImageContentError,
+  validateImageContent,
+} from "../lib/imageUpload";
 import { createApiErrorHandler } from "../middlewares/apiErrorHandler";
 
 const consumer = createRequire(new URL("../routes.ts", import.meta.url));
@@ -90,10 +98,38 @@ test("portable locked install resolves only patched Multer copies", { timeout: 1
   }
 });
 
-function multipart(bytes: Buffer, mime = "image/png", field = "file") {
+function multipart(bytes: Buffer, mime = "image/png", field = "file", filename = "exact-original.png") {
   return Buffer.concat([
-    Buffer.from(`--fixture\r\nContent-Disposition: form-data; name="${field}"; filename="exact-original.png"\r\nContent-Type: ${mime}\r\n\r\n`),
+    Buffer.from(`--fixture\r\nContent-Disposition: form-data; name="${field}"; filename="${filename}"\r\nContent-Type: ${mime}\r\n\r\n`),
     bytes, Buffer.from("\r\n--fixture--\r\n"),
+  ]);
+}
+
+function pngChunk(type: string, data: Buffer): Buffer {
+  const chunk = Buffer.concat([Buffer.from(type), data]);
+  let crc = 0xffffffff;
+  for (const byte of chunk) {
+    crc ^= byte;
+    for (let bit = 0; bit < 8; bit++) crc = (crc >>> 1) ^ (crc & 1 ? 0xedb88320 : 0);
+  }
+  const header = Buffer.alloc(4);
+  header.writeUInt32BE(data.length);
+  const checksum = Buffer.alloc(4);
+  checksum.writeUInt32BE((crc ^ 0xffffffff) >>> 0);
+  return Buffer.concat([header, chunk, checksum]);
+}
+
+function pngWithDimensions(width: number, height: number): Buffer {
+  const header = Buffer.alloc(13);
+  header.writeUInt32BE(width, 0);
+  header.writeUInt32BE(height, 4);
+  header[8] = 8;
+  header[9] = 6;
+  return Buffer.concat([
+    Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]),
+    pngChunk("IHDR", header),
+    pngChunk("IDAT", deflateSync(Buffer.from([0, 255, 0, 0, 255]))),
+    pngChunk("IEND", Buffer.alloc(0)),
   ]);
 }
 
@@ -190,15 +226,22 @@ async function withUploadFixture(run: (fixture: {
     callbacks++;
     if (!req.file) return res.status(400).json({ rejected: req._rejectedMimetype ?? "missing" });
     try {
+      const verified = await validateImageContent(req.file.buffer, req.file.mimetype);
       // Same rotate/resize/encode order as the avatar handler. Direct upload
-      // intentionally stores bytes without decoding; it is not a signature gate.
+      // stores its original bytes only after the production content gate passes.
       const output = await sharp(req.file.buffer).rotate()
         .resize(256, 256, { fit: "cover", position: "center" }).jpeg({ quality: 85 }).toBuffer();
       blobs.set(req.file.originalname, output);
       rows.push(req.file.originalname);
-      res.json({ name: req.file.originalname, size: req.file.size, mimetype: req.file.mimetype });
+      res.json({
+        name: req.file.originalname,
+        size: req.file.size,
+        mimetype: req.file.mimetype,
+        contentType: verified.contentType,
+        extension: verified.extension,
+      });
     } catch {
-      res.status(500).json({ message: "Failed to upload avatar" });
+      res.status(400).json({ message: INVALID_IMAGE_CONTENT_MESSAGE });
     }
   });
   app.use(createApiErrorHandler(() => {}));
@@ -390,7 +433,11 @@ describe("image dependency security and compatibility", { timeout: 20_000 }, () 
         const response = await post(fixture.url, multipart(source, `image/${format}`));
         assert.equal(response.status, 200);
         assert.deepEqual(response.body, {
-          name: "exact-original.png", size: source.length, mimetype: `image/${format}`,
+          name: "exact-original.png",
+          size: source.length,
+          mimetype: `image/${format}`,
+          contentType: `image/${format}`,
+          extension: format === "jpeg" ? ".jpg" : `.${format}`,
         });
         assert.deepEqual(fixture.rows, ["exact-original.png"]);
         assert.equal(fixture.blobs.size, 1);
@@ -434,7 +481,7 @@ describe("image dependency security and compatibility", { timeout: 20_000 }, () 
     });
   });
 
-  test("SVG, GIF and arbitrary MIME are rejected without side effects", async () => {
+  test("unsupported multipart MIME types are rejected without side effects", async () => {
     await withUploadFixture(async fixture => {
       for (const mime of ["image/svg+xml", "image/gif", "application/octet-stream"]) {
         const result = await post(fixture.url, multipart(Buffer.from("untrusted"), mime));
@@ -473,12 +520,81 @@ describe("image dependency security and compatibility", { timeout: 20_000 }, () 
     }
   });
 
-  test("corrupt allowed image fails decoding before storage; crop rejects too", async () => {
+  test("production content gate rejects deceptive and malformed images before persistence", async () => {
+    const png = await sharp({ create: { width: 4, height: 3, channels: 3, background: "red" } }).png().toBuffer();
+    const jpeg = await sharp({ create: { width: 4, height: 3, channels: 3, background: "blue" } }).jpeg().toBuffer();
+    const webp = await sharp({ create: { width: 4, height: 3, channels: 3, background: "green" } }).webp().toBuffer();
+    const gif = Buffer.from("GIF89a\x01\x00\x01\x00\x80\x00\x00");
+    const svg = Buffer.from('<svg xmlns="http://www.w3.org/2000/svg" width="4" height="3"/>');
+    const oversized = pngWithDimensions(5_000, 5_000);
+    assert.equal(IMAGE_DECODE_MAX_PIXELS, 20_000_000);
+    await assert.rejects(
+      sharp(oversized, { limitInputPixels: IMAGE_DECODE_MAX_PIXELS }).metadata(),
+      /pixel limit/i,
+    );
+
+    const invalidInputs = [
+      ["arbitrary bytes", Buffer.from("not an image"), "image/png"],
+      ["SVG disguised as PNG", svg, "image/png"],
+      ["GIF disguised as PNG", gif, "image/png"],
+      ["JPEG declared as PNG", jpeg, "image/png"],
+      ["PNG declared as WebP", png, "image/webp"],
+      ["WebP declared as JPEG", webp, "image/jpeg"],
+      ["zero bytes", Buffer.alloc(0), "image/png"],
+      ["short signature", png.subarray(0, 8), "image/png"],
+      ["truncated image", png.subarray(0, png.length - 8), "image/png"],
+      ["corrupt payload with valid signature", Buffer.concat([png.subarray(0, 32), Buffer.alloc(24, 0xff)]), "image/png"],
+      ["decoder pixel limit", oversized, "image/png"],
+    ] as const;
+
+    for (const [name, bytes, mime] of invalidInputs) {
+      await assert.rejects(validateImageContent(bytes, mime), (error: unknown) => {
+        assert.ok(error instanceof InvalidImageContentError, name);
+        assert.equal(error.message, INVALID_IMAGE_CONTENT_MESSAGE);
+        return true;
+      });
+      await withUploadFixture(async fixture => {
+        const response = await post(fixture.url, multipart(bytes, mime, "file", "renamed-valid.png"));
+        assert.equal(response.status, 400, name);
+        assert.deepEqual(response.body, { message: INVALID_IMAGE_CONTENT_MESSAGE }, name);
+        assert.equal(fixture.callbacks(), 1, "the upload handler must reach the shared content gate");
+        assert.equal(fixture.blobs.size, 0);
+        assert.deepEqual(fixture.rows, []);
+      });
+    }
+  });
+
+  test("valid JPEG, PNG and WebP return trusted facts while retaining upload bytes", async () => {
+    for (const format of ["jpeg", "png", "webp"] as const) {
+      const bytes = await sharp({
+        create: { width: 9, height: 7, channels: 3, background: "#5a7640" },
+      })[format]().toBuffer();
+      const contentType = `image/${format}`;
+      const verified = await validateImageContent(bytes, contentType);
+      assert.deepEqual(verified, {
+        format,
+        contentType,
+        extension: format === "jpeg" ? ".jpg" : `.${format}`,
+      });
+      await withUploadFixture(async fixture => {
+        const response = await post(fixture.url, multipart(bytes, contentType, "file", "misleading.svg"));
+        assert.equal(response.status, 200);
+        assert.equal(response.body.name, "misleading.svg");
+        assert.equal(response.body.contentType, contentType);
+        assert.equal(response.body.extension, verified.extension);
+        assert.equal(fixture.blobs.size, 1);
+        assert.deepEqual(fixture.rows, ["misleading.svg"]);
+      });
+    }
+  });
+
+  test("corrupt allowed image is a safe client error before storage; crop rejects too", async () => {
     const corrupt = Buffer.from("not an image");
     await assert.rejects(cropPhoto(corrupt, [{ pinId: 1, x: 50, y: 50, zoomLevel: 1 }]));
     await withUploadFixture(async fixture => {
       const response = await post(fixture.url, multipart(corrupt));
-      assert.equal(response.status, 500);
+      assert.equal(response.status, 400);
+      assert.deepEqual(response.body, { message: INVALID_IMAGE_CONTENT_MESSAGE });
       assert.equal(fixture.blobs.size, 0);
       assert.deepEqual(fixture.rows, []);
     });
