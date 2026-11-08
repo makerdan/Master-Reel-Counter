@@ -16,6 +16,7 @@ import { provision, amend, guard, restorePlan, cancel, classifyFailure, prepareD
   baselineWarnings } from "../lib/unified-gate/plans.mjs";
 import { run, classificationLog } from "../lib/unified-gate/execution.mjs";
 import { summaryHistory, eligibility } from "../lib/unified-gate/summaries.mjs";
+import { SCALE, populateScale, taskDirectory, identityFile } from "./fixtures/registry-scale.mjs";
 
 const project = resolve(import.meta.dirname, "../..");
 test("gate Git reads retain complete registries larger than four megabytes", (t) => {
@@ -928,6 +929,76 @@ test("partitioned merge protection checks both parents and accepts independent t
   assert.ok(readRegistry(root, { taskId: left.id }).tasks[left.id]);
   assert.ok(readRegistry(root, { taskId: right.id }).tasks[right.id]);
   assert.deepEqual(validateV2Store(root), report);
+});
+
+test("scaled partitioned registries bound memory and preserve both parents and staged history",
+  { timeout: 180_000 }, async (t) => {
+  const root = fixture(t);
+  await migrateRegistryStorage(root);
+  const pin = pins(root).current;
+  const paths = ["docs/validation/unified-registry.json",
+    "docs/validation/unified-registry.json.v1.json", V2_DIRECTORY];
+  const execute = (args) => {
+    const result = spawnSync("git", args, {
+      cwd: root, encoding: "utf8", timeout: 30_000, maxBuffer: 1024 * 1024,
+    });
+    assert.equal(result.status, 0, result.stderr);
+    return result.stdout.trim();
+  };
+  const check = (mode, expected) => {
+    // Do not inherit Node's nested-test context or arbitrary NODE_OPTIONS.
+    const result = spawnSync(process.execPath, [
+      `--max-old-space-size=${SCALE.oldSpaceMiB}`,
+      join(project, "scripts/__tests__/fixtures/registry-scale.mjs"), root, mode, ...(expected ? [expected] : []),
+    ], { cwd: root, env: { PATH: process.env.PATH }, encoding: "utf8",
+      timeout: SCALE.timeoutMs, killSignal: "SIGKILL", maxBuffer: 1024 * 1024 });
+    assert.equal(result.status, 0,
+      `${mode} probe failed (${result.signal ?? result.error ?? result.status}): ${result.stderr}`);
+    const report = JSON.parse(result.stdout);
+    t.diagnostic(JSON.stringify(report));
+    return report;
+  };
+  execute(["add", ...paths]);
+  execute(["commit", "-qm", "empty partitioned scale base"]);
+  const base = execute(["rev-parse", "HEAD"]);
+  execute(["checkout", "-qb", "scale-left"]);
+  populateScale(root, pin, 0, SCALE.tasks / 2);
+  execute(["add", ...paths]);
+  execute(["commit", "-qm", "left scale histories"]);
+  execute(["checkout", "-qb", "scale-right", base]);
+  const right = populateScale(root, pin, SCALE.tasks / 2, SCALE.tasks);
+  execute(["add", ...paths]);
+  execute(["commit", "-qm", "right scale histories"]);
+  execute(["checkout", "-q", "scale-left"]);
+  execute(["merge", "--no-commit", "--no-ff", "scale-right"]);
+
+  check("task");
+  const working = check("working").result;
+  assert.deepEqual(check("staged").result, working);
+
+  // Delete a whole valid identity, not just a malformed partial shard. The
+  // candidate still validates on its own; each parent's preservation must fail.
+  for (const index of [0, SCALE.tasks / 2]) {
+    rmSync(join(root, taskDirectory(index)), { recursive: true });
+    rmSync(join(root, identityFile(index)));
+    check("working", "task ID disappeared");
+    execute(["checkout", "--", taskDirectory(index), identityFile(index)]);
+  }
+  execute(["rm", "--cached", "-r", taskDirectory(SCALE.tasks - 1)]);
+  check("staged", "catalog mismatch|disappeared|missing");
+  // The working tree still contains this history; staged checks must not use it.
+  assert.ok(existsSync(join(root, taskDirectory(SCALE.tasks - 1), "manifest.json")));
+  execute(["add", taskDirectory(SCALE.tasks - 1)]);
+
+  execute(["rm", "--cached", right.orphan]);
+  check("staged", "immutable object disappeared");
+  assert.ok(existsSync(join(root, right.orphan)));
+  execute(["add", right.orphan]);
+  const bytes = readFileSync(join(root, right.orphan));
+  writeFileSync(join(root, right.orphan), "changed preserved object\n");
+  execute(["add", right.orphan]);
+  writeFileSync(join(root, right.orphan), bytes);
+  check("staged", "immutable object hash mismatch");
 });
 
 test("SIGTERM is propagated, cleans the child and never reports PASS", async (t) => {

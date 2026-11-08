@@ -71,3 +71,4 @@
 - [Playwright toast exact matching](playwright-toast-exact-matching.md) — toast text may also appear in the live announcement region; use exact text to avoid strict locator ambiguity.
 - [Photo Undo authority](photo-undo-authority.md) — fail closed for old client snapshots without server ownership proof; never grandfather storage keys as restore authorization.
 - [Staged snapshots for sharded registries](staged-sharded-registry-snapshots.md) — use the staged tree object for nested registry merge checks, not a working-tree copy or directory checkout-index pathspec.
+- [Node filesystem probe cleanup](node-fs-probe-cleanup.md) — broad readdir instrumentation can reject Node's recursive rmSync cleanup rather than registry reads.
