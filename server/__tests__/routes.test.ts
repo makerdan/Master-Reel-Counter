@@ -528,7 +528,7 @@ test("approval transitions — persisted state and mounted HTTP boundaries", { t
   await setup.query(`CREATE SCHEMA "${schema}"`);
   await setup.query(`
     CREATE TABLE "${schema}".users (
-      id varchar PRIMARY KEY, clerk_user_id varchar UNIQUE, email varchar,
+      id varchar PRIMARY KEY, clerk_identity_id varchar UNIQUE, email varchar,
       first_name varchar, last_name varchar, profile_image_url varchar,
       custom_avatar_key varchar, approved boolean NOT NULL DEFAULT false,
       rejected boolean NOT NULL DEFAULT false, role text NOT NULL DEFAULT 'User',
@@ -803,6 +803,7 @@ describe("Clerk identity and approval regression guard", () => {
         )
       `);
       await setupClient.query(migration);
+      await setupClient.query('ALTER TABLE users RENAME COLUMN clerk_user_id TO clerk_identity_id');
       await setupClient.query(capabilitiesMigration);
       await setupClient.query("COMMIT");
 
@@ -829,9 +830,9 @@ describe("Clerk identity and approval regression guard", () => {
       assert.equal(rejected.length, 1, "the conflicting operation must fail closed");
 
       const mappings = await isolatedPool.query(
-        `SELECT id, clerk_user_id
+        `SELECT id, clerk_identity_id
          FROM "users"
-         WHERE clerk_user_id = $1`,
+         WHERE clerk_identity_id = $1`,
         [clerkUserId],
       );
       assert.equal(mappings.rowCount, 1, "the Clerk identity must have one local mapping");
@@ -839,7 +840,7 @@ describe("Clerk identity and approval regression guard", () => {
         [legacyUserId, createdUserId].includes(mappings.rows[0].id),
         "the winning mapping must point to one of the competing local accounts",
       );
-      assert.equal(mappings.rows[0].clerk_user_id, clerkUserId);
+      assert.equal(mappings.rows[0].clerk_identity_id, clerkUserId);
     } finally {
       await isolatedPool?.end().catch(() => {});
       await setupClient.query("ROLLBACK").catch(() => {});
@@ -2607,7 +2608,7 @@ async function createIsolatedPatchTestSchema(): Promise<() => Promise<void>> {
       "--dialect",
       "postgresql",
       "--schema",
-      "./shared/schema.ts",
+      "./shared/migration-schema.ts",
     ],
     { encoding: "utf8" },
   ).replaceAll('"public".', `"${schema}".`);

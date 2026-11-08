@@ -347,7 +347,7 @@ export const test = base.extend<E2EFixtures>({
       });
       await database.query(
         `INSERT INTO users (
-           id, clerk_user_id, email, first_name, last_name, approved, rejected, role
+           id, clerk_identity_id, email, first_name, last_name, approved, rejected, role
          )
          VALUES ($1, $2, $3, 'Second', 'Playwright', true, false, 'Admin')`,
         [localUserId, clerkUser.id, email],

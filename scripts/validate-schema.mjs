@@ -15,7 +15,7 @@ import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const root = resolve(import.meta.dirname, "..");
-const defaultSchemaPath = resolve(root, "shared/schema.ts");
+const defaultSchemaPath = resolve(root, "shared/migration-schema.ts");
 const defaultMigrationsPath = resolve(root, "migrations");
 const defaultJournalPath = resolve(defaultMigrationsPath, "meta/_journal.json");
 const SQL_START_KEYWORDS = new Set([
@@ -353,7 +353,7 @@ export function validateSchemaWithDrizzle({
   cwd = root,
   run = execFileSync,
 } = {}) {
-  if (!existsSync(schemaPath)) throw new Error("shared/schema.ts is missing");
+  if (!existsSync(schemaPath)) throw new Error("migration schema source is missing");
   let output;
   try {
     output = run(

@@ -6,7 +6,7 @@ const root = resolve(import.meta.dirname, "..");
 
 export const REQUIRED_AUTH_COLUMNS = new Set([
   "id",
-  "clerk_user_id",
+  "clerk_identity_id",
   "email",
   "first_name",
   "last_name",
@@ -29,11 +29,11 @@ const REVIEWED_MIGRATION_NAMES = [
 // an owned disposable database and checked with the reviewed migrations.
 // Re-review BOTH sides before updating these values.
 // Review provenance and complete metadata delta:
-// docs/superpowers/specs/2026-09-28-release-schema-transition-design.md
+// docs/validation/publish-column-expansion.md
 export const REVIEWED_PUBLICATION_TRANSITION = Object.freeze({
   schemaName: "public",
-  legacyFingerprint: "dad8f2e20ffdf33fa056d5e0bb384ea7489b3464e131d4c70e5f5cb949c26764",
-  candidateFingerprint: "ae2154a79884211cc472bcab3ce0b754c5bc3c9a0a53b42cabd062d1f29fbf73",
+  legacyFingerprint: "9b605fe3851fd0942a62a67403d963f16f2c67bcb76640f8b2bc70d4535c401f",
+  candidateFingerprint: "cfae49acdc69e95753285f0b88e2b3f1cf84824acc3066f4bee025fe2b10b660",
 });
 
 export class ReleaseSchemaPreflightError extends Error {

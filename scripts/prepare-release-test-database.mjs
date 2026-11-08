@@ -36,7 +36,7 @@ function exportSchema() {
         "--dialect",
         "postgresql",
         "--schema",
-        "./shared/schema.ts",
+        "./shared/migration-schema.ts",
       ],
       {
         env: {

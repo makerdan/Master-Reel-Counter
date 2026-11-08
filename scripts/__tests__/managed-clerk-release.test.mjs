@@ -1236,7 +1236,7 @@ test("smoke uses disposable managed identity and preserves local authorization s
 
 test("ordinary browser fixtures persist Clerk external IDs as local account IDs", () => {
   assert.match(browserSetup, /externalId: localUserId/);
-  assert.match(browserSetup, /id, clerk_user_id, email/);
+  assert.match(browserSetup, /id, clerk_identity_id, email/);
   assert.match(browserSetup, /\[localUserId, clerkUser\.id, email\]/);
   assert.doesNotMatch(
     browserSetup,
@@ -2150,13 +2150,13 @@ test("managed Clerk reset retains the selected Admin and removes every other acc
   );
   assert.match(
     managedClerkReset,
-    /SELECT id, clerk_user_id FROM users WHERE id <> \$1[\s\S]*\[retainedAdminId\]/,
+    /SELECT id, clerk_identity_id FROM users WHERE id <> \$1[\s\S]*\[retainedAdminId\]/,
   );
   assert.doesNotMatch(managedClerkReset, /WHERE role <> 'Admin'/);
-  assert.match(managedClerkReset, /WHERE clerk_user_id = \$1 AND id <> \$2/);
+  assert.match(managedClerkReset, /WHERE clerk_identity_id = \$1 AND id <> \$2/);
   assert.match(
     managedClerkReset,
-    /SET clerk_user_id = \$1,[\s\S]*role = 'Admin'[\s\S]*WHERE id = \$2 AND approved = true AND rejected = false/,
+    /SET clerk_identity_id = \$1,[\s\S]*role = 'Admin'[\s\S]*WHERE id = \$2 AND approved = true AND rejected = false/,
   );
   assert.match(
     managedClerkReset,
@@ -2267,7 +2267,7 @@ test("managed Clerk reset SQL filters both local and Clerk identity references",
       );
       CREATE TEMP TABLE cutover_removed_accounts (
         id varchar PRIMARY KEY,
-        clerk_user_id varchar
+        clerk_identity_id varchar
       );
       CREATE TEMP TABLE cutover_removed_identities (id varchar PRIMARY KEY);
       CREATE TEMP TABLE scan_results (scanned_by varchar);
@@ -2295,7 +2295,7 @@ test("managed Clerk reset SQL filters both local and Clerk identity references",
       CREATE TEMP TABLE activity_logs (user_id varchar);
     `);
     await database.query(
-      `INSERT INTO cutover_removed_accounts (id, clerk_user_id)
+      `INSERT INTO cutover_removed_accounts (id, clerk_identity_id)
        VALUES ('removed-local', 'user_removedClerk')`,
     );
     await database.query(

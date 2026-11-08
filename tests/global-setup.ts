@@ -108,11 +108,11 @@ async function globalSetup() {
     await writeClerkBrowserFixture(createdFixture);
     await database.query(
       `INSERT INTO users (
-         id, clerk_user_id, email, first_name, last_name, approved, rejected, role
+         id, clerk_identity_id, email, first_name, last_name, approved, rejected, role
        )
        VALUES ($1, $2, $3, 'Playwright', 'Owner', true, false, 'Admin')
        ON CONFLICT (id) DO UPDATE
-       SET clerk_user_id = EXCLUDED.clerk_user_id,
+       SET clerk_identity_id = EXCLUDED.clerk_identity_id,
            approved = true,
            rejected = false,
            role = 'Admin'`,

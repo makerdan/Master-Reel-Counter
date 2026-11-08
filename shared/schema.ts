@@ -227,7 +227,7 @@ export const sessionInviteLinks = pgTable("session_invite_links", {
   index("session_invite_links_session_id_idx").on(table.sessionId),
 ]);
 
-export const userSettings = pgTable("user_settings", {
+export const userSettingsColumns = () => ({
   id: serial("id").primaryKey(),
   userId: varchar("user_id").notNull().unique(),
   encodingEnabled: boolean("encoding_enabled").notNull().default(false),
@@ -251,10 +251,12 @@ export const userSettings = pgTable("user_settings", {
   textSize: varchar("text_size", { length: 20 }).notNull().default("default"),
   timezone: varchar("timezone", { length: 50 }).notNull().default("America/Chicago"),
   customVendorCodes: text("custom_vendor_codes").array().notNull().default(sql`'{}'::text[]`),
-  helpGuideVersion: integer("help_guide_version").notNull().default(0),
+  helpGuideVersion: integer("help_guide_revision").notNull().default(0),
   helpGuideCompletedAt: timestamp("help_guide_completed_at"),
   updatedAt: timestamp("updated_at").defaultNow().notNull(),
-}, (table) => [
+});
+
+export const userSettings = pgTable("user_settings", userSettingsColumns(), (table) => [
   index("user_settings_user_id_idx").on(table.userId),
 ]);
 

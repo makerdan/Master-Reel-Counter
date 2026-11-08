@@ -66,7 +66,7 @@ try {
   );
 
   const retainedAdminResult = await client.query(
-    `SELECT id, clerk_user_id
+    `SELECT id, clerk_identity_id
      FROM users
      WHERE id = $1 AND approved = true AND rejected = false
      FOR UPDATE`,
@@ -81,7 +81,7 @@ try {
   const conflictingIdentity = await client.query(
     `SELECT id
      FROM users
-     WHERE clerk_user_id = $1 AND id <> $2
+     WHERE clerk_identity_id = $1 AND id <> $2
      FOR UPDATE`,
     [managedClerkUserId, retainedAdminId],
   );
@@ -92,12 +92,12 @@ try {
   await client.query(
     `CREATE TEMP TABLE cutover_removed_accounts (
        id varchar PRIMARY KEY,
-       clerk_user_id varchar
+       clerk_identity_id varchar
      ) ON COMMIT DROP`,
   );
   await client.query(
-    `INSERT INTO cutover_removed_accounts (id, clerk_user_id)
-     SELECT id, clerk_user_id FROM users WHERE id <> $1`,
+    `INSERT INTO cutover_removed_accounts (id, clerk_identity_id)
+     SELECT id, clerk_identity_id FROM users WHERE id <> $1`,
     [retainedAdminId],
   );
   await client.query(
@@ -109,9 +109,9 @@ try {
     `INSERT INTO cutover_removed_identities (id)
      SELECT id FROM cutover_removed_accounts
      UNION
-     SELECT clerk_user_id
+     SELECT clerk_identity_id
      FROM cutover_removed_accounts
-     WHERE clerk_user_id IS NOT NULL`,
+     WHERE clerk_identity_id IS NOT NULL`,
   );
 
   const removedObjectKeys = await client.query(
@@ -175,7 +175,7 @@ try {
 
   await client.query(
     `UPDATE users
-     SET clerk_user_id = $1,
+     SET clerk_identity_id = $1,
          approved = true,
          rejected = false,
          role = 'Admin',
@@ -189,7 +189,7 @@ try {
   );
 
   const finalState = await client.query(
-    `SELECT id, role, approved, rejected, clerk_user_id
+    `SELECT id, role, approved, rejected, clerk_identity_id
      FROM users
      ORDER BY id`,
   );
@@ -199,7 +199,7 @@ try {
     finalState.rows[0].role !== "Admin" ||
     finalState.rows[0].approved !== true ||
     finalState.rows[0].rejected !== false ||
-    finalState.rows[0].clerk_user_id !== managedClerkUserId
+    finalState.rows[0].clerk_identity_id !== managedClerkUserId
   ) {
     throw new Error("Managed Clerk cutover verification failed; rolling back");
   }

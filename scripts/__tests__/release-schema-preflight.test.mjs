@@ -71,7 +71,7 @@ function fakeClient({
 
 const currentColumns = [
   "id",
-  "clerk_user_id",
+  "clerk_identity_id",
   "email",
   "first_name",
   "last_name",
@@ -395,9 +395,9 @@ test("schema preflight fails before release fixtures when users.role is absent",
 test("schema preflight fails before release fixtures when durable Clerk identity mapping is absent", async () => {
   await assert.rejects(
     assertReleaseSchema(
-      fakeClient({ columns: currentColumns.filter((column) => column !== "clerk_user_id") }),
+      fakeClient({ columns: currentColumns.filter((column) => column !== "clerk_identity_id") }),
     ),
-    /missing users\.clerk_user_id/,
+    /missing users\.clerk_identity_id/,
   );
 });
 
@@ -483,14 +483,14 @@ test("publication fingerprint uses canonical index order, not the database colla
   assert.deepEqual(compareReleaseSchema(original, reordered), []);
   assert.equal(
     releaseSchemaFingerprint(original),
-    "40d165f4e17df9344bdabd701ba5caf558a23a4119947608af7a1bd907f33b97",
+    "4dcc0c201e543b09546239c3d9f73eaa9e5899e95106d1f131aedbce5740e12b",
   );
 });
 
 test("publication accepts only the exact reviewed legacy and candidate pair", async () => {
   const current = await assertReleaseSchema(fakeClient({ columns: currentColumns }));
   const legacyColumns = currentColumns.filter(
-    (column) => !["clerk_user_id", "role", "capabilities"].includes(column),
+    (column) => !["clerk_identity_id", "role", "capabilities"].includes(column),
   ).concat("is_tester");
   const legacyOptions = {
     columns: legacyColumns,
@@ -574,7 +574,7 @@ test("release-critical migration SQL executes against an isolated PostgreSQL tar
         "--dialect",
         "postgresql",
         "--schema",
-        "./shared/schema.ts",
+        "./shared/migration-schema.ts",
       ],
       {
         cwd: root,
@@ -598,15 +598,21 @@ test("release-critical migration SQL executes against an isolated PostgreSQL tar
         }],
       );
       const previousCandidate = structuredClone(schema);
-      previousCandidate.schemaState.columns = previousCandidate.schemaState.columns.map(c =>
-        c.table_name === "pins" && c.column_name === "footage"
-          ? { ...c, data_type: "integer", udt_name: "int4" } : c);
-      previousCandidate.schemaState.columns = previousCandidate.schemaState.columns.filter((c) =>
-        !(c.table_name === "folders" && c.column_name === "trashed_from_parent_folder_id"));
+      previousCandidate.schemaState.columns = previousCandidate.schemaState.columns
+        .filter(c => !(c.table_name === "users" && c.column_name === "clerk_user_id") &&
+          !(c.table_name === "user_settings" && c.column_name === "help_guide_version"))
+        .map(c => c.table_name === "users" && c.column_name === "clerk_identity_id"
+          ? { ...c, column_name: "clerk_user_id" }
+          : c.table_name === "user_settings" && c.column_name === "help_guide_revision"
+            ? { ...c, column_name: "help_guide_version" } : c);
+      previousCandidate.schemaState.indexes = previousCandidate.schemaState.indexes.map(i => ({
+        indexname: i.indexname.replace("clerk_identity_id", "clerk_user_id"),
+        indexdef: i.indexdef.replaceAll("clerk_identity_id", "clerk_user_id"),
+      }));
       assert.equal(
         releaseSchemaFingerprint(previousCandidate),
-        "ab7c906a008a22f19d2c976cab07f15b57180009ec564e0bc73b007c4d74063c",
-        "the previous candidate differs only by the folder snapshot column and fractional pin storage",
+        "ae2154a79884211cc472bcab3ce0b754c5bc3c9a0a53b42cabd062d1f29fbf73",
+        "the previous candidate differs only by the typed expansion and retained legacy columns",
       );
       assert.equal(
         releaseSchemaFingerprint(schema),
@@ -637,8 +643,8 @@ test("release-critical migration SQL executes against an isolated PostgreSQL tar
       }
 
       const legacy = reviewedPublicationFixture(schema);
-      assert.equal(legacy.schemaState.columns.length, 212);
-      assert.equal(legacy.schemaState.indexes.length, 65);
+      assert.equal(legacy.schemaState.columns.length, schema.schemaState.columns.length - 2);
+      assert.equal(legacy.schemaState.indexes.length, schema.schemaState.indexes.length);
       assert.equal(releaseSchemaFingerprint(legacy), REVIEWED_PUBLICATION_TRANSITION.legacyFingerprint);
       assert.equal(
         (await assertPublicationSchema(readOnlySchemaClient(legacy), { expectedSchema: schema })).mode,
