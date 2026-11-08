@@ -1,142 +1,291 @@
 import { afterEach, describe, test } from "node:test";
 import assert from "node:assert/strict";
 import {
+  APPROVED_POE_MODEL_IDS,
+  POE_MODEL_REGISTRY,
+} from "../providers/approved-models.js";
+import {
   normalizePoeError,
-  parsePoeModelsResponse,
   getPoeHealthStatus,
-  getPoeModelHealth,
   PoeProviderError,
   createPoeProvider,
   selectPoeModel,
   validateVisionLabels,
+  type PoeTelemetryEvent,
 } from "../providers/poe.js";
 
-const previousCapabilities = process.env.POE_MODEL_CAPABILITIES_JSON;
+const originalFetch = globalThis.fetch;
+const originalCapabilities = process.env.POE_MODEL_CAPABILITIES_JSON;
+const originalEndpoint = process.env.POE_API_BASE_URL;
 
 afterEach(() => {
-  if (previousCapabilities === undefined) delete process.env.POE_MODEL_CAPABILITIES_JSON;
-  else process.env.POE_MODEL_CAPABILITIES_JSON = previousCapabilities;
+  globalThis.fetch = originalFetch;
+  delete process.env.POE_API_KEY;
+  if (originalCapabilities === undefined) delete process.env.POE_MODEL_CAPABILITIES_JSON;
+  else process.env.POE_MODEL_CAPABILITIES_JSON = originalCapabilities;
+  if (originalEndpoint === undefined) delete process.env.POE_API_BASE_URL;
+  else process.env.POE_API_BASE_URL = originalEndpoint;
 });
 
-describe("Poe live model registry", () => {
-  test("reports only the supported models from the live catalogue", () => {
-    const models = parsePoeModelsResponse({
-      data: [
-        { id: "Gemini-3.1-Pro", capabilities: ["text-chat-stream"] },
-        { id: "unrelated-provider-model", capabilities: ["text-chat-stream", "vision-json"] },
-        { id: "Claude-Sonnet-4.5" },
-      ],
-    });
-
-    assert.deepEqual(getPoeModelHealth(models), [
-      { id: "Gemini-3.1-Pro", label: "Gemini 3.1 Pro", available: true },
-      { id: "Claude-Sonnet-4.5", label: "Claude Sonnet 4.5", available: true },
-    ]);
+function streamResponse(): Response {
+  const events = [
+    {
+      id: "test",
+      object: "chat.completion.chunk",
+      choices: [{ index: 0, delta: { content: "safe response" }, finish_reason: null }],
+    },
+    {
+      id: "test",
+      object: "chat.completion.chunk",
+      choices: [{ index: 0, delta: {}, finish_reason: "stop" }],
+      usage: { prompt_tokens: 4, completion_tokens: 2 },
+    },
+  ];
+  const body = `${events.map((event) => `data: ${JSON.stringify(event)}\n\n`).join("")}data: [DONE]\n\n`;
+  return new Response(body, {
+    status: 200,
+    headers: { "content-type": "text/event-stream" },
   });
+}
 
-  test("keeps each supported model status independent", () => {
-    const models = parsePoeModelsResponse({
-      data: [{ id: "Gemini-3.1-Pro" }, { id: "unrelated-provider-model" }],
-    });
-
-    assert.deepEqual(getPoeModelHealth(models).map((model) => model.available), [true, false]);
-  });
-
-  test("does not let catalogue or environment capability claims authorize unknown IDs", () => {
-    process.env.POE_MODEL_CAPABILITIES_JSON = JSON.stringify({
-      "live-vision-model": ["vision-json", "invented-capability"],
-      "Gemini-3.1-Pro": ["vision-json", "invented-capability"],
-    });
-    const models = parsePoeModelsResponse({
-      data: [
-        { id: "Gemini-3.1-Pro", capabilities: ["text-chat-stream"] },
-        { id: "live-vision-model" },
-        { id: 42 },
-        { capabilities: ["text-chat-stream"] },
-      ],
-    });
-
-    assert.deepEqual(models.map((model) => ({ id: model.id, capabilities: model.capabilities })), [
-      { id: "Gemini-3.1-Pro", capabilities: ["text-chat-stream", "vision-json"] },
-    ]);
-  });
-
-  test("fails closed for unknown capability claims", () => {
-    const models = parsePoeModelsResponse({ data: [{ id: "Gemini-3.1-Pro", capabilities: ["vision"] }] });
-    assert.throws(
-      () => selectPoeModel(models, "vision-json"),
-      (error: unknown) => error instanceof PoeProviderError && error.code === "capability",
-    );
-    assert.throws(
-      () => selectPoeModel([
-        { id: "unapproved-model", capabilities: ["vision-json"], privacyClass: "approved" },
-      ], "vision-json"),
-      (error: unknown) => error instanceof PoeProviderError && error.code === "capability",
-    );
-  });
-
-  test("selects an exact live model deterministically", () => {
-    const models = parsePoeModelsResponse({
-      data: [
-        { id: "Gemini-3.1-Pro", capabilities: ["text-chat-stream"] },
-        { id: "Claude-Sonnet-4.5", capabilities: ["text-chat-stream"] },
-      ],
-    });
-    assert.equal(selectPoeModel(models, "text-chat-stream").id, "Claude-Sonnet-4.5");
+describe("Poe static model registry", () => {
+  test("contains exactly the two documented IDs and denies unknown capability claims", () => {
+    assert.deepEqual(APPROVED_POE_MODEL_IDS, ["Gemini-3.1-Pro", "Claude-Sonnet-4.5"]);
+    assert.deepEqual(Object.keys(POE_MODEL_REGISTRY), ["Gemini-3.1-Pro", "Claude-Sonnet-4.5"]);
+    assert.equal(Object.isFrozen(POE_MODEL_REGISTRY), true);
+    assert.equal(Object.isFrozen(POE_MODEL_REGISTRY["Claude-Sonnet-4.5"].capabilities), true);
+    assert.equal(Object.isFrozen(APPROVED_POE_MODEL_IDS), true);
+    for (const model of Object.values(POE_MODEL_REGISTRY)) {
+      assert.equal(model.endpoint, "https://api.poe.com/v1/chat/completions");
+      assert.ok(Object.values(model.routes).every((enabled) => typeof enabled === "boolean"));
+      assert.ok(
+        Object.values(model.capabilities).every((value) =>
+          value === "yes" || value === "no" || value === "unknown"),
+      );
+      assert.ok(Object.values(model.limits).every((limit) => Number.isFinite(limit) && limit > 0));
+      assert.ok(model.approvedDataUse.length > 0);
+      assert.ok(model.evidence.sources.length > 0);
+      assert.match(model.evidence.verifiedAt, /^\d{4}-\d{2}-\d{2}$/);
+      assert.ok(model.reviewTrigger.length > 0);
+      assert.ok(model.failurePolicy.length > 0);
+      assert.ok(model.failClosed.length > 0);
+    }
+    assert.equal(selectPoeModel("text-chat-stream", "help-chat").id, "Claude-Sonnet-4.5");
     assert.equal(
-      selectPoeModel(models, "text-chat-stream", "Gemini-3.1-Pro").id,
+      selectPoeModel("text-chat-stream", "help-chat", "Gemini-3.1-Pro").id,
       "Gemini-3.1-Pro",
     );
+
+    process.env.POE_MODEL_CAPABILITIES_JSON = JSON.stringify({
+      "unapproved-model": ["vision-json"],
+      "Gemini-3.1-Pro": ["vision-json"],
+    });
     assert.throws(
-      () => selectPoeModel(models, "text-chat-stream", "unapproved-model"),
+      () => selectPoeModel("vision-json", "label-scan", "Gemini-3.1-Pro"),
+      (error: unknown) => error instanceof PoeProviderError && error.code === "capability",
+    );
+    assert.throws(
+      () => selectPoeModel("text-chat-stream", "help-chat", "unapproved-model"),
       (error: unknown) => error instanceof PoeProviderError && error.code === "model",
     );
+  });
+
+  test("health reports configured metadata as unknown without provider traffic", () => {
+    let requests = 0;
+    process.env.POE_API_KEY = "fake-poe-key";
+    globalThis.fetch = async () => {
+      requests++;
+      throw new Error("health must not make requests");
+    };
+
+    const status = getPoeHealthStatus();
+    assert.equal(status.configured, true);
+    assert.equal(status.availability, "unknown");
+    assert.deepEqual(status.models.map((model) => model.availability), ["unknown", "unknown"]);
+    assert.deepEqual(status.models.map((model) => model.label), ["Gemini 3.1 Pro", "Claude Sonnet 4.5"]);
+    assert.equal(requests, 0);
+  });
+
+  test("text and scanner dispatch use only the fixed completion endpoint", async () => {
+    process.env.POE_API_KEY = "fake-poe-key";
+    process.env.POE_API_BASE_URL = "https://attacker.invalid/v1";
+    const requests: Array<{ url: string; body: Record<string, unknown> }> = [];
+    const usageEvents: PoeTelemetryEvent[] = [];
+    globalThis.fetch = async (input, init) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+      const body = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
+      requests.push({ url, body });
+      if (body.stream === true) return streamResponse();
+      return Response.json({
+        choices: [{
+          message: { role: "assistant", content: '{"labels":["A"]}' },
+          finish_reason: "stop",
+        }],
+        usage: { prompt_tokens: 3, completion_tokens: 2 },
+      });
+    };
+
+    const provider = createPoeProvider({
+      recordUsage: async (event) => { usageEvents.push(event); },
+    });
+    const text = await provider.streamText({
+      messages: [{ role: "user", content: "safe question" }],
+      useCase: "help-chat",
+      maxTokens: 32,
+      userId: null,
+    });
+    const streamed: string[] = [];
+    for await (const content of text.stream) streamed.push(content);
+    assert.deepEqual(streamed, ["safe response"]);
+
+    const vision = await provider.completeVision({
+      messages: [{
+        role: "user",
+        content: [
+          { type: "text", text: "Read one label." },
+          { type: "image_url", image_url: { url: "data:image/jpeg;base64,/9j/AA==", detail: "high" } },
+        ],
+      }],
+      expectedLabels: 1,
+      useCase: "label-scan",
+      maxTokens: 64,
+      userId: null,
+    });
+    assert.deepEqual(vision.labels, ["A"]);
+    assert.equal(requests.length, 2);
+    assert.ok(requests.every(({ url }) => url === "https://api.poe.com/v1/chat/completions"));
+    assert.ok(requests.every(({ url }) => !url.endsWith("/models")));
+    assert.equal(requests[0].body.model, "Claude-Sonnet-4.5");
+    assert.equal(requests[1].body.model, "Claude-Sonnet-4.5");
+    assert.equal("response_format" in requests[1].body, false);
+    assert.equal(usageEvents.length, 2);
+    assert.ok(usageEvents.every((event) => event.provider === "poe" && event.status === "success"));
+    assert.doesNotMatch(JSON.stringify(usageEvents), /safe question|data:image|{"labels":/);
+  });
+
+  test("unknown and incompatible selections fail locally without transport", async () => {
+    let requests = 0;
+    process.env.POE_API_KEY = "fake-poe-key";
+    globalThis.fetch = async () => {
+      requests++;
+      return streamResponse();
+    };
+    const provider = createPoeProvider({ recordUsage: async () => {} });
+    await assert.rejects(
+      provider.streamText({
+        messages: [{ role: "user", content: "question" }],
+        useCase: "help-chat",
+        modelId: "unapproved-model",
+        maxTokens: 10,
+        userId: null,
+      }),
+      (error: unknown) => error instanceof PoeProviderError && error.code === "model",
+    );
+    await assert.rejects(
+      async () => selectPoeModel("vision-json", "label-scan", "Gemini-3.1-Pro"),
+    );
+    assert.equal(requests, 0);
+  });
+
+  test("unsupported terminal stream states do not report Poe success", async () => {
+    process.env.POE_API_KEY = "fake-poe-key";
+    globalThis.fetch = async () => new Response(
+      [
+        `data: ${JSON.stringify({ choices: [{ delta: { content: "partial" }, finish_reason: null }] })}\n\n`,
+        `data: ${JSON.stringify({ choices: [{ delta: {}, finish_reason: "content_filter" }] })}\n\n`,
+        "data: [DONE]\n\n",
+      ].join(""),
+      { status: 200, headers: { "content-type": "text/event-stream" } },
+    );
+    const usageEvents: PoeTelemetryEvent[] = [];
+    const provider = createPoeProvider({
+      recordUsage: async (event) => { usageEvents.push(event); },
+    });
+    const stream = await provider.streamText({
+      messages: [{ role: "user", content: "question" }],
+      useCase: "help-chat",
+      maxTokens: 24,
+      userId: null,
+    });
+    const output: string[] = [];
+    await assert.rejects(async () => {
+      for await (const content of stream.stream) output.push(content);
+    }, (error: unknown) => error instanceof PoeProviderError && error.code === "validation");
+    assert.deepEqual(output, ["partial"]);
+    assert.equal(usageEvents.at(-1)?.status, "error");
+  });
+
+  test("oversized and unterminated Poe streams fail without success telemetry", async () => {
+    const originalFetchForTest = globalThis.fetch;
+    process.env.POE_API_KEY = "fake-poe-key";
+    const usageEvents: PoeTelemetryEvent[] = [];
+    let body = "";
+    globalThis.fetch = async () => new Response(body, {
+      status: 200,
+      headers: { "content-type": "text/event-stream" },
+    });
+    const provider = createPoeProvider({
+      recordUsage: async (event) => { usageEvents.push(event); },
+    });
+    try {
+      body = [
+        `data: ${JSON.stringify({ choices: [{ delta: { content: "x".repeat(32_769) }, finish_reason: null }] })}\n\n`,
+        `data: ${JSON.stringify({ choices: [{ delta: {}, finish_reason: "stop" }] })}\n\n`,
+        "data: [DONE]\n\n",
+      ].join("");
+      const oversized = await provider.streamText({
+        messages: [{ role: "user", content: "question" }],
+        useCase: "help-chat",
+        maxTokens: 512,
+        userId: null,
+      });
+      await assert.rejects(async () => {
+        for await (const _content of oversized.stream) { /* consume */ }
+      });
+      assert.equal(usageEvents.at(-1)?.status, "error");
+
+      body = `data: ${JSON.stringify({
+        choices: [{ delta: { content: "partial" }, finish_reason: null }],
+      })}\n\n`;
+      const unterminated = await provider.streamText({
+        messages: [{ role: "user", content: "question" }],
+        useCase: "help-chat",
+        maxTokens: 512,
+        userId: null,
+      });
+      const output: string[] = [];
+      await assert.rejects(async () => {
+        for await (const content of unterminated.stream) output.push(content);
+      });
+      assert.deepEqual(output, ["partial"]);
+      assert.equal(usageEvents.at(-1)?.status, "error");
+    } finally {
+      globalThis.fetch = originalFetchForTest;
+    }
+  });
+
+  test("missing Poe credentials fail on request without initializing network traffic", async () => {
+    delete process.env.POE_API_KEY;
+    let requests = 0;
+    globalThis.fetch = async () => {
+      requests++;
+      return streamResponse();
+    };
+    const result = await createPoeProvider({ recordUsage: async () => {} }).streamText({
+      messages: [{ role: "user", content: "question" }],
+      useCase: "help-chat",
+      maxTokens: 20,
+      userId: null,
+    });
+    await assert.rejects(
+      (async () => { for await (const _content of result.stream) { /* consume */ } })(),
+      (error: unknown) => error instanceof PoeProviderError && error.code === "configuration",
+    );
+    assert.equal(requests, 0);
   });
 });
 
 describe("Poe response and error contracts", () => {
-  test("keeps API health separate from model availability", async () => {
-    const healthyApiWithMissingModels = await getPoeHealthStatus({
-      listModels: async () => [{ id: "unrelated-provider-model", capabilities: [], privacyClass: "approved" }],
-      streamText: async () => {
-        throw new Error("not used");
-      },
-      completeVision: async () => {
-        throw new Error("not used");
-      },
-    });
-    assert.equal(healthyApiWithMissingModels.apiOnline, true);
-    assert.deepEqual(healthyApiWithMissingModels.models.map((model) => model.available), [false, false]);
-
-    const providerFailure = await getPoeHealthStatus({
-      listModels: async () => {
-        throw new PoeProviderError("upstream", "Poe is temporarily unavailable.", 502);
-      },
-      streamText: async () => {
-        throw new Error("not used");
-      },
-      completeVision: async () => {
-        throw new Error("not used");
-      },
-    });
-    assert.equal(providerFailure.apiOnline, false);
-    assert.deepEqual(providerFailure.models.map((model) => model.available), [false, false]);
-  });
-
-  test("fails clearly when the server-only key is missing", async () => {
-    const previousKey = process.env.POE_API_KEY;
-    delete process.env.POE_API_KEY;
-    try {
-      await assert.rejects(
-        () => createPoeProvider().listModels(),
-        (error: unknown) => error instanceof PoeProviderError && error.code === "configuration",
-      );
-    } finally {
-      if (previousKey === undefined) delete process.env.POE_API_KEY;
-      else process.env.POE_API_KEY = previousKey;
-    }
-  });
-
   test("requires exactly one structured label per crop", () => {
     assert.deepEqual(validateVisionLabels('{"labels":["A",""]}', 2), ["A", ""]);
     assert.throws(
@@ -149,14 +298,20 @@ describe("Poe response and error contracts", () => {
     );
   });
 
-  test("normalizes provider failures without retaining upstream details", () => {
-    const error = normalizePoeError({ status: 429, message: "secret provider body" }, 1);
+  test("marks only confirmed eligible Poe responses as fallback candidates", () => {
+    for (const status of [402, 404, 429, 503]) {
+      assert.equal(normalizePoeError({ status }).fallbackEligible, true, `HTTP ${status}`);
+    }
+    for (const status of [400, 401, 403]) {
+      assert.equal(normalizePoeError({ status }).fallbackEligible, false, `HTTP ${status}`);
+    }
+    assert.equal(normalizePoeError(new Error("ambiguous transmission")).fallbackEligible, false);
+    assert.equal(normalizePoeError({ status: 429 }).retryable, true);
+    assert.equal(normalizePoeError({ status: 503 }).retryable, false);
+    const error = normalizePoeError({ status: 429, message: "secret provider body" }, 2);
     assert.equal(error.code, "rate_limit");
     assert.equal(error.statusCode, 503);
-    assert.equal(error.retries, 1);
+    assert.equal(error.retries, 2);
     assert.equal(error.message.includes("secret provider body"), false);
-    assert.equal(normalizePoeError({ status: 401 }).code, "authentication");
-    assert.equal(normalizePoeError({ status: 402 }).code, "quota");
-    assert.equal(normalizePoeError({ status: 404 }).code, "model");
   });
 });

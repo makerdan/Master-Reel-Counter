@@ -10,7 +10,6 @@ function stubProvider(
   onMessages: (messages: PoeTextMessage[]) => void,
 ): PoeProvider {
   return {
-    listModels: async () => [],
     streamText: async ({ messages }) => {
       onMessages(messages);
       return {

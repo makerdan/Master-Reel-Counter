@@ -1,0 +1,52 @@
+{
+  "title": "Keep Poe model use fixed and help chat available",
+  "scope": "Retain the full revision-1 Poe scope: exactly Gemini-3.1-Pro and Claude-Sonnet-4.5 in one static registry with no catalogue discovery or runtime capability overrides; bounded Poe-primary help chat with one eligible Replit-managed text fallback; safe streaming, deadline, cancellation and privacy limits; static Admin configured/unknown status; and unchanged scanner authorization/exact-count contracts. Preserve audio/image behavior, the unmounted legacy chat route, and no Replit vision fallback. Add only the owner-approved Gate history-reader repair: resolve committed Git LFS registry pointers from the local cache after exact object-size and SHA-256 checks, fail closed for malformed/missing/corrupt objects, and do not fetch over the network, untrack the ledger, alter task identities or make unrelated Gate changes. Increase the unchanged test-heavy workload timeout from 900,000 to 1,020,000 ms; retain all steps and their order. Guard that timeout change by pinning the exact amended manifest and checking all remaining tier budgets and step order.",
+  "tier": "test-heavy",
+  "why": "The same tier remains necessary for provider, authenticated route, scanner, Admin and browser coverage. Two runs passed all pre-browser steps but exceeded the old 900,000 ms limit; the settled pre-browser work took 215,310 ms and the separate browser step took 697,705 ms. A 1,020,000 ms bound preserves all checks and provides about 107 seconds beyond those observed step durations.",
+  "coverage": "docs/validation/manifest.json test-heavy retains its 19 existing steps, including workspace-skill-contract via scripts/workspace-skill-sync.test.mjs, typecheck, unit-tests (server/__tests__/poe-provider.test.ts, server/__tests__/ai-provider-safety.test.ts, server/__tests__/help-chat-bounds.test.ts and server/__tests__/routes.test.ts), and browser-tests (tests/settings-admin-account-management.spec.ts and tests/help-guide.spec.ts); timeout is 1,020,000 ms. Gate LFS history preservation is additionally checked by the authorized gate-maintenance test scripts/__tests__/unified-gate.test.mjs; that separate maintenance check is not a replacement for test-heavy.",
+  "approval": {
+    "reference": "Assigned task 1100 and owner authorization in the active conversation",
+    "direction": "Proceed with the Poe model and help-chat scope; repair the minimal Gate LFS registry-history read and increase the test-heavy timeout to 1,020,000 ms, without provider calls, paid tests or deployment.",
+    "applicability": "This amendment preserves the revision-1 product scope and test-heavy binding, adds only the owner-authorized local Gate history-reader repair and timeout increase, and requires a new guard and full bound-tier run."
+  },
+  "ignoredBaselines": [],
+  "ownedBaselines": [],
+  "assertions": [
+    {
+      "requirement": "R1 static Poe authority",
+      "check": "Provider tests prove initialization, health, text and vision never issue catalogue requests; environment/provider/saved inputs cannot expand IDs or capabilities; unknown, disabled and incompatible models fail before transport."
+    },
+    {
+      "requirement": "R2 safe fallback",
+      "check": "Deterministic provider stubs prove eligible Poe outage/quota/exhausted rate-limit/model-unavailable failures transition once to Replit, while auth/configuration/input/policy/cancellation/unsupported-capability/ambiguous-send failures do not; dual failure produces one stable terminal error."
+    },
+    {
+      "requirement": "R3 stream and request lifecycle",
+      "check": "Controlled stream ordering proves fallback is only before first validated Poe content, no provider output is mixed or wins late, terminal success follows confirmed completion, and deadlines, event/byte limits, backpressure, cancellation and capacity cleanup cover full stream consumption."
+    },
+    {
+      "requirement": "R4 Admin and scanners",
+      "check": "Route and browser assertions retain the exact two labels, show configured versus unknown availability without health traffic, and preserve exact-count structured scanner labels, ordering and authorization for both scanner routes."
+    },
+    {
+      "requirement": "R5 configuration, privacy and telemetry",
+      "check": "Fake-credential tests prove missing managed configuration fails safely, fallback payload contains only bounded application-owned help context, provider outcomes and fallback reasons are recorded without prompts/secrets, and Poe/Replit model/capability authority remains separate."
+    },
+    {
+      "requirement": "R6 verified local LFS registry history",
+      "check": "Gate tests prove merge preservation reads a committed registry LFS pointer only from the local object cache, verifies exact size and SHA-256 before parsing, and rejects missing or corrupt objects without changing ledger history or fetching over the network."
+    },
+    {
+      "requirement": "R7 validation budget integrity",
+      "check": "The existing workspace-skill contract pins the exact authorized manifest content, asserts the 1,020,000 ms test-heavy timeout, and preserves all other tier budgets and the 19-step test-heavy order."
+    }
+  ],
+  "regression": {
+    "form": "normal",
+    "material": true,
+    "rationale": "This scope changes provider authorization, privacy, fallback, streaming and Admin behavior, plus the Gate's committed-history read and the shared bounded test-heavy runtime. Failure could permit unauthorized model use, mixed or false responses, damaged ledger preservation, or an incomplete check being reported as passing.",
+    "covers": "R1-R5 retain their revision-1 recurrence coverage. R6 prevents LFS-backed registry history from being rejected as non-JSON or accepted without integrity verification. R7 prevents an authorized budget increase from weakening or silently changing other validation workloads.",
+    "testLocation": "R1-R5: server/__tests__/poe-provider.test.ts, server/__tests__/ai-provider-safety.test.ts, server/__tests__/help-chat-bounds.test.ts, server/__tests__/routes.test.ts, tests/settings-admin-account-management.spec.ts and tests/help-guide.spec.ts. R6: scripts/__tests__/unified-gate.test.mjs — merge guard reads only a locally cached, size- and hash-verified LFS registry. R7: scripts/workspace-skill-sync.test.mjs — exact manifest digest, test-heavy timeout and step contract.",
+    "assertion": "R1-R5 retain the existing zero-catalogue-call, dispatch-authorization, eligible-fallback, stream-safety, privacy, telemetry, Admin and scanner assertions. R6 asserts valid cached objects preserve history, while absent or modified objects fail closed on missing-object or digest mismatch; the resolver never invokes a network fetch. R7 asserts the exact approved manifest hash and 1,020,000 ms bound, with all remaining budgets and test-heavy steps unchanged."
+  }
+}

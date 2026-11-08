@@ -18,7 +18,10 @@ import {
 import type { IChatStorage } from "../replit_integrations/chat/storage.js";
 import { REPLIT_AI_MODELS } from "../providers/approved-models.js";
 import { createHelpChatHandler } from "../routes.js";
-import type { PoeProvider } from "../providers/poe.js";
+import { PoeProviderError, type PoeProvider } from "../providers/poe.js";
+import { createReplitTextProvider, type ReplitTextProvider } from "../providers/replit-text.js";
+import { streamHelpChat } from "../providers/help-chat.js";
+import type { AiUsageEvent } from "../providers/ai-usage.js";
 
 const authenticatedUser: RequestHandler = (req, _res, next) => {
   (req as typeof req & { user: { claims: { sub: string } } }).user = {
@@ -58,6 +61,18 @@ async function withServer<T>(app: express.Express, run: (baseUrl: string) => Pro
       server.close((error) => error ? reject(error) : resolve());
     });
   }
+}
+
+function openAiStreamResponse(content: string): Response {
+  const events = [
+    { choices: [{ index: 0, delta: { content }, finish_reason: null }] },
+    { choices: [{ index: 0, delta: {}, finish_reason: "stop" }] },
+  ];
+  const body = `${events.map((event) => `data: ${JSON.stringify(event)}\n\n`).join("")}data: [DONE]\n\n`;
+  return new Response(body, {
+    status: 200,
+    headers: { "content-type": "text/event-stream" },
+  });
 }
 
 describe("AI provider API safety", () => {
@@ -119,7 +134,6 @@ describe("AI provider API safety", () => {
     app.use(express.json());
     const selectedModels: Array<string | undefined> = [];
     const provider: PoeProvider = {
-      listModels: async () => [],
       streamText: async ({ modelId }) => {
         selectedModels.push(modelId);
         return {
@@ -159,6 +173,469 @@ describe("AI provider API safety", () => {
       assert.match(await accepted.text(), /safe response/);
       assert.deepEqual(selectedModels, ["Gemini-3.1-Pro"]);
     });
+  });
+
+  test("eligible confirmed Poe failure transitions once to managed Replit text with bounded help context", async () => {
+    const app = express();
+    app.use(express.json());
+    const primaryFailure = new PoeProviderError("quota", "private provider detail", 503, false, 0, true);
+    let primaryMessages: Array<{ role: string; content: string }> = [];
+    let fallbackMessages: Array<{ role: string; content: string }> = [];
+    let fallbackCalls = 0;
+    let fallbackReason = "";
+    const provider: PoeProvider = {
+      streamText: async ({ messages }) => {
+        primaryMessages = messages;
+        return {
+          model: "Claude-Sonnet-4.5",
+          retries: 0,
+          usage: Promise.resolve({ promptTokens: 0, completionTokens: 0 }),
+          stream: (async function* () { throw primaryFailure; })(),
+          abort: () => {},
+        };
+      },
+      completeVision: async () => ({ model: "Claude-Sonnet-4.5", retries: 0, labels: [] }),
+    };
+    const fallback: ReplitTextProvider = {
+      streamText: async ({ messages, model, fallbackReason: reason }) => {
+        fallbackCalls++;
+        fallbackMessages = messages;
+        fallbackReason = reason;
+        return {
+          model,
+          abort: () => {},
+          stream: (async function* () { yield "managed fallback response"; })(),
+        };
+      },
+    };
+    app.post("/api/help-chat", authenticatedUser, createHelpChatHandler(provider, "approved help context", fallback));
+
+    await withServer(app, async (baseUrl) => {
+      const response = await fetch(`${baseUrl}/api/help-chat`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ messages: [{ role: "user", content: "approved question" }] }),
+      });
+      assert.equal(response.status, 200);
+      const body = await response.text();
+      assert.match(body, /managed fallback response/);
+      assert.match(body, /"done":true/);
+      assert.doesNotMatch(body, /private provider detail/);
+    });
+    assert.equal(fallbackCalls, 1);
+    assert.equal(fallbackReason, "quota");
+    assert.deepEqual(fallbackMessages, primaryMessages);
+    assert.match(fallbackMessages[0].content, /approved help context/);
+    assert.equal(fallbackMessages.at(-1)?.content, "approved question");
+  });
+
+  test("local, authentication, cancellation, backpressure, and ambiguous failures never fall back", async () => {
+    const app = express();
+    app.use(express.json());
+    const failures: unknown[] = [
+      new PoeProviderError("configuration", "private configuration detail", 503),
+      new PoeProviderError("authentication", "private authentication detail", 503),
+      new PoeProviderError("model", "private model rejection", 400),
+      new PoeProviderError("capability", "private capability rejection", 400),
+      new PoeProviderError("validation", "private validation detail", 400),
+      new PoeProviderError("cancelled", "private cancellation detail", 499),
+      new PoeProviderError("backpressure", "private capacity detail", 503),
+      new Error("ambiguous transmission detail"),
+    ];
+    let currentFailure: unknown = failures[0];
+    let fallbackCalls = 0;
+    const provider: PoeProvider = {
+      streamText: async () => ({
+        model: "Gemini-3.1-Pro",
+        retries: 0,
+        usage: Promise.resolve({ promptTokens: 0, completionTokens: 0 }),
+        stream: (async function* () { throw currentFailure; })(),
+        abort: () => {},
+      }),
+      completeVision: async () => ({ model: "Claude-Sonnet-4.5", retries: 0, labels: [] }),
+    };
+    const fallback: ReplitTextProvider = {
+      streamText: async () => {
+        fallbackCalls++;
+        return { model: REPLIT_AI_MODELS.helpChat, abort: () => {}, stream: (async function* () { yield "should not run"; })() };
+      },
+    };
+    app.post("/api/help-chat", authenticatedUser, createHelpChatHandler(provider, "test", fallback));
+
+    await withServer(app, async (baseUrl) => {
+      for (const failure of failures) {
+        currentFailure = failure;
+        const response = await fetch(`${baseUrl}/api/help-chat`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ messages: [{ role: "user", content: "question" }] }),
+        });
+        assert.equal(response.status, 500);
+        const body = await response.text();
+        assert.match(body, /Failed to get response/);
+        assert.doesNotMatch(body, /private|ambiguous transmission detail/);
+        assert.doesNotMatch(body, /"done":true/);
+      }
+    });
+    assert.equal(fallbackCalls, 0);
+  });
+
+  test("partial Poe output is terminated with one error and is never spliced with fallback", async () => {
+    const app = express();
+    app.use(express.json());
+    let fallbackCalls = 0;
+    const provider: PoeProvider = {
+      streamText: async () => ({
+        model: "Claude-Sonnet-4.5",
+        retries: 0,
+        usage: Promise.resolve({ promptTokens: 0, completionTokens: 0 }),
+        stream: (async function* () {
+          yield "partial Poe answer";
+          throw new PoeProviderError("upstream", "private upstream detail", 502, false, 0, true);
+        })(),
+        abort: () => {},
+      }),
+      completeVision: async () => ({ model: "Claude-Sonnet-4.5", retries: 0, labels: [] }),
+    };
+    const fallback: ReplitTextProvider = {
+      streamText: async () => {
+        fallbackCalls++;
+        return { model: REPLIT_AI_MODELS.helpChat, abort: () => {}, stream: (async function* () { yield "mixed answer"; })() };
+      },
+    };
+    app.post("/api/help-chat", authenticatedUser, createHelpChatHandler(provider, "test", fallback));
+
+    await withServer(app, async (baseUrl) => {
+      const response = await fetch(`${baseUrl}/api/help-chat`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ messages: [{ role: "user", content: "question" }] }),
+      });
+      assert.equal(response.status, 200);
+      const body = await response.text();
+      assert.match(body, /partial Poe answer/);
+      assert.match(body, /"error":"Failed to get response"/);
+      assert.doesNotMatch(body, /mixed answer|"done":true|private upstream detail/);
+    });
+    assert.equal(fallbackCalls, 0);
+  });
+
+  test("help-chat SSE waits for backpressure and removes drain and disconnect listeners", async () => {
+    const app = express();
+    app.use(express.json());
+    let requestAbortAdds = 0;
+    let requestAbortRemoves = 0;
+    let responseCloseAdds = 0;
+    let responseCloseRemoves = 0;
+    let drainListenersAtFinish = -1;
+    const provider: PoeProvider = {
+      streamText: async () => ({
+        model: "Claude-Sonnet-4.5",
+        retries: 0,
+        usage: Promise.resolve({ promptTokens: 0, completionTokens: 0 }),
+        stream: (async function* () { yield "backpressure-safe response"; })(),
+        abort: () => {},
+      }),
+      completeVision: async () => ({ model: "Claude-Sonnet-4.5", retries: 0, labels: [] }),
+    };
+    app.post("/api/help-chat", authenticatedUser, (req, res, next) => {
+      const requestOn = req.on.bind(req);
+      const requestOff = req.off.bind(req);
+      req.on = ((...args: any[]) => {
+        if (args[0] === "aborted") requestAbortAdds++;
+        return requestOn(...args);
+      }) as typeof req.on;
+      req.off = ((...args: any[]) => {
+        if (args[0] === "aborted") requestAbortRemoves++;
+        return requestOff(...args);
+      }) as typeof req.off;
+
+      const responseOn = res.on.bind(res);
+      const responseOff = res.off.bind(res);
+      res.on = ((...args: any[]) => {
+        if (args[0] === "close") responseCloseAdds++;
+        return responseOn(...args);
+      }) as typeof res.on;
+      res.off = ((...args: any[]) => {
+        if (args[0] === "close") responseCloseRemoves++;
+        return responseOff(...args);
+      }) as typeof res.off;
+
+      const originalWrite = res.write.bind(res);
+      let firstWrite = true;
+      res.write = ((...args: any[]) => {
+        const written = originalWrite(...args);
+        if (firstWrite) {
+          firstWrite = false;
+          setImmediate(() => res.emit("drain"));
+          return false;
+        }
+        return written;
+      }) as typeof res.write;
+      res.once("finish", () => {
+        drainListenersAtFinish = res.listenerCount("drain");
+      });
+      next();
+    }, createHelpChatHandler(provider, "test"));
+
+    await withServer(app, async (baseUrl) => {
+      const response = await fetch(`${baseUrl}/api/help-chat`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ messages: [{ role: "user", content: "question" }] }),
+      });
+      assert.equal(response.status, 200);
+      const body = await response.text();
+      assert.match(body, /backpressure-safe response/);
+      assert.match(body, /"done":true/);
+    });
+    assert.equal(requestAbortAdds, 1);
+    assert.equal(requestAbortRemoves, 1);
+    assert.ok(responseCloseAdds >= 1);
+    assert.equal(responseCloseAdds, responseCloseRemoves);
+    assert.equal(drainListenersAtFinish, 0);
+  });
+
+  test("dual-provider failure has one stable terminal error and no recursive retry", async () => {
+    const app = express();
+    app.use(express.json());
+    let fallbackCalls = 0;
+    const provider: PoeProvider = {
+      streamText: async () => ({
+        model: "Claude-Sonnet-4.5",
+        retries: 0,
+        usage: Promise.resolve({ promptTokens: 0, completionTokens: 0 }),
+        stream: (async function* () {
+          throw new PoeProviderError("rate_limit", "private Poe detail", 503, false, 0, true);
+        })(),
+        abort: () => {},
+      }),
+      completeVision: async () => ({ model: "Claude-Sonnet-4.5", retries: 0, labels: [] }),
+    };
+    const fallback: ReplitTextProvider = {
+      streamText: async () => {
+        fallbackCalls++;
+        return {
+          model: REPLIT_AI_MODELS.helpChat,
+          abort: () => {},
+          stream: (async function* () { throw new Error("private Replit detail"); })(),
+        };
+      },
+    };
+    app.post("/api/help-chat", authenticatedUser, createHelpChatHandler(provider, "test", fallback));
+
+    await withServer(app, async (baseUrl) => {
+      const response = await fetch(`${baseUrl}/api/help-chat`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ messages: [{ role: "user", content: "question" }] }),
+      });
+      assert.equal(response.status, 500);
+      const body = await response.text();
+      assert.equal(body, JSON.stringify({ error: "Failed to get response" }));
+    });
+    assert.equal(fallbackCalls, 1);
+  });
+
+  test("cancellation and one shared deadline prevent fallback replay or late output", async () => {
+    const messages = [{ role: "user" as const, content: "question" }];
+    const alreadyAborted = new AbortController();
+    alreadyAborted.abort();
+    let primaryCalls = 0;
+    let fallbackCalls = 0;
+    const provider: PoeProvider = {
+      streamText: async ({ signal }) => {
+        primaryCalls++;
+        return {
+          model: "Gemini-3.1-Pro",
+          retries: 0,
+          usage: Promise.resolve({ promptTokens: 0, completionTokens: 0 }),
+          stream: (async function* () { yield signal?.aborted ? "late output" : "response"; })(),
+          abort: () => {},
+        };
+      },
+      completeVision: async () => ({ model: "Claude-Sonnet-4.5", retries: 0, labels: [] }),
+    };
+    const fallback: ReplitTextProvider = {
+      streamText: async ({ signal, model }) => {
+        fallbackCalls++;
+        return {
+          model,
+          abort: () => {},
+          stream: (async function* () {
+            await new Promise<void>((resolve) => {
+              if (signal.aborted) resolve();
+              else signal.addEventListener("abort", () => resolve(), { once: true });
+            });
+            throw new Error("deadline ended fallback");
+          })(),
+        };
+      },
+    };
+
+    await assert.rejects(async () => {
+      for await (const _content of streamHelpChat({
+        messages,
+        signal: alreadyAborted.signal,
+        userId: null,
+        poeProvider: provider,
+        replitProvider: fallback,
+        deadlineMs: 100,
+      })) { /* consume */ }
+    });
+    assert.equal(primaryCalls, 0);
+    assert.equal(fallbackCalls, 0);
+
+    const eligibleProvider: PoeProvider = {
+      ...provider,
+      streamText: async () => {
+        primaryCalls++;
+        return {
+          model: "Gemini-3.1-Pro",
+          retries: 0,
+          usage: Promise.resolve({ promptTokens: 0, completionTokens: 0 }),
+          stream: (async function* () {
+            throw new PoeProviderError("quota", "private", 503, false, 0, true);
+          })(),
+          abort: () => {},
+        };
+      },
+    };
+    await assert.rejects(async () => {
+      for await (const _content of streamHelpChat({
+        messages,
+        userId: null,
+        poeProvider: eligibleProvider,
+        replitProvider: fallback,
+        deadlineMs: 20,
+      })) { /* consume */ }
+    });
+    assert.equal(primaryCalls, 1);
+    assert.equal(fallbackCalls, 1);
+  });
+
+  test("four active help chats hold capacity through stream completion and release on cancellation", async () => {
+    const controllers = Array.from({ length: 4 }, () => new AbortController());
+    let providerCalls = 0;
+    const provider: PoeProvider = {
+      streamText: async ({ signal }) => {
+        providerCalls++;
+        const call = providerCalls;
+        return {
+          model: "Claude-Sonnet-4.5",
+          retries: 0,
+          usage: Promise.resolve({ promptTokens: 0, completionTokens: 0 }),
+          stream: call <= 4
+            ? (async function* () {
+              await new Promise<void>((resolve) => {
+                if (signal?.aborted) resolve();
+                else signal?.addEventListener("abort", () => resolve(), { once: true });
+              });
+              throw new PoeProviderError("cancelled", "cancelled", 499);
+            })()
+            : (async function* () { yield "capacity released"; })(),
+          abort: () => {},
+        };
+      },
+      completeVision: async () => ({ model: "Claude-Sonnet-4.5", retries: 0, labels: [] }),
+    };
+    const fallback: ReplitTextProvider = {
+      streamText: async () => {
+        throw new Error("fallback must not run");
+      },
+    };
+    const open = controllers.map((controller) => streamHelpChat({
+      messages: [{ role: "user", content: "question" }],
+      signal: controller.signal,
+      userId: null,
+      poeProvider: provider,
+      replitProvider: fallback,
+    }));
+    const pending = open.map((stream) => stream.next());
+    while (providerCalls < 4) await new Promise<void>((resolve) => setImmediate(resolve));
+    const overflow = streamHelpChat({
+      messages: [{ role: "user", content: "question" }],
+      userId: null,
+      poeProvider: provider,
+      replitProvider: fallback,
+    });
+    await assert.rejects(() => overflow.next());
+    assert.equal(providerCalls, 4);
+
+    controllers.forEach((controller) => controller.abort());
+    const cancelled = await Promise.allSettled(pending);
+    assert.ok(cancelled.every((result) => result.status === "rejected"));
+    const replacement = streamHelpChat({
+      messages: [{ role: "user", content: "question" }],
+      userId: null,
+      poeProvider: provider,
+      replitProvider: fallback,
+    });
+    assert.deepEqual(await replacement.next(), { value: "capacity released", done: false });
+    assert.deepEqual(await replacement.next(), { value: undefined, done: true });
+    assert.equal(providerCalls, 5);
+  });
+
+  test("Replit text adapter uses the fixed managed model and fails closed without configuration", async () => {
+    const originalFetch = globalThis.fetch;
+    const requests: Array<{ url: string; body: Record<string, unknown> }> = [];
+    const usageEvents: AiUsageEvent[] = [];
+    process.env.AI_INTEGRATIONS_OPENAI_API_KEY = "fake-managed-key";
+    process.env.AI_INTEGRATIONS_OPENAI_BASE_URL = "https://managed-ai.example/v1";
+    globalThis.fetch = async (input, init) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+      const body = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
+      requests.push({ url, body });
+      return openAiStreamResponse("managed response");
+    };
+    try {
+      const adapter = createReplitTextProvider({
+        recordUsage: async (event) => { usageEvents.push(event); },
+      });
+      const result = await adapter.streamText({
+        messages: [{ role: "user", content: "bounded question" }],
+        model: REPLIT_AI_MODELS.helpChat,
+        signal: new AbortController().signal,
+        userId: null,
+        fallbackReason: "quota",
+      });
+      const content: string[] = [];
+      for await (const delta of result.stream) content.push(delta);
+      assert.deepEqual(content, ["managed response"]);
+      assert.equal(requests.length, 1);
+      assert.equal(requests[0].url, "https://managed-ai.example/v1/chat/completions");
+      assert.equal(requests[0].body.model, REPLIT_AI_MODELS.helpChat);
+      assert.equal(requests[0].body.max_tokens, 512);
+      assert.equal(usageEvents[0].provider, "replit-ai");
+      assert.equal(usageEvents[0].fallbackState, "poe-to-replit:quota");
+      assert.equal(usageEvents[0].status, "success");
+      assert.doesNotMatch(JSON.stringify(usageEvents), /bounded question|managed response|fake-managed-key/);
+
+      process.env.AI_INTEGRATIONS_OPENAI_API_KEY = "";
+      process.env.AI_INTEGRATIONS_OPENAI_BASE_URL = "";
+      let attemptedFetch = false;
+      globalThis.fetch = async () => {
+        attemptedFetch = true;
+        return openAiStreamResponse("must not be sent");
+      };
+      const missing = await adapter.streamText({
+        messages: [{ role: "user", content: "bounded question" }],
+        model: REPLIT_AI_MODELS.helpChat,
+        signal: new AbortController().signal,
+        userId: null,
+        fallbackReason: "quota",
+      });
+      await assert.rejects(async () => {
+        for await (const _delta of missing.stream) { /* consume */ }
+      });
+      assert.equal(attemptedFetch, false);
+      assert.equal(usageEvents[1].provider, "replit-ai");
+      assert.equal(usageEvents[1].status, "error");
+    } finally {
+      globalThis.fetch = originalFetch;
+      delete process.env.AI_INTEGRATIONS_OPENAI_API_KEY;
+      delete process.env.AI_INTEGRATIONS_OPENAI_BASE_URL;
+    }
   });
 
   test("rejects unapproved audio and image models before sending customer content", async () => {

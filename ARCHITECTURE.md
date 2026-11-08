@@ -207,8 +207,8 @@ Map workers to scoped `DATABASE_URL`, storage configuration and only needed prov
 | `PRIVATE_OBJECT_DIR` | Private storage mapping | Required photo/avatar paths; omit identifiers/values. |
 | `PUBLIC_OBJECT_SEARCH_PATHS` | Public object lookup roots | Required when public lookup is used. |
 | `DEFAULT_OBJECT_STORAGE_BUCKET_ID` | Platform storage configuration | Platform-provisioned where applicable; not proof of active SDK selection. |
-| `POE_API_KEY`, `POE_API_BASE_URL`, `POE_MODEL_CAPABILITIES_JSON` | Poe credentials, optional endpoint/capability configuration | Key required scanning/help; other settings conditional. |
-| `AI_INTEGRATIONS_OPENAI_API_KEY`, `AI_INTEGRATIONS_OPENAI_BASE_URL` | Replit AI boundary | Required audio/image features. |
+| `POE_API_KEY` | Poe credential for the code-owned static model registry | Required for Poe help/scanning; model, endpoint, and capability overrides are not supported. |
+| `AI_INTEGRATIONS_OPENAI_API_KEY`, `AI_INTEGRATIONS_OPENAI_BASE_URL` | Replit-managed AI boundary | Required for audio/image features and help-chat fallback. |
 | `ORPHAN_INTENT_MAX_AGE_MS` | Cleanup grace | Optional; defaults 24 hours. |
 | `RELEASE_SMOKE_DATABASE_URL` | Explicit isolated candidate DB | Optional alternative to automatic creation; never publication DB. |
 | `RELEASE_SMOKE_PUBLIC_HOST`, `RELEASE_SMOKE_PORT`, `RELEASE_CANDIDATE_ID` | Candidate routing/identity | Harness defaults/generated; not evidence of actual production host. |

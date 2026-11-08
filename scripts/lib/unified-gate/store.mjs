@@ -9,7 +9,7 @@ import { verifyContract } from "./contract.mjs";
 import { contract as regressionContract } from "./regression.mjs";
 import {
   appendV2, findClaim, hasIdentity, isV2, mergeV2Guard, migrateV1, readV2Registry,
-  saveV2Registry,
+  saveV2Registry, importLegacyTasks,
 } from "./registry-v2.mjs";
 
 export const REGISTRY = "docs/validation/unified-registry.json";
@@ -244,6 +244,23 @@ export function git(root, args, allowedFailure = false, maxBuffer = 32_000_000) 
   if (!allowedFailure) invariant(result.status === 0, `git prerequisite failed: ${args[0]}`);
   return result;
 }
+function resolveLfsRegistryPointer(root, pointer) {
+  if (!pointer.startsWith("version https://git-lfs.github.com/spec/v1")) return pointer;
+  const match = /^version https:\/\/git-lfs\.github\.com\/spec\/v1\r?\noid sha256:([a-f0-9]{64})\r?\nsize ([0-9]+)\r?\n?$/.exec(pointer);
+  invariant(match, "invalid Git LFS pointer in committed registry");
+  const oid = match[1];
+  const size = Number(match[2]);
+  invariant(Number.isSafeInteger(size) && size > 0, "invalid Git LFS registry object size");
+  const lfsDirectory = git(root, ["rev-parse", "--git-path", "lfs/objects"]).stdout.trim();
+  invariant(lfsDirectory, "Git LFS object store path unavailable");
+  const objectPath = resolve(root, lfsDirectory, oid.slice(0, 2), oid.slice(2, 4), oid);
+  invariant(existsSync(objectPath), "local Git LFS registry object unavailable");
+  invariant(lstatSync(objectPath).isFile(), "local Git LFS registry object is not a regular file");
+  const object = readFileSync(objectPath);
+  invariant(object.length === size, "Git LFS registry object size mismatch");
+  invariant(hash(object) === oid, "Git LFS registry object digest mismatch");
+  return object.toString("utf8");
+}
 function gitRegistry(root, ref) {
   // Resolve once so sizing and reading use the same immutable Git object, even
   // if HEAD or the index changes. Spool this known JSON object rather than
@@ -263,7 +280,7 @@ function gitRegistry(root, ref) {
       stdio: ["ignore", fd, "pipe"],
     });
     invariant(result.status === 0, "git prerequisite failed: show");
-    return JSON.parse(readFileSync(path, "utf8"));
+    return JSON.parse(resolveLfsRegistryPointer(root, readFileSync(path, "utf8")));
   } finally {
     closeSync(fd);
     rmSync(directory, { recursive: true, force: true });
@@ -340,6 +357,14 @@ export async function withWriter(root, work, { taskId, claim } = {}) {
 }
 
 export async function migrateRegistryStorage(root, options) {
+  return storageMaintenance(root, () => migrateV1(root, options));
+}
+
+export async function importLegacyRegistry(root, source, sourceHash, options) {
+  return storageMaintenance(root, () => importLegacyTasks(root, source, sourceHash, options));
+}
+
+async function storageMaintenance(root, work) {
   const directory = safePath(root, ".local/failure-gate-unified");
   mkdirSync(directory, { recursive: true });
   const lockPath = safePath(root, ".local/failure-gate-unified/writer.sqlite");
@@ -347,7 +372,7 @@ export async function migrateRegistryStorage(root, options) {
   try {
     db.exec("BEGIN IMMEDIATE");
     pins(root);
-    return migrateV1(root, options);
+    return work();
   } catch (error) {
     if (error.code === "SQLITE_BUSY") throw new Error("BLOCKED: gate writer/run already active (single flight)");
     throw error;

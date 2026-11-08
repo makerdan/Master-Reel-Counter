@@ -104,7 +104,7 @@ test("keeps block-list confirmation accurate when its count request fails", asyn
   await expect(page.getByTestId("button-confirm-clear-rejected")).toHaveText("Clear 2 blocked users");
 });
 
-test("shows exactly the supported AI models with independent availability", async ({ page }) => {
+test("shows exactly the supported AI models with unknown live availability", async ({ page }) => {
   await mockOwnerAuth(page);
   await page.route("**/api/admin/users", async (route) => {
     await fulfillJson(route, [ownerUser]);
@@ -114,28 +114,40 @@ test("shows exactly the supported AI models with independent availability", asyn
   });
   await page.route("**/api/admin/ai-health", async (route) => {
     await fulfillJson(route, {
-      apiOnline: true,
+      configured: true,
+      availability: "unknown",
       models: [
-        { id: "Gemini-3.1-Pro", label: "Gemini 3.1 Pro", available: true },
-        { id: "Claude-Sonnet-4.5", label: "Claude Sonnet 4.5", available: false },
-        { id: "unrelated-provider-model", label: "Unrelated model", available: true },
+        {
+          id: "Gemini-3.1-Pro",
+          label: "Gemini 3.1 Pro",
+          enabled: true,
+          availability: "unknown",
+        },
+        {
+          id: "Claude-Sonnet-4.5",
+          label: "Claude Sonnet 4.5",
+          enabled: true,
+          availability: "unknown",
+        },
+        { id: "unrelated-provider-model", label: "Unrelated model", enabled: true, availability: "unknown" },
       ],
     });
   });
 
   await page.goto("/settings#admin");
   await expect(page.getByTestId("section-ai-health")).toBeVisible();
-  await expect(page.getByTestId("badge-ai-api-status")).toHaveClass(/border-green/);
+  await expect(page.getByTestId("badge-ai-api-status")).toHaveText("Configured; availability unknown");
+  await expect(page.getByTestId("badge-ai-api-status")).not.toHaveClass(/border-green|destructive/);
   await expect(page.getByTestId("badge-ai-model-Gemini-3.1-Pro")).toHaveAttribute(
     "aria-label",
-    "Gemini 3.1 Pro: available",
+    "Gemini 3.1 Pro: availability unknown",
   );
-  await expect(page.getByTestId("badge-ai-model-Gemini-3.1-Pro")).toHaveClass(/text-green/);
+  await expect(page.getByTestId("badge-ai-model-Gemini-3.1-Pro")).toContainText("enabled");
   await expect(page.getByTestId("badge-ai-model-Claude-Sonnet-4.5")).toHaveAttribute(
     "aria-label",
-    "Claude Sonnet 4.5: unavailable",
+    "Claude Sonnet 4.5: availability unknown",
   );
-  await expect(page.getByTestId("badge-ai-model-Claude-Sonnet-4.5")).toHaveClass(/text-destructive/);
+  await expect(page.getByTestId("badge-ai-model-Claude-Sonnet-4.5")).toContainText("enabled");
   await expect(page.locator('[data-testid^="badge-ai-model-"]')).toHaveCount(2);
   await expect(page.getByText("Unrelated model")).toHaveCount(0);
 });

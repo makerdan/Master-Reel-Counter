@@ -3,7 +3,7 @@ import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { invariant, pins, readRegistry, taskState, tierDefinition, TIERS, mergeGuard, git,
-  environmentAvailability, migrateRegistryStorage } from "./lib/unified-gate/store.mjs";
+  environmentAvailability, migrateRegistryStorage, importLegacyRegistry } from "./lib/unified-gate/store.mjs";
 import { forEachTask, isV2 } from "./lib/unified-gate/registry-v2.mjs";
 import { provision, amend, guard, restorePlan, cancel, catalog, baselineWarnings, prepareDraft } from "./lib/unified-gate/plans.mjs";
 import { run, classificationLog } from "./lib/unified-gate/execution.mjs";
@@ -57,6 +57,8 @@ try {
     }
     case "draft": result = prepareDraft(root, input()); break;
     case "migrate-storage": result = await migrateRegistryStorage(root); break;
+    case "import-legacy-history":
+      result = await importLegacyRegistry(root, option("source"), option("sha256")); break;
     case "new": result = await provision(root, input(), option("resume")); break;
     case "amend": result = await amend(root, id, input(), option("reason")); break;
     case "guard": {
@@ -118,7 +120,7 @@ try {
           "local sealed-plan and assigned-tier checks only; Agent tracks native approval, cancellation and scope; platform actions are not intercepted" };
       break;
     }
-    default: throw new Error("supported operations: draft, new, amend, guard, restore-plan, cancel, run, classify, migrate-storage, merge-guard, baseline-warnings, status, history");
+    default: throw new Error("supported operations: draft, new, amend, guard, restore-plan, cancel, run, classify, migrate-storage, import-legacy-history, merge-guard, baseline-warnings, status, history");
   }
   console.log(JSON.stringify(result, null, 2));
   if (operation === "run" && result.state !== "PASS") process.exitCode = 1;

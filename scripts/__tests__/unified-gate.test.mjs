@@ -9,7 +9,8 @@ import { spawnSync, spawn } from "node:child_process";
 import { once } from "node:events";
 import { setTimeout as delay } from "node:timers/promises";
 import { emptyRegistry, readRegistry, taskState, pins, hash, TIERS, compareRegistry,
-  mergeGuard, withWriter, validateRegistry, git, environmentAvailability, migrateRegistryStorage }
+  mergeGuard, withWriter, validateRegistry, git, environmentAvailability, migrateRegistryStorage,
+  importLegacyRegistry }
   from "../lib/unified-gate/store.mjs";
 import { V2_DIRECTORY, validateV2Store } from "../lib/unified-gate/registry-v2.mjs";
 import { provision, amend, guard, restorePlan, cancel, classifyFailure, prepareDraft,
@@ -648,6 +649,34 @@ test("large committed and staged registries preserve history beyond the Git stdo
   assert.throws(() => mergeGuard(root, registry, true), /changed event chain/);
 });
 
+test("merge guard reads only a locally cached, size- and hash-verified LFS registry", (t) => {
+  const root = fixture(t);
+  const path = "docs/validation/unified-registry.json";
+  const content = `${JSON.stringify(emptyRegistry(), null, 2)}\n`;
+  const oid = hash(content);
+  const lfsDirectory = git(root, ["rev-parse", "--git-path", "lfs/objects"]).stdout.trim();
+  const objectPath = resolve(root, lfsDirectory, oid.slice(0, 2), oid.slice(2, 4), oid);
+  mkdirSync(dirname(objectPath), { recursive: true });
+  writeFileSync(objectPath, content);
+  const pointer = `version https://git-lfs.github.com/spec/v1\noid sha256:${oid}\nsize ${Buffer.byteLength(content)}\n`;
+  const blob = spawnSync("git", ["hash-object", "-w", "--stdin"], {
+    cwd: root, encoding: "utf8", input: pointer, timeout: 3000,
+  });
+  assert.equal(blob.status, 0, blob.stderr);
+  git(root, ["update-index", "--add", "--cacheinfo",
+    `100644,${blob.stdout.trim()},${path}`]);
+  git(root, ["commit", "-qm", "fixture LFS registry"]);
+
+  const registry = readRegistry(root);
+  assert.deepEqual(mergeGuard(root, registry), registry);
+  const corrupt = Buffer.from(content);
+  corrupt[0] = corrupt[0] === 0x20 ? 0x21 : 0x20;
+  writeFileSync(objectPath, corrupt);
+  assert.throws(() => mergeGuard(root, registry), /Git LFS registry object digest mismatch/);
+  rmSync(objectPath);
+  assert.throws(() => mergeGuard(root, registry), /local Git LFS registry object unavailable/);
+});
+
 test("merge guard preserves IDs/tombstones and permits only append-only supported transitions", async (t) => {
   const root = fixture(t), state = await provision(root, spec());
   git(root, ["add", "docs/validation/unified-registry.json"]);
@@ -780,6 +809,76 @@ test("registry migration preserves the exact v1 source and recovers interrupted 
   );
   assert.equal(guard(root, ctx(state)).planHash, state.planHash);
   assert.deepEqual(validateV2Store(root), { tasks: 1, tombstones: 1, objects: 0 });
+});
+
+test("legacy history import preserves both identities, original events and immutable main source", async (t) => {
+  const root = fixture(t), sourceRoot = fixture(t);
+  const main = await provision(root, spec());
+  const incoming = await provision(sourceRoot, spec());
+  const original = readRegistry(root);
+  const source = readFileSync(join(sourceRoot, "docs/validation/unified-registry.json"));
+  write(root, ".local/legacy.json", source.toString());
+  await migrateRegistryStorage(root);
+  const paths = ["docs/validation/unified-registry.json",
+    "docs/validation/unified-registry.json.v1.json", `${V2_DIRECTORY}/manifest.json`];
+  const before = paths.map((p) => readFileSync(join(root, p), "utf8"));
+  const result = await importLegacyRegistry(root, ".local/legacy.json", hash(source));
+  assert.equal(result.imported, 1);
+  const merged = readRegistry(root);
+  compareRegistry(original, merged);
+  compareRegistry(readRegistry(sourceRoot), merged);
+  assert.ok(merged.tasks[main.id] && merged.tasks[incoming.id]);
+  assert.deepEqual(paths.map((p) => readFileSync(join(root, p), "utf8")), before);
+  assert.equal((await importLegacyRegistry(root, ".local/legacy.json", hash(source))).status, "UNCHANGED");
+  await amend(sourceRoot, incoming.id, { ...spec(), scope: "A valid longer source chain." }, "fixture amendment");
+  const longer = readFileSync(join(sourceRoot, "docs/validation/unified-registry.json"));
+  write(root, ".local/longer.json", longer.toString());
+  await assert.rejects(importLegacyRegistry(root, ".local/longer.json", hash(longer)), /existing task history/);
+  assert.deepEqual(readRegistry(root), merged, "extension rejection must not rewrite imported seals");
+});
+
+test("legacy history import rejects invalid source and colliding claims before mutation", async (t) => {
+  const root = fixture(t), sourceRoot = fixture(t);
+  await provision(root, { ...spec(), claim: "same-claim" });
+  await provision(sourceRoot, { ...spec(), claim: "same-claim" });
+  await migrateRegistryStorage(root);
+  const source = readFileSync(join(sourceRoot, "docs/validation/unified-registry.json"));
+  write(root, ".local/legacy.json", source.toString());
+  const before = readRegistry(root);
+  await assert.rejects(importLegacyRegistry(root, ".local/legacy.json", "0".repeat(64)), /digest mismatch/);
+  await assert.rejects(importLegacyRegistry(root, ".local/legacy.json", hash(source)), /file collision/);
+  const corrupt = JSON.parse(source);
+  Object.values(corrupt.tasks)[0].history[0].digest = "0".repeat(64);
+  const bad = JSON.stringify(corrupt);
+  write(root, ".local/bad.json", bad);
+  await assert.rejects(importLegacyRegistry(root, ".local/bad.json", hash(bad)), /event|digest|history/i);
+  symlinkSync(join(root, ".local/legacy.json"), join(root, ".local/link.json"));
+  await assert.rejects(importLegacyRegistry(root, ".local/link.json", hash(source)), /symlink/);
+  assert.deepEqual(readRegistry(root), before);
+  assert.equal(existsSync(join(root, `${V2_DIRECTORY}.stage`)), false);
+});
+
+test("legacy history import blocks partial stores and recovers only exact same-source bytes", async (t) => {
+  const root = fixture(t), sourceRoot = fixture(t);
+  await provision(root, spec());
+  const incoming = await provision(sourceRoot, spec());
+  await migrateRegistryStorage(root);
+  const source = readFileSync(join(sourceRoot, "docs/validation/unified-registry.json"));
+  write(root, ".local/legacy.json", source.toString());
+  await assert.rejects(importLegacyRegistry(root, ".local/legacy.json", hash(source), {
+    afterFile() { throw new Error("interrupted import"); },
+  }), /interrupted import/);
+  await assert.rejects(withWriter(root, () => {}), /incomplete registry migration/);
+  const path = join(root, `${V2_DIRECTORY}/tasks/${incoming.id.slice(0, 2)}/${incoming.id}/events/00000000.json`);
+  const expected = readFileSync(path);
+  writeFileSync(path, "{}");
+  await assert.rejects(importLegacyRegistry(root, ".local/legacy.json", hash(source)), /file collision/);
+  assert.equal(readFileSync(path, "utf8"), "{}", "recovery must not overwrite corruption");
+  writeFileSync(path, expected);
+  assert.equal((await importLegacyRegistry(root, ".local/legacy.json", hash(source))).imported, 1);
+  assert.equal(existsSync(join(root, `${V2_DIRECTORY}.stage`)), false);
+  assert.ok(readRegistry(root).tasks[incoming.id]);
+  assert.equal(validateV2Store(root).tasks, 2);
 });
 
 test("corrupt v1 input cannot activate a partial partitioned migration", async (t) => {

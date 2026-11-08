@@ -46,3 +46,8 @@ An automatic completion rebase can also time out while its entity-merge driver p
 **Why:** A completion attempt stalled while reconciling the 50 MB unified validation registry. The rebase had no tracked conflict paths, but the continuation staged only merge-driver temporary files and could not advance.
 
 **How to apply:** After this failure, inspect Git state before any retry. Use only the managed continue/abort path; if continuation cannot safely progress, abort it and ask for a separately authorized fix to the ledger merge path.
+Completion rebase timeouts can leave generated `.merge_file_*` inputs in the checkout; subsequent platform checkpoints may save them even after the rebase is aborted.
+
+**Why:** Recovery ended a rebase successfully, but leftover large registry snapshots were saved in a separate commit. A later attempt was already aborted by the time recovery resumed.
+
+**How to apply:** Reinspect branch, rebase state, index, and generated files immediately before recovery. Preserve the task commit, remove only confirmed generated artifacts with appropriate authorization, and verify the resulting source diff. Do not assume a successful abort also cleaned temporary files or that a broad rollback is needed.

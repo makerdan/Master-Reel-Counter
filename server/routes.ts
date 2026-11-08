@@ -115,6 +115,8 @@ import {
   type PoeTextMessage,
 } from "./providers/poe";
 import { isApprovedPoeModelId } from "./providers/approved-models";
+import { streamHelpChat } from "./providers/help-chat";
+import { replitTextProvider, type ReplitTextProvider } from "./providers/replit-text";
 export type PdfExportJob = {
   done: number;
   total: number;
@@ -439,9 +441,16 @@ const MAX_HELP_CHAT_INPUT_MESSAGES = 50;
 export function createHelpChatHandler(
   provider: PoeProvider = getPoeProvider(),
   helpSystemPrompt = "",
+  fallbackProvider: ReplitTextProvider = replitTextProvider,
 ): RequestHandler {
   return async (req: any, res: any) => {
     let aborted = false;
+    const requestAbort = new AbortController();
+    const abortForDisconnect = () => {
+      if (res.writableEnded) return;
+      aborted = true;
+      requestAbort.abort();
+    };
     try {
       const { messages, model: modelId } = (req.body ?? {}) as any;
       if (modelId !== undefined &&
@@ -478,55 +487,93 @@ export function createHelpChatHandler(
       res.setHeader("Cache-Control", "no-cache");
       res.setHeader("Connection", "keep-alive");
 
-      const requestAbort = new AbortController();
-      let providerStream: Awaited<ReturnType<PoeProvider["streamText"]>> | undefined;
-      const abortForDisconnect = () => {
-        if (res.writableEnded) return;
-        aborted = true;
-        requestAbort.abort();
-        providerStream?.abort();
-      };
       req.on("aborted", abortForDisconnect);
       res.on("close", abortForDisconnect);
 
-      providerStream = await provider.streamText({
+      const output = streamHelpChat({
         messages: chatMessages,
-        useCase: "help-chat",
         modelId,
-        maxTokens: 512,
         signal: requestAbort.signal,
         userId: (req as AuthenticatedRequest).user?.claims?.sub ?? null,
+        poeProvider: provider,
+        replitProvider: fallbackProvider,
       });
 
-      for await (const content of providerStream.stream) {
+      for await (const content of output) {
         if (aborted) break;
-        if (content) res.write(`data: ${JSON.stringify({ content })}\n\n`);
+        if (content) await writeHelpChatEvent(res, { content }, requestAbort.signal);
       }
 
-      if (!aborted) {
-        res.write(`data: ${JSON.stringify({ done: true })}\n\n`);
+      if (!aborted && !requestAbort.signal.aborted) {
+        await writeHelpChatEvent(res, { done: true }, requestAbort.signal);
         res.end();
       }
     } catch (error) {
       console.error("Error in help chat:", error instanceof PoeProviderError ? error.code : "unknown error");
       if (aborted || abortedOrEnded(res)) return;
       if (res.headersSent) {
-        res.write(`data: ${JSON.stringify({ error: "Failed to get response" })}\n\n`);
+        try {
+          await writeHelpChatEvent(res, { error: "Failed to get response" });
+        } catch {
+          // A disconnected client cannot receive the terminal error event.
+        }
         res.end();
       } else {
         res.status(500).json({ error: "Failed to get response" });
       }
+    } finally {
+      req.off("aborted", abortForDisconnect);
+      res.off("close", abortForDisconnect);
     }
   };
 }
 
-export function createAdminAiHealthHandler(
-  provider: PoeProvider = getPoeProvider(),
-): RequestHandler {
+export function createAdminAiHealthHandler(): RequestHandler {
   return async (_req, res) => {
     res.setHeader("Cache-Control", "no-store");
-    res.json(await getPoeHealthStatus(provider));
+    res.json(getPoeHealthStatus());
   };
+}
+
+async function writeHelpChatEvent(
+  res: any,
+  event: { content?: string; done?: true; error?: string },
+  signal?: AbortSignal,
+): Promise<void> {
+  const encoded = `data: ${JSON.stringify(event)}\n\n`;
+  if (Buffer.byteLength(encoded, "utf8") > 256 * 1024) {
+    throw new Error("Help-chat event exceeds its configured limit.");
+  }
+  if (signal?.aborted || res.destroyed || res.writableEnded) {
+    throw new Error("Help-chat response closed.");
+  }
+  await new Promise<void>((resolve, reject) => {
+    const cleanup = () => {
+      res.off("drain", onDrain);
+      res.off("close", onClose);
+      res.off("error", onError);
+      signal?.removeEventListener("abort", onAbort);
+    };
+    const onDrain = () => { cleanup(); resolve(); };
+    const onClose = () => { cleanup(); reject(new Error("Help-chat response closed.")); };
+    const onError = () => { cleanup(); reject(new Error("Help-chat response failed.")); };
+    const onAbort = () => { cleanup(); reject(new Error("Help-chat request cancelled.")); };
+    res.once("drain", onDrain);
+    res.once("close", onClose);
+    res.once("error", onError);
+    signal?.addEventListener("abort", onAbort, { once: true });
+    try {
+      if (res.write(encoded)) {
+        cleanup();
+        resolve();
+      } else if (signal?.aborted) {
+        onAbort();
+      }
+    } catch {
+      cleanup();
+      reject(new Error("Help-chat response failed."));
+    }
+  });
 }
 function abortedOrEnded(res: any): boolean {
   return res.writableEnded === true || res.destroyed === true;

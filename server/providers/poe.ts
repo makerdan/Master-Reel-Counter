@@ -1,36 +1,32 @@
 import OpenAI from "openai";
 import { z } from "zod";
-import { db } from "../db";
-import { sql } from "drizzle-orm";
 import {
   APPROVED_POE_MODELS,
+  HELP_CHAT_LIMITS,
+  POE_MODEL_REGISTRY,
   isApprovedPoeModelId,
+  type PoeCapability,
+  type PoeRegistryEntry,
+  type PoeUseCase,
 } from "./approved-models";
+import { createResponseByteLimitedFetch } from "./bounded-fetch";
+import { recordAiUsage, type AiUsageEvent } from "./ai-usage";
 
 export const POE_ENDPOINT = "https://api.poe.com/v1";
-const MODEL_CACHE_TTL_MS = 5 * 60 * 1000;
 const REQUEST_TIMEOUT_MS = 15_000;
 const MAX_RETRIES = 2;
 const MAX_IN_FLIGHT = 4;
+const MAX_PROVIDER_RESPONSE_BYTES = HELP_CHAT_LIMITS.providerResponseBytes;
 
-export type PoeCapability = "text-chat-stream" | "vision-json";
-export type PoeUseCase = "help-chat" | "label-scan" | "session-scan";
-
-export const SUPPORTED_POE_HEALTH_MODELS = APPROVED_POE_MODELS;
+export type { PoeCapability, PoeUseCase } from "./approved-models";
 
 export type PoeModelHealth = {
   id: string;
   label: string;
-  available: boolean;
+  enabled: boolean;
+  availability: "unknown";
+  routes: PoeRegistryEntry["routes"];
 };
-
-export interface PoeLiveModel {
-  id: string;
-  capabilities: PoeCapability[];
-  contextLimit?: number;
-  maxOutputTokens?: number;
-  privacyClass: "approved";
-}
 
 export interface PoeTextMessage {
   role: "system" | "user" | "assistant";
@@ -60,8 +56,8 @@ export interface PoeTelemetryEvent {
   latencyMs: number;
   status: "success" | "error" | "cancelled";
   retries: number;
-  fallbackState: "none";
-  cacheState: "hit" | "miss" | "not-applicable";
+  fallbackState: string;
+  cacheState: "not-applicable";
   usage: PoeUsage;
   userId: string | null;
 }
@@ -84,6 +80,7 @@ export class PoeProviderError extends Error {
   readonly statusCode: number;
   readonly retryable: boolean;
   readonly retries: number;
+  readonly fallbackEligible: boolean;
 
   constructor(
     code: PoeErrorCode,
@@ -91,6 +88,7 @@ export class PoeProviderError extends Error {
     statusCode: number,
     retryable = false,
     retries = 0,
+    fallbackEligible = false,
   ) {
     super(message);
     this.name = "PoeProviderError";
@@ -98,23 +96,9 @@ export class PoeProviderError extends Error {
     this.statusCode = statusCode;
     this.retryable = retryable;
     this.retries = retries;
+    this.fallbackEligible = fallbackEligible;
   }
 }
-
-const capabilitySchema = z.enum(["text-chat-stream", "vision-json"]);
-const modelSchema = z.object({
-  id: z.string().min(1),
-  capabilities: z.array(z.string()).optional(),
-  input_modalities: z.array(z.string()).optional(),
-  output_modalities: z.array(z.string()).optional(),
-  context_length: z.number().int().positive().optional(),
-  max_output_tokens: z.number().int().positive().optional(),
-  metadata: z.object({ capabilities: z.array(z.string()).optional() }).optional(),
-}).passthrough();
-
-const modelsResponseSchema = z.object({
-  data: z.array(z.unknown()),
-}).passthrough();
 
 const completionSchema = z.object({
   choices: z.array(z.object({
@@ -133,6 +117,7 @@ const streamChunkSchema = z.object({
     delta: z.object({
       content: z.union([z.string(), z.null()]).optional(),
     }).passthrough().optional(),
+    finish_reason: z.string().nullable().optional(),
   }).passthrough()).optional(),
   usage: z.object({
     prompt_tokens: z.number().int().nonnegative().optional(),
@@ -145,97 +130,38 @@ const visionLabelsSchema = z.object({
 }).strict();
 
 const inFlight = { count: 0 };
-let cachedModels: { models: PoeLiveModel[]; expiresAt: number } | null = null;
-
-function modelCacheState(): "hit" | "miss" {
-  return cachedModels && cachedModels.expiresAt > Date.now() ? "hit" : "miss";
-}
-
-function configuredCapabilities(): Map<string, PoeCapability[]> {
-  const raw = process.env.POE_MODEL_CAPABILITIES_JSON;
-  if (!raw) return new Map();
-  try {
-    const parsed: unknown = JSON.parse(raw);
-    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return new Map();
-    const result = new Map<string, PoeCapability[]>();
-    for (const [id, values] of Object.entries(parsed as Record<string, unknown>)) {
-      if (!Array.isArray(values)) continue;
-      const capabilities = values.flatMap((value) => {
-        const parsedCapability = capabilitySchema.safeParse(value);
-        return parsedCapability.success ? [parsedCapability.data] : [];
-      });
-      if (capabilities.length > 0) result.set(id, capabilities);
-    }
-    return result;
-  } catch {
-    return new Map();
-  }
-}
-
-export function parsePoeModelsResponse(payload: unknown): PoeLiveModel[] {
-  const parsed = modelsResponseSchema.safeParse(payload);
-  if (!parsed.success) return [];
-  const configured = configuredCapabilities();
-  const models: PoeLiveModel[] = [];
-  for (const candidate of parsed.data.data) {
-    const model = modelSchema.safeParse(candidate);
-    if (!model.success) continue;
-    if (!isApprovedPoeModelId(model.data.id)) continue;
-    const metadataCapabilities = model.data.metadata?.capabilities ?? [];
-    const declaredCapabilities = [...(model.data.capabilities ?? []), ...metadataCapabilities];
-    const capabilities = [...new Set(
-      [...declaredCapabilities, ...(configured.get(model.data.id) ?? [])]
-        .flatMap((value) => {
-          const parsedCapability = capabilitySchema.safeParse(value);
-          return parsedCapability.success ? [parsedCapability.data] : [];
-        }),
-    )];
-    models.push({
-      id: model.data.id,
-      capabilities,
-      contextLimit: model.data.context_length,
-      maxOutputTokens: model.data.max_output_tokens,
-      privacyClass: "approved",
-    });
-  }
-  return models;
-}
-
-export function getPoeModelHealth(models: PoeLiveModel[]): PoeModelHealth[] {
-  const liveModelIds = new Set(models.map((model) => model.id));
-  return SUPPORTED_POE_HEALTH_MODELS.map((model) => ({
-    ...model,
-    available: liveModelIds.has(model.id),
-  }));
-}
 
 export function selectPoeModel(
-  models: PoeLiveModel[],
   capability: PoeCapability,
+  useCase: PoeUseCase,
   requestedModelId?: string,
-): PoeLiveModel {
+): PoeRegistryEntry {
   if (requestedModelId !== undefined && !isApprovedPoeModelId(requestedModelId)) {
     throw new PoeProviderError("model", "The selected Poe model is not approved.", 400);
   }
-  const eligible = [...models]
+  const required = capability === "text-chat-stream"
+    ? ["textInput", "textOutput", "streamedText"] as const
+    : ["imageInput", "textOutput"] as const;
+  const eligible = Object.values(POE_MODEL_REGISTRY)
     .filter((model) =>
-      isApprovedPoeModelId(model.id) &&
-      model.privacyClass === "approved" &&
-      model.capabilities.includes(capability),
-    );
-  const match = requestedModelId
-    ? eligible.find((model) => model.id === requestedModelId)
-    : eligible.sort((a, b) => a.id.localeCompare(b.id))[0];
+      model.enabled &&
+      model.routes[useCase] &&
+      required.every((name) => model.capabilities[name] === "yes"),
+    )
+    .sort((a, b) => a.priority - b.priority);
+  const match = requestedModelId === undefined
+    ? eligible[0]
+    : eligible.find((model) => model.id === requestedModelId);
   if (!match) {
-    const requestedModelMissing = Boolean(
-      requestedModelId && !models.some((model) => model.id === requestedModelId),
-    );
+    const requested = requestedModelId
+      ? POE_MODEL_REGISTRY[requestedModelId as keyof typeof POE_MODEL_REGISTRY]
+      : undefined;
     throw new PoeProviderError(
-      requestedModelMissing ? "model" : "capability",
+      requested ? "capability" : requestedModelId ? "model" : "capability",
       requestedModelId
-        ? "The selected Poe model is unavailable for this use case."
-        : "No live Poe model satisfies the requested capability.",
-      503,
+        ? "The selected Poe model is disabled or incompatible with this use case."
+        : "No statically approved Poe model satisfies the requested capability.",
+      requestedModelId && !requested ? 400 : 503,
     );
   }
   return match;
@@ -262,20 +188,64 @@ export function validateVisionLabels(content: string, expectedCount: number): st
   return result.data.labels.map((label) => label ?? "");
 }
 
+function validateVisionInput(
+  messages: PoeImageMessage[],
+  expectedLabels: number,
+  limits: PoeRegistryEntry["limits"],
+): void {
+  const maxBytes = "scanInputBytes" in limits ? limits.scanInputBytes : 0;
+  const maxImages = "scanMaxImages" in limits ? limits.scanMaxImages : 0;
+  const maxPromptCharacters = "scanPromptCharacters" in limits ? limits.scanPromptCharacters : 0;
+  if (messages.length !== 1 || messages[0]?.role !== "user") {
+    throw new PoeProviderError("validation", "The scan request is invalid.", 400);
+  }
+  let imageCount = 0;
+  let imageBytes = 0;
+  let promptCharacters = 0;
+  for (const item of messages[0].content) {
+    if (item.type === "text") {
+      promptCharacters += item.text.length;
+      continue;
+    }
+    imageCount++;
+    const match = /^data:image\/(?:jpeg|png|webp);base64,([A-Za-z0-9+/]+={0,2})$/.exec(item.image_url.url);
+    if (!match || match[1].length % 4 !== 0) {
+      throw new PoeProviderError("validation", "The scan image payload is invalid.", 400);
+    }
+    const padding = match[1].endsWith("==") ? 2 : match[1].endsWith("=") ? 1 : 0;
+    imageBytes += (match[1].length / 4) * 3 - padding;
+  }
+  if (
+    imageCount !== expectedLabels ||
+    imageCount > maxImages ||
+    imageBytes > maxBytes ||
+    promptCharacters > maxPromptCharacters
+  ) {
+    throw new PoeProviderError("validation", "The scan request exceeds its configured limits.", 400);
+  }
+}
+
 export function normalizePoeError(error: unknown, retries = 0): PoeProviderError {
   if (error instanceof PoeProviderError) {
-    return new PoeProviderError(error.code, error.message, error.statusCode, error.retryable, retries);
+    return new PoeProviderError(
+      error.code,
+      error.message,
+      error.statusCode,
+      error.retryable,
+      retries,
+      error.fallbackEligible,
+    );
   }
   const status = typeof (error as { status?: unknown })?.status === "number"
     ? (error as { status: number }).status
     : 0;
   if (status === 401) return new PoeProviderError("authentication", "Poe authentication failed.", 503, false, retries);
-  if (status === 402) return new PoeProviderError("quota", "Poe quota is unavailable.", 503, false, retries);
-  if (status === 404) return new PoeProviderError("model", "The selected Poe model is unavailable.", 503, false, retries);
-  if (status === 429) return new PoeProviderError("rate_limit", "Poe is rate limited.", 503, true, retries);
-  if (status >= 500) return new PoeProviderError("upstream", "Poe is temporarily unavailable.", 502, true, retries);
+  if (status === 402) return new PoeProviderError("quota", "Poe quota is unavailable.", 503, false, retries, true);
+  if (status === 404) return new PoeProviderError("model", "The selected Poe model is unavailable.", 503, false, retries, true);
+  if (status === 429) return new PoeProviderError("rate_limit", "Poe is rate limited.", 503, true, retries, true);
+  if (status >= 500) return new PoeProviderError("upstream", "Poe is temporarily unavailable.", 502, false, retries, true);
   if ((error as { name?: string })?.name === "AbortError") {
-    return new PoeProviderError("timeout", "Poe request timed out.", 504, true, retries);
+    return new PoeProviderError("timeout", "Poe request timed out.", 504, false, retries);
   }
   return new PoeProviderError("upstream", "Poe request failed.", 502, false, retries);
 }
@@ -329,24 +299,24 @@ function retryDelay(ms: number, signal?: AbortSignal): Promise<void> {
 }
 
 async function recordUsage(event: PoeTelemetryEvent): Promise<void> {
-  try {
-    await db.execute(sql`
-      INSERT INTO ai_usage_logs
-        (user_id, feature, model, prompt_tokens, completion_tokens, provider, endpoint,
-         route, status, latency_ms, retry_count, fallback_state, cache_state, created_at)
-      VALUES
-        (${event.userId}, ${event.useCase}, ${event.model ?? "unselected"},
-         ${event.usage.promptTokens}, ${event.usage.completionTokens}, ${event.provider},
-         ${event.endpoint}, ${event.useCase}, ${event.status}, ${event.latencyMs},
-         ${event.retries}, ${event.fallbackState}, ${event.cacheState}, NOW())
-    `);
-  } catch {
-    // Telemetry is best effort and must never change the provider result.
-  }
+  const usage: AiUsageEvent = {
+    provider: event.provider,
+    model: event.model,
+    endpoint: event.endpoint,
+    useCase: event.useCase,
+    latencyMs: event.latencyMs,
+    status: event.status,
+    retries: event.retries,
+    fallbackState: event.fallbackState,
+    cacheState: event.cacheState,
+    promptTokens: event.usage.promptTokens,
+    completionTokens: event.usage.completionTokens,
+    userId: event.userId,
+  };
+  await recordAiUsage(usage);
 }
 
 export interface PoeProvider {
-  listModels(forceRefresh?: boolean): Promise<PoeLiveModel[]>;
   streamText(args: {
     messages: PoeTextMessage[];
     useCase: "help-chat";
@@ -372,47 +342,48 @@ export interface PoeProvider {
 }
 
 export type PoeHealthStatus = {
-  apiOnline: boolean;
+  configured: boolean;
+  availability: "unknown";
   models: PoeModelHealth[];
 };
 
-export async function getPoeHealthStatus(
-  provider: PoeProvider = getPoeProvider(),
-): Promise<PoeHealthStatus> {
-  try {
-    const models = await provider.listModels(true);
-    return { apiOnline: true, models: getPoeModelHealth(models) };
-  } catch {
-    return { apiOnline: false, models: getPoeModelHealth([]) };
-  }
+export function getPoeHealthStatus(): PoeHealthStatus {
+  return {
+    configured: Boolean(process.env.POE_API_KEY),
+    availability: "unknown",
+    models: APPROVED_POE_MODELS.map(({ id, label, enabled, routes }) => ({
+      id,
+      label,
+      enabled,
+      availability: "unknown",
+      routes,
+    })),
+  };
 }
 
 class PoeProviderImpl implements PoeProvider {
-  private readonly client: OpenAI | null;
+  private client: OpenAI | null = null;
   private readonly endpoint: string;
 
-  constructor() {
-    this.endpoint = process.env.POE_API_BASE_URL?.replace(/\/+$/, "") || POE_ENDPOINT;
-    this.client = process.env.POE_API_KEY
-      ? new OpenAI({ apiKey: process.env.POE_API_KEY, baseURL: this.endpoint, maxRetries: 0 })
-      : null;
+  constructor(private readonly usageRecorder: typeof recordUsage = recordUsage) {
+    this.endpoint = POE_ENDPOINT;
   }
 
-  async listModels(forceRefresh = false): Promise<PoeLiveModel[]> {
-    if (!this.client) throw errorForConfiguration();
-    if (!forceRefresh && cachedModels && cachedModels.expiresAt > Date.now()) return cachedModels.models;
-    const signal = combineSignals(undefined, REQUEST_TIMEOUT_MS);
+  private getClient(): OpenAI {
+    if (this.client) return this.client;
+    const apiKey = process.env.POE_API_KEY;
+    if (!apiKey) throw errorForConfiguration();
     try {
-      const response = await this.client.models.list({ signal: signal.signal });
-      const models = parsePoeModelsResponse(response);
-      if (models.length === 0) throw new PoeProviderError("validation", "Poe returned no usable models.", 503);
-      cachedModels = { models, expiresAt: Date.now() + MODEL_CACHE_TTL_MS };
-      return models;
-    } catch (error) {
-      throw normalizePoeError(error);
-    } finally {
-      signal.cleanup();
+      this.client = new OpenAI({
+        apiKey,
+        baseURL: this.endpoint,
+        maxRetries: 0,
+        fetch: createResponseByteLimitedFetch(MAX_PROVIDER_RESPONSE_BYTES),
+      });
+    } catch {
+      throw errorForConfiguration();
     }
+    return this.client;
   }
 
   private async acquire(): Promise<void> {
@@ -429,26 +400,50 @@ class PoeProviderImpl implements PoeProvider {
   private async withRetry<T>(
     operation: (signal: AbortSignal) => Promise<T>,
     callerSignal: AbortSignal | undefined,
+    timeoutMs = REQUEST_TIMEOUT_MS,
+    maxRetries = MAX_RETRIES,
   ): Promise<{ value: T; retries: number }> {
     await this.acquire();
     let retries = 0;
+    const deadlineController = new AbortController();
+    const deadlineTimer = setTimeout(() => deadlineController.abort(), timeoutMs);
+    const requestSignal = AbortSignal.any([
+      callerSignal ?? new AbortController().signal,
+      deadlineController.signal,
+    ]);
     try {
       while (true) {
-        const combined = combineSignals(callerSignal, REQUEST_TIMEOUT_MS);
+        if (callerSignal?.aborted) throw cancelledProviderError(retries);
+        if (deadlineController.signal.aborted) {
+          throw new PoeProviderError("timeout", "Poe request timed out.", 504, false, retries);
+        }
+        const combined = combineSignals(requestSignal, timeoutMs);
         try {
           const value = await operation(combined.signal);
           return { value, retries };
         } catch (error) {
           if (callerSignal?.aborted) throw cancelledProviderError(retries);
+          if (deadlineController.signal.aborted) {
+            throw new PoeProviderError("timeout", "Poe request timed out.", 504, false, retries);
+          }
           const normalized = normalizePoeError(error, retries);
-          if (!normalized.retryable || retries >= MAX_RETRIES) throw normalized;
+          if (!normalized.retryable || retries >= maxRetries) throw normalized;
           retries++;
-          await retryDelay(100 * 2 ** retries, callerSignal);
+          try {
+            await retryDelay(100 * 2 ** retries, requestSignal);
+          } catch {
+            if (callerSignal?.aborted) throw cancelledProviderError(retries);
+            if (deadlineController.signal.aborted) {
+              throw new PoeProviderError("timeout", "Poe request timed out.", 504, false, retries);
+            }
+            throw normalized;
+          }
         } finally {
           combined.cleanup();
         }
       }
     } finally {
+      clearTimeout(deadlineTimer);
       this.release();
     }
   }
@@ -468,49 +463,61 @@ class PoeProviderImpl implements PoeProvider {
     abort: () => void;
   }> {
     const startedAt = Date.now();
-    const cacheState = modelCacheState();
-    let model: PoeLiveModel;
-    try {
-      if (args.modelId !== undefined && !isApprovedPoeModelId(args.modelId)) {
-        throw new PoeProviderError("model", "The selected Poe model is not approved.", 400);
-      }
-      const models = await this.listModels();
-      model = selectPoeModel(models, "text-chat-stream", args.modelId);
-    } catch (error) {
-      const normalized = normalizePoeError(error);
-      await recordUsage({
-        provider: "poe", model: null, endpoint: this.endpoint, useCase: args.useCase,
-        latencyMs: Date.now() - startedAt, status: "error", retries: normalized.retries,
-        fallbackState: "none", cacheState,
-        usage: { promptTokens: 0, completionTokens: 0 }, userId: args.userId,
-      });
-      throw normalized;
+    const model = selectPoeModel("text-chat-stream", args.useCase, args.modelId);
+    const inputCharacters = args.messages.reduce((total, message) => total + message.content.length, 0);
+    if (
+      !Number.isInteger(args.maxTokens) ||
+      args.maxTokens < 1 ||
+      args.maxTokens > model.limits.helpChatMaxOutputTokens ||
+      inputCharacters > model.limits.helpChatInputCharacters
+    ) {
+      throw new PoeProviderError("validation", "The help-chat request exceeds its configured limits.", 400);
     }
 
     const abortController = new AbortController();
     const abort = () => abortController.abort();
-    const abortFromCaller = () => abortController.abort();
-    args.signal?.addEventListener("abort", abortFromCaller, { once: true });
     let resolveUsage!: (usage: PoeUsage) => void;
     const usage = new Promise<PoeUsage>((resolve) => { resolveUsage = resolve; });
     let usageValue: PoeUsage = { promptTokens: 0, completionTokens: 0 };
     let settled = false;
-    let retries = 0;
+    let eventCount = 0;
+    let responseBytes = 0;
+    let outputBytes = 0;
+    let finished = false;
 
     const stream = (async function* (provider: PoeProviderImpl) {
+      let acquired = false;
+      let combined: ReturnType<typeof combineSignals> | undefined;
+      let terminalStatus: PoeTelemetryEvent["status"] | undefined;
+      let terminalError: PoeProviderError | undefined;
       try {
-        const result = await provider.withRetry(
-          (signal) => provider.client!.chat.completions.create({
-            model: model.id,
-            messages: args.messages,
-            stream: true,
-            stream_options: { include_usage: true },
-            max_completion_tokens: args.maxTokens,
-          }, { signal: AbortSignal.any([signal, abortController.signal]) }),
-          args.signal,
+        await provider.acquire();
+        acquired = true;
+        // Recheck the static registry immediately before SDK transport.
+        const authorized = selectPoeModel("text-chat-stream", args.useCase, model.id);
+        if (authorized.endpoint !== `${POE_ENDPOINT}/chat/completions`) {
+          throw new PoeProviderError("capability", "The configured Poe endpoint is not approved.", 503);
+        }
+        combined = combineSignals(
+          AbortSignal.any([args.signal ?? new AbortController().signal, abortController.signal]),
+          model.limits.helpChatTimeoutMs,
         );
-        retries = result.retries;
-        for await (const rawChunk of result.value) {
+        const client = provider.getClient();
+        const upstream = await client.chat.completions.create({
+          model: authorized.id,
+          messages: args.messages,
+          stream: true,
+          max_tokens: args.maxTokens,
+        }, { signal: combined.signal, maxRetries: 0 });
+        for await (const rawChunk of upstream) {
+          eventCount++;
+          responseBytes += Buffer.byteLength(JSON.stringify(rawChunk), "utf8");
+          if (
+            eventCount > model.limits.maxStreamEvents ||
+            responseBytes > MAX_PROVIDER_RESPONSE_BYTES
+          ) {
+            throw new PoeProviderError("validation", "Poe exceeded the configured response limit.", 502);
+          }
           const parsed = streamChunkSchema.safeParse(rawChunk);
           if (!parsed.success) throw new PoeProviderError("validation", "Poe returned invalid stream data.", 502);
           const chunkUsage = parsed.data.usage;
@@ -520,38 +527,59 @@ class PoeProviderImpl implements PoeProvider {
               completionTokens: chunkUsage.completion_tokens ?? usageValue.completionTokens,
             };
           }
-          const content = parsed.data.choices?.[0]?.delta?.content;
-          if (content) yield content;
+          const choice = parsed.data.choices?.[0];
+          if (choice?.finish_reason === "stop" || choice?.finish_reason === "length") {
+            finished = true;
+          } else if (choice?.finish_reason) {
+            throw new PoeProviderError("validation", "Poe returned an unsupported terminal state.", 502);
+          }
+          const content = choice?.delta?.content;
+          if (content) {
+            outputBytes += Buffer.byteLength(content, "utf8");
+            if (outputBytes > args.maxTokens * 64) {
+              throw new PoeProviderError("validation", "Poe exceeded the configured output limit.", 502);
+            }
+            yield content;
+          }
         }
-        if (!settled) {
-          settled = true;
-          resolveUsage(usageValue);
-          await recordUsage({
-            provider: "poe", model: model.id, endpoint: provider.endpoint, useCase: args.useCase,
-            latencyMs: Date.now() - startedAt, status: "success", retries,
-            fallbackState: "none", cacheState,
-            usage: usageValue, userId: args.userId,
-          });
+        if (!finished) {
+          throw new PoeProviderError("validation", "Poe stream ended without a completion marker.", 502);
         }
+        terminalStatus = "success";
       } catch (error) {
-        const normalized = normalizePoeError(error, retries);
+        terminalStatus = args.signal?.aborted || abortController.signal.aborted ? "cancelled" : "error";
+        terminalError = terminalStatus === "cancelled"
+          ? new PoeProviderError("cancelled", "Poe request was cancelled.", 499)
+          : normalizePoeError(error);
+        throw terminalError;
+      } finally {
+        if (!terminalStatus) {
+          abortController.abort();
+          terminalStatus = "cancelled";
+        }
+        combined?.cleanup();
+        if (acquired) provider.release();
         if (!settled) {
           settled = true;
           resolveUsage(usageValue);
-          await recordUsage({
-            provider: "poe", model: model.id, endpoint: provider.endpoint, useCase: args.useCase,
-            latencyMs: Date.now() - startedAt, status: abortController.signal.aborted ? "cancelled" : "error",
-            retries: normalized.retries, fallbackState: "none", cacheState: "hit",
-            usage: usageValue, userId: args.userId,
+          await provider.usageRecorder({
+            provider: "poe",
+            model: model.id,
+            endpoint: model.endpoint,
+            useCase: args.useCase,
+            latencyMs: Date.now() - startedAt,
+            status: terminalStatus,
+            retries: 0,
+            fallbackState: "none",
+            cacheState: "not-applicable",
+            usage: usageValue,
+            userId: args.userId,
           });
         }
-        if (!abortController.signal.aborted) throw normalized;
-      } finally {
-        args.signal?.removeEventListener("abort", abortFromCaller);
       }
     })(this);
 
-    return { model: model.id, retries, usage, stream, abort };
+    return { model: model.id, retries: 0, usage, stream, abort };
   }
 
   async completeVision(args: {
@@ -563,19 +591,39 @@ class PoeProviderImpl implements PoeProvider {
     userId: string | null;
   }): Promise<{ model: string; retries: number; labels: string[] }> {
     const startedAt = Date.now();
-    const cacheState = modelCacheState();
-    let model: PoeLiveModel | undefined;
+    let model: PoeRegistryEntry | undefined;
     let retries = 0;
     try {
-      model = selectPoeModel(await this.listModels(), "vision-json");
+      model = selectPoeModel("vision-json", args.useCase);
+      const scanMaxOutputTokens = "scanMaxOutputTokens" in model.limits
+        ? model.limits.scanMaxOutputTokens
+        : 0;
+      validateVisionInput(args.messages, args.expectedLabels, model.limits);
+      if (
+        !Number.isInteger(args.expectedLabels) ||
+        args.expectedLabels < 1 ||
+        !Number.isInteger(args.maxTokens) ||
+        args.maxTokens < 1 ||
+        args.maxTokens > scanMaxOutputTokens
+      ) {
+        throw new PoeProviderError("validation", "The scan request exceeds its configured limits.", 400);
+      }
       const result = await this.withRetry(
-        (signal) => this.client!.chat.completions.create({
-          model: model!.id,
-          messages: args.messages as never,
-          response_format: { type: "json_object" },
-          max_tokens: args.maxTokens,
-        }, { signal }),
+        (signal) => {
+          // Recheck the static registry immediately before SDK transport.
+          const authorized = selectPoeModel("vision-json", args.useCase, model!.id);
+          if (authorized.endpoint !== `${POE_ENDPOINT}/chat/completions`) {
+            throw new PoeProviderError("capability", "The configured Poe endpoint is not approved.", 503);
+          }
+          return this.getClient().chat.completions.create({
+            model: authorized.id,
+            messages: args.messages as never,
+            max_tokens: args.maxTokens,
+          }, { signal, maxRetries: 0 });
+        },
         args.signal,
+        "scanTimeoutMs" in model.limits ? model.limits.scanTimeoutMs : REQUEST_TIMEOUT_MS,
+        "scanMaxAttempts" in model.limits ? model.limits.scanMaxAttempts - 1 : 0,
       );
       retries = result.retries;
       const parsed = completionSchema.safeParse(result.value);
@@ -583,10 +631,10 @@ class PoeProviderImpl implements PoeProvider {
       const content = parsed.data.choices[0]?.message.content;
       if (typeof content !== "string") throw new PoeProviderError("validation", "Poe returned invalid response data.", 502);
       const labels = validateVisionLabels(content, args.expectedLabels);
-      await recordUsage({
+      await this.usageRecorder({
         provider: "poe", model: model.id, endpoint: this.endpoint, useCase: args.useCase,
         latencyMs: Date.now() - startedAt, status: "success", retries,
-        fallbackState: "none", cacheState,
+        fallbackState: "none", cacheState: "not-applicable",
         usage: {
           promptTokens: parsed.data.usage?.prompt_tokens ?? 0,
           completionTokens: parsed.data.usage?.completion_tokens ?? 0,
@@ -596,10 +644,10 @@ class PoeProviderImpl implements PoeProvider {
       return { model: model.id, retries, labels };
     } catch (error) {
       const normalized = normalizePoeError(error, retries);
-      await recordUsage({
+      await this.usageRecorder({
         provider: "poe", model: model?.id ?? null, endpoint: this.endpoint, useCase: args.useCase,
         latencyMs: Date.now() - startedAt, status: args.signal?.aborted ? "cancelled" : "error",
-        retries: normalized.retries, fallbackState: "none", cacheState: cachedModels ? "hit" : "miss",
+        retries: normalized.retries, fallbackState: "none", cacheState: "not-applicable",
         usage: { promptTokens: 0, completionTokens: 0 }, userId: args.userId,
       });
       throw normalized;
@@ -607,13 +655,16 @@ class PoeProviderImpl implements PoeProvider {
   }
 }
 
-let provider: PoeProvider = new PoeProviderImpl();
+let provider: PoeProvider | undefined;
 
-export function createPoeProvider(): PoeProvider {
-  return new PoeProviderImpl();
+export function createPoeProvider(
+  options: { recordUsage?: typeof recordUsage } = {},
+): PoeProvider {
+  return new PoeProviderImpl(options.recordUsage);
 }
 
 export function getPoeProvider(): PoeProvider {
+  provider ??= new PoeProviderImpl();
   return provider;
 }
 

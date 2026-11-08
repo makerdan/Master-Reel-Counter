@@ -177,6 +177,8 @@ export function forEachTask(root, visit) {
 }
 
 export function readV2Registry(root, taskId, taskScoped = taskId !== undefined) {
+  invariant(!existsSync(safePath(root, V2_STAGE)),
+    "BLOCKED: incomplete registry migration requires recovery");
   const descriptor = activeDescriptor(root);
   invariant(descriptor && descriptor.manifest === `${V2_DIRECTORY}/manifest.json`,
     "invalid active registry manifest");
@@ -565,6 +567,90 @@ export function migrateV1(root, { beforeSwitch } = {}) {
   }, null, 2)}\n`);
   return { status: "MIGRATED", tasks: taskCount, tombstones: tombstoneCount,
     sourceSha256: source.sha256, sourceBytes: source.bytes, check: "maintenance migration; not a task-tier PASS" };
+}
+
+// Owner-directed reconciliation, not task admission. Only absent identities may
+// be imported; an existing identity must already contain the complete source
+// chain. Never rewrite a seal, event, binding, archive, or migration descriptor.
+export function importLegacyTasks(root, sourcePath, expectedHash, { afterFile } = {}) {
+  invariant(isV2(root), "legacy import requires partitioned destination storage");
+  invariant(HEX.test(expectedHash ?? ""), "explicit legacy source SHA-256 required");
+  const source = safePath(root, sourcePath);
+  invariant(statSync(source).isFile() && statSync(source).size <= 256 * 1024 * 1024,
+    "legacy import source must be a regular file at most 256 MiB");
+  const bytes = readFileSync(source);
+  invariant(hash(bytes) === expectedHash, "legacy import source digest mismatch");
+  const legacy = validateRegistry(JSON.parse(bytes.toString("utf8")));
+  const stage = safePath(root, V2_STAGE);
+  const journalPath = safePath(root, `${V2_STAGE}/legacy-import.json`);
+  const pending = existsSync(stage)
+    ? JSON.parse(readFileSync(journalPath, "utf8")) : null;
+  invariant(!pending || (pending.kind === "legacy-history-import" &&
+    pending.sourceHash === expectedHash && Array.isArray(pending.ids) &&
+    pending.ids.every((id) => ID.test(id) && legacy.tasks[id])),
+  "different or invalid registry import pending");
+  if (!pending) validateV2Store(root);
+  const ids = pending ? [...pending.ids] : [];
+  for (const [id, record] of Object.entries(legacy.tasks)) {
+    for (const event of record.history) {
+      pins(root, event.state.pin);
+      if (event.state.spec?.guardContract)
+        regressionContract(root, safePath, event.state.spec.guardContract);
+    }
+    if (pending?.ids.includes(id)) continue;
+    const prior = readTask(root, id);
+    if (prior) {
+      invariant(record.history.length <= prior.record.history.length &&
+        stable(record.history) === stable(prior.record.history.slice(0, record.history.length)),
+      `legacy import conflicts with existing task history: ${id}`);
+    } else {
+      invariant(!pending, "legacy import plan changed during recovery");
+      ids.push(id);
+    }
+  }
+  const files = new Map();
+  for (const id of ids) {
+    const record = legacy.tasks[id];
+    const last = record.history.at(-1).state;
+    const claimHash = last.claim === undefined ? undefined : hash(last.claim);
+    record.history.forEach((event, index) => files.set(
+      `${taskBase(id)}/events/${pad(index)}.json`, `${JSON.stringify(event)}\n`));
+    files.set(`${taskBase(id)}/manifest.json`, `${JSON.stringify({
+      schemaVersion: ACTIVE_VERSION, id, tombstone: true, eventCount: record.history.length,
+      headDigest: record.history.at(-1).digest, ...(claimHash ? { claimHash } : {}),
+    })}\n`);
+    files.set(`identities/${id.slice(0, 2)}/${id}.json`,
+      `${JSON.stringify({ schemaVersion: ACTIVE_VERSION, id, tombstone: true })}\n`);
+    if (claimHash) {
+      const path = `claims/${claimHash.slice(0, 2)}/${claimHash}.json`;
+      invariant(!files.has(path), "duplicate legacy import claim");
+      files.set(path, `${JSON.stringify({ schemaVersion: 1, id, claimHash })}\n`);
+    }
+  }
+  // Check every collision before writing anything. On recovery, only exact
+  // source-derived bytes are accepted, including any partially copied files.
+  for (const [path, content] of files) {
+    const target = dir(root, path);
+    if (existsSync(target)) invariant(statSync(target).isFile() &&
+      readFileSync(target, "utf8") === content, `legacy import file collision: ${path}`);
+  }
+  if (ids.length === 0 && !pending)
+    return { status: "UNCHANGED", imported: 0, sourceHash: expectedHash };
+  if (!pending) atomicWrite(root, `${V2_STAGE}/legacy-import.json`,
+    `${JSON.stringify({ kind: "legacy-history-import", sourceHash: expectedHash, ids })}\n`);
+  let copied = 0;
+  for (const [path, content] of files) {
+    const target = dir(root, path);
+    if (!existsSync(target)) atomicWrite(root, `${V2_DIRECTORY}/${path}`, content);
+    afterFile?.(++copied);
+  }
+  validateV2Store(root);
+  for (const id of ids) invariant(
+    stable(readTask(root, id).record) === stable(legacy.tasks[id]),
+    `legacy import verification failed: ${id}`);
+  rmSync(stage, { recursive: true });
+  return { status: "IMPORTED", imported: ids.length, ids, sourceHash: expectedHash,
+    check: "history preservation maintenance; not a task-tier PASS" };
 }
 
 function compareTaskHistory(base, candidate, id) {

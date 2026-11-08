@@ -196,8 +196,14 @@ export default function AdminTab(props: AdminTabProps) {
 
 
   const { data: aiHealthData } = useQuery<{
-    apiOnline: boolean;
-    models: Array<{ id: string; label: string; available: boolean }>;
+    configured: boolean;
+    availability: "unknown";
+    models: Array<{
+      id: string;
+      label: string;
+      enabled: boolean;
+      availability: "unknown";
+    }>;
   }>({
     queryKey: ["/api/admin/ai-health"],
     queryFn: async () => {
@@ -963,13 +969,13 @@ export default function AdminTab(props: AdminTabProps) {
                       <p className="text-[11px] font-semibold text-muted-foreground uppercase tracking-wide">AI Services</p>
                       <Badge
                         variant="outline"
-                        className={aiHealthData?.apiOnline
-                          ? "border-green-300 text-green-600 dark:border-green-700 dark:text-green-400"
-                          : "border-destructive/40 text-destructive"}
+                        className="border-muted-foreground/30 text-muted-foreground"
                         data-testid="badge-ai-api-status"
-                        aria-label={`Poe API ${aiHealthData?.apiOnline ? "online" : "unavailable"}`}
+                        aria-label={`Poe configuration ${aiHealthData?.configured ? "present" : "missing"}; availability unknown`}
                       >
-                        {aiHealthData?.apiOnline ? "API online" : "API unavailable"}
+                        {aiHealthData
+                          ? `${aiHealthData.configured ? "Configured" : "Not configured"}; availability unknown`
+                          : "Status unknown"}
                       </Badge>
                     </div>
                     <div className="flex flex-wrap gap-2" role="list" aria-label="Supported AI models">
@@ -977,25 +983,23 @@ export default function AdminTab(props: AdminTabProps) {
                         { id: "Gemini-3.1-Pro", label: "Gemini 3.1 Pro" },
                         { id: "Claude-Sonnet-4.5", label: "Claude Sonnet 4.5" },
                       ].map((model) => {
-                        const available = aiHealthData?.models.some(
-                        (liveModel: any) => liveModel.id === model.id && liveModel.available,
-                        ) ?? false;
+                        const status = aiHealthData?.models.find(
+                          (configuredModel) => configuredModel.id === model.id,
+                        );
                         return (
                           <Badge
                             key={model.id}
                             variant="outline"
                             role="listitem"
-                            className={available
-                              ? "border-green-300 text-green-600 dark:border-green-700 dark:text-green-400"
-                              : "border-destructive/40 text-destructive"}
+                            className="border-muted-foreground/30 text-muted-foreground"
                             data-testid={`badge-ai-model-${model.id}`}
-                            aria-label={`${model.label}: ${available ? "available" : "unavailable"}`}
+                            aria-label={`${model.label}: availability unknown`}
                           >
                             <span
-                              className={`mr-1.5 inline-block h-1.5 w-1.5 rounded-full ${available ? "bg-green-500" : "bg-destructive"}`}
+                              className="mr-1.5 inline-block h-1.5 w-1.5 rounded-full bg-muted-foreground"
                               aria-hidden="true"
                             />
-                            {model.label}
+                            {model.label} · {!status ? "status unknown" : status.enabled ? "enabled" : "disabled"}
                           </Badge>
                         );
                       })}

@@ -3917,7 +3917,6 @@ describe("account capability route guard", () => {
 describe("authenticated Poe route contracts", () => {
   function stubProvider(overrides: Partial<PoeProvider> = {}): PoeProvider {
     return {
-      listModels: async () => [],
       streamText: async () => ({
         model: "stub-text",
         retries: 0,
@@ -4204,7 +4203,13 @@ describe("authenticated Poe route contracts", () => {
 });
 
 describe("Admin AI health route contract", () => {
-  test("returns independent API and exact supported-model health", async () => {
+  test("returns configured registry metadata with unknown availability and no Poe traffic", async () => {
+    const originalFetch = globalThis.fetch;
+    let upstreamRequests = 0;
+    globalThis.fetch = async () => {
+      upstreamRequests++;
+      throw new Error("admin health must not make provider requests");
+    };
     let statusCode = 0;
     let body: unknown;
     const response = {
@@ -4219,52 +4224,33 @@ describe("Admin AI health route contract", () => {
       },
     } as any;
 
-    await createAdminAiHealthHandler({
-      listModels: async () => [
-        { id: "Gemini-3.1-Pro", capabilities: [], privacyClass: "approved" },
-        { id: "unrelated-provider-model", capabilities: [], privacyClass: "approved" },
-      ],
-      streamText: async () => {
-        throw new Error("not used");
-      },
-      completeVision: async () => {
-        throw new Error("not used");
-      },
-    })({} as any, response, (() => {}) as any);
-
-    assert.equal(statusCode, 0);
-    assert.deepEqual(body, {
-      apiOnline: true,
-      models: [
-        { id: "Gemini-3.1-Pro", label: "Gemini 3.1 Pro", available: true },
-        { id: "Claude-Sonnet-4.5", label: "Claude Sonnet 4.5", available: false },
-      ],
-    });
-  });
-
-  test("returns both supported models unavailable when the provider fails", async () => {
-    let body: any;
-    const response = {
-      setHeader: () => {},
-      json(payload: unknown) {
-        body = payload;
-      },
-    } as any;
-
-    await createAdminAiHealthHandler({
-      listModels: async () => {
-        throw new PoeProviderError("upstream", "safe", 502);
-      },
-      streamText: async () => {
-        throw new Error("not used");
-      },
-      completeVision: async () => {
-        throw new Error("not used");
-      },
-    })({} as any, response, (() => {}) as any);
-
-    assert.equal(body.apiOnline, false);
-    assert.deepEqual(body.models.map((model: any) => model.available), [false, false]);
+    try {
+      await createAdminAiHealthHandler()({} as any, response, (() => {}) as any);
+      assert.equal(statusCode, 0);
+      assert.deepEqual(body, {
+        configured: Boolean(process.env.POE_API_KEY),
+        availability: "unknown",
+        models: [
+          {
+            id: "Gemini-3.1-Pro",
+            label: "Gemini 3.1 Pro",
+            enabled: true,
+            availability: "unknown",
+            routes: { "help-chat": true, "label-scan": false, "session-scan": false },
+          },
+          {
+            id: "Claude-Sonnet-4.5",
+            label: "Claude Sonnet 4.5",
+            enabled: true,
+            availability: "unknown",
+            routes: { "help-chat": true, "label-scan": true, "session-scan": true },
+          },
+        ],
+      });
+      assert.equal(upstreamRequests, 0);
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
   });
 });
 

@@ -1,9 +1,0 @@
-{
-  "schemaVersion": 2,
-  "format": "partitioned",
-  "manifest": "docs/validation/unified-registry-v2/manifest.json",
-  "source": {
-    "sha256": "e8aae85678fa139144d33d7a1bcafcf749d0f8d3230b381c27736afa55612f53",
-    "bytes": 49133017
-  }
-}

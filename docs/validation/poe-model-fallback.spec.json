@@ -1,0 +1,45 @@
+{
+  "claim": "poe-static-registry-and-help-chat-fallback",
+  "title": "Keep Poe model use fixed and keep help chat available during provider outages",
+  "scope": "Reconcile the Poe adapter with the canonical Poe Setup contract. Remove all runtime, startup, health, administrator, setup, probe, refresh and inference use of Poe's full model catalogue, its cache, POE_MODEL_CAPABILITIES_JSON and runtime Poe endpoint overrides. Keep exactly Gemini-3.1-Pro and Claude-Sonnet-4.5 in the one source-owned Poe registry; declare route capability, endpoint, limits, data use, documentation evidence and review/failure policy per model. Route help-chat through Poe primary and one separate, lazy Replit AI managed text adapter on eligible failures only, with a shared bounded deadline, one attempt per provider, one-way transition, concurrency and cancellation controls, validated SSE terminal behavior, and no provider mixing after output begins. Keep the existing authenticated/approved help context and scanner authorization and exact-count structured-label contracts; do not add Replit vision fallback. Change Admin status to static configured metadata plus unknown observed availability, without Poe traffic on page load or paid probes. Update provider, route and browser regression tests and AI routing documentation. Preserve current audio/image behavior and the unmounted legacy chat registration. Capability evidence captured 2026-11-07: Poe's OpenAI-compatible API documentation identifies https://api.poe.com/v1/chat/completions, streaming and max_tokens support, examples Gemini-3.1-Pro, and the model-reference example Claude-Sonnet-4.5 with text/image input modalities; use only that model's documented image capability and do not rely on response_format, which Poe documents as ignored. Replit's current Replit AI Integrations documentation lists OpenAI gpt-4o-mini for text and managed credentials/credit billing; use existing AI_INTEGRATIONS_OPENAI_API_KEY and AI_INTEGRATIONS_OPENAI_BASE_URL server configuration. Data sent is limited to bounded user help-chat messages and the public approved help source; no private warehouse images or other provider-specific state. App-owned limits: 20 seconds total request deadline, 4 concurrent help-chat operations, at most 1 Poe request and 1 Replit fallback request, maximum 512 generated tokens per adapter, maximum 16,000 input characters across bounded messages, 256 KiB provider response/event budget, and no retry after ambiguous transmission. No provider calls or paid tests for validation.",
+  "tier": "test-heavy",
+  "why": "Provider transport, authenticated SSE, scanner contracts, Admin status and browser assertions all change; test-heavy is the lightest registered tier that includes the required unit and browser workloads.",
+  "coverage": "docs/validation/manifest.json test-heavy registers typecheck, unit-tests (including server/__tests__/poe-provider.test.ts, server/__tests__/ai-provider-safety.test.ts, server/__tests__/help-chat-bounds.test.ts and server/__tests__/routes.test.ts), and browser-tests (including tests/settings-admin-account-management.spec.ts and tests/help-guide.spec.ts), plus startup and boundary checks. After admission, set TASK_ID and TASK_PLAN_FILE to the generated task UUID and plan path, then run npm run gate:run -- --tier test-heavy.",
+  "approval": {
+    "reference": "Assigned task 1100 and its owner-approved scope in the active conversation",
+    "direction": "Reconcile Poe models and chatbot fallback within the complete approved scope; no paid provider validation, deployment, credential rotation, or unrelated gate maintenance",
+    "applicability": "This plan preserves the approved model IDs and route scope; implementation and validation proceed only after this local task is provisioned, bound and guarded."
+  },
+  "ignoredBaselines": [],
+  "ownedBaselines": [],
+  "assertions": [
+    {
+      "requirement": "R1 static Poe authority",
+      "check": "Provider tests prove initialization, health, text and vision never issue catalogue requests; environment/provider/saved inputs cannot expand IDs or capabilities; unknown, disabled and incompatible models fail before transport."
+    },
+    {
+      "requirement": "R2 safe fallback",
+      "check": "Deterministic provider stubs prove eligible Poe outage/quota/exhausted rate-limit/model-unavailable failures transition once to Replit, while auth/configuration/input/policy/cancellation/unsupported-capability/ambiguous-send failures do not; dual failure produces one stable terminal error."
+    },
+    {
+      "requirement": "R3 stream and request lifecycle",
+      "check": "Controlled stream ordering proves fallback is only before first validated Poe content, no provider output is mixed or wins late, terminal success follows confirmed completion, and deadlines, event/byte limits, backpressure, cancellation and capacity cleanup cover full stream consumption."
+    },
+    {
+      "requirement": "R4 Admin and scanners",
+      "check": "Route and browser assertions retain the exact two labels, show configured versus unknown availability without health traffic, and preserve exact-count structured scanner labels, ordering and authorization for both scanner routes."
+    },
+    {
+      "requirement": "R5 configuration, privacy and telemetry",
+      "check": "Fake-credential tests prove missing managed configuration fails safely, fallback payload contains only bounded application-owned help context, provider outcomes and fallback reasons are recorded without prompts/secrets, and Poe/Replit model/capability authority remains separate."
+    }
+  ],
+  "regression": {
+    "form": "normal",
+    "material": true,
+    "rationale": "This changes existing provider authorization, privacy boundaries, retry/fallback behavior, streaming lifecycle, scanner compatibility, and administrator availability reporting; failures could cause unauthorized provider requests, duplicated disclosure, mixed or falsely successful responses, or incorrect scans.",
+    "covers": "R1 catalogue discovery and mutable capability claims bypass static selection; R2 Poe failures either fail to fall back or incorrectly replay/bypass policy; R3 streaming races, resource leaks and false success; R4 misleading Admin availability and scanner contract damage; R5 cross-provider privacy/telemetry leaks and unchecked managed configuration.",
+    "testLocation": "server/__tests__/poe-provider.test.ts static registry and transport authorization; server/__tests__/ai-provider-safety.test.ts one-way fallback eligibility; server/__tests__/help-chat-bounds.test.ts cancellation and limits; server/__tests__/routes.test.ts scanner/Admin contracts; tests/settings-admin-account-management.spec.ts configured-versus-unknown status; tests/help-guide.spec.ts successful help flow.",
+    "assertion": "Provider transport spies assert zero catalogue calls and no network dispatch for unknown/disabled/incompatible selections; route stubs table-test each fallback class and count provider calls; controlled delayed/erroring streams assert no fallback after first Poe content, no mixed or late output, one terminal state, bounded sizes/deadlines, and released capacity/listeners; Admin assertions require unknown rather than guessed availability and no upstream requests; scanner assertions preserve exact result counts/order/auth; privacy and telemetry assertions reject prompts, secrets, private images, and unbounded provider details."
+  }
+}
