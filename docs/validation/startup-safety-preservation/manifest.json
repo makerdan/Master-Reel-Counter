@@ -1,0 +1,222 @@
+{
+  "schemaVersion": 1,
+  "kind": "INACTIVE_REFERENCE_ONLY",
+  "sourceCommit": "cb2c9dd86d17589fc278eb898278e19046b0e99c",
+  "sourceTree": "8cf12543ab729dd4b42b231cc07c17c341a0df43",
+  "baseCommit": "a24604db2f875d51d29e5324e20d9049659b978c",
+  "mainCommit": "d06339a36a292ac0df06ad8e6facb546197007a8",
+  "originalFullPatchSha256": "c23fda5027b2447fff6a865559995658ba3df4bceac016f6182c027b82e0d94a",
+  "taskId": "e55d5093-2bf0-4e6b-8b46-f40852ae96e6",
+  "originalPlanRevision": 1,
+  "originalPlanHash": "707ae2da8ea3821946bed7a9cb0d32802d48fde2fd32365e60142fd86c00b26c",
+  "originalWorkloadHash": "b97e7282b502b201b5dbce053c829127ef14266c924b0389eaf253ecbcd358a5",
+  "originalTier": "test-heavy",
+  "originalRunIds": [
+    "9da2d0b7-661c-404f-b18b-7b75c6f6818d",
+    "4b1dceb6-082f-46b9-8563-7cfea3248c51",
+    "441383a3-92a5-4089-a77f-7919c2ac3047"
+  ],
+  "unitDiagnostic": {
+    "passed": 332,
+    "failed": 1
+  },
+  "positiveLifecycleAcceptanceRuns": 0,
+  "runtimeActivation": "NOT_ESTABLISHED",
+  "files": [
+    {
+      "path": "runtime-changes.patch",
+      "bytes": 53612,
+      "sha256": "c2668f4931b91acbb892a75d7efadadb2ff2c68409e3347f80bad3a397bc3512"
+    },
+    {
+      "path": "original-plan.md",
+      "bytes": 6210,
+      "sha256": "707ae2da8ea3821946bed7a9cb0d32802d48fde2fd32365e60142fd86c00b26c"
+    },
+    {
+      "path": "original-handoff.md",
+      "bytes": 8975,
+      "sha256": "3fe5948359cf2cae42e9fc530e3aabaa72c05785b3d655c2def7044165645110"
+    },
+    {
+      "path": "evidence/9da2d0b7-661c-404f-b18b-7b75c6f6818d.jsonl",
+      "bytes": 8378,
+      "sha256": "0d10d5741b5844968a7f8f206dcf5fe6ac978e5babe7a5ba79f23e1a1804e7b5",
+      "original": ".local/failure-gate-unified/runs/9da2d0b7-661c-404f-b18b-7b75c6f6818d.jsonl"
+    },
+    {
+      "path": "evidence/9da2d0b7-661c-404f-b18b-7b75c6f6818d.tests.json",
+      "bytes": 2781,
+      "sha256": "75a9f4594b4c0009d1dfd3cd661fb0c570ad1320939975f5cbfb01548547ef8c",
+      "original": ".local/failure-gate-unified/runs/9da2d0b7-661c-404f-b18b-7b75c6f6818d.tests.json"
+    },
+    {
+      "path": "evidence/4b1dceb6-082f-46b9-8563-7cfea3248c51.jsonl",
+      "bytes": 8715,
+      "sha256": "110540144beb7caa553f036812653a12becb90489149ea6b8a0bf96f32dda488",
+      "original": ".local/failure-gate-unified/runs/4b1dceb6-082f-46b9-8563-7cfea3248c51.jsonl"
+    },
+    {
+      "path": "evidence/441383a3-92a5-4089-a77f-7919c2ac3047.jsonl",
+      "bytes": 5848,
+      "sha256": "db79b8147d805921a29dead870dfb88c834ae668c88df9b0cc0dd9e03a430aae",
+      "original": ".local/failure-gate-unified/runs/441383a3-92a5-4089-a77f-7919c2ac3047.jsonl"
+    },
+    {
+      "path": "evidence/441383a3-92a5-4089-a77f-7919c2ac3047.tests.json",
+      "bytes": 827,
+      "sha256": "904a6af1117245bc75f4f7d01d3df9fb0afce34f02d3ef4e398733004e55314a",
+      "original": ".local/failure-gate-unified/runs/441383a3-92a5-4089-a77f-7919c2ac3047.tests.json"
+    }
+  ],
+  "sourceFiles": [
+    {
+      "path": ".replit",
+      "base": {
+        "blob": "169698e3f9d2e081ab0d4ca73a4f3530fa6c53ef",
+        "sha256": "d67b87082ccbf815b03d6c35ae2e9fb2ee926524eb5531ca79913052e44834e3",
+        "bytes": 2393
+      },
+      "source": {
+        "blob": "d60cca7e95fa9aebd1fe715c2455004ea23649b3",
+        "sha256": "72183d90f1d5e4e86b8aa75b886fe86576c118ffb0cb158020c820338485fd1b",
+        "bytes": 2370
+      }
+    },
+    {
+      "path": "playwright.config.ts",
+      "base": {
+        "blob": "07766a0316bbd6472ac4b206e2942738e474366e",
+        "sha256": "faafa296c98c540dce15adcc3831d08e73febc273c7144a57d0ae894df713131",
+        "bytes": 2854
+      },
+      "source": {
+        "blob": "67ca66aef4cebe52bdd8724fc68863a4856de892",
+        "sha256": "e81fdfd03dc99bdadba20290f99b090e3862c38fc150887961bde58522d682f6",
+        "bytes": 3257
+      }
+    },
+    {
+      "path": "scripts/__tests__/dev-supervisor.test.mjs",
+      "base": {
+        "blob": "5e5c6d7ded9e2e9f2d37d33eb7898c8993aa8363",
+        "sha256": "c1094cab2ed8cdc979184591eef890871941047fb7b464b10d9ed7e276944237",
+        "bytes": 4246
+      },
+      "source": {
+        "blob": "beaf7902eb7a7be26ddf5b7ccb05aa8ac41c603b",
+        "sha256": "b8bc20af9dbbf08dae5e9c49539e4e206cc5841b38d4f0a5d5295954da4f8284",
+        "bytes": 7523
+      }
+    },
+    {
+      "path": "scripts/__tests__/github-actions-empty-database.test.mjs",
+      "base": {
+        "blob": "3dd054c80eb87607c2bf7e532463df8c534a9173",
+        "sha256": "b7da28fc6c2853a7b71a5130893e1c923db1e6d9d6f8753da8fa74394348d158",
+        "bytes": 48776
+      },
+      "source": {
+        "blob": "46a919a2743f8c246306bcbaeb76a2eaf5acbf64",
+        "sha256": "634318e57f098f17adeb61c754f8c02a1d3566f04f7e1dd343d1476f838d26bd",
+        "bytes": 48840
+      }
+    },
+    {
+      "path": "scripts/__tests__/playwright-config-coverage.test.mjs",
+      "base": {
+        "blob": "282c1afee5743f844640345eee7fe8d8b12cea04",
+        "sha256": "b241e1d0bd1414bdcd32c1ee2eaa088786d7cf0b35bf3b6dda1ec746aecfd66e",
+        "bytes": 8895
+      },
+      "source": {
+        "blob": "f54a9e460b0d065915316f7899cfdd65fb19a1df",
+        "sha256": "5a652eff76969c176dfe704fe457d4d27efb14f04f31bb89bb7463e42f4d758a",
+        "bytes": 9258
+      }
+    },
+    {
+      "path": "scripts/dev-supervisor.mjs",
+      "base": {
+        "blob": "7de34dedf0dd80515aac49c658f180c89983bbdb",
+        "sha256": "d9fc98523dc793f83e986cc36f784f6d5f9d4ab84a40af925dd9cb653224075f",
+        "bytes": 4760
+      },
+      "source": {
+        "blob": "e787039c78e83afb7b110d2b9e9ddbffc50db9e1",
+        "sha256": "111a2a94c107cdc1bf45f872aa5b25602ef639c02e0e71ea0e87d45991f55cc1",
+        "bytes": 5730
+      }
+    },
+    {
+      "path": "scripts/free-ports.mjs",
+      "base": {
+        "blob": "509a52d145c49b3233ef628e3efa36c7f61567f0",
+        "sha256": "3cc5d359ab5fd6141da0feda7760643d20747ec99e55e6f209bc804c9cddcd0f",
+        "bytes": 11114
+      },
+      "source": {
+        "blob": "f5aaf9822ee5910c058f01477e6dd87689c5be25",
+        "sha256": "3e82bc48f14befbd798753370a5930b02bcb8a74224143a5ee2205da3ba18c46",
+        "bytes": 1175
+      }
+    },
+    {
+      "path": "scripts/lib/backend-health.mjs",
+      "base": null,
+      "source": {
+        "blob": "11b2bbec5439748ac1c948aed139537a84f06090",
+        "sha256": "f34a66fc13ddc11171dc1db116267f95ecedb5fc3796c4e25a680ae5d08b932a",
+        "bytes": 1839
+      }
+    },
+    {
+      "path": "scripts/lib/owned-process-group.mjs",
+      "base": {
+        "blob": "35439d906268afec0423721fb69015de750d0b8c",
+        "sha256": "1f61c8701ab2cbbba309eb02c92e00753c72ddf0847710400e23f5d63aac8d49",
+        "bytes": 8390
+      },
+      "source": {
+        "blob": "9eab7c71ea2295e389a30c2265b6c9212899d3a0",
+        "sha256": "0036e13cc28840b730e2f87ad7a578eed328658810bcc0ca25974a07beef8930",
+        "bytes": 11101
+      }
+    },
+    {
+      "path": "scripts/lib/port-inventory.mjs",
+      "base": null,
+      "source": {
+        "blob": "df437cf67afaa0c654ba2457b2746b4865e65dd2",
+        "sha256": "0fd6702801eaab0db33f060108ffb869d1b027454f03fc5eba473ce6812a6f99",
+        "bytes": 2124
+      }
+    },
+    {
+      "path": "scripts/port-authority-test.mjs",
+      "base": {
+        "blob": "b67fc350c5940b0802fb2dd4880188dcadafeccc",
+        "sha256": "b81310b3599a9c4626ec016f7d6b05ba80e1dd0c0e06509ce2c4a264e326e04f",
+        "bytes": 10781
+      },
+      "source": {
+        "blob": "77221bdbcfc09430c07c12949d114dfb7d432540",
+        "sha256": "0da1f1cf07f5eb263c797bf4cd18042beeb6dea4ca6b8a7894fd40a387013051",
+        "bytes": 11866
+      }
+    },
+    {
+      "path": "scripts/startup-smoke.sh",
+      "base": {
+        "blob": "df4fb9ef6c55c161c8a9b6418904d4f3ea5937c3",
+        "sha256": "6e0a6e2e6a94c3e3e3ff5b14e6be64c27038d4eb484a37cbc0ed8ea2430d3554",
+        "bytes": 11842
+      },
+      "source": {
+        "blob": "51284dc49e225b7b1045a50159275be10badebf7",
+        "sha256": "61f8010d0ea8fad4d231fdb0ffbc5799fc171647e1bfc8b3f52a2e2f47c7bf75",
+        "bytes": 8133
+      }
+    }
+  ]
+}

@@ -1,0 +1,1388 @@
+diff --git a/.replit b/.replit
+index 169698e3f9d2e081ab0d4ca73a4f3530fa6c53ef..d60cca7e95fa9aebd1fe715c2455004ea23649b3 100644
+--- a/.replit
++++ b/.replit
+@@ -12,7 +12,6 @@ externalPort = 80
+ [[ports]]
+ localPort = 5001
+ externalPort = 3003
+-exposeLocalhost = true
+ 
+ [[ports]]
+ localPort = 5123
+diff --git a/playwright.config.ts b/playwright.config.ts
+index 07766a0316bbd6472ac4b206e2942738e474366e..67ca66aef4cebe52bdd8724fc68863a4856de892 100644
+--- a/playwright.config.ts
++++ b/playwright.config.ts
+@@ -8,6 +8,12 @@ if (!Number.isInteger(TEST_PORT) || TEST_PORT < 1 || TEST_PORT > 65535) {
+   throw new Error("Playwright requires PORT to be set to an integer from 1 to 65535.");
+ }
+ const BASE_URL = process.env.TEST_BASE_URL || `http://localhost:${TEST_PORT}`;
++const target = new URL(BASE_URL);
++if (!["localhost", "127.0.0.1"].includes(target.hostname) ||
++    target.protocol !== "http:" || Number(target.port) !== TEST_PORT ||
++    target.username || target.password || target.pathname !== "/" || target.search || target.hash) {
++  throw new Error("Browser validation requires a test-owned local server on PORT; remote or mismatched TEST_BASE_URL is refused.");
++}
+ 
+ // In NixOS/Replit the bundled Playwright browser may not be available; fall
+ // back to the system Chromium installed via Nix if the env var is not already
+@@ -81,7 +87,7 @@ export default defineConfig({
+   webServer: {
+     command: "npm run dev",
+     url: `${BASE_URL}/api/healthz`,
+-    reuseExistingServer: true,
++    reuseExistingServer: false,
+     timeout: 120_000,
+   },
+ });
+diff --git a/scripts/__tests__/dev-supervisor.test.mjs b/scripts/__tests__/dev-supervisor.test.mjs
+index 5e5c6d7ded9e2e9f2d37d33eb7898c8993aa8363..beaf7902eb7a7be26ddf5b7ccb05aa8ac41c603b 100644
+--- a/scripts/__tests__/dev-supervisor.test.mjs
++++ b/scripts/__tests__/dev-supervisor.test.mjs
+@@ -5,6 +5,68 @@ import { createServer } from "node:net";
+ import { tmpdir } from "node:os";
+ import { join, resolve } from "node:path";
+ import test from "node:test";
++import { createServer as createHttpServer } from "node:http";
++import { probeBackendHealth } from "../lib/backend-health.mjs";
++
++test("health uses bounded actual JSON contract, not HTTP success alone", async (t) => {
++  const cases = [
++    ["healthy", 200, "application/json; charset=utf-8", '{"ok":true}', true],
++    ["HTML200", 200, "text/html", "<html>ok</html>", false],
++    ["redirect", 302, "application/json", '{"ok":true}', false],
++    ["malformed", 200, "application/json", "{", false],
++    ["wrong media", 200, "text/plain", '{"ok":true}', false],
++    ["unhealthy", 200, "application/json", '{"ok":false}', false],
++    ["oversized", 200, "application/json", JSON.stringify({ok:true, padding:"x".repeat(20000)}), false],
++    ["wrong status", 503, "application/json", '{"ok":true}', false],
++    ["stalled headers", 200, "application/json", null, false],
++    ["stalled body", 200, "application/json", "stall", false],
++  ];
++  for (const [name, status, media, body, expected] of cases) await t.test(name, async () => {
++    const server = createHttpServer((req, res) => {
++      assert.equal(req.url, "/api/healthz");
++      if (body === null) return;
++      res.writeHead(status, {"content-type": media});
++      if (body === "stall") res.write('{"ok":');
++      else res.end(body);
++    });
++    await new Promise((done) => server.listen(0, "127.0.0.1", done));
++    try {
++      const start = Date.now();
++      assert.equal(await probeBackendHealth(server.address().port, { timeoutMs: 150 }), expected);
++      assert.ok(Date.now() - start < 1500, "probe must cancel headers and body");
++    } finally {
++      server.closeAllConnections();
++      await new Promise((done) => server.close(done));
++    }
++  });
++  assert.equal(await probeBackendHealth(await availablePort(), {timeoutMs:150}), false);
++  const cancelled = new AbortController();
++  cancelled.abort();
++  assert.equal(await probeBackendHealth(await availablePort(), {signal:cancelled.signal}), false);
++});
++
++test("busy startup fails finitely without signaling the pre-existing listener", async () => {
++  const server = createHttpServer((_req, res) => res.end("unrelated"));
++  await new Promise((done) => server.listen(0, "127.0.0.1", done));
++  const start = Date.now();
++  try {
++    const result = await new Promise((done) => {
++      const child = spawn(process.execPath, [resolve("scripts/dev-supervisor.mjs")], {
++        env: {...process.env, PORT:String(server.address().port)}, stdio:["ignore","pipe","pipe"],
++      });
++      let output = "";
++      child.stdout.on("data", (data) => { output += data; });
++      child.stderr.on("data", (data) => { output += data; });
++      child.once("close", (code) => done({code, output}));
++    });
++    assert.notEqual(result.code, 0);
++    assert.match(result.output, /not retrying or reclaiming/);
++    assert.ok(Date.now() - start < 4000);
++    assert.equal(server.listening, true);
++  } finally {
++    await new Promise((done) => server.close(done));
++  }
++});
+ 
+ async function availablePort() {
+   const server = createServer();
+@@ -67,7 +129,7 @@ const state = process.env.DEV_FIXTURE_STATE!;
+ let starts = 0;
+ try { starts = readFileSync(state, "utf8").trim().split("\\n").filter(Boolean).length; } catch {}
+ appendFileSync(state, "start\\n");
+-const server = http.createServer((_req, res) => { res.statusCode = 200; res.end("ok"); });
++const server = http.createServer((_req, res) => { res.statusCode = 200; res.setHeader("content-type", "application/json"); res.end(JSON.stringify({ok:true})); });
+ server.listen(Number(process.env.PORT), "0.0.0.0", () => {
+   if (starts === 0) setTimeout(() => process.exit(7), 200);
+ });
+@@ -107,12 +169,18 @@ for (const signal of ["SIGINT", "SIGTERM"] as const) {
+       (content) =>
+         content.trim().split("\n").length >= 2 &&
+         /Server ready on port/.test(output),
+-    );
++    ).catch((error) => {
++      console.error(`Supervisor fixture failure:\n${output}`);
++      throw new Error(`${error.message}\n${output}`);
++    });
+     assert.match(output, /stopped unexpectedly/);
+     assert.match(output, /Server ready on port/);
+   } finally {
+-    supervisor.kill("SIGTERM");
+-    await new Promise((resolvePromise) => supervisor.once("exit", resolvePromise));
++    if (supervisor.exitCode === null && supervisor.signalCode === null) {
++      const finished = new Promise((resolvePromise) => supervisor.once("exit", resolvePromise));
++      supervisor.kill("SIGTERM");
++      await finished;
++    }
+     await rm(directory, { recursive: true, force: true });
+   }
+ 
+diff --git a/scripts/__tests__/github-actions-empty-database.test.mjs b/scripts/__tests__/github-actions-empty-database.test.mjs
+index 3dd054c80eb87607c2bf7e532463df8c534a9173..46a919a2743f8c246306bcbaeb76a2eaf5acbf64 100644
+--- a/scripts/__tests__/github-actions-empty-database.test.mjs
++++ b/scripts/__tests__/github-actions-empty-database.test.mjs
+@@ -271,6 +271,7 @@ async function createStartupSmokeFixture({
+     const server = createServer((request, response) => {
+       if (request.url === "/api/healthz") {
+         response.statusCode = ${healthStatus};
++        response.setHeader("content-type", "application/json");
+         response.end(${healthStatus} === 200 ? JSON.stringify({ ok: true }) : "not ready");
+         return;
+       }
+diff --git a/scripts/__tests__/playwright-config-coverage.test.mjs b/scripts/__tests__/playwright-config-coverage.test.mjs
+index 282c1afee5743f844640345eee7fe8d8b12cea04..f54a9e460b0d065915316f7899cfdd65fb19a1df 100644
+--- a/scripts/__tests__/playwright-config-coverage.test.mjs
++++ b/scripts/__tests__/playwright-config-coverage.test.mjs
+@@ -1,6 +1,12 @@
+ import assert from "node:assert/strict";
+ import { readFileSync } from "node:fs";
+ import test from "node:test";
++test("default browser config never silently reuses a wrong-database server", () => {
++  const config = readFileSync(new URL("../../playwright.config.ts", import.meta.url), "utf8");
++  assert.match(config, /reuseExistingServer:\s*false/);
++  assert.match(config, /test-owned local server on PORT/);
++  assert.match(config, /Number\(target\.port\) !== TEST_PORT/);
++});
+ import {
+   checkPlaywrightConfigCoverage,
+   loadPlaywrightConfigCoverage,
+diff --git a/scripts/dev-supervisor.mjs b/scripts/dev-supervisor.mjs
+index 7de34dedf0dd80515aac49c658f180c89983bbdb..e787039c78e83afb7b110d2b9e9ddbffc50db9e1 100644
+--- a/scripts/dev-supervisor.mjs
++++ b/scripts/dev-supervisor.mjs
+@@ -1,165 +1,123 @@
+ #!/usr/bin/env node
+-
+-import { spawn } from "node:child_process";
+-import http from "node:http";
++import { execFile } from "node:child_process";
++import { promisify } from "node:util";
+ import { resolve } from "node:path";
+-
+-const portValue = process.env.PORT;
+-const port =
+-  portValue && /^\d+$/.test(portValue) ? Number(portValue) : Number.NaN;
+-const startupTimeoutMs = Number.parseInt(
+-  process.env.DEV_STARTUP_TIMEOUT_MS ?? "30000",
+-  10,
+-);
+-const healthPath = process.env.DEV_HEALTH_PATH ?? "/";
+-const testEntry =
+-  process.env.NODE_ENV === "test" ? process.env.DEV_SUPERVISOR_ENTRY : undefined;
+-const entry = testEntry ? resolve(testEntry) : resolve("server/index.ts");
+-const tsxCli = resolve("node_modules", "tsx", "dist", "cli.mjs");
+-
+-if (!Number.isInteger(port) || port < 1 || port > 65535) {
+-  console.error("[dev-supervisor] PORT must be set to an integer from 1 to 65535.");
+-  process.exit(2);
+-}
+-
+-if (!Number.isInteger(startupTimeoutMs) || startupTimeoutMs < 1000) {
+-  console.error("[dev-supervisor] DEV_STARTUP_TIMEOUT_MS must be at least 1000.");
+-  process.exit(2);
+-}
+-
+-let child;
+-let stopping = false;
+-const recentCrashes = [];
+-
+-function run(command, args, options = {}) {
+-  return new Promise((resolvePromise, reject) => {
+-    const processHandle = spawn(command, args, {
+-      stdio: "inherit",
+-      ...options,
+-    });
+-    processHandle.once("error", reject);
+-    processHandle.once("exit", (code, signal) => {
+-      resolvePromise({ code, signal });
+-    });
+-  });
+-}
+-
+-function wait(ms) {
+-  return new Promise((resolvePromise) => setTimeout(resolvePromise, ms));
+-}
+-
+-function probe() {
+-  return new Promise((resolvePromise) => {
+-    const request = http.get(
+-      {
+-        host: "127.0.0.1",
+-        port,
+-        path: healthPath,
+-        timeout: 1000,
+-      },
+-      (response) => {
+-        response.resume();
+-        resolvePromise(
+-          response.statusCode !== undefined && response.statusCode < 500,
+-        );
+-      },
+-    );
+-    request.once("timeout", () => request.destroy());
+-    request.once("error", () => resolvePromise(false));
+-  });
+-}
+-
+-async function waitUntilReady(processHandle) {
+-  const deadline = Date.now() + startupTimeoutMs;
+-  while (!stopping && processHandle.exitCode === null && Date.now() < deadline) {
+-    if (await probe()) return true;
+-    await wait(250);
+-  }
+-  return false;
+-}
+-
+-function restartDelay() {
+-  const cutoff = Date.now() - 60_000;
+-  while (recentCrashes[0] < cutoff) recentCrashes.shift();
+-  recentCrashes.push(Date.now());
+-  return Math.min(500 * 2 ** (recentCrashes.length - 1), 10_000);
+-}
+-
+-async function stopChild(signal = "SIGTERM") {
+-  if (!child || child.exitCode !== null) return;
+-  child.kill(signal);
+-  const forceTimer = setTimeout(() => {
+-    if (child?.exitCode === null) child.kill("SIGKILL");
+-  }, 10_000);
+-  forceTimer.unref();
+-}
+-
+-for (const signal of ["SIGINT", "SIGTERM"]) {
+-  process.on(signal, () => {
+-    if (stopping) return;
+-    stopping = true;
+-    console.log(`[dev-supervisor] ${signal} received; stopping server.`);
+-    void stopChild(signal);
+-  });
+-}
++import { performance } from "node:perf_hooks";
++import { runOwnedProcessGroup, signalExitCode } from "./lib/owned-process-group.mjs";
++import { probeBackendHealth } from "./lib/backend-health.mjs";
++
++const port = /^\d+$/.test(process.env.PORT ?? "") ? Number(process.env.PORT) : NaN;
++const startupTimeoutMs = Number(process.env.DEV_STARTUP_TIMEOUT_MS ?? "30000");
++const once = process.argv.includes("--once");
++const testEntry = process.env.NODE_ENV === "test" || once ? process.env.DEV_SUPERVISOR_ENTRY : undefined;
++const entry = resolve(testEntry || "server/index.ts");
++const sleep = (ms) => new Promise((done) => setTimeout(done, ms));
++const cancellation = new AbortController();
++let current;
++let requestedSignal;
++for (const signal of ["SIGINT", "SIGTERM"]) process.on(signal, () => {
++  requestedSignal ??= signal;
++  cancellation.abort(signal);
++  current?.abort(signal);
++});
+ 
+ async function main() {
+-  while (!stopping) {
+-    const cleanup = await run(
+-      process.execPath,
+-      [resolve("scripts/free-ports.mjs"), String(port)],
+-      {
+-        env: { ...process.env, NODE_ENV: "development" },
+-      },
+-    );
+-    if (cleanup.code !== 0) {
+-      console.error("[dev-supervisor] Port cleanup failed; retrying.");
+-      await wait(restartDelay());
+-      continue;
++  if (!Number.isInteger(port) || port < 1 || port > 65535) {
++    console.error("[dev-supervisor] PORT must be set to an integer from 1 to 65535.");
++    return 2;
++  }
++  if (!Number.isSafeInteger(startupTimeoutMs) || startupTimeoutMs < 1000 || startupTimeoutMs > 2147483647) {
++    console.error("[dev-supervisor] DEV_STARTUP_TIMEOUT_MS must be an integer from 1000 to 2147483647.");
++    return 2;
++  }
++  let crashes = 0;
++  while (!cancellation.signal.aborted) {
++    try {
++      const result = await promisify(execFile)(process.execPath,
++        [resolve("scripts/free-ports.mjs"), String(port)],
++        { timeout: 2000, signal: cancellation.signal });
++      console.log(result.stdout.trim());
++    } catch (error) {
++      console.error("[dev-supervisor] Port unavailable or discovery failed; not retrying or reclaiming.", error.stdout ?? "");
++      return requestedSignal ? signalExitCode(requestedSignal) : 1;
+     }
+-
++    if (cancellation.signal.aborted) break;
++    current = new AbortController();
++    let ready = false;
++    let exited = false;
++    let probeTask;
++    let invalidOutput = false;
++    let tail = "";
++    const startedAt = performance.now();
+     console.log(`[dev-supervisor] Starting development server on port ${port}.`);
+-    child = spawn(process.execPath, [tsxCli, entry], {
+-      stdio: "inherit",
+-      env: {
+-        ...process.env,
+-        NODE_ENV: testEntry ? "test" : "development",
+-        PORT: String(port),
+-      },
+-    });
+-
+-    const exit = new Promise((resolvePromise) => {
+-      child.once("error", (error) => resolvePromise({ error }));
+-      child.once("exit", (code, signal) => resolvePromise({ code, signal }));
+-    });
+-
+-    const ready = await waitUntilReady(child);
+-    if (!ready && !stopping && child.exitCode === null) {
+-      console.error(
+-        `[dev-supervisor] Server did not become ready within ${startupTimeoutMs}ms; restarting.`,
+-      );
+-      await stopChild();
+-    } else if (ready) {
+-      console.log(`[dev-supervisor] Server ready on port ${port}.`);
++    const result = await runOwnedProcessGroup(process.execPath,
++      [resolve("node_modules/tsx/dist/cli.mjs"), entry], {
++        env: { ...process.env, NODE_ENV: testEntry ? "test" : "development", PORT: String(port) },
++        signal: current.signal,
++        onOutput(chunk, stream) {
++          process[stream].write(chunk);
++          tail = (tail + chunk.toString()).slice(-4096);
++          if (once && tail.includes("ERR_ERL_KEY_GEN_IPV6")) {
++            invalidOutput = true;
++            current.abort("SIGTERM");
++          }
++        },
++        onSpawn(child, { listenerIdentity }) {
++          child.once("exit", () => { exited = true; });
++          probeTask = (async () => {
++            while (!exited && !current.signal.aborted && performance.now() - startedAt < startupTimeoutMs) {
++              const remaining = startupTimeoutMs - (performance.now() - startedAt);
++              let before;
++              try { before = listenerIdentity(port); }
++              catch (error) {
++                console.error("[dev-supervisor] Listener ownership discovery failed.", error.message);
++                current.abort("SIGTERM");
++                return;
++              }
++              if (before && await probeBackendHealth(port, { timeoutMs: Math.max(1, Math.min(1000, remaining)), signal: current.signal })) {
++                if (exited || current.signal.aborted) return;
++                let after;
++                try { after = listenerIdentity(port); }
++                catch { current.abort("SIGTERM"); return; }
++                if (before !== after) continue; // Bind/replacement race: wrong service is not ready.
++                ready = true;
++                console.log(`[dev-supervisor] Server ready on port ${port}.`);
++                if (once) current.abort("SIGTERM");
++                return;
++              }
++              await sleep(100);
++            }
++            if (!exited && !current.signal.aborted) {
++              console.error(`[dev-supervisor] Server did not become ready within ${startupTimeoutMs}ms; stopping without replacement.`);
++              current.abort("SIGTERM");
++            }
++          })();
++        },
++      });
++    current.abort("SIGTERM");
++    await probeTask;
++    if (!result.groupGone || result.terminationError) {
++      console.error("[dev-supervisor] Owned cleanup unverified; replacement refused.", result);
++      return 1;
+     }
+-
+-    const result = await exit;
+-    child = undefined;
+-    if (stopping) break;
+-
+-    const delay = restartDelay();
+-    const reason =
+-      "error" in result
+-        ? result.error.message
+-        : `exit ${result.code ?? "null"}${result.signal ? ` (${result.signal})` : ""}`;
+-    console.error(
+-      `[dev-supervisor] Server stopped unexpectedly: ${reason}; restarting in ${delay}ms.`,
+-    );
+-    await wait(delay);
++    if (requestedSignal) return signalExitCode(requestedSignal);
++    if (once) {
++      if (ready && !invalidOutput) {
++        console.log("[startup-smoke] PASS — server started cleanly; bounded health and owned cleanup verified.");
++        return 0;
++      }
++      console.error(`[startup-smoke] FAIL — server did not bind to port ${port} with healthy /api/healthz.`);
++      return 1;
++    }
++    if (!ready) return 1; // Includes bind races; never reclaim or loop forever.
++    console.error(`[dev-supervisor] Server stopped unexpectedly: exit ${result.status} signal ${result.childSignal ?? "none"}; restarting after verified cleanup.`);
++    const delay = Math.min(500 * 2 ** Math.min(crashes++, 5), 10000);
++    const until = performance.now() + delay;
++    while (!cancellation.signal.aborted && performance.now() < until) await sleep(100);
+   }
++  return requestedSignal ? signalExitCode(requestedSignal) : 1;
+ }
+-
+-main().catch((error) => {
++main().then((code) => { process.exitCode = code; }).catch((error) => {
+   console.error("[dev-supervisor] Fatal supervisor error:", error);
+   process.exitCode = 1;
+-});
+\ No newline at end of file
++});
+diff --git a/scripts/free-ports.mjs b/scripts/free-ports.mjs
+index 509a52d145c49b3233ef628e3efa36c7f61567f0..f5aaf9822ee5910c058f01477e6dd87689c5be25 100644
+--- a/scripts/free-ports.mjs
++++ b/scripts/free-ports.mjs
+@@ -1,357 +1,21 @@
+ #!/usr/bin/env node
+-/**
+- * Canonical Port Authority cleanup.
+- *
+- * Ports are deliberately explicit: a missing or malformed port is an error,
+- * never an invitation to sweep a default production port.
+- */
+-
+-import {
+-  existsSync,
+-  readFileSync,
+-  readdirSync,
+-  readlinkSync,
+-} from "fs";
+-import { basename } from "path";
+-
+-if (process.env.NODE_ENV === "production" || process.env.REPLIT_DEPLOYMENT === "1") {
+-  console.error("[free-ports] Refusing to run during production execution.");
+-  process.exit(2);
+-}
+-if (process.env.FREE_PORTS_GUARD === "1") {
+-  process.exit(0);
+-}
+-process.env.FREE_PORTS_GUARD = "1";
+-
+-const rawPorts = process.argv.slice(2);
+-if (rawPorts.length === 0) {
+-  console.error("[free-ports] ERROR: provide at least one TCP port (1-65535).");
+-  process.exit(2);
+-}
+-
+-const ports = rawPorts.map((raw) => {
+-  if (!/^[0-9]+$/.test(raw)) {
+-    console.error(`[free-ports] ERROR: invalid port '${raw}'; expected an integer from 1 to 65535.`);
+-    process.exit(2);
+-  }
+-  const port = Number(raw);
+-  if (!Number.isInteger(port) || port < 1 || port > 65535) {
+-    console.error(`[free-ports] ERROR: invalid port '${raw}'; expected an integer from 1 to 65535.`);
+-    process.exit(2);
+-  }
+-  return port;
+-});
+-if (new Set(ports).size !== ports.length) {
+-  console.error("[free-ports] ERROR: duplicate ports are not accepted.");
+-  process.exit(2);
+-}
+-
+-const graceMs = Number.parseInt(process.env.FREE_PORTS_GRACE_MS ?? "3000", 10);
+-if (!Number.isInteger(graceMs) || graceMs < 0) {
+-  console.error("[free-ports] ERROR: FREE_PORTS_GRACE_MS must be a non-negative integer.");
+-  process.exit(2);
+-}
+-const beforeSignalMs = Number.parseInt(process.env.FREE_PORTS_BEFORE_SIGNAL_MS ?? "0", 10);
+-if (!Number.isInteger(beforeSignalMs) || beforeSignalMs < 0) {
+-  console.error("[free-ports] ERROR: FREE_PORTS_BEFORE_SIGNAL_MS must be a non-negative integer.");
+-  process.exit(2);
+-}
+-
+-function sleep(ms) {
+-  return new Promise((resolve) => setTimeout(resolve, ms));
+-}
+-
+-function getParentPid(pid) {
+-  try {
+-    const status = readFileSync(`/proc/${pid}/status`, "utf8");
+-    const match = status.match(/^PPid:\s+(\d+)/m);
+-    return match ? Number(match[1]) : 0;
+-  } catch {
+-    return 0;
+-  }
+-}
+-
+-function getSelfTree() {
+-  const tree = new Set();
+-  let pid = process.pid;
+-  while (pid > 1) {
+-    tree.add(String(pid));
+-    pid = getParentPid(pid);
+-  }
+-  return tree;
+-}
+-
+-function getCommandLine(pid) {
+-  try {
+-    return readFileSync(`/proc/${pid}/cmdline`, "utf8").replace(/\0/g, " ").trim();
+-  } catch {
+-    return "";
+-  }
+-}
+-
+-function getListeningPortInodes() {
+-  const portInodes = new Map();
+-  for (const file of ["/proc/net/tcp", "/proc/net/tcp6"]) {
+-    if (!existsSync(file)) continue;
+-    for (const line of readFileSync(file, "utf8").split("\n").slice(1)) {
+-      const columns = line.trim().split(/\s+/);
+-      if (columns.length < 10 || columns[3] !== "0A") continue;
+-      const port = Number.parseInt(columns[1].split(":")[1], 16);
+-      if (!Number.isInteger(port)) continue;
+-      const inodes = portInodes.get(port) ?? new Set();
+-      inodes.add(columns[9]);
+-      portInodes.set(port, inodes);
+-    }
+-  }
+-  return portInodes;
+-}
+-
+-function getPortInodes(port, listeningPortInodes = getListeningPortInodes()) {
+-  return listeningPortInodes.get(port) ?? new Set();
+-}
+-
+-function pidHoldsInode(pid, inodes) {
+-  const fdDir = `/proc/${pid}/fd`;
+-  if (!existsSync(fdDir)) return false;
+-  try {
+-    for (const fd of readdirSync(fdDir)) {
+-      try {
+-        const link = readlinkSync(`${fdDir}/${fd}`);
+-        const match = link.match(/^socket:\[(\d+)\]$/);
+-        if (match && inodes.has(match[1])) return true;
+-      } catch {
+-        // A descriptor can disappear during the scan.
+-      }
+-    }
+-  } catch {
+-    // The process can exit during the scan.
+-  }
+-  return false;
+-}
+-
+-function findHolders(inodes, selfTree) {
+-  if (inodes.size === 0) return [];
+-  const holders = [];
+-  try {
+-    for (const pid of readdirSync("/proc").filter((entry) => /^\d+$/.test(entry))) {
+-      if (!selfTree.has(pid) && pidHoldsInode(pid, inodes)) holders.push(Number(pid));
+-    }
+-  } catch {
+-    // Best effort; final port verification remains authoritative.
+-  }
+-  return holders;
+-}
+-
+-function getListeningPortsForPid(pid, listeningPortInodes) {
+-  return [...listeningPortInodes.entries()]
+-    .filter(([, inodes]) => pidHoldsInode(pid, inodes))
+-    .map(([port]) => port);
+-}
+-
+-function getProcessIdentity(pid) {
+-  try {
+-    const stat = readFileSync(`/proc/${pid}/stat`, "utf8");
+-    const commandEnd = stat.lastIndexOf(")");
+-    if (commandEnd < 0) return null;
+-    const fields = stat.slice(commandEnd + 2).trim().split(/\s+/);
+-    // The starttime field is field 22 in procfs, and field 3 is the first
+-    // value after the command name.
+-    const startTime = fields[19];
+-    if (!startTime) return null;
+-    return {
+-      pid: Number(pid),
+-      startTime,
+-      command: getCommandLine(pid),
+-    };
+-  } catch {
+-    return null;
+-  }
+-}
+-
+-function sameProcessIdentity(expected, actual) {
+-  return Boolean(
+-    expected &&
+-    actual &&
+-    expected.pid === actual.pid &&
+-    expected.startTime === actual.startTime &&
+-    expected.command === actual.command,
+-  );
+-}
+-
+-function getProcessParents() {
+-  const parents = new Map();
+-  try {
+-    for (const pid of readdirSync("/proc").filter((entry) => /^\d+$/.test(entry))) {
+-      const parent = getParentPid(pid);
+-      if (parent > 0) parents.set(pid, String(parent));
+-    }
+-  } catch {
+-    // Best effort.
+-  }
+-  return parents;
+-}
+-
+-function getDescendants(pid, parents) {
+-  const descendants = new Set();
+-  let changed = true;
+-  while (changed) {
+-    changed = false;
+-    for (const [candidate, parent] of parents) {
+-      if ((parent === String(pid) || descendants.has(parent)) && !descendants.has(candidate)) {
+-        descendants.add(candidate);
+-        changed = true;
+-      }
+-    }
+-  }
+-  return descendants;
+-}
+-
+-function getSafeSupervisors(pid, selfTree) {
+-  const supervisors = new Set();
+-  let current = String(pid);
+-  while (true) {
+-    const parent = getParentPid(current);
+-    if (parent <= 1 || selfTree.has(String(parent))) break;
+-    const command = getCommandLine(String(parent));
+-    if (/\b(pid0|pid1|pid2)\b|\/mnt\/pid2|portauthority-vsock-port/.test(command)) break;
+-    const executable = basename(command.split(/\s+/)[0] || "");
+-    if (!["bash", "sh", "zsh", "npm", "npx", "node", "tsx"].includes(executable)) break;
+-    supervisors.add(parent);
+-    current = String(parent);
+-  }
+-  return supervisors;
+-}
+-
+-function findKillTargets(holders, selfTree) {
+-  const parents = getProcessParents();
+-  const targets = new Map();
+-  const ownedTargetPids = new Set();
+-  for (const holder of holders) {
+-    if (selfTree.has(String(holder))) continue;
+-    targets.set(holder, { pid: holder, holder });
+-    ownedTargetPids.add(holder);
+-    for (const child of getDescendants(holder, parents)) {
+-      if (!selfTree.has(child)) {
+-        const pid = Number(child);
+-        targets.set(pid, { pid, holder });
+-        ownedTargetPids.add(pid);
+-      }
+-    }
+-    for (const supervisor of getSafeSupervisors(holder, selfTree)) {
+-      const unrelatedDescendant = [...getDescendants(supervisor, parents)]
+-        .some((descendant) => !ownedTargetPids.has(Number(descendant)));
+-      if (unrelatedDescendant) continue;
+-      targets.set(supervisor, { pid: supervisor, holder });
+-      ownedTargetPids.add(supervisor);
+-    }
+-  }
+-  return [...targets.values()].filter(
+-    (target) => target.pid > 1 && !selfTree.has(String(target.pid)),
+-  );
+-}
+-
+-function signalPid(pid, signal) {
+-  try {
+-    process.kill(pid, signal);
+-    return true;
+-  } catch (error) {
+-    if (error?.code === "ESRCH") return false;
+-    throw error;
+-  }
+-}
+-
+-const selfTree = getSelfTree();
+-const requestedPorts = new Set(ports);
+-for (const port of ports) {
+-  console.log(`[free-ports] Clearing port ${port}…`);
+-  const listeningPortInodes = getListeningPortInodes();
+-  const inodes = getPortInodes(port, listeningPortInodes);
+-  if (inodes.size === 0) {
+-    console.log(`[free-ports] Port ${port} is already free.`);
+-    continue;
+-  }
+-
+-  const holders = findHolders(inodes, selfTree);
+-  if (holders.length === 0) {
+-    console.error(`[free-ports] INCIDENT: Port ${port} has listeners but no accessible holder PIDs.`);
+-    process.exitCode = 1;
+-    continue;
+-  }
+-
+-  const sharedHolders = holders.filter((pid) =>
+-    getListeningPortsForPid(pid, listeningPortInodes)
+-      .some((heldPort) => !requestedPorts.has(heldPort)),
+-  );
+-  if (holders.length > 1 || sharedHolders.length > 0) {
+-    const reason = holders.length > 1
+-      ? "multiple holder processes share the requested port"
+-      : `holder(s) also own listener(s) outside the requested set: ${sharedHolders.join(", ")}`;
+-    console.error(
+-      `[free-ports] WARNING: Port ${port} is shared; refusing to terminate holder process(es) (${reason}).`,
+-    );
+-    process.exitCode = 1;
+-    continue;
+-  }
+-
+-  const targets = findKillTargets(holders, selfTree);
+-  const holderIdentities = new Map(
+-    holders.map((pid) => [pid, getProcessIdentity(pid)]),
+-  );
+-  const targetIdentities = targets.map((target) => ({
+-    ...target,
+-    holderIdentity: holderIdentities.get(target.holder),
+-    identity: getProcessIdentity(target.pid),
+-    inodes,
+-  }));
+-  const validTargets = targetIdentities.filter(
+-    (target) => target.holderIdentity && target.identity,
+-  );
+-  if (validTargets.length === 0) {
+-    console.error(`[free-ports] WARNING: Port ${port} ownership changed before cleanup; refusing to terminate any process.`);
+-    process.exitCode = 1;
+-    continue;
+-  }
+-
+-  function targetStillOwned(target) {
+-    const holderIdentity = getProcessIdentity(target.holder);
+-    const identity = getProcessIdentity(target.pid);
+-    return (
+-      sameProcessIdentity(target.holderIdentity, holderIdentity) &&
+-      sameProcessIdentity(target.identity, identity) &&
+-      pidHoldsInode(target.holder, target.inodes)
+-    );
+-  }
+-
+-  function signalOwnedTarget(target, signal) {
+-    if (!targetStillOwned(target)) {
+-      console.error(
+-        `[free-ports] WARNING: Port ${port} ownership changed for PID ${target.pid}; skipping ${signal}.`,
+-      );
+-      return false;
+-    }
+-    return signalPid(target.pid, signal);
+-  }
+-
+-  console.error(
+-    `[free-ports] INCIDENT: Port ${port} held by ${holders.join(", ")}; terminating process tree ${validTargets.map((target) => target.pid).join(", ")}.`,
+-  );
+-  if (beforeSignalMs > 0) await sleep(beforeSignalMs);
+-  for (const target of validTargets) signalOwnedTarget(target, "SIGTERM");
+-  await sleep(graceMs);
+-
+-  const survivors = validTargets.filter(
+-    (target) => targetStillOwned(target) && signalPid(target.pid, 0),
+-  );
+-  if (survivors.length > 0) {
+-    console.error(`[free-ports] INCIDENT: Port ${port} has ${survivors.length} survivor(s) after SIGTERM; sending SIGKILL.`);
+-    for (const target of survivors) signalOwnedTarget(target, "SIGKILL");
+-    await sleep(500);
+-  }
+-
+-  if (getPortInodes(port).size === 0) {
+-    console.log(`[free-ports] Port ${port} is now free after forced cleanup.`);
+-  } else {
+-    console.error(`[free-ports] WARNING: Port ${port} is still in use after cleanup.`);
+-    process.exitCode = 1;
+-  }
+-}
+\ No newline at end of file
++// Read-only inventory. No action/advanced profile is exposed by app startup.
++import { inventoryPorts } from "./lib/port-inventory.mjs";
++
++const args = process.argv.slice(2).filter((arg) => arg !== "--dry-run");
++const ports = args.map(Number);
++let result;
++if (!args.length || args.some((arg) => !/^\d+$/.test(arg)) ||
++    ports.some((port) => !Number.isInteger(port) || port < 1 || port > 65535) ||
++    new Set(ports).size !== ports.length) {
++  result = { state: "INVALID", code: 2, reason: "Provide unique TCP ports in 1..65535." };
++} else if (process.env.NODE_ENV === "production" || process.env.REPLIT_DEPLOYMENT === "1" ||
++    process.env.REPLIT_ENVIRONMENT === "production") {
++  result = { state: "PROHIBITED", code: 2, reason: "Production indicators prohibit startup inventory." };
++} else if (["FREE_PORTS_DISABLE", "FREE_PORTS_RUNNING", "FREE_PORTS_GUARD"].some((key) => process.env[key] === "1")) {
++  result = { state: "SKIPPED", code: 3, reason: "Disabled/recursive inventory makes no free-port claim." };
++} else {
++  result = inventoryPorts(ports);
++}
++console.log(JSON.stringify({ tool: "free-ports", ...result }));
++process.exitCode = result.code;
+diff --git a/scripts/lib/backend-health.mjs b/scripts/lib/backend-health.mjs
+new file mode 100644
+index 0000000000000000000000000000000000000000..11b2bbec5439748ac1c948aed139537a84f06090
+--- /dev/null
++++ b/scripts/lib/backend-health.mjs
+@@ -0,0 +1,51 @@
++import http from "node:http";
++import { pathToFileURL } from "node:url";
++
++// A wall-clock deadline covers headers AND body, including a trickling body.
++export function probeBackendHealth(port, { timeoutMs = 1000, signal } = {}) {
++  return new Promise((resolve) => {
++    let request;
++    let response;
++    let settled = false;
++    const finish = (ok) => {
++      if (settled) return;
++      settled = true;
++      clearTimeout(timer);
++      signal?.removeEventListener("abort", abort);
++      response?.destroy();
++      request?.destroy();
++      resolve(ok);
++    };
++    const abort = () => finish(false);
++    const timer = setTimeout(abort, timeoutMs);
++    signal?.addEventListener("abort", abort, { once: true });
++    if (signal?.aborted) return abort();
++    request = http.get({ host: "127.0.0.1", port, path: "/api/healthz" }, (incoming) => {
++      response = incoming;
++      if (incoming.statusCode !== 200 ||
++          !/^application\/json(?:\s*;|$)/i.test(incoming.headers["content-type"] ?? "")) return finish(false);
++      const chunks = [];
++      let bytes = 0;
++      incoming.on("data", (chunk) => {
++        bytes += chunk.length;
++        if (bytes > 16384) return finish(false);
++        chunks.push(chunk);
++      });
++      incoming.once("end", () => {
++        try {
++          const body = JSON.parse(Buffer.concat(chunks).toString("utf8"));
++          finish(body !== null && !Array.isArray(body) && body.ok === true);
++        } catch { finish(false); }
++      });
++      incoming.once("error", abort);
++      incoming.once("aborted", abort);
++    });
++    request.once("error", abort);
++  });
++}
++
++if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
++  const port = Number(process.argv[2]);
++  process.exitCode = Number.isInteger(port) && port > 0 && port <= 65535 &&
++    await probeBackendHealth(port) ? 0 : 1;
++}
+diff --git a/scripts/lib/owned-process-group.mjs b/scripts/lib/owned-process-group.mjs
+index 35439d906268afec0423721fb69015de750d0b8c..9eab7c71ea2295e389a30c2265b6c9212899d3a0 100644
+--- a/scripts/lib/owned-process-group.mjs
++++ b/scripts/lib/owned-process-group.mjs
+@@ -1,5 +1,6 @@
+ import { spawn } from "node:child_process";
+-import { readdirSync, readFileSync } from "node:fs";
++import { readdirSync, readFileSync, readlinkSync } from "node:fs";
++import { readTcpListeners } from "./port-inventory.mjs";
+ 
+ const SIGNAL_EXIT_CODES = {
+   SIGINT: 130,
+@@ -12,8 +13,8 @@ function readProcessTable() {
+   let entries;
+   try {
+     entries = readdirSync("/proc", { withFileTypes: true });
+-  } catch {
+-    return new Map();
++  } catch (error) {
++    throw new Error("Cannot verify owned process discovery", { cause: error });
+   }
+   const processes = new Map();
+   for (const entry of entries) {
+@@ -30,8 +31,8 @@ function readProcessTable() {
+         processGroupId: Number(fields[2]),
+         startTime: fields[19],
+       });
+-    } catch {
+-      // Processes can exit between listing /proc and reading their status.
++    } catch (error) {
++      if (!["ENOENT", "ESRCH"].includes(error.code)) throw error;
+     }
+   }
+   return processes;
+@@ -62,10 +63,10 @@ class OwnedProcessTree {
+     if (rootInfo && rootInfo.state !== "Z" && rootInfo.state !== "X") {
+       this.rootIdentity ??= processIdentity(rootInfo);
+     }
+-    const pending =
+-      rootInfo && processIdentity(rootInfo) === this.rootIdentity
+-        ? [this.rootPid]
+-        : [];
++    const pending = [...table.values()]
++      .filter((info) => this.processes.has(processIdentity(info)))
++      .map((info) => info.pid);
++    if (rootInfo && processIdentity(rootInfo) === this.rootIdentity) pending.push(this.rootPid);
+     const visited = new Set();
+     while (pending.length > 0) {
+       const pid = pending.pop();
+@@ -122,9 +123,40 @@ class OwnedProcessTree {
+ 
+   signalAll(signal) {
+     const table = this.observe();
+-    for (const processGroupId of this.activeGroups(table)) {
+-      sendSignalToGroup(processGroupId, signal);
++    for (const info of table.values()) {
++      if (!this.processes.has(processIdentity(info)) || ["Z", "X"].includes(info.state)) continue;
++      // Recheck the incarnation immediately before each signal, not only PGID.
++      const current = readProcessTable().get(info.pid);
++      if (!current || processIdentity(current) !== processIdentity(info)) continue;
++      try { process.kill(info.pid, signal); }
++      catch (error) { if (error.code !== "ESRCH") throw error; }
++    }
++  }
++
++  listenerIdentity(port) {
++    const table = this.observe();
++    const inodes = readTcpListeners().get(port);
++    if (!inodes?.size) return null;
++    const identities = new Map();
++    for (const info of table.values()) {
++      if (!this.processes.has(processIdentity(info)) || ["Z", "X"].includes(info.state)) continue;
++      try {
++        for (const fd of readdirSync(`/proc/${info.pid}/fd`)) {
++          let link;
++          try { link = readlinkSync(`/proc/${info.pid}/fd/${fd}`); }
++          catch (error) { if (["ENOENT", "ESRCH"].includes(error.code)) continue; throw error; }
++          const inode = link.match(/^socket:\[(\d+)\]$/)?.[1];
++          if (inodes.has(inode)) {
++            const current = readProcessTable().get(info.pid);
++            if (current && processIdentity(current) === processIdentity(info)) identities.set(inode, processIdentity(info));
++          }
++        }
++      } catch (error) {
++        if (!["ENOENT", "ESRCH"].includes(error.code)) throw error;
++      }
+     }
++    return [...inodes].every((inode) => identities.has(inode))
++      ? [...inodes].sort().map((inode) => `${inode}:${identities.get(inode)}`).join(",") : null;
+   }
+ 
+   hasLiveProcesses() {
+@@ -232,16 +264,26 @@ export async function runOwnedProcessGroup(
+   processTree.observe();
+   child.once("spawn", () => {
+     processTree.observe();
+-    onSpawn?.(child);
++    onSpawn?.(child, { listenerIdentity: (port) => processTree.listenerIdentity(port) });
+   });
+-  const monitor = setInterval(() => processTree.observe(), 100);
++  let discoveryError;
++  const monitor = setInterval(() => {
++    try { processTree.observe(); }
++    catch (error) {
++      discoveryError ??= error;
++      void terminate("SIGTERM");
++    }
++  }, 100);
+ 
+   let spawnError;
+   const closed = new Promise((resolve) => {
+     child.once("error", (error) => {
+       spawnError = error;
++      resolve({ code: null, childSignal: null });
+     });
+-    child.once("close", (code, childSignal) => {
++    // Descendants can inherit pipes after the leader exits. Do not wait for
++    // their pipe EOF before starting bounded descendant cleanup.
++    child.once("exit", (code, childSignal) => {
+       resolve({ code, childSignal });
+     });
+   });
+@@ -266,13 +308,22 @@ export async function runOwnedProcessGroup(
+   signal?.addEventListener("abort", onAbort, { once: true });
+   if (signal?.aborted) onAbort();
+ 
+-  const { code, childSignal } = await closed;
++  const cancelled = new Promise((resolve) => {
++    const poll = setInterval(() => {
++      if (termination) {
++        clearInterval(poll);
++        termination.then(() => resolve({ code: child.exitCode, childSignal: child.signalCode }));
++      }
++    }, 25);
++    closed.then(() => clearInterval(poll));
++  });
++  const { code, childSignal } = await Promise.race([closed, cancelled]);
+   signal?.removeEventListener("abort", onAbort);
+ 
+   let groupGone;
+   if (termination) {
+     groupGone = await termination;
+-  } else if (processTree.hasLiveProcesses()) {
++  } else if (discoveryError || processTree.hasLiveProcesses()) {
+     // A normally exiting command must not leave browser or helper processes
+     // attached to the temporary database either.
+     groupGone = await terminate("SIGTERM");
+@@ -280,6 +331,12 @@ export async function runOwnedProcessGroup(
+     groupGone = true;
+   }
+   clearInterval(monitor);
++  child.stdout?.destroy();
++  child.stderr?.destroy();
++  if (discoveryError) {
++    groupGone = false;
++    terminationError ??= discoveryError;
++  }
+ 
+   if (spawnError) throw spawnError;
+ 
+@@ -290,7 +347,7 @@ export async function runOwnedProcessGroup(
+       : code ?? (childSignal ? signalExitCode(childSignal) : 1);
+ 
+   return {
+-    status,
++    status: groupGone && !terminationError ? status : status || 1,
+     childSignal,
+     processGroupId,
+     groupGone,
+diff --git a/scripts/lib/port-inventory.mjs b/scripts/lib/port-inventory.mjs
+new file mode 100644
+index 0000000000000000000000000000000000000000..df437cf67afaa0c654ba2457b2746b4865e65dd2
+--- /dev/null
++++ b/scripts/lib/port-inventory.mjs
+@@ -0,0 +1,46 @@
++import { readFileSync } from "node:fs";
++
++// No signals, binds or ownership inference. Busy sockets remain protected even
++// when their holder cannot be identified. Missing tables never mean FREE.
++export function readTcpListeners(read = readFileSync) {
++    const tables = [read("/proc/net/tcp", "utf8")];
++    try {
++      tables.push(read("/proc/net/tcp6", "utf8"));
++    } catch (error) {
++      if (error.code !== "ENOENT" ||
++          read("/sys/module/ipv6/parameters/disable", "utf8").trim() !== "1" ||
++          /^\s*TCPv6\s/m.test(read("/proc/net/protocols", "utf8"))) throw error;
++    }
++    const listeners = new Map();
++    for (const table of tables) {
++      const lines = table.trimEnd().split("\n");
++      if (!/local_address/.test(lines.shift() ?? "")) throw new Error("Invalid TCP table header");
++      for (const line of lines) {
++        if (!line.trim()) continue;
++        const cols = line.trim().split(/\s+/);
++        if (cols.length < 10 || !/^[0-9A-F]+:[0-9A-F]{4}$/i.test(cols[1]) ||
++            !/^[0-9A-F]{2}$/i.test(cols[3])) throw new Error("Incomplete TCP discovery");
++        const port = Number.parseInt(cols[1].split(":").at(-1), 16);
++        if (cols[3] === "0A") {
++          if (!/^\d+$/.test(cols[9])) throw new Error("Invalid listener inode");
++          const inodes = listeners.get(port) ?? new Set();
++          inodes.add(cols[9]);
++          listeners.set(port, inodes);
++        }
++      }
++    }
++    return listeners;
++}
++
++export function inventoryPorts(ports, read = readFileSync) {
++  try {
++    const listeners = readTcpListeners(read);
++    const busy = new Set(ports.filter((port) => listeners.has(port)));
++    return busy.size
++      ? { state: "PROTECTED_BUSY", code: 3, ports: [...busy],
++          reason: "Port unavailable. Stop the exact managed service only with authorization, or configure another port. No processes were signaled." }
++      : { state: "FREE", code: 0, ports, reason: "Complete current observation only; not a reservation." };
++  } catch (error) {
++    return { state: "UNKNOWN", code: 4, reason: `Cannot establish port availability: ${error.code ?? error.message}` };
++  }
++}
+diff --git a/scripts/port-authority-test.mjs b/scripts/port-authority-test.mjs
+index b67fc350c5940b0802fb2dd4880188dcadafeccc..77221bdbcfc09430c07c12949d114dfb7d432540 100644
+--- a/scripts/port-authority-test.mjs
++++ b/scripts/port-authority-test.mjs
+@@ -8,6 +8,7 @@ import assert from "node:assert/strict";
+ import { spawn } from "node:child_process";
+ import { createConnection } from "node:net";
+ import { resolve } from "node:path";
++import { inventoryPorts } from "./lib/port-inventory.mjs";
+ import {
+   findHardcodedPortReferences,
+   scanExecutableSource,
+@@ -53,7 +54,24 @@ const invalid = await run(process.execPath, [cleanupScript, "not-a-port"]);
+ assert.equal(invalid.code, 2, "invalid port must be rejected");
+ const noop = await run(process.execPath, [cleanupScript, "9"]);
+ assert.equal(noop.code, 0, "unused port cleanup must be a no-op success");
+-assert.match(noop.output, /already free/);
++assert.match(noop.output, /"FREE"/);
++
++for (const flag of ["FREE_PORTS_DISABLE", "FREE_PORTS_RUNNING", "FREE_PORTS_GUARD"]) {
++  const result = await run(process.execPath, [cleanupScript, "9"], { [flag]: "1" });
++  assert.equal(result.code, 3, flag);
++  assert.doesNotMatch(result.output, /"FREE"/);
++}
++for (const flag of ["NODE_ENV", "REPLIT_DEPLOYMENT", "REPLIT_ENVIRONMENT"]) {
++  const value = flag === "REPLIT_DEPLOYMENT" ? "1" : "production";
++  const result = await run(process.execPath, [cleanupScript, "9"], { [flag]: value });
++  assert.equal(result.code, 2);
++}
++assert.equal(inventoryPorts([9], () => { throw Object.assign(new Error("denied"), { code: "EACCES" }); }).code, 4);
++assert.equal(inventoryPorts([9], () => "broken table").code, 4);
++assert.equal(inventoryPorts([9], (path) => {
++  if (path === "/proc/net/tcp") return "local_address\n";
++  throw Object.assign(new Error("missing"), { code: "ENOENT" });
++}).code, 4, "missing IPv6 without positive disabled proof is UNKNOWN");
+ 
+ const listenerCode = [
+   "const net=require('net');",
+@@ -80,13 +98,11 @@ const port = await new Promise((resolvePromise, reject) => {
+ const cleared = await run(process.execPath, [cleanupScript, String(port)], {
+   FREE_PORTS_GRACE_MS: "100",
+ });
+-assert.equal(cleared.code, 0, `ephemeral listener cleanup failed: ${cleared.output}`);
+-assert.match(cleared.output, /INCIDENT/);
++assert.equal(cleared.code, 3, `busy inventory must fail: ${cleared.output}`);
++assert.match(cleared.output, /PROTECTED_BUSY/);
++assert.equal(listener.exitCode, null, "unrelated listener must survive inventory");
++listener.kill("SIGTERM"); // Only the fixture owner cleans up its own child.
+ await listenerDone;
+-assert.ok(
+-  listener.exitCode !== null || listener.signalCode !== null,
+-  "listener should be terminated",
+-);
+ 
+ const replacementCode = [
+   "const net=require('net');",
+@@ -131,8 +147,8 @@ if (!replacementOutput.includes("replacement")) {
+   });
+ }
+ const replacementCleanup = await replacementCleanupPromise;
+-assert.equal(replacementCleanup.code, 1, "changed socket ownership must fail closed");
+-assert.match(replacementCleanup.output, /ownership changed/);
++assert.equal(replacementCleanup.code, 3, "changed socket ownership must fail closed");
++assert.match(replacementCleanup.output, /PROTECTED_BUSY/);
+ assert.equal(replacement.exitCode, null, "replacement listener must not be terminated");
+ replacement.kill("SIGTERM");
+ await new Promise((resolvePromise) => replacement.once("close", resolvePromise));
+@@ -164,8 +180,8 @@ const sharedPorts = await new Promise((resolvePromise, reject) => {
+ const sharedCleanup = await run(process.execPath, [cleanupScript, String(sharedPorts[0])], {
+   FREE_PORTS_GRACE_MS: "50",
+ });
+-assert.equal(sharedCleanup.code, 1, "shared process cleanup must fail closed");
+-assert.match(sharedCleanup.output, /shared/);
++assert.equal(sharedCleanup.code, 3, "shared process inventory must fail closed");
++assert.match(sharedCleanup.output, /PROTECTED_BUSY/);
+ assert.equal(shared.exitCode, null, "shared process must not be terminated");
+ shared.kill("SIGTERM");
+ await new Promise((resolvePromise) => shared.once("close", resolvePromise));
+@@ -232,10 +248,10 @@ try {
+   ], { FREE_PORTS_GRACE_MS: "50" });
+   assert.equal(
+     targetedCleanup.code,
+-    0,
+-    `cleanup of one service must succeed: ${targetedCleanup.output}`,
++    3,
++    `inventory of a busy service must fail: ${targetedCleanup.output}`,
+   );
+-  assert.match(targetedCleanup.output, /now free/);
++  assert.match(targetedCleanup.output, /PROTECTED_BUSY/);
+   await new Promise((resolvePromise) => setTimeout(resolvePromise, 100));
+   assert.equal(supervisor.exitCode, null, "a supervisor with unrelated child work must survive cleanup");
+   const siblingSocket = createConnection({
+@@ -261,7 +277,7 @@ try {
+     });
+     targetedSocket.once("error", () => resolvePromise(false));
+   });
+-  assert.equal(targetedPortStillOpen, false, "the requested service must be removed");
++  assert.equal(targetedPortStillOpen, true, "the requested unrelated service must survive");
+ } finally {
+   if (supervisor.exitCode === null) {
+     supervisor.stdin.write("stop\n");
+@@ -282,4 +298,4 @@ try {
+   }
+ }
+ 
+-console.log("[port-authority-test] PASS: ownership cleanup, socket replacement, separate-process, and source-scan guards verified.");
+\ No newline at end of file
++console.log("[port-authority-test] PASS: non-signaling busy/shared/replacement, unknown/denial, separate-process, and source-scan guards verified.");
+\ No newline at end of file
+diff --git a/scripts/startup-smoke.sh b/scripts/startup-smoke.sh
+index df4fb9ef6c55c161c8a9b6418904d4f3ea5937c3..51284dc49e225b7b1045a50159275be10badebf7 100755
+--- a/scripts/startup-smoke.sh
++++ b/scripts/startup-smoke.sh
+@@ -15,10 +15,6 @@ EXPECTED_DATABASE="${SMOKE_EXPECTED_DATABASE:-}"
+ EXPECTED_SERVER_ADDRESS="${SMOKE_EXPECTED_SERVER_ADDRESS:-}"
+ EXPECTED_SERVER_PORT="${SMOKE_EXPECTED_SERVER_PORT:-}"
+ SERVER_ENTRYPOINT="${SMOKE_SERVER_ENTRYPOINT:-server/index.ts}"
+-SMOKE_LOG="$(mktemp /tmp/startup-smoke-XXXXXX.log)"
+-SERVER_PID=""
+-SERVER_PGID=""
+-CLEANUP_FAILED=0
+ 
+ fail_configuration() {
+   echo "  [startup-smoke] FAIL — $1" >&2
+@@ -45,83 +41,6 @@ require_command() {
+   fi
+ }
+ 
+-wait_for_process_group() {
+-  local pgid="$1"
+-  local attempts="${2:-50}"
+-  local attempt
+-  for ((attempt = 0; attempt < attempts; attempt += 1)); do
+-    if ! kill -0 -- "-${pgid}" 2>/dev/null; then
+-      return 0
+-    fi
+-    sleep 0.1
+-  done
+-  return 1
+-}
+-
+-signal_process_group() {
+-  local signal="$1"
+-  if [[ -n "$SERVER_PGID" ]] && kill -0 -- "-${SERVER_PGID}" 2>/dev/null; then
+-    kill "-${signal}" -- "-${SERVER_PGID}" 2>/dev/null || true
+-  fi
+-}
+-
+-port_is_free() {
+-  node --input-type=module - "$SMOKE_PORT" <<'NODE'
+-import net from "node:net";
+-
+-const port = Number(process.argv[2]);
+-const hosts = ["127.0.0.1", "::1"];
+-
+-async function canBind(host) {
+-  return new Promise((resolve) => {
+-    const server = net.createServer();
+-    server.once("error", (error) => {
+-      resolve(error?.code === "EADDRNOTAVAIL" || error?.code === "EAFNOSUPPORT");
+-    });
+-    server.listen({ host, port }, () => {
+-      server.close(() => resolve(true));
+-    });
+-  });
+-}
+-
+-const results = await Promise.all(hosts.map(canBind));
+-process.exit(results.every(Boolean) ? 0 : 1);
+-NODE
+-}
+-
+-cleanup() {
+-  local status=$?
+-  set +e
+-
+-  if [[ -n "$SERVER_PGID" ]]; then
+-    signal_process_group TERM
+-    if ! wait_for_process_group "$SERVER_PGID" 50; then
+-      echo "  [startup-smoke] Cleanup deadline reached; force-stopping smoke server process group ${SERVER_PGID}." >&2
+-      signal_process_group KILL
+-      if ! wait_for_process_group "$SERVER_PGID" 20; then
+-        echo "  [startup-smoke] FAIL — smoke server process group ${SERVER_PGID} still exists after forced cleanup." >&2
+-        CLEANUP_FAILED=1
+-      fi
+-    fi
+-  fi
+-  if [[ -n "$SERVER_PID" ]]; then
+-    wait "$SERVER_PID" 2>/dev/null || true
+-  fi
+-
+-  if [[ -n "$SERVER_PID" ]] && ! port_is_free; then
+-    echo "  [startup-smoke] FAIL — smoke port ${SMOKE_PORT} is still listening after process cleanup." >&2
+-    CLEANUP_FAILED=1
+-  fi
+-  rm -f "$SMOKE_LOG"
+-  if (( CLEANUP_FAILED )); then
+-    status=1
+-  fi
+-  trap - EXIT
+-  exit "$status"
+-}
+-trap cleanup EXIT
+-trap 'exit 130' INT
+-trap 'exit 143' TERM
+ 
+ require_positive_integer "SMOKE_TIMEOUT" "$TIMEOUT" 3600
+ require_positive_integer "SMOKE_DB_TIMEOUT" "$DB_TIMEOUT" 3600
+@@ -243,59 +162,8 @@ check_postgres_version
+ 
+ echo "  [startup-smoke] Starting server on port ${SMOKE_PORT} ..."
+ 
+-node scripts/free-ports.mjs "$SMOKE_PORT"
+-PORT="$SMOKE_PORT" setsid node node_modules/tsx/dist/cli.mjs "$SERVER_ENTRYPOINT" > "$SMOKE_LOG" 2>&1 &
+-SERVER_PID=$!
+-SERVER_PGID="$SERVER_PID"
+-
+-# Wait up to TIMEOUT seconds for the server to listen or crash
+-elapsed=0
+-bound=0
+-while [[ $elapsed -lt $TIMEOUT ]]; do
+-  sleep 1
+-  elapsed=$((elapsed + 1))
+-
+-  # Check if the process already exited (crash)
+-  if ! kill -0 "$SERVER_PID" 2>/dev/null; then
+-    echo "  [startup-smoke] FAIL — server process exited early."
+-    echo "  ---- server output ----"
+-    cat "$SMOKE_LOG"
+-    echo "  -----------------------"
+-    exit 1
+-  fi
+-
+-  # Check for the IPv6 validation error in output so far
+-  if grep -q "ERR_ERL_KEY_GEN_IPV6" "$SMOKE_LOG" 2>/dev/null; then
+-    echo "  [startup-smoke] FAIL — ERR_ERL_KEY_GEN_IPV6 detected in server output."
+-    echo "  ---- server output ----"
+-    cat "$SMOKE_LOG"
+-    echo "  -----------------------"
+-    exit 1
+-  fi
+-
+-  # Check if the server is listening (curl health check)
+-  if curl --silent --fail --max-time 2 "http://localhost:${SMOKE_PORT}/api/healthz" > /dev/null 2>&1; then
+-    bound=1
+-    break
+-  fi
+-done
+-
+-if [[ $bound -eq 0 ]]; then
+-  echo "  [startup-smoke] FAIL — server did not bind to port ${SMOKE_PORT} within ${TIMEOUT}s."
+-  echo "  ---- server output ----"
+-  cat "$SMOKE_LOG"
+-  echo "  -----------------------"
+-  exit 1
+-fi
+-
+-# Final check: no IPv6 rate-limiter error anywhere in the output
+-if grep -q "ERR_ERL_KEY_GEN_IPV6" "$SMOKE_LOG" 2>/dev/null; then
+-  echo "  [startup-smoke] FAIL — ERR_ERL_KEY_GEN_IPV6 found in server output after startup."
+-  echo "  ---- server output ----"
+-  cat "$SMOKE_LOG"
+-  echo "  -----------------------"
+-  exit 1
+-fi
+-
+-echo "  [startup-smoke] PASS — server started cleanly on port ${SMOKE_PORT} with no rate-limiter validation errors."
+-exit 0
++# Replace the shell so cancellation reaches the verified owned lifecycle.
++export PORT="$SMOKE_PORT"
++export DEV_STARTUP_TIMEOUT_MS="$((TIMEOUT * 1000))"
++export DEV_SUPERVISOR_ENTRY="$SERVER_ENTRYPOINT"
++exec node scripts/dev-supervisor.mjs --once

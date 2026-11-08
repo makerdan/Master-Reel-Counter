@@ -14,3 +14,13 @@ than a vulnerable dependency.
 **How to apply:** Use retained browser error-context artifacts or a temporary,
 bounded, nonsecret diagnostic capture at the failing test boundary through the
 guarded runner. Remove temporary instrumentation after identifying the cause.
+
+For a supervised startup fixture, capture its child output when readiness fails
+and collect its exit only if it has not already exited.
+
+**Why:** An early policy denial can otherwise be hidden by both bounded reporting
+and a teardown promise waiting for an exit event that already happened. That
+combination looks like a cancelled test rather than the original startup denial.
+
+**How to apply:** Preserve the real child error and raw outcome in the owning
+fixture; do not infer a supervisor hang or change gate policy to obtain details.

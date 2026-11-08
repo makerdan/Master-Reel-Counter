@@ -1,0 +1,28 @@
+{
+  "kind": "preservation-only-checks",
+  "result": "PASS",
+  "archive": "docs/validation/startup-safety-preservation",
+  "sourceCommit": "cb2c9dd86d17589fc278eb898278e19046b0e99c",
+  "comparedMain": "d06339a36a292ac0df06ad8e6facb546197007a8",
+  "reconstructedFiles": 12,
+  "bytePreservedArtifacts": 8,
+  "preservedHistories": 61,
+  "planRevision": 2,
+  "localStatus": "closed",
+  "originalUnitDiagnostic": {
+    "passed": 332,
+    "failed": 1
+  },
+  "lifecycleAcceptance": "UNAVAILABLE",
+  "runtimeActivation": "NOT_ESTABLISHED",
+  "fullTierRun": "NOT_RUN",
+  "administrativeClosure": "NOT_A_TEST_PASS"
+}
+
+> rest-express@1.0.0 gate:merge-guard
+> node scripts/unified-gate.mjs merge-guard
+
+{
+  "status": "READY",
+  "check": "task/tombstone and committed-history preservation"
+}
