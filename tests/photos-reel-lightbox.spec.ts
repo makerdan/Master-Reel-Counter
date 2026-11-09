@@ -84,10 +84,135 @@ async function openLightbox(
   await thumbnail.click();
   await expect(page.locator('[data-testid="lightbox-overlay"]')).toBeVisible();
   await expect(page.locator('[data-testid="img-lightbox-full"]')).toBeVisible();
+  await expect.poll(() => page.locator('[data-testid="img-lightbox-full"]').evaluate(
+    (element: HTMLImageElement) => element.complete && element.naturalWidth > 0,
+  )).toBe(true);
   return photoId;
 }
 
+async function expectCentered(page: import("@playwright/test").Page) {
+  const group = page.getByTestId("lightbox-image-group");
+  await expect(group).toHaveAttribute("data-zoom-scale", "1");
+  await expect.poll(() => group.evaluate((element) => {
+    const matrix = new DOMMatrix(getComputedStyle(element).transform);
+    return { scale: matrix.a, x: matrix.e, y: matrix.f };
+  })).toEqual({ scale: 1, x: 0, y: 0 });
+}
+
 test.describe("Photos Reel lightbox zoom @photos-reel-lightbox", () => {
+  test("anchors off-center image detail during wheel zoom, after pan and rapid input without limit drift", async ({
+    page, request,
+  }) => {
+    const { session, firstPhoto, firstPin, secondPin } = await createLightboxFixture(request);
+    const photoId = await openLightbox(page, session.id);
+    const pinId = photoId === firstPhoto.id ? firstPin.id : secondPin.id;
+    const image = page.getByTestId("img-lightbox-full");
+    const group = page.getByTestId("lightbox-image-group");
+    const viewport = page.getByTestId("lightbox-image-viewport");
+    const scale = async () => Number(await group.getAttribute("data-zoom-scale"));
+    const scroll = await page.evaluate(() => ({ x: scrollX, y: scrollY }));
+    const initial = (await image.boundingBox())!;
+    // A real image-space point, deliberately well away from the transform origin.
+    const cursor = { x: initial.x + initial.width * 0.7, y: initial.y + initial.height * 0.35 };
+    const pointAtCursor = async () => {
+      const box = (await image.boundingBox())!;
+      return { x: (cursor.x - box.x) / box.width, y: (cursor.y - box.y) / box.height };
+    };
+    const expectAnchor = async (point: { x: number; y: number }) => {
+      // Sample consecutive painted frames, not only an eventual settled transform.
+      const errors = await image.evaluate(async (element, { cursor, point }) => {
+        const samples = [];
+        for (let frame = 0; frame < 10; frame++) {
+          await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
+          const box = element.getBoundingClientRect();
+          samples.push(Math.hypot(
+            box.left + box.width * point.x - cursor.x,
+            box.top + box.height * point.y - cursor.y,
+          ));
+        }
+        return samples;
+      }, { cursor, point });
+      expect(Math.max(...errors), "image detail must stay within 2px of cursor on every sampled frame").toBeLessThan(2);
+    };
+    const expectPinAligned = async () => {
+      const box = (await image.boundingBox())!;
+      const pin = (await page.getByTestId(`lightbox-pin-${pinId}`).boundingBox())!;
+      expect(Math.abs(pin.x + pin.width / 2 - (box.x + box.width * 0.35))).toBeLessThan(2);
+      expect(Math.abs(pin.y + pin.height / 2 - (box.y + box.height * 0.64))).toBeLessThan(2);
+    };
+    const point = await pointAtCursor();
+    await page.mouse.move(cursor.x, cursor.y);
+    for (const [delta, expected] of [[-120, 1.2], [-120, 1.44], [120, 1.2]]) {
+      await page.mouse.wheel(0, delta);
+      await expect.poll(scale).toBeCloseTo(expected, 8);
+      await expectAnchor(point);
+      await expectPinAligned();
+    }
+
+    // Enough scale to drag on both axes; preserve the existing drag containment.
+    for (let i = 0; i < 5; i++) await page.getByTestId("button-lightbox-zoom-in").click();
+    const beforeDrag = (await image.boundingBox())!;
+    await page.mouse.move(cursor.x, cursor.y);
+    await page.mouse.down();
+    await page.mouse.move(cursor.x + 40, cursor.y + 30);
+    await page.mouse.up();
+    await expect.poll(async () => (await image.boundingBox())!.x - beforeDrag.x).toBeCloseTo(40, 5);
+    await expect.poll(async () => (await image.boundingBox())!.y - beforeDrag.y).toBeCloseTo(30, 5);
+    await page.mouse.move(cursor.x, cursor.y);
+    const pannedPoint = await pointAtCursor();
+    const pannedScale = await scale();
+    await page.mouse.wheel(0, -120);
+    await expect.poll(scale).toBeCloseTo(pannedScale * 1.2, 8);
+    await expectAnchor(pannedPoint);
+    await page.mouse.wheel(0, 120);
+    await expect.poll(scale).toBeCloseTo(pannedScale, 8);
+    await expectAnchor(pannedPoint);
+
+    // Synchronous burst intentionally prevents intervening React renders.
+    await viewport.evaluate((element, cursor) => {
+      for (const deltaY of [-120, -120, 120, -120]) {
+        element.dispatchEvent(new WheelEvent("wheel", { bubbles: true, cancelable: true, ...{
+          clientX: cursor.x, clientY: cursor.y, deltaY,
+        } }));
+      }
+    }, cursor);
+    await expect.poll(scale).toBeCloseTo(pannedScale * 1.2 ** 2, 8);
+    await expectAnchor(pannedPoint);
+    await expectPinAligned();
+
+    const dispatchBurst = async (deltaY: number, count: number, deltaX = 0) => {
+      await viewport.evaluate((element, input) => {
+        for (let i = 0; i < input.count; i++) {
+          const event = new WheelEvent("wheel", {
+            bubbles: true, cancelable: true, clientX: input.cursor.x, clientY: input.cursor.y,
+            deltaY: input.deltaY, deltaX: input.deltaX,
+          });
+          element.dispatchEvent(event);
+          if (!event.defaultPrevented) throw new Error("Wheel event must prevent page scrolling");
+        }
+      }, { cursor, deltaY, count, deltaX });
+    };
+    const renderedTransform = () => group.evaluate((element) => getComputedStyle(element).transform);
+    const beforeHorizontal = await renderedTransform();
+    await dispatchBurst(0, 1, 120);
+    expect(await renderedTransform()).toBe(beforeHorizontal);
+    await dispatchBurst(-120, 30);
+    await expect.poll(scale).toBe(8);
+    const atMaximum = await renderedTransform();
+    await dispatchBurst(-120, 5);
+    expect(await renderedTransform()).toBe(atMaximum);
+    await expectPinAligned();
+    await dispatchBurst(120, 40);
+    await expectCentered(page);
+    const atMinimum = await renderedTransform();
+    await dispatchBurst(120, 5);
+    await dispatchBurst(0, 1);
+    expect(await renderedTransform()).toBe(atMinimum);
+    expect(await page.evaluate(() => ({ x: scrollX, y: scrollY }))).toEqual(scroll);
+    await page.keyboard.press("Escape");
+    await expect(page.getByTestId("lightbox-overlay")).toHaveCount(0);
+  });
+
   test("bounds wheel and button zoom, keeps pins aligned, and preserves navigation and close", async ({
     page,
     request,
@@ -130,7 +255,7 @@ test.describe("Photos Reel lightbox zoom @photos-reel-lightbox", () => {
     for (let i = 0; i < 10; i++) await zoomIn.click();
     expect(await zoom()).toBeGreaterThan(1);
     await reset.click();
-    expect(await zoom()).toBe(1);
+    await expectCentered(page);
 
     for (let i = 0; i < 5; i++) await zoomIn.click();
     await page.waitForTimeout(150);
@@ -156,11 +281,11 @@ test.describe("Photos Reel lightbox zoom @photos-reel-lightbox", () => {
 
     await page.locator('[data-testid="button-lightbox-next"]').click();
     await expect(image).toHaveAttribute("src", nextPhoto.objectStorageKey);
-    expect(await zoom()).toBe(1);
+    await expectCentered(page);
 
     await page.keyboard.press("ArrowLeft");
     await expect(image).toHaveAttribute("src", initialPhoto.objectStorageKey);
-    expect(await zoom()).toBe(1);
+    await expectCentered(page);
     await page.locator('[data-testid="button-lightbox-close"]').click();
     await expect(page.locator('[data-testid="lightbox-overlay"]')).toHaveCount(0);
   });

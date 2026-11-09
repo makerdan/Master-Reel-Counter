@@ -1059,9 +1059,9 @@ function Lightbox({
   const current = photos[index];
   const hasPrev = index > 0;
   const hasNext = index < total - 1;
-  const [zoom, setZoom] = useState(1);
-  const [pan, setPan] = useState({ x: 0, y: 0 });
-  const zoomRef = useRef(1);
+  const [transform, setTransform] = useState({ zoom: 1, pan: { x: 0, y: 0 } });
+  const transformRef = useRef(transform);
+  const { zoom, pan } = transform;
   const viewportRef = useRef<HTMLDivElement>(null);
   const imageGroupRef = useRef<HTMLDivElement>(null);
   const dragRef = useRef<{ pointerId: number; x: number; y: number; panX: number; panY: number } | null>(null);
@@ -1069,19 +1069,22 @@ function Lightbox({
   const prev = useCallback(() => { if (hasPrev) onNavigate(index - 1); }, [hasPrev, index, onNavigate]);
   const next = useCallback(() => { if (hasNext) onNavigate(index + 1); }, [hasNext, index, onNavigate]);
 
-  const setZoomLevel = useCallback((nextZoom: number) => {
-    const boundedZoom = Math.max(1, Math.min(8, nextZoom));
-    zoomRef.current = boundedZoom;
-    setZoom(boundedZoom);
-    if (boundedZoom === 1) setPan({ x: 0, y: 0 });
+  // Update the ref synchronously: multiple native wheel/pointer events can arrive
+  // before React renders, and each must start from the latest complete transform.
+  const applyTransform = useCallback((value: typeof transform) => {
+    transformRef.current = value;
+    setTransform(value);
   }, []);
 
+  const setZoomLevel = useCallback((nextZoom: number) => {
+    const zoom = Math.max(1, Math.min(8, nextZoom));
+    applyTransform({ zoom, pan: zoom === 1 ? { x: 0, y: 0 } : transformRef.current.pan });
+  }, [applyTransform]);
+
   useEffect(() => {
-    zoomRef.current = 1;
-    setZoom(1);
-    setPan({ x: 0, y: 0 });
+    applyTransform({ zoom: 1, pan: { x: 0, y: 0 } });
     dragRef.current = null;
-  }, [index]);
+  }, [index, applyTransform]);
 
   useEffect(() => {
     const viewport = viewportRef.current;
@@ -1089,19 +1092,38 @@ function Lightbox({
     const handleWheel = (e: WheelEvent) => {
       e.preventDefault();
       e.stopPropagation();
-      setZoomLevel(zoomRef.current * (e.deltaY < 0 ? 1.2 : 1 / 1.2));
+      if (e.deltaY === 0) return;
+      const current = transformRef.current;
+      const zoom = Math.max(1, Math.min(8, current.zoom * (e.deltaY < 0 ? 1.2 : 1 / 1.2)));
+      if (zoom === current.zoom) return;
+      const bounds = viewport.getBoundingClientRect();
+      const cursorX = e.clientX - (bounds.left + bounds.width / 2);
+      const cursorY = e.clientY - (bounds.top + bounds.height / 2);
+      const ratio = zoom / current.zoom;
+      // screen = viewportCenter + pan + zoom * imagePoint.
+      // Solve for pan at the new scale while keeping imagePoint under the cursor.
+      // Drag containment must not clamp this compensation and break the anchor.
+      const pan = zoom === 1 ? { x: 0, y: 0 } : {
+        x: cursorX - (cursorX - current.pan.x) * ratio,
+        y: cursorY - (cursorY - current.pan.y) * ratio,
+      };
+      applyTransform({ zoom, pan });
+      if (dragRef.current) {
+        dragRef.current = { ...dragRef.current, x: e.clientX, y: e.clientY, panX: pan.x, panY: pan.y };
+      }
     };
     viewport.addEventListener("wheel", handleWheel, { passive: false });
     return () => viewport.removeEventListener("wheel", handleWheel);
-  }, [setZoomLevel]);
+  }, [applyTransform]);
 
   const handlePointerDown = useCallback((e: React.PointerEvent<HTMLDivElement>) => {
+    const { zoom, pan } = transformRef.current;
     if (zoom <= 1 || e.pointerType !== "mouse" || e.button !== 0) return;
     e.preventDefault();
     e.stopPropagation();
     dragRef.current = { pointerId: e.pointerId, x: e.clientX, y: e.clientY, panX: pan.x, panY: pan.y };
     e.currentTarget.setPointerCapture(e.pointerId);
-  }, [pan.x, pan.y, zoom]);
+  }, []);
 
   const handlePointerMove = useCallback((e: React.PointerEvent<HTMLDivElement>) => {
     const drag = dragRef.current;
@@ -1111,15 +1133,19 @@ function Lightbox({
     const imageGroup = imageGroupRef.current;
     if (!viewport || !imageGroup) return;
 
+    const { zoom } = transformRef.current;
     const maxX = Math.max(0, (imageGroup.offsetWidth * zoom - viewport.clientWidth) / 2);
     const maxY = Math.max(0, (imageGroup.offsetHeight * zoom - viewport.clientHeight) / 2);
     const x = drag.panX + e.clientX - drag.x;
     const y = drag.panY + e.clientY - drag.y;
-    setPan({
-      x: Math.max(-maxX, Math.min(maxX, x)),
-      y: Math.max(-maxY, Math.min(maxY, y)),
+    applyTransform({
+      zoom,
+      pan: {
+        x: Math.max(-maxX, Math.min(maxX, x)),
+        y: Math.max(-maxY, Math.min(maxY, y)),
+      },
     });
-  }, [zoom]);
+  }, [applyTransform]);
 
   const handlePointerEnd = useCallback((e: React.PointerEvent<HTMLDivElement>) => {
     if (dragRef.current?.pointerId === e.pointerId) dragRef.current = null;
@@ -1207,7 +1233,6 @@ function Lightbox({
           style={{
             transform: `translate(${pan.x}px, ${pan.y}px) scale(${zoom})`,
             transformOrigin: "center center",
-            transition: dragRef.current ? "none" : "transform 120ms ease-out",
           }}
           data-testid="lightbox-image-group"
           data-zoom-scale={zoom}
@@ -1252,7 +1277,7 @@ function Lightbox({
       <div className="absolute bottom-4 left-4 z-10 flex items-center gap-1.5 rounded-full bg-black/60 p-1" onClick={(e) => e.stopPropagation()}>
         <button
           className="rounded-full p-1.5 text-white/80 transition-colors hover:bg-white/15 hover:text-white disabled:opacity-40"
-          onClick={() => setZoomLevel(zoom / 1.2)}
+          onClick={() => setZoomLevel(transformRef.current.zoom / 1.2)}
           disabled={zoom <= 1}
           data-testid="button-lightbox-zoom-out"
           title="Zoom out"
@@ -1265,7 +1290,7 @@ function Lightbox({
         </span>
         <button
           className="rounded-full p-1.5 text-white/80 transition-colors hover:bg-white/15 hover:text-white disabled:opacity-40"
-          onClick={() => setZoomLevel(zoom * 1.2)}
+          onClick={() => setZoomLevel(transformRef.current.zoom * 1.2)}
           disabled={zoom >= 8}
           data-testid="button-lightbox-zoom-in"
           title="Zoom in"
