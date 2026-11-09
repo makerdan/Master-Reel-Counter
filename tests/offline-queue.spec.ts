@@ -7,6 +7,236 @@
 import { clerk as clerkTesting, setupClerkTestingToken } from "@clerk/testing/playwright";
 import { parsePublishableKey } from "@clerk/shared/keys";
 import { BASE_URL, test, expect, createSessionViaApi, uploadTestPhoto } from "./fixtures";
+import type { Page } from "@playwright/test";
+
+declare global {
+  interface Window {
+    queueIndicatorFixture: {
+      scans: number;
+      recoveries: number;
+      appearances: string[];
+      submitted: string[];
+      release: () => void;
+      reconnect: () => void;
+    };
+  }
+}
+
+async function delayQueueReads(page: Page) {
+  // Delay after the transaction finishes (never hold an IDB transaction open
+  // across a timer). The observer sees intermediate React commits, not just the
+  // final hidden state. Count completed drains independently of pending reads.
+  await page.route("**/src/lib/offlineQueue.ts", async route => {
+    const response = await route.fetch();
+    let body = await response.text();
+    for (const name of ["getQueuedEntries", "getQueuedPhotos"]) {
+      body = body.replace(`async function ${name}(`, `async function original_${name}(`);
+      body += `\nexport async function ${name}(...args) {
+        const result = await original_${name}(...args);
+        await new Promise(resolve => setTimeout(resolve, 200));
+        ${name === "getQueuedPhotos" ? "window.queueIndicatorFixture.scans++;" : ""}
+        return result;
+      }\n`;
+    }
+    body = body.replace("async function clearStaleInFlight(", "async function original_clearStaleInFlight(");
+    body += `\nexport async function clearStaleInFlight(...args) {
+      await original_clearStaleInFlight(...args);
+      window.queueIndicatorFixture.recoveries++;
+    }\n`;
+    await route.fulfill({ response, body });
+  });
+}
+
+// Real hook, indicator and IndexedDB, with a fixed authenticated identity and
+// page-owned API responses. Nothing is submitted to a real account or service.
+async function mountQueueIndicator(
+  page: Page,
+  mode: "empty" | "fresh" | "active" | "fresh-photo" | "active-photo" | "failed" | "recovery-error",
+  oldActivity = false,
+) {
+  const errors: string[] = [];
+  page.on("pageerror", error => errors.push(error.message));
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.route("**/src/hooks/use-auth.ts", route => route.fulfill({
+    contentType: "application/javascript",
+    body: `const aliases = []; export const useAuth = () => ({
+      identityId: "indicator-owner", identityAliases: aliases
+    });`,
+  }));
+  await delayQueueReads(page);
+  // Safe negative control: recreate the old state transition only in this
+  // disposable page's served module, without editing application source.
+  if (oldActivity) await page.route("**/src/hooks/use-network-status.ts", async route => {
+    const response = await route.fetch();
+    const body = (await response.text()).replace(
+      "syncingRef.current = true;",
+      "syncingRef.current = true; setIsSyncing(true);",
+    );
+    await route.fulfill({ response, body });
+  });
+  await page.route("**/__queue-indicator-fixture", route => route.fulfill({
+    contentType: "text/html",
+    body: `<!doctype html><div id="root"></div><script type="module">
+      import RefreshRuntime from "/@react-refresh";
+      RefreshRuntime.injectIntoGlobalHook(window);
+      window.$RefreshReg$ = () => {};
+      window.$RefreshSig$ = () => (type) => type;
+      window.__vite_plugin_react_preamble_installed__ = true;
+    </script><script type="module">
+      import React from "/@id/react";
+      import ReactDOM from "/@id/react-dom/client";
+      import { NetworkStatusIndicator } from "/src/components/NetworkStatusIndicator.tsx";
+      import * as queue from "/src/lib/offlineQueue.ts";
+      const h = window.queueIndicatorFixture = {
+        scans: 0, recoveries: 0, appearances: [], submitted: [], release: () => {}, reconnect: () => {}
+      };
+      const observe = () => {
+        const status = document.querySelector('[data-testid="text-syncing-status"]');
+        if (status) h.appearances.push(status.textContent);
+      };
+      new MutationObserver(observe).observe(document.documentElement, {
+        childList: true, subtree: true, characterData: true
+      });
+      const mode = ${JSON.stringify(mode)};
+      const record = { id: "fixture-entry", userId: "indicator-owner", sessionId: 41,
+        data: { aisle: "A", footage: 10 }, createdAt: Date.now() };
+      // Foreign records must never affect activity or be submitted.
+      await queue.saveEntryToQueue({ ...record, id: "foreign", userId: "foreign-owner" });
+      if (mode.endsWith("-photo")) {
+        await queue.saveToQueue({ ...record, id: "fixture-photo", registrationKey: "fixture-photo",
+          blob: new Blob(["fixture"], { type: "image/jpeg" }), aisle: "A", section: "1", notes: "",
+          isReceiving: false, isOnFloor: false,
+          ...(mode === "fresh-photo" ? { inFlight: true, claimedAt: Date.now() } : {})
+        });
+      } else if (mode !== "empty" && mode !== "recovery-error") {
+        await queue.saveEntryToQueue({ ...record,
+          ...(mode === "fresh" ? { inFlight: true, claimedAt: Date.now() } : {}),
+          ...(mode === "failed" ? { permanentlyFailed: true, failureReason: "Server error (500)" } : {})
+        });
+      }
+      if (mode === "recovery-error") {
+        indexedDB.open = () => { throw new Error("fixture database unavailable"); };
+      }
+      window.fetch = async (url, options) => {
+        if (String(url) === "/api/sessions/41/entries" && options?.method === "POST") {
+          h.submitted.push(options.headers["Idempotency-Key"]);
+          await new Promise(resolve => { h.release = resolve; });
+          return new Response(JSON.stringify({ id: 101 }), {
+            status: 200, headers: { "Content-Type": "application/json" }
+          });
+        }
+        if (String(url) === "/api/uploads/direct" && options?.method === "POST") {
+          h.submitted.push("fixture-photo-upload");
+          await new Promise(resolve => { h.release = resolve; });
+          return new Response(JSON.stringify({ objectPath: "/objects/fixture-photo" }), { status: 200 });
+        }
+        if (String(url) === "/api/sessions/41/photos" && options?.method === "POST") {
+          h.submitted.push(JSON.parse(options.body).registrationKey);
+          return new Response(JSON.stringify({ id: 102 }), { status: 200 });
+        }
+        throw new Error("Unexpected fixture request: " + url);
+      };
+      function Fixture() {
+        const [wsStatus, setStatus] = React.useState("connected");
+        h.reconnect = () => setStatus("reconnecting");
+        return React.createElement(NetworkStatusIndicator, { wsStatus, reconnectCountdown: 4 });
+      }
+      ReactDOM.createRoot(document.getElementById("root")).render(React.createElement(Fixture));
+    </script>`,
+  }));
+  await page.goto("/__queue-indicator-fixture");
+  if (mode !== "recovery-error") {
+    await expect.poll(async () => {
+      expect(errors, "fixture modules must load before testing queue behavior").toEqual([]);
+      return page.evaluate(() => window.queueIndicatorFixture?.scans);
+    }).toBeGreaterThan(0);
+  }
+}
+
+test.describe("queue indicator activity @offline-queue", () => {
+  test("authenticated mobile startup and idle sweeps stay silent", async ({ page }) => {
+    await page.setViewportSize({ width: 390, height: 844 });
+    await page.addInitScript(() => {
+      const h: Window["queueIndicatorFixture"] = window.queueIndicatorFixture = {
+        scans: 0, recoveries: 0, appearances: [], submitted: [],
+        release: () => {}, reconnect: () => {},
+      };
+      new MutationObserver(() => {
+        const syncing = document.querySelector('[data-testid="text-syncing-status"]');
+        if (syncing) h.appearances.push(syncing.textContent || "");
+      }).observe(document, { childList: true, subtree: true, characterData: true });
+    });
+    await delayQueueReads(page);
+    await page.goto("/");
+    await expect(page.getByTestId("text-dashboard-title")).toBeVisible();
+    await expect.poll(() => page.evaluate(() => window.queueIndicatorFixture.recoveries),
+      { timeout: 18_000 }).toBeGreaterThanOrEqual(4);
+    await page.waitForTimeout(700);
+    expect(await page.evaluate(() => window.queueIndicatorFixture.appearances)).toEqual([]);
+    await expect(page.getByTestId("network-status-indicator")).toHaveCount(0);
+  });
+
+  for (const mode of ["empty", "fresh", "fresh-photo", "failed"] as const) {
+    test(`idle-sweep-no-flash ${mode}`, async ({ page }) => {
+      await mountQueueIndicator(page, mode);
+      const before = await page.evaluate(() => window.queueIndicatorFixture.recoveries);
+      // Real five-second scheduling, with reads delayed 200ms. Observe multiple
+      // complete sweeps rather than relying on a final hidden-state assertion.
+      await expect.poll(() => page.evaluate(() => window.queueIndicatorFixture.recoveries),
+        { timeout: 18_000 }).toBeGreaterThanOrEqual(before + 3);
+      // Include both delayed queue reads after the final recovery callback.
+      await page.waitForTimeout(700);
+      expect(await page.evaluate(() => window.queueIndicatorFixture.appearances)).toEqual([]);
+      expect(await page.evaluate(() => window.queueIndicatorFixture.submitted)).toEqual([]);
+      if (mode === "empty") await expect(page.getByTestId("network-status-indicator")).toHaveCount(0);
+      if (mode === "failed") await expect(page.getByTestId("text-entry-sync-failed")).toBeVisible();
+    });
+  }
+
+  test("observer detects the old idle activity transition", async ({ page }) => {
+    await mountQueueIndicator(page, "empty", true);
+    await expect.poll(() => page.evaluate(() => window.queueIndicatorFixture.appearances.length))
+      .toBeGreaterThan(0);
+    expect(await page.evaluate(() => window.queueIndicatorFixture.appearances))
+      .toContain("Syncing...");
+  });
+
+  for (const mode of ["active", "fresh", "active-photo", "fresh-photo"] as const) {
+    test(`active-sync-visibility and claim expiry ${mode}`, async ({ page }) => {
+      await mountQueueIndicator(page, mode);
+      if (mode.startsWith("fresh")) {
+        expect(await page.evaluate(() => window.queueIndicatorFixture.submitted)).toEqual([]);
+        // Advance claim age only, preserving the real periodic sweep callback.
+        await page.evaluate(() => {
+          const now = Date.now;
+          Date.now = () => now() + 121_000;
+        });
+      }
+      await expect(page.getByTestId("text-syncing-status")).toBeVisible({ timeout: 10_000 });
+      const isPhoto = mode.endsWith("-photo");
+      expect(await page.evaluate(() => window.queueIndicatorFixture.submitted))
+        .toEqual([isPhoto ? "fixture-photo-upload" : "fixture-entry"]);
+      await page.evaluate(() => window.queueIndicatorFixture.release());
+      await expect(page.getByTestId("network-status-indicator")).toHaveCount(0);
+      await expect.poll(() => page.evaluate(() => window.queueIndicatorFixture.scans))
+        .toBeGreaterThan(3);
+      expect(await page.evaluate(() => window.queueIndicatorFixture.submitted))
+        .toEqual(isPhoto ? ["fixture-photo-upload", "fixture-photo"] : ["fixture-entry"]);
+    });
+  }
+
+  test("genuine offline reconnect and recovery warnings remain visible", async ({ page }) => {
+    await mountQueueIndicator(page, "empty");
+    await page.context().setOffline(true);
+    await expect(page.getByTestId("text-offline-status")).toBeVisible();
+    await page.context().setOffline(false);
+    await page.evaluate(() => window.queueIndicatorFixture.reconnect());
+    await expect(page.getByTestId("text-ws-reconnecting-mobile")).toHaveText("Reconnecting in 4s…");
+    await mountQueueIndicator(page, "recovery-error");
+    await expect(page.getByTestId("text-queue-recovery-failed")).toBeVisible();
+    await expect(page.getByTestId("button-reload-queue-recovery")).toBeVisible();
+  });
+});
 
 const protectedPaths = (sessionId: number) => [
   `/api/sessions/${sessionId}`,

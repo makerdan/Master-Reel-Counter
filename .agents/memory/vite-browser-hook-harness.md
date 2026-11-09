@@ -15,6 +15,17 @@ browser fixture never reaches its hook assertions.
 through its source-module route, and use the resolved dependency default exports.
 Separate module-loading failures from application assertion failures.
 
+Disposable HTML importing React TSX components needs Vite's React-refresh
+preamble before the component module loads.
+
+**Why:** Direct source-hook fixtures without JSX can load without it, while a
+TSX indicator import fails before the fixture initializes. That failure is not
+evidence about the hook's behavior.
+
+**How to apply:** Install the standard refresh runtime hook and preamble marker
+in an earlier module script, and surface browser module errors separately from
+state assertions.
+
 Resolve context-provider imports to the same optimized module URL used by the
 production component, including its version query.
 

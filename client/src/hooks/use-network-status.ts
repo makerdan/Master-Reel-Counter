@@ -100,8 +100,10 @@ export function useNetworkStatus(currentUserId?: string, identityAliases: readon
     // another user's queued items under the current auth cookie.
     if (!currentUserId || !identityReadyRef.current) return;
     if (syncingRef.current || !onlineRef.current) return;
+    // The ref excludes concurrent maintenance/drains. Visible activity starts
+    // only once this drainer owns eligible work, not while reading empty queues
+    // or skipping another tab's fresh claims.
     syncingRef.current = true;
-    setIsSyncing(true);
     const abortController = new AbortController();
     activeAbortControllerRef.current = abortController;
 
@@ -118,9 +120,6 @@ export function useNetworkStatus(currentUserId?: string, identityAliases: readon
         if (!navigator.onLine) break;
 
         const currentRetries = entryRetryCountsRef.current.get(entry.id) ?? 0;
-        if (currentRetries > 0) {
-          setEntryRetryAttempt(currentRetries + 1);
-        }
 
         // Atomically claim the item. A concurrent drainer (e.g. another tab)
         // will have its own readwrite transaction queued behind this one; once
@@ -133,6 +132,10 @@ export function useNetworkStatus(currentUserId?: string, identityAliases: readon
           break;
         }
 
+        setIsSyncing(true);
+        if (currentRetries > 0) {
+          setEntryRetryAttempt(currentRetries + 1);
+        }
         let fetchFailed = false;
         try {
           const res = await fetch(`/api/sessions/${entry.sessionId}/entries`, {
@@ -252,6 +255,7 @@ export function useNetworkStatus(currentUserId?: string, identityAliases: readon
           const claimedPhoto = (await getQueuedPhotos(photo.sessionId, currentUserId))
             .find(item => item.id === photo.id);
           if (!claimedPhoto) continue;
+          setIsSyncing(true);
           const registrationKey = await ensurePhotoRegistrationKey(claimedPhoto);
           let uploadedObjectPath = claimedPhoto.uploadedObjectPath;
           if (!uploadedObjectPath) {
