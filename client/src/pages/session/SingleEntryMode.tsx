@@ -1,4 +1,4 @@
-import { useState, useRef, useEffect, useMemo } from "react";
+import { useState, useRef, useEffect } from "react";
 import { useQuery, useMutation } from "@tanstack/react-query";
 import { Camera, Save, X, Loader2, ImagePlus, Flag, AlertTriangle } from "lucide-react";
 import { toDisplayUnit, toBaseFeet, unitLabel } from "@/lib/unit-conversion";
@@ -22,9 +22,10 @@ import { useUpload } from "@/hooks/use-upload";
 import type { UploadResponse } from "@/hooks/use-upload";
 import { useToast } from "@/hooks/use-toast";
 import { useAuth } from "@/hooks/use-auth";
-import { lookupCatalog, PARSED_CATALOG, userWireCatalogToParsedEntry, type ParsedCatalogEntry } from "@/lib/wireReference";
+import { lookupCatalog, type ParsedCatalogEntry } from "@/lib/wireReference";
 import { useVendorCodes } from "@/hooks/use-vendor-codes";
-import { useWireCatalogs } from "@/hooks/use-wire-catalogs";
+import { useEffectiveWireCatalog } from "@/hooks/use-effective-wire-catalog";
+import { SharedWireCatalogStatus } from "@/components/SharedWireCatalogStatus";
 import type { Entry, Pin } from "@shared/schema";
 
 const UNREADABLE_SENTINEL = "[unreadable]";
@@ -80,11 +81,7 @@ export default function SingleEntryMode({
   const [keepLocation, setKeepLocation] = useState(false);
   const prevDefaultsRef = useRef({ aisle: defaultAisle || "", section: defaultSection || "" });
 
-  const { catalogs: userCatalogs } = useWireCatalogs();
-  const userParsedCatalog = useMemo(
-    () => userCatalogs.map(userWireCatalogToParsedEntry),
-    [userCatalogs]
-  );
+  const { supplementalCatalog: userParsedCatalog, catalog: effectiveCatalog, sharedError, retryShared } = useEffectiveWireCatalog();
 
   const { data: entrySettings } = useQuery<{
     defaultAislePrefix: string | null;
@@ -259,7 +256,7 @@ export default function SingleEntryMode({
   };
 
   const getUniqueVendor = (catalog: string): string | null => {
-    const vendors = new Set(PARSED_CATALOG.filter(e => e.catalog === catalog).map(e => e.vendor));
+    const vendors = new Set(effectiveCatalog.filter(e => e.catalog === catalog).map(e => e.vendor));
     return vendors.size === 1 ? [...vendors][0] : null;
   };
 
@@ -295,7 +292,7 @@ export default function SingleEntryMode({
         lastMatchedCatalog.current = null;
       }
     }
-  }, [form.reelTag]);
+  }, [form.reelTag, userParsedCatalog]);
 
   useEffect(() => {
     // Count-only edits retain the total; only selecting a catalog supplies a new total.
@@ -630,6 +627,7 @@ export default function SingleEntryMode({
 
   return (
     <>
+    <SharedWireCatalogStatus error={sharedError} retry={retryShared} />
     <form onSubmit={handleSubmit} className="space-y-3">
       {hasCorruption && (
         <div className="flex items-start gap-2 rounded-md border border-destructive/50 bg-destructive/10 px-3 py-2.5 text-sm" data-testid="banner-corrupted-fields">

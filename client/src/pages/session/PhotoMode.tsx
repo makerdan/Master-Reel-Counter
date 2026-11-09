@@ -34,10 +34,11 @@ import { useUpload } from "@/hooks/use-upload";
 import type { UploadResponse } from "@/hooks/use-upload";
 import { useToast } from "@/hooks/use-toast";
 import { useAuth } from "@/hooks/use-auth";
-import { lookupCatalog, userWireCatalogToParsedEntry, type ParsedCatalogEntry } from "@/lib/wireReference";
+import { lookupCatalog, type ParsedCatalogEntry } from "@/lib/wireReference";
 import { toDisplayUnit, toBaseFeet, unitLabel } from "@/lib/unit-conversion";
 import type { UnitType } from "@/lib/unit-conversion";
-import { useWireCatalogs } from "@/hooks/use-wire-catalogs";
+import { useEffectiveWireCatalog } from "@/hooks/use-effective-wire-catalog";
+import { SharedWireCatalogStatus } from "@/components/SharedWireCatalogStatus";
 import type { Photo, Pin, Entry } from "@shared/schema";
 import ReelCropPreview from "./ReelCropPreview";
 import type { LocalPin } from "./types";
@@ -70,11 +71,7 @@ export default function PhotoMode({ sessionId, photos, navigateToPhotoId, naviga
   useEffect(() => { onTriggerUndoRef.current = onTriggerUndo; }, [onTriggerUndo]);
   const { uploadFile, isUploading } = useUpload();
   const { allCodes: vendorCodes, addCustomCode } = useVendorCodes();
-  const { catalogs: userCatalogs } = useWireCatalogs();
-  const userParsedCatalog = useMemo(
-    () => userCatalogs.map(userWireCatalogToParsedEntry),
-    [userCatalogs]
-  );
+  const { supplementalCatalog: userParsedCatalog, sharedError, retryShared } = useEffectiveWireCatalog();
   const { data: photoSettings } = useQuery<{ defaultUnit: string }>({
     queryKey: ["/api/settings"],
     select: (data: any) => ({ defaultUnit: data?.defaultUnit ?? "feet" }),
@@ -1812,6 +1809,7 @@ export default function PhotoMode({ sessionId, photos, navigateToPhotoId, naviga
   return (
     <div className="rounded-lg border border-blue-500 sm:!border-blue-600/50 bg-[hsl(210_10%_96%)] dark:bg-[hsl(215_10%_13%)] p-4 overflow-hidden">
       <div className="space-y-4 min-w-0">
+      <SharedWireCatalogStatus error={sharedError} retry={retryShared} />
       <input
         ref={fileInputRef}
         type="file"

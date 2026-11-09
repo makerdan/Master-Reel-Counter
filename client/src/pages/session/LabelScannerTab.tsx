@@ -19,8 +19,9 @@ import { Slider } from "@/components/ui/slider";
 import { apiRequest, parseApiErrorPayload, queryClient } from "@/lib/queryClient";
 import { useToast } from "@/hooks/use-toast";
 import { useVendorCodes } from "@/hooks/use-vendor-codes";
-import { useWireCatalogs } from "@/hooks/use-wire-catalogs";
-import { lookupCatalog, userWireCatalogToParsedEntry, type ParsedCatalogEntry } from "@/lib/wireReference";
+import { useEffectiveWireCatalog } from "@/hooks/use-effective-wire-catalog";
+import { SharedWireCatalogStatus } from "@/components/SharedWireCatalogStatus";
+import { lookupCatalog, type ParsedCatalogEntry } from "@/lib/wireReference";
 import { matchLabelText, type LabelMatchResult } from "@/lib/labelMatcher";
 import { toDisplayUnit, toBaseFeet } from "@/lib/unit-conversion";
 import type { UnitType } from "@/lib/unit-conversion";
@@ -235,6 +236,8 @@ interface PinCard {
   editVendor: string;
   notAnalyzedReason?: NotAnalyzedReason;
   _serverTs?: number;
+  _catalogSource?: ParsedCatalogEntry[];
+  _catalogEdited?: boolean;
 }
 
 function notAnalyzedCopy(reason: NotAnalyzedReason | undefined): string {
@@ -439,11 +442,7 @@ export default function LabelScannerTab({
 }) {
   const { toast } = useToast();
   const { allCodes: vendorCodes } = useVendorCodes();
-  const { catalogs: userCatalogs } = useWireCatalogs();
-  const userParsedCatalog = useMemo<ParsedCatalogEntry[]>(
-    () => (userCatalogs ?? []).map(userWireCatalogToParsedEntry),
-    [userCatalogs]
-  );
+  const { supplementalCatalog: userParsedCatalog, sharedError, retryShared } = useEffectiveWireCatalog();
   const { data: scannerSettings } = useQuery<{ defaultUnit: string }>({
     queryKey: ["/api/settings"],
     select: (data: any) => ({ defaultUnit: data?.defaultUnit ?? "feet" }),
@@ -792,15 +791,16 @@ export default function LabelScannerTab({
         pinCountByPhoto.set(p.photoId, (pinCountByPhoto.get(p.photoId) || 0) + 1);
       }
 
-      function buildResultFromServer(sr: typeof serverScanResults[0], pin: Pin) {
-        const matchResult = sr.rawText ? matchLabelText(sr.rawText) : undefined;
+      function buildResultFromServer(sr: Pick<typeof serverScanResults[0], "rawText" | "readable" | "pinLabel">, pin: Pin) {
+        const matchResult = sr.rawText ? matchLabelText(sr.rawText, userParsedCatalog) : undefined;
         const parsed = matchResult?.match;
         let vendor = parsed?.vendor ?? "";
         const catalogCode = parsed?.catalog ?? "";
         const rawUpper = (sr.rawText ?? "").toUpperCase();
-        if (catalogCode.startsWith("THHN") && !rawUpper.includes("ALU")) {
+        const supplementalMatch = userParsedCatalog.some(e => e.catalog === catalogCode && e.vendor === parsed?.vendor);
+        if (!supplementalMatch && catalogCode.startsWith("THHN") && !rawUpper.includes("ALU")) {
           vendor = "COP";
-        } else if (catalogCode.startsWith("XHHW") && !rawUpper.includes("COP")) {
+        } else if (!supplementalMatch && catalogCode.startsWith("XHHW") && !rawUpper.includes("COP")) {
           vendor = "ALU";
         }
         return {
@@ -809,6 +809,8 @@ export default function LabelScannerTab({
           editCatalog: catalogCode,
           editFootage: parsed?.footage ? String(toDisplayUnit(parsed.footage, currentUnit)) : "",
           editVendor: vendor,
+          _catalogSource: userParsedCatalog,
+          _catalogEdited: false,
         };
       }
 
@@ -838,6 +840,11 @@ export default function LabelScannerTab({
               return { ...ex, pin, isDraft: !pin.entryId, _serverTs: serverTime, ...applyPinSeed(buildResultFromServer(sr, pin), pin) };
             }
           }
+          // Supplemental data may finish loading after analysis/rehydration.
+          // Re-match automatic results, but never overwrite a user's edits.
+          if (ex.result && !ex._catalogEdited && ex._catalogSource !== userParsedCatalog) {
+            return { ...ex, pin, isDraft: !pin.entryId, ...applyPinSeed(buildResultFromServer(ex.result, pin), pin) };
+          }
           return { ...ex, pin, isDraft: !pin.entryId };
         }
         const savedZoom = savedZooms[String(pin.id)];
@@ -859,7 +866,9 @@ export default function LabelScannerTab({
               editVendor: local.editVendor ?? "",
             }, pin),
             result: { pinId: pin.id, pinLabel: pin.label || "", rawText: local.rawText, readable: local.readable } as AnalysisResult,
-            matchResult: local.rawText ? matchLabelText(local.rawText) : undefined,
+            matchResult: local.rawText ? matchLabelText(local.rawText, userParsedCatalog) : undefined,
+            _catalogSource: userParsedCatalog,
+            _catalogEdited: Boolean(local.editCatalog),
           };
         }
         // Restore the persisted failure reason (excluded/cancelled/failed) so
@@ -873,7 +882,7 @@ export default function LabelScannerTab({
       return builtHasResults ? sortCardsByCatalog(built) : built;
     });
     if (builtHasResults) setPhase("results");
-  }, [effectivePins.map((p) => p.id).join(","), currentPhotoId, isReceiving, batchMode, serverScanResultsKey, currentUnit]);
+  }, [effectivePins.map((p) => p.id).join(","), currentPhotoId, isReceiving, batchMode, serverScanResultsKey, currentUnit, userParsedCatalog]);
 
   useEffect(() => {
     if (cachedResults?.results && phase === "preview" && useCachedResults) {
@@ -1010,14 +1019,15 @@ export default function LabelScannerTab({
       const updated = prev.map((card) => {
         const result = results.find((r) => r.pinId === card.pin.id);
         if (!result) return card;
-        const matchResult = result.rawText ? matchLabelText(result.rawText) : undefined;
+        const matchResult = result.rawText ? matchLabelText(result.rawText, userParsedCatalog) : undefined;
         const parsed = matchResult?.match;
         let vendor = parsed?.vendor ?? "";
         const catalogCode = parsed?.catalog ?? "";
         const rawUpper = (result.rawText ?? "").toUpperCase();
-        if (catalogCode.startsWith("THHN") && !rawUpper.includes("ALU")) {
+        const supplementalMatch = userParsedCatalog.some(e => e.catalog === catalogCode && e.vendor === parsed?.vendor);
+        if (!supplementalMatch && catalogCode.startsWith("THHN") && !rawUpper.includes("ALU")) {
           vendor = "COP";
-        } else if (catalogCode.startsWith("XHHW") && !rawUpper.includes("COP")) {
+        } else if (!supplementalMatch && catalogCode.startsWith("XHHW") && !rawUpper.includes("COP")) {
           vendor = "ALU";
         }
         const isHighConfidence = matchResult?.confidence === "high";
@@ -1031,6 +1041,8 @@ export default function LabelScannerTab({
           editVendor: vendor,
           included,
           notAnalyzedReason: undefined,
+          _catalogSource: userParsedCatalog,
+          _catalogEdited: false,
         };
         saveSelectionState(sessionId, card.pin.id, included);
         return newCard;
@@ -1084,7 +1096,7 @@ export default function LabelScannerTab({
     setCards((prev) => {
       const next = prev.map((c) => {
         if (c.pin.id !== pinId) return c;
-        const updated: PinCard = { ...c, [field]: value, notAnalyzedReason: undefined };
+        const updated: PinCard = { ...c, [field]: value, notAnalyzedReason: undefined, _catalogEdited: true };
         if (field === "editCatalog") {
           const cleaned = value.trim();
           if (cleaned.length >= 2) {
@@ -1740,6 +1752,7 @@ export default function LabelScannerTab({
       </div>
     )}>
     <div className="space-y-4" data-testid="label-scanner-tab">
+      <SharedWireCatalogStatus error={sharedError} retry={retryShared} />
       <div className="bg-[hsl(25_12%_16%)] dark:bg-[hsl(25_8%_13%)] rounded-lg p-3 border border-[hsl(215_30%_50%/0.25)] space-y-2">
         <div className="flex items-center justify-between flex-wrap gap-2">
           <div className="flex items-center gap-2">

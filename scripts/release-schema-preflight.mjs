@@ -30,10 +30,12 @@ const REVIEWED_MIGRATION_NAMES = [
 // Re-review BOTH sides before updating these values.
 // Review provenance and complete metadata delta:
 // docs/validation/publish-column-expansion.md
+// Additive shared catalog candidate proof:
+// docs/validation/shared-wire-catalogs-migration.md
 export const REVIEWED_PUBLICATION_TRANSITION = Object.freeze({
   schemaName: "public",
   legacyFingerprint: "9b605fe3851fd0942a62a67403d963f16f2c67bcb76640f8b2bc70d4535c401f",
-  candidateFingerprint: "cfae49acdc69e95753285f0b88e2b3f1cf84824acc3066f4bee025fe2b10b660",
+  candidateFingerprint: "d8c0d7604b22e417c47d973c81bb3ec4d409d3029422ce1c1155cc51ef9e8046",
 });
 
 export class ReleaseSchemaPreflightError extends Error {

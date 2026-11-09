@@ -482,6 +482,41 @@ export const insertUserWireCatalogSchema = createInsertSchema(userWireCatalogs).
 export type UserWireCatalog = typeof userWireCatalogs.$inferSelect;
 export type InsertUserWireCatalog = z.infer<typeof insertUserWireCatalogSchema>;
 
+export const sharedWireCatalogs = pgTable("shared_wire_catalogs", {
+  id: serial("id").primaryKey(),
+  catalog: text("catalog").notNull(),
+  vendor: text("vendor").notNull(),
+  reelLength: integer("reel_length").notNull(),
+  description: text("description"),
+  color: text("color"),
+  jacketType: text("jacket_type"),
+  conductors: text("conductors"),
+  groundSize: text("ground_size"),
+  wireType: text("wire_type"),
+  createdBy: varchar("created_by").notNull(),
+  createdAt: timestamp("created_at").defaultNow().notNull(),
+}, (table) => [
+  uniqueIndex("shared_wire_catalogs_identity_unique").on(table.vendor, table.catalog),
+  check("shared_wire_catalogs_codes_check", sql`${table.vendor} ~ '^[A-Z0-9]{1,32}$' AND ${table.catalog} ~ '^[A-Z0-9]{1,128}$'`),
+  check("shared_wire_catalogs_length_check", sql`${table.reelLength} > 0`),
+  check("shared_wire_catalogs_fields_check", sql`char_length(${table.description}) <= 1000 AND char_length(${table.color}) <= 64 AND char_length(${table.jacketType}) <= 128 AND char_length(${table.conductors}) <= 64 AND char_length(${table.groundSize}) <= 64 AND char_length(${table.wireType}) <= 128`),
+]);
+
+const sharedOptionalText = (max: number) => z.string().trim().max(max).nullable().optional();
+export const insertSharedWireCatalogBodySchema = z.object({
+  catalog: z.string().trim().min(1).max(128),
+  vendor: z.string().trim().min(1).max(32),
+  reelLength: z.number().finite().int().positive().max(2147483647),
+  description: sharedOptionalText(1000),
+  color: sharedOptionalText(64),
+  jacketType: sharedOptionalText(128),
+  conductors: sharedOptionalText(64),
+  groundSize: sharedOptionalText(64),
+  wireType: sharedOptionalText(128),
+}).strict();
+export type SharedWireCatalog = typeof sharedWireCatalogs.$inferSelect;
+export type InsertSharedWireCatalog = typeof sharedWireCatalogs.$inferInsert;
+
 export const reviewResponses = pgTable("review_responses", {
   id: serial("id").primaryKey(),
   sessionId: integer("session_id").notNull().references(() => countingSessions.id, { onDelete: "cascade" }),

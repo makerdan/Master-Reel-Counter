@@ -42,6 +42,9 @@ import {
   dismissedDuplicates,
   type DismissedDuplicate,
   userWireCatalogs,
+  sharedWireCatalogs,
+  type SharedWireCatalog,
+  type InsertSharedWireCatalog,
   type UserWireCatalog,
   type InsertUserWireCatalog,
   reviewResponses,
@@ -318,6 +321,8 @@ export interface IStorage {
   deleteSessionScanResults(sessionId: number): Promise<void>;
 
   createUserWireCatalog(data: InsertUserWireCatalog): Promise<UserWireCatalog>;
+  getSharedWireCatalogs(): Promise<SharedWireCatalog[]>;
+  createSharedWireCatalog(data: InsertSharedWireCatalog): Promise<SharedWireCatalog>;
   createUserWireCatalogsBulk(data: InsertUserWireCatalog[]): Promise<UserWireCatalog[]>;
   getUserWireCatalogs(userId: string): Promise<UserWireCatalog[]>;
   deleteUserWireCatalog(id: number, userId: string): Promise<void>;
@@ -473,6 +478,15 @@ function normalizeDismissedKey(key: string): string {
 }
 
 export class DatabaseStorage implements IStorage {
+  async getSharedWireCatalogs(): Promise<SharedWireCatalog[]> {
+    return db.select().from(sharedWireCatalogs).orderBy(asc(sharedWireCatalogs.vendor), asc(sharedWireCatalogs.catalog));
+  }
+
+  async createSharedWireCatalog(data: InsertSharedWireCatalog): Promise<SharedWireCatalog> {
+    const [row] = await db.insert(sharedWireCatalogs).values(data).returning();
+    return row;
+  }
+
   async createSession(session: InsertSession): Promise<Session> {
     const [result] = await db.insert(countingSessions).values(session).returning();
     return result;

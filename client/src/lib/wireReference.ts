@@ -1,3 +1,5 @@
+import { normalizeWireCode, wireCatalogIdentity } from "@shared/wire-catalog-identity";
+
 export const WIRE_TYPES = [
   "THHN", "XHHW", "URD", "SER", "TC", "RX", "UF", "BARE",
   "ALF", "LT", "LTNM", "MHF", "SEOOW", "SJEW", "SJEOO", "TRIPLEX",
@@ -1080,7 +1082,7 @@ export const PARSED_CATALOG: ParsedCatalogEntry[] = CATALOG.map(parseCatalogEntr
 function dedup(entries: ParsedCatalogEntry[]): ParsedCatalogEntry[] {
   const seen = new Set<string>();
   return entries.filter(e => {
-    const key = `${e.vendor}|${e.catalog}`;
+    const key = wireCatalogIdentity(e);
     if (seen.has(key)) return false;
     seen.add(key);
     return true;
@@ -1118,9 +1120,7 @@ export function lookupCatalog(query: string, userCatalog?: ParsedCatalogEntry[])
   if (!query || query.length < 2) return [];
   const upper = query.toUpperCase().replace(/[^A-Z0-9]/g, "");
 
-  const combined = userCatalog && userCatalog.length > 0
-    ? [...userCatalog, ...PARSED_CATALOG]
-    : PARSED_CATALOG;
+  const combined = effectiveCatalog(userCatalog);
 
   const sortedAliasPrefix = CATALOG_ALIASES
     .filter(a => a.alias.startsWith(upper))
@@ -1164,6 +1164,10 @@ export function lookupCatalog(query: string, userCatalog?: ParsedCatalogEntry[])
   return dedup([...aliasEntries, ...contains]).slice(0, 15);
 }
 
+export function effectiveCatalog(supplemental: ParsedCatalogEntry[] = []): ParsedCatalogEntry[] {
+  return dedup([...supplemental, ...PARSED_CATALOG]);
+}
+
 export function userWireCatalogToParsedEntry(cat: {
   catalog: string;
   vendor: string;
@@ -1182,8 +1186,8 @@ export function userWireCatalogToParsedEntry(cat: {
   parts.push(`${cat.reelLength}'`);
   const description = parts.join(" ");
   return {
-    vendor: cat.vendor.toUpperCase(),
-    catalog: cat.catalog.toUpperCase().replace(/[^A-Z0-9]/g, ""),
+    vendor: normalizeWireCode(cat.vendor),
+    catalog: normalizeWireCode(cat.catalog),
     description,
     footage: cat.reelLength,
     color: cat.color || undefined,

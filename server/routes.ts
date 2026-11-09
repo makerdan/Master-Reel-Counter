@@ -7,6 +7,7 @@ import rateLimit, { ipKeyGenerator } from "express-rate-limit";
 import { storage, pinRetryStats, getPinRetryBuckets, InvalidPhotoUploadIntentError, consumePhotoUploadIntent } from "./storage";
 import { getTimezoneConsistentStats } from "./activity-statistics";
 import { createPageViewHandler } from "./pageview-tracking";
+import { registerSharedWireCatalogRoutes } from "./shared-wire-catalogs";
 import {
   authenticateWebSocketRequest,
   isAuthenticated,
@@ -6909,6 +6910,8 @@ export async function registerRoutes(
       res.json([]);
     }
   });
+
+  registerSharedWireCatalogRoutes(app, storage, isAuthenticated);
 
   // Feedback
   app.get("/api/wire-catalogs", isAuthenticated, async (req: any, res) => {

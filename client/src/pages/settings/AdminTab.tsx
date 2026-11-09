@@ -13,6 +13,7 @@ import { SWEEP_MIN_AGE_DAYS_KEY, readKey, writeKey } from "@/lib/storageKeys";
 import { apiRequest, queryClient } from "@/lib/queryClient";
 import { USER_CAPABILITIES, type UserCapability } from "@shared/models/auth";
 import { fetchAdminResource, isRetryableOwnerFailure } from "./admin-utils";
+import SharedWireCatalogs from "./SharedWireCatalogs";
 import { useState } from "react";
 import { useQuery, useMutation } from "@tanstack/react-query";
 import { useToast } from "@/hooks/use-toast";
@@ -528,6 +529,8 @@ export default function AdminTab(props: AdminTabProps) {
                   })()}
                 </div>
               </div>
+
+              <SharedWireCatalogs />
 
               <Card data-testid="card-admin-feedback">
                 <CardHeader>

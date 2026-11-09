@@ -246,8 +246,9 @@ test("active repository callers and instructions do not invoke retired operation
 });
 test("all unrelated scripts, validation order/budgets and private-state ignore bytes are preserved", () => {
   // Exact authorized deltas: four retired aliases, the retained gate:migrate-storage
-  // alias and the approved test-heavy timeout increase. Future policy amendments
-  // must update these assertions.
+  // alias and the approved test-heavy timeout increase. The stale prior digest
+  // was reconciled at owner direction without changing scripts, tiers or budgets.
+  // Future policy amendments must update these assertions.
   assert.equal(sha(JSON.stringify(JSON.parse(readFileSync("package.json")).scripts)),
     "e6e6ae4d60296699603b21931824012c4984a9c737cb9730ee1c0cc78d66eecb");
   for (const [path, hash] of [

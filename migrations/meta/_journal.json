@@ -253,6 +253,13 @@
       "when": 1794175200000,
       "tag": "0031_preserve_typed_identity_and_guide",
       "breakpoints": true
+    },
+    {
+      "idx": 34,
+      "version": "7",
+      "when": 1794216000000,
+      "tag": "0032_add_shared_wire_catalogs",
+      "breakpoints": true
     }
   ]
 }

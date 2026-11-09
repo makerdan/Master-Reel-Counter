@@ -12,11 +12,12 @@ import { useAuth } from "@/hooks/use-auth";
 import type { Entry, Pin, Photo, ReviewResponse } from "@shared/schema";
 import { detectDuplicatePins, detectSameReelDuplicates, loadScannerResults, type DuplicateGroup, type DuplicatePinInfo } from "@/lib/duplicateDetector";
 import { disregardedDupsKey } from "@/lib/storageKeys";
-import { lookupCatalog, type ParsedCatalogEntry, PARSED_CATALOG, userWireCatalogToParsedEntry } from "@/lib/wireReference";
+import { lookupCatalog, type ParsedCatalogEntry } from "@/lib/wireReference";
 import { toDisplayUnit, toBaseFeet, unitLabel } from "@/lib/unit-conversion";
 import type { UnitType } from "@/lib/unit-conversion";
 import { useVendorCodes } from "@/hooks/use-vendor-codes";
-import { useWireCatalogs } from "@/hooks/use-wire-catalogs";
+import { useEffectiveWireCatalog } from "@/hooks/use-effective-wire-catalog";
+import { SharedWireCatalogStatus } from "@/components/SharedWireCatalogStatus";
 import type { UndoAction } from "@/hooks/use-undo";
 
 interface FlaggedPin {
@@ -308,11 +309,7 @@ export default function FlaggedReels({ sessionId, onBack: _onBack, onReshoot, on
   const { identityId } = useAuth();
   const { toast } = useToast();
   const { allCodes: vendorCodes } = useVendorCodes();
-  const { catalogs: userCatalogs } = useWireCatalogs();
-  const userParsedCatalog = useMemo(
-    () => userCatalogs.map(userWireCatalogToParsedEntry),
-    [userCatalogs]
-  );
+  const { supplementalCatalog: userParsedCatalog, catalog: effectiveCatalog, sharedError, retryShared } = useEffectiveWireCatalog();
   const { data: flagSettings } = useQuery<{ defaultUnit: string }>({
     queryKey: ["/api/settings"],
     select: (data: any) => ({ defaultUnit: data?.defaultUnit ?? "feet" }),
@@ -580,7 +577,7 @@ export default function FlaggedReels({ sessionId, onBack: _onBack, onReshoot, on
   const applyReviewCatalogMatch = useCallback((match: ParsedCatalogEntry) => {
     setReviewEditState(s => {
       const updates: Partial<EditingState> = { wireDetails: match.catalog };
-      const vendors = new Set(PARSED_CATALOG.filter(e => e.catalog === match.catalog).map(e => e.vendor));
+      const vendors = new Set(effectiveCatalog.filter(e => e.catalog === match.catalog).map(e => e.vendor));
       const uniqueVendor = vendors.size === 1 ? [...vendors][0] : null;
       if (uniqueVendor && !s.vendorCode) updates.vendorCode = uniqueVendor;
       if (match.footage) {
@@ -591,7 +588,7 @@ export default function FlaggedReels({ sessionId, onBack: _onBack, onReshoot, on
     setReviewCatalogSuggestions([]);
     setShowReviewCatalogSuggestions(false);
     setActiveReviewSuggestionIndex(-1);
-  }, [currentUnit]);
+  }, [currentUnit, effectiveCatalog]);
 
   const saveReviewEntryMutation = useMutation({
     mutationFn: async ({ entryId, data, resolve }: {
@@ -656,7 +653,7 @@ export default function FlaggedReels({ sessionId, onBack: _onBack, onReshoot, on
   });
 
   const getUniqueVendor = (catalog: string): string | null => {
-    const vendors = new Set(PARSED_CATALOG.filter(e => e.catalog === catalog).map(e => e.vendor));
+    const vendors = new Set(effectiveCatalog.filter(e => e.catalog === catalog).map(e => e.vendor));
     return vendors.size === 1 ? [...vendors][0] : null;
   };
 
@@ -674,7 +671,7 @@ export default function FlaggedReels({ sessionId, onBack: _onBack, onReshoot, on
     setCatalogSuggestions([]);
     setShowCatalogSuggestions(false);
     setActiveSuggestionIndex(-1);
-  }, [currentUnit]);
+  }, [currentUnit, effectiveCatalog]);
 
   const { data: sessionEntries = [] } = useQuery<Entry[]>({
     queryKey: ["/api/sessions", sessionId.toString(), "entries"],
@@ -807,6 +804,7 @@ export default function FlaggedReels({ sessionId, onBack: _onBack, onReshoot, on
 
   return (
     <div className="space-y-4">
+      <SharedWireCatalogStatus error={sharedError} retry={retryShared} />
       <div className="flex flex-col items-center gap-2">
         <h2 className="text-lg font-bold underline flex items-center gap-2 justify-center" data-testid="text-flagged-heading">
           <Flag className="h-5 w-5 text-yellow-500" />

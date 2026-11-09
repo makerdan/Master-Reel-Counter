@@ -1,10 +1,9 @@
 import {
-  CATALOG,
+  effectiveCatalog,
   WIRE_TYPES,
   parseCatalogEntry,
   correctWireDetails,
   type ParsedCatalogEntry,
-  type CatalogEntry,
 } from "./wireReference";
 
 export type MatchConfidence = "high" | "medium" | "low" | "none";
@@ -46,9 +45,8 @@ function levenshtein(a: string, b: string): number {
 }
 
 
-function tryExactCatalogMatch(normalized: string): ParsedCatalogEntry | null {
-  const entry = CATALOG.find(e => e.catalog === normalized);
-  return entry ? parseCatalogEntry(entry) : null;
+function tryExactCatalogMatch(normalized: string, catalog: ParsedCatalogEntry[]): ParsedCatalogEntry | null {
+  return catalog.find(e => e.catalog === normalized) ?? null;
 }
 
 const CME_COLOR_CODES = ["BK", "WH", "GY", "BL", "RD", "YL", "OR", "GN", "BR", "PR", "PK"] as const;
@@ -81,18 +79,17 @@ export function translateCmeCode(normalized: string): { catalog: string; vendor:
   return { catalog, vendor: brand.vendor };
 }
 
-function tryCmeTranslation(normalized: string): ParsedCatalogEntry | null {
+function tryCmeTranslation(normalized: string, catalog: ParsedCatalogEntry[]): ParsedCatalogEntry | null {
   const translated = translateCmeCode(normalized);
   if (!translated) return null;
-  const entry = CATALOG.find(e => e.catalog === translated.catalog && e.vendor === translated.vendor);
-  return entry ? parseCatalogEntry(entry) : null;
+  return catalog.find(e => e.catalog === translated.catalog && e.vendor === translated.vendor) ?? null;
 }
 
-function tryCorrectionMatch(raw: string): { entry: ParsedCatalogEntry; confident: boolean } | null {
+function tryCorrectionMatch(raw: string, catalog: ParsedCatalogEntry[]): { entry: ParsedCatalogEntry; confident: boolean } | null {
   const result = correctWireDetails(raw);
   if (result.catalogMatch) {
     return {
-      entry: parseCatalogEntry(result.catalogMatch),
+      entry: catalog.find(e => e.catalog === result.catalogMatch!.catalog && e.vendor === result.catalogMatch!.vendor) ?? parseCatalogEntry(result.catalogMatch),
       confident: result.confident,
     };
   }
@@ -110,8 +107,8 @@ const COLOR_NAME_TO_CODE: Record<string, string> = {
   PINK: "PK",
 };
 
-function tryDescriptionMatch(tokens: string[]): { entry: ParsedCatalogEntry; score: number } | null {
-  let bestEntry: CatalogEntry | null = null;
+function tryDescriptionMatch(tokens: string[], catalog: ParsedCatalogEntry[]): { entry: ParsedCatalogEntry; score: number } | null {
+  let bestEntry: ParsedCatalogEntry | null = null;
   let bestScore = 0;
 
   const upperTokens = tokens.map(t => t.toUpperCase());
@@ -125,8 +122,8 @@ function tryDescriptionMatch(tokens: string[]): { entry: ParsedCatalogEntry; sco
   }
 
   const candidates = preferredType
-    ? CATALOG.filter(e => e.catalog.startsWith(preferredType))
-    : CATALOG;
+    ? catalog.filter(e => e.catalog.startsWith(preferredType))
+    : catalog;
 
   const scoringTokens: string[] = [];
   for (const t of upperTokens) {
@@ -167,20 +164,20 @@ function tryDescriptionMatch(tokens: string[]): { entry: ParsedCatalogEntry; sco
   }
 
   if (bestEntry && bestScore >= 15) {
-    return { entry: parseCatalogEntry(bestEntry), score: bestScore };
+    return { entry: bestEntry, score: bestScore };
   }
   return null;
 }
 
-function tryFuzzyCatalogMatch(normalized: string): { entry: ParsedCatalogEntry; distance: number } | null {
+function tryFuzzyCatalogMatch(normalized: string, catalog: ParsedCatalogEntry[]): { entry: ParsedCatalogEntry; distance: number } | null {
   if (normalized.length < 4) return null;
 
-  let bestEntry: CatalogEntry | null = null;
+  let bestEntry: ParsedCatalogEntry | null = null;
   let bestDist = Infinity;
   let bestIsPrefix = false;
   const maxDist = normalized.length >= 10 ? 3 : 2;
 
-  for (const entry of CATALOG) {
+  for (const entry of catalog) {
     if (Math.abs(entry.catalog.length - normalized.length) > maxDist) continue;
     const dist = levenshtein(normalized, entry.catalog);
     if (dist > maxDist) continue;
@@ -193,20 +190,20 @@ function tryFuzzyCatalogMatch(normalized: string): { entry: ParsedCatalogEntry; 
   }
 
   if (bestEntry && bestDist <= maxDist) {
-    return { entry: parseCatalogEntry(bestEntry), distance: bestDist };
+    return { entry: bestEntry, distance: bestDist };
   }
   return null;
 }
 
-function trySubstringCatalogMatch(normalized: string): ParsedCatalogEntry | null {
+function trySubstringCatalogMatch(normalized: string, catalog: ParsedCatalogEntry[]): ParsedCatalogEntry | null {
   if (normalized.length < 5) return null;
 
-  const matches = CATALOG.filter(e =>
+  const matches = catalog.filter(e =>
     e.catalog.includes(normalized) || normalized.includes(e.catalog)
   );
 
   if (matches.length === 1) {
-    return parseCatalogEntry(matches[0]);
+    return matches[0];
   }
 
   if (matches.length > 1) {
@@ -215,7 +212,7 @@ function trySubstringCatalogMatch(normalized: string): ParsedCatalogEntry | null
       const diffB = Math.abs(b.catalog.length - normalized.length);
       return diffA - diffB;
     });
-    return parseCatalogEntry(sorted[0]);
+    return sorted[0];
   }
 
   return null;
@@ -254,7 +251,7 @@ function stripDatePatterns(text: string): string {
   return text.replace(/\b\d{1,2}[-\/]\d{1,2}[-\/]\d{2,4}\b/g, " ").replace(/\s{2,}/g, " ").trim();
 }
 
-function coreMatchLabelText(rawText: string): LabelMatchResult {
+function coreMatchLabelText(rawText: string, catalog: ParsedCatalogEntry[]): LabelMatchResult {
   if (!rawText || rawText.trim().length === 0) {
     return { match: null, confidence: "none", normalizedInput: "", matchMethod: "none" };
   }
@@ -262,13 +259,13 @@ function coreMatchLabelText(rawText: string): LabelMatchResult {
   const lines = rawText.split(/\n/).map(l => l.trim()).filter(l => l.length > 0);
 
   if (lines.length <= 1) {
-    return attemptMatch(rawText);
+    return attemptMatch(rawText, catalog);
   }
 
   // Step 1: Per-line wire type scanning — try each line that contains a known wire type as any token
   for (const line of lines) {
     if (lineHasWireType(line)) {
-      const result = attemptMatch(line);
+      const result = attemptMatch(line, catalog);
       if (result.match) return result;
     }
   }
@@ -277,7 +274,7 @@ function coreMatchLabelText(rawText: string): LabelMatchResult {
   // If the primary line matches via description only, keep it as a fallback so Steps 3 and 4
   // can still run — they may find a better match by combining lines (e.g. gauge-prefixed wire type).
   const primaryLine = extractPrimaryLine(rawText);
-  const primaryResult = attemptMatch(primaryLine);
+  const primaryResult = attemptMatch(primaryLine, catalog);
   let descriptionFallback: LabelMatchResult | null = null;
   if (primaryResult.match) {
     if (primaryResult.matchMethod !== "description") {
@@ -289,16 +286,16 @@ function coreMatchLabelText(rawText: string): LabelMatchResult {
   // Step 3: Adjacent-line combination — try merging consecutive line pairs
   for (let i = 0; i < lines.length - 1; i++) {
     const withSpace = lines[i] + " " + lines[i + 1];
-    const withSpaceResult = attemptMatch(withSpace);
+    const withSpaceResult = attemptMatch(withSpace, catalog);
     if (withSpaceResult.match) return downgradedResult(withSpaceResult);
 
     const noSpace = lines[i] + lines[i + 1];
-    const noSpaceResult = attemptMatch(noSpace);
+    const noSpaceResult = attemptMatch(noSpace, catalog);
     if (noSpaceResult.match) return downgradedResult(noSpaceResult);
   }
 
   // Step 4: Full text fallback
-  const fallback = attemptMatch(rawText);
+  const fallback = attemptMatch(rawText, catalog);
   if (fallback.match) return downgradedResult(fallback);
 
   // Fall back to the description-only primary result (downgraded confidence)
@@ -307,23 +304,25 @@ function coreMatchLabelText(rawText: string): LabelMatchResult {
   return { match: null, confidence: "none", normalizedInput: normalize(primaryLine), matchMethod: "none" };
 }
 
-function attemptMatch(text: string): LabelMatchResult {
+function attemptMatch(text: string, catalog: ParsedCatalogEntry[]): LabelMatchResult {
   let normalized = normalize(text);
   normalized = normalized.replace(/400R(\d)/g, "40OR$1").replace(/300R(\d)/g, "30OR$1");
   normalized = normalized.replace(/[S5](BK|RD|WH|BL|GR|GN|YL|OR|GY|BR|PK|VI|TN)/g, "8$1");
   const tokens = extractTokens(text);
 
-  const exactMatch = tryExactCatalogMatch(normalized);
+  // A supplied catalog is already canonical; do not apply OCR corrections before
+  // giving an exact personal/shared catalog number a chance to match.
+  const exactMatch = tryExactCatalogMatch(normalize(text), catalog) ?? tryExactCatalogMatch(normalized, catalog);
   if (exactMatch) {
     return { match: exactMatch, confidence: "high", normalizedInput: normalized, matchMethod: "exact" };
   }
 
-  const cmeMatch = tryCmeTranslation(normalized);
+  const cmeMatch = tryCmeTranslation(normalized, catalog);
   if (cmeMatch) {
     return { match: cmeMatch, confidence: "high", normalizedInput: normalized, matchMethod: "exact" };
   }
 
-  const correctionResult = tryCorrectionMatch(text);
+  const correctionResult = tryCorrectionMatch(text, catalog);
   if (correctionResult) {
     return {
       match: correctionResult.entry,
@@ -333,19 +332,19 @@ function attemptMatch(text: string): LabelMatchResult {
     };
   }
 
-  const substringMatch = trySubstringCatalogMatch(normalized);
+  const substringMatch = trySubstringCatalogMatch(normalized, catalog);
   if (substringMatch) {
     return { match: substringMatch, confidence: "medium", normalizedInput: normalized, matchMethod: "fuzzy" };
   }
 
-  const fuzzyResult = tryFuzzyCatalogMatch(normalized);
+  const fuzzyResult = tryFuzzyCatalogMatch(normalized, catalog);
   if (fuzzyResult) {
     const confidence: MatchConfidence = fuzzyResult.distance <= 1 ? "medium" : "low";
     return { match: fuzzyResult.entry, confidence, normalizedInput: normalized, matchMethod: "fuzzy" };
   }
 
   if (tokens.length >= 2) {
-    const descResult = tryDescriptionMatch(tokens);
+    const descResult = tryDescriptionMatch(tokens, catalog);
     if (descResult) {
       const confidence: MatchConfidence = descResult.score >= 15 ? "medium" : "low";
       return { match: descResult.entry, confidence, normalizedInput: normalized, matchMethod: "description" };
@@ -356,11 +355,11 @@ function attemptMatch(text: string): LabelMatchResult {
     let padded = normalized;
     for (let i = 0; i < 3; i++) {
       padded += "0";
-      const exactPadded = tryExactCatalogMatch(padded);
+      const exactPadded = tryExactCatalogMatch(padded, catalog);
       if (exactPadded) {
         return { match: exactPadded, confidence: "medium", normalizedInput: normalized, matchMethod: "fuzzy" };
       }
-      const corrPadded = tryCorrectionMatch(padded);
+      const corrPadded = tryCorrectionMatch(padded, catalog);
       if (corrPadded) {
         return { match: corrPadded.entry, confidence: corrPadded.confident ? "medium" : "low", normalizedInput: normalized, matchMethod: "correction" };
       }
@@ -377,11 +376,11 @@ function attemptMatch(text: string): LabelMatchResult {
     for (const v of variants) {
       if (v === urdBody) continue;
       const candidate = "URD" + v;
-      const exactUrd = tryExactCatalogMatch(candidate);
+      const exactUrd = tryExactCatalogMatch(candidate, catalog);
       if (exactUrd) {
         return { match: exactUrd, confidence: "medium", normalizedInput: normalized, matchMethod: "fuzzy" };
       }
-      const corrUrd = tryCorrectionMatch(candidate);
+      const corrUrd = tryCorrectionMatch(candidate, catalog);
       if (corrUrd) {
         return { match: corrUrd.entry, confidence: corrUrd.confident ? "medium" : "low", normalizedInput: normalized, matchMethod: "correction" };
       }
@@ -391,13 +390,14 @@ function attemptMatch(text: string): LabelMatchResult {
   return { match: null, confidence: "none", normalizedInput: normalized, matchMethod: "none" };
 }
 
-export function matchLabelText(rawText: string): LabelMatchResult {
-  const result = coreMatchLabelText(rawText);
+export function matchLabelText(rawText: string, supplemental: ParsedCatalogEntry[] = []): LabelMatchResult {
+  const catalog = effectiveCatalog(supplemental);
+  const result = coreMatchLabelText(rawText, catalog);
 
   if (result.confidence !== "high") {
     const dateStripped = stripDatePatterns(rawText);
     if (dateStripped !== rawText.trim()) {
-      const strippedResult = coreMatchLabelText(dateStripped);
+      const strippedResult = coreMatchLabelText(dateStripped, catalog);
       if (confidenceRank(strippedResult.confidence) > confidenceRank(result.confidence)) {
         return strippedResult;
       }

@@ -597,7 +597,29 @@ test("release-critical migration SQL executes against an isolated PostgreSQL tar
           data_type: "integer", udt_name: "int4", is_nullable: "YES", column_default: null,
         }],
       );
-      const previousCandidate = structuredClone(schema);
+      // Prove the additive shared-catalog migration reconstructs this exact
+      // candidate from the previously reviewed physical schema.
+      let beforeShared;
+      await client.query("BEGIN");
+      try {
+        await client.query("DROP TABLE shared_wire_catalogs");
+        beforeShared = await readReleaseSchema(client);
+        assert.equal(
+          releaseSchemaFingerprint(beforeShared),
+          "cfae49acdc69e95753285f0b88e2b3f1cf84824acc3066f4bee025fe2b10b660",
+          "removing only shared catalogs must reproduce the prior reviewed candidate",
+        );
+        await client.query(await readFile(resolve(root, "migrations/0032_add_shared_wire_catalogs.sql"), "utf8"));
+        assert.deepEqual(compareReleaseSchema(schema, await readReleaseSchema(client)), []);
+      } finally {
+        await client.query("ROLLBACK");
+      }
+      console.log("Shared catalog release schema metadata", JSON.stringify({
+        candidateFingerprint: releaseSchemaFingerprint(schema),
+        addedColumns: schema.schemaState.columns.filter(c => c.table_name === "shared_wire_catalogs"),
+        addedIndexes: schema.schemaState.indexes.filter(i => i.indexname.startsWith("shared_wire_catalogs_")),
+      }));
+      const previousCandidate = structuredClone(beforeShared);
       previousCandidate.schemaState.columns = previousCandidate.schemaState.columns
         .filter(c => !(c.table_name === "users" && c.column_name === "clerk_user_id") &&
           !(c.table_name === "user_settings" && c.column_name === "help_guide_version"))
@@ -642,9 +664,9 @@ test("release-critical migration SQL executes against an isolated PostgreSQL tar
         await client.query("ROLLBACK");
       }
 
-      const legacy = reviewedPublicationFixture(schema);
-      assert.equal(legacy.schemaState.columns.length, schema.schemaState.columns.length - 2);
-      assert.equal(legacy.schemaState.indexes.length, schema.schemaState.indexes.length);
+      const legacy = reviewedPublicationFixture(beforeShared);
+      assert.equal(legacy.schemaState.columns.length, beforeShared.schemaState.columns.length - 2);
+      assert.equal(legacy.schemaState.indexes.length, beforeShared.schemaState.indexes.length);
       assert.equal(releaseSchemaFingerprint(legacy), REVIEWED_PUBLICATION_TRANSITION.legacyFingerprint);
       assert.equal(
         (await assertPublicationSchema(readOnlySchemaClient(legacy), { expectedSchema: schema })).mode,

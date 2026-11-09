@@ -37,6 +37,7 @@ import { cropPhoto } from "../lib/cropPhoto";
 import { registerSessionAuthorizationTests } from "./session-authorization-cases";
 import { registerBoundedResourceTests } from "./bounded-resource-cases";
 import { registerSamplePixelTests } from "./sample-pixel-cases";
+import { registerSharedWireCatalogTests } from "./shared-wire-catalog-cases";
 import { registerRealtimeAuthAdapterTests } from "./realtime-auth-adapter-cases";
 import { authorizeLabelScanPins } from "../lib/labelScanAuthorization";
 
@@ -2570,6 +2571,7 @@ type PatchRouteTestContext = {
 
 registerBoundedResourceTests(buildProductionPatchRouteContext);
 registerSamplePixelTests(buildProductionPatchRouteContext);
+registerSharedWireCatalogTests(createIsolatedPatchTestSchema);
 registerRealtimeAuthAdapterTests(createIsolatedPatchTestSchema);
 
 type ConfigurablePoolOptions = {
