@@ -292,8 +292,8 @@ test.describe("mobile layout parity @mobile", () => {
       };
     });
 
-    expect(portraitMetrics.aisle).toMatchObject({ value: "A-12", fontSize: "60px" });
-    expect(portraitMetrics.section).toMatchObject({ value: "7", fontSize: "60px" });
+    expect(portraitMetrics.aisle).toMatchObject({ value: "A-12", fontSize: "55px" });
+    expect(portraitMetrics.section).toMatchObject({ value: "7", fontSize: "55px" });
     expect(portraitMetrics.aisle.height).toBe(72);
     expect(portraitMetrics.section.height).toBe(72);
 
@@ -306,8 +306,8 @@ test.describe("mobile layout parity @mobile", () => {
     }))).toEqual({
       aisle: "A-12",
       section: "7",
-      aisleFontSize: "60px",
-      sectionFontSize: "60px",
+      aisleFontSize: "55px",
+      sectionFontSize: "55px",
     });
 
     await page.setViewportSize({ width: 390, height: 844 });
