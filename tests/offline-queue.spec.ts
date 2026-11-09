@@ -11,6 +11,7 @@ import type { Page } from "@playwright/test";
 
 declare global {
   interface Window {
+    __queueFailure?: "recovery" | "read";
     queueIndicatorFixture: {
       scans: number;
       recoveries: number;
@@ -32,6 +33,7 @@ async function delayQueueReads(page: Page) {
     for (const name of ["getQueuedEntries", "getQueuedPhotos"]) {
       body = body.replace(`async function ${name}(`, `async function original_${name}(`);
       body += `\nexport async function ${name}(...args) {
+        if (window.__queueFailure === "read") throw new Error("fixture queue read failed");
         const result = await original_${name}(...args);
         await new Promise(resolve => setTimeout(resolve, 200));
         ${name === "getQueuedPhotos" ? "window.queueIndicatorFixture.scans++;" : ""}
@@ -40,6 +42,7 @@ async function delayQueueReads(page: Page) {
     }
     body = body.replace("async function clearStaleInFlight(", "async function original_clearStaleInFlight(");
     body += `\nexport async function clearStaleInFlight(...args) {
+      if (window.__queueFailure === "recovery") throw new Error("fixture recovery failed");
       await original_clearStaleInFlight(...args);
       window.queueIndicatorFixture.recoveries++;
     }\n`;
@@ -222,6 +225,29 @@ test.describe("queue indicator activity @offline-queue", () => {
         .toBeGreaterThan(3);
       expect(await page.evaluate(() => window.queueIndicatorFixture.submitted))
         .toEqual(isPhoto ? ["fixture-photo-upload", "fixture-photo"] : ["fixture-entry"]);
+    });
+  }
+
+  for (const failure of ["recovery", "read"] as const) {
+    test(`post-startup ${failure} failure is visible and recovers once`, async ({ page }) => {
+      const rejections: string[] = [];
+      page.on("pageerror", error => rejections.push(error.message));
+      await mountQueueIndicator(page, "active");
+      // Initial drain already claimed the entry; finish it, then fail later work.
+      await expect.poll(() => page.evaluate(() => window.queueIndicatorFixture.submitted.length))
+        .toBe(1);
+      await page.evaluate(() => window.queueIndicatorFixture.release());
+      await expect(page.getByTestId("network-status-indicator")).toHaveCount(0);
+      const submittedBefore = await page.evaluate(() => window.queueIndicatorFixture.submitted.length);
+      const appearancesBefore = await page.evaluate(() => window.queueIndicatorFixture.appearances.length);
+      await page.evaluate(f => { window.__queueFailure = f; }, failure);
+      await expect(page.getByTestId("text-queue-recovery-failed")).toBeVisible({ timeout: 12_000 });
+      expect(await page.evaluate(() => window.queueIndicatorFixture.submitted.length)).toBe(submittedBefore);
+      expect(await page.evaluate(() => window.queueIndicatorFixture.appearances.length)).toBe(appearancesBefore);
+      await page.evaluate(() => { window.__queueFailure = undefined; });
+      await expect(page.getByTestId("text-queue-recovery-failed")).toHaveCount(0, { timeout: 12_000 });
+      expect(await page.evaluate(() => window.queueIndicatorFixture.submitted.length)).toBe(submittedBefore);
+      expect(rejections).toEqual([]);
     });
   }
 

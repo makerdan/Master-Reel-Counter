@@ -328,6 +328,12 @@ export function useNetworkStatus(currentUserId?: string, identityAliases: readon
           break;
         }
       }
+      if (currentUserRef.current === currentUserId) setQueueRecoveryError(false);
+    } catch {
+      if (currentUserRef.current === currentUserId) {
+        console.warn("[offline-queue] queued work could not be read for sync");
+        setQueueRecoveryError(true);
+      }
     } finally {
       if (activeAbortControllerRef.current === abortController) {
         activeAbortControllerRef.current = null;
@@ -404,10 +410,16 @@ export function useNetworkStatus(currentUserId?: string, identityAliases: readon
     const recoverExpiredClaims = () => {
       if (!currentUserId || !identityReadyRef.current) return;
       clearStaleInFlight(currentUserId)
-        .catch(() => {})
         .then(() => {
-          refreshPendingCount();
-          if (onlineRef.current) syncQueue();
+          if (currentUserRef.current !== currentUserId) return;
+          setQueueRecoveryError(false);
+          void refreshPendingCount();
+          if (onlineRef.current) void syncQueue();
+        })
+        .catch(() => {
+          if (currentUserRef.current !== currentUserId) return;
+          console.warn("[offline-queue] expired claim recovery failed");
+          setQueueRecoveryError(true);
         });
     };
 
