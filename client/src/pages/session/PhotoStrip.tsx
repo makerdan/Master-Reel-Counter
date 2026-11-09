@@ -618,7 +618,7 @@ function PhotoCard({
       </div>
 
       <div className="p-2 flex flex-col gap-1.5 flex-1">
-        <div className="text-[10px] font-mono font-semibold text-muted-foreground tracking-wide">
+        <div className="text-[10px] font-mono font-bold text-muted-foreground tracking-wide">
           {photoSeqLabel(photo)}
         </div>
         <div className="grid grid-cols-2 gap-1">
