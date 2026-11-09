@@ -193,10 +193,14 @@ function AuthRouter() {
     user,
     identityId,
     isLoading,
-    accessDenied,
+    sessionUnconfirmed,
     identityError,
     isNotProvisioned,
   } = useAuth();
+
+  if (sessionUnconfirmed) {
+    return <PendingApproval status="session-unconfirmed" />;
+  }
 
   if (isLoading) {
     return (
@@ -215,7 +219,7 @@ function AuthRouter() {
   }
 
   const isApproved = !user || user.approved;
-  if (accessDenied || user?.rejected) {
+  if (user?.rejected) {
     return <PendingApproval status="rejected" />;
   }
 
@@ -346,7 +350,11 @@ function ClerkQueryClientCacheInvalidator() {
   useEffect(() => addListener(({ user }) => {
     const userId = user?.id ?? null;
     if (previousUserId.current !== undefined && previousUserId.current !== userId) {
-      client.clear();
+      // Cancel obsolete account requests without removing the query resolving
+      // the new identity. Protected app data must still be discarded.
+      client.removeQueries({
+        predicate: ({ queryKey }) => queryKey[0] !== "/api/auth/user" || queryKey[1] !== userId,
+      });
     }
     previousUserId.current = userId;
   }), [addListener, client]);

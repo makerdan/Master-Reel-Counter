@@ -3,7 +3,7 @@ import { Button } from "@/components/ui/button";
 import { Card, CardContent } from "@/components/ui/card";
 import { useAuth } from "@/hooks/use-auth";
 
-type IdentityStatus = "pending" | "rejected" | "not-provisioned" | "service-error";
+type IdentityStatus = "pending" | "rejected" | "not-provisioned" | "service-error" | "session-unconfirmed";
 
 export default function PendingApproval({ status = "pending" }: { status?: IdentityStatus }) {
   const {
@@ -11,10 +11,12 @@ export default function PendingApproval({ status = "pending" }: { status?: Ident
     logout,
     refreshIdentity,
     isRefreshingIdentity,
+    signInAgain,
   } = useAuth();
   const isRejected = status === "rejected";
   const isNotProvisioned = status === "not-provisioned";
   const isServiceError = status === "service-error";
+  const isSessionUnconfirmed = status === "session-unconfirmed";
   const canRefresh = !isRejected;
 
   const handleRefresh = () => {
@@ -35,7 +37,9 @@ export default function PendingApproval({ status = "pending" }: { status?: Ident
 
           <div className="space-y-2">
             <h1 className="text-2xl font-bold text-foreground" data-testid="text-pending-title">
-              {isServiceError
+              {isSessionUnconfirmed
+                ? isRefreshingIdentity ? "Restoring your session" : "Session could not be confirmed"
+                : isServiceError
                 ? "Service temporarily unavailable"
                 : isNotProvisioned
                   ? "Account not provisioned"
@@ -44,7 +48,11 @@ export default function PendingApproval({ status = "pending" }: { status?: Ident
                     : "Pending Approval"}
             </h1>
             <p className="text-muted-foreground" data-testid="text-pending-message">
-              {isServiceError
+              {isSessionUnconfirmed
+                ? isRefreshingIdentity
+                  ? "We're checking your sign-in again. Your account has not been marked as rejected."
+                  : "Your browser is signed in, but the app couldn't confirm that session. Try again, or sign in again to reconnect."
+                : isServiceError
                 ? "We couldn't confirm your account right now. Try again in a moment."
                 : isNotProvisioned
                   ? "Your sign-in is recognized, but this app account has not been provisioned yet. Contact the app owner, then try again."
@@ -69,6 +77,17 @@ export default function PendingApproval({ status = "pending" }: { status?: Ident
               >
                 <RefreshCw className={`h-4 w-4 mr-2 ${isRefreshingIdentity ? "animate-spin" : ""}`} />
                 {isRefreshingIdentity ? "Checking status…" : "Check status"}
+              </Button>
+            )}
+            {isSessionUnconfirmed && (
+              <Button
+                variant="outline"
+                onClick={() => void signInAgain()}
+                disabled={isRefreshingIdentity}
+                className="w-full"
+                data-testid="button-sign-in-again"
+              >
+                Sign in again
               </Button>
             )}
             <Button

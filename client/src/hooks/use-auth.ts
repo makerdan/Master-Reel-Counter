@@ -3,6 +3,8 @@ import { useAuth as useClerkAuth, useClerk, useUser } from "@clerk/react";
 import { useQuery, useQueryClient, type QueryObserverResult } from "@tanstack/react-query";
 import type { User } from "@shared/models/auth";
 import { clearIdentityScopedBrowserState } from "@/lib/storageKeys";
+import { SessionUnconfirmedError, withAuthDeadline } from "@/lib/auth-recovery";
+import { buildSignInPath } from "@shared/auth-routing";
 
 export type AuthUserState =
   | { kind: "unauthenticated"; user: null }
@@ -22,30 +24,34 @@ export type AuthenticatedUser = User & {
 
 const NO_IDENTITY_ALIASES: string[] = [];
 
-async function fetchUser(): Promise<AuthUserState> {
+async function fetchUser(signal: AbortSignal, signedIn: boolean): Promise<AuthUserState> {
   try {
-    const response = await fetch("/api/auth/user", {
-      credentials: "include",
-    });
+    return await withAuthDeadline(async (requestSignal) => {
+      const response = await fetch("/api/auth/user", {
+        credentials: "include",
+        signal: requestSignal,
+      });
 
-    if (response.status === 401) {
-      return { kind: "unauthenticated", user: null };
-    }
-
-    if (response.status === 404) {
-      const body = await response.json().catch(() => null);
-      if (body?.message === "not_provisioned") {
-        return { kind: "not_provisioned", user: null };
+      if (response.status === 401) {
+        if (signedIn) throw new SessionUnconfirmedError();
+        return { kind: "unauthenticated", user: null };
       }
-    }
 
-    if (!response.ok) {
-      throw new IdentityBridgeError();
-    }
+      if (response.status === 404) {
+        const body = await response.json().catch(() => null);
+        if (body?.message === "not_provisioned") {
+          return { kind: "not_provisioned", user: null };
+        }
+      }
 
-    return { kind: "authenticated", user: await response.json() };
+      if (!response.ok) {
+        throw new IdentityBridgeError();
+      }
+
+      return { kind: "authenticated", user: await response.json() };
+    }, signal, 8_000);
   } catch (error) {
-    if (error instanceof IdentityBridgeError) throw error;
+    if (signal.aborted || error instanceof IdentityBridgeError || error instanceof SessionUnconfirmedError) throw error;
     throw new IdentityBridgeError();
   }
 }
@@ -80,7 +86,7 @@ async function clearProtectedOfflineData() {
   }).catch(() => {});
 }
 
-let lastObservedIdentity: string | null | undefined;
+let lastObservedIdentity: { clerkId: string | null; account: string | null } | undefined;
 
 async function clearClientState(queryClient: ReturnType<typeof useQueryClient>) {
   queryClient.clear();
@@ -109,65 +115,114 @@ export function useAuth() {
   const queryClient = useQueryClient();
   const { isLoaded, isSignedIn } = useClerkAuth();
   const { user: clerkUser } = useUser();
-  const { signOut } = useClerk();
+  const clerk = useClerk();
+  const { signOut } = clerk;
+  const session = clerk.session;
+  const authIdentity = isSignedIn ? clerkUser?.id ?? null : null;
+  const queryKey = ["/api/auth/user", authIdentity ?? "signed-out", session?.id ?? ""];
   const {
     data: authState,
     error: identityError,
+    failureReason,
     isLoading: isLocalUserLoading,
     isFetching: isRefreshingIdentity,
     refetch,
   } = useQuery<AuthUserState>({
     // Include Clerk identity state so a completed sign-in cannot reuse a
     // signed-out null result that was cached before the redirect.
-    queryKey: [
-      "/api/auth/user",
-      clerkUser?.id ?? (isSignedIn ? "signed-in" : "signed-out"),
-    ],
-    queryFn: fetchUser,
-    retry: false,
+    queryKey,
+    queryFn: async ({ signal, queryKey: currentKey }) => {
+      const assertCurrentIdentity = () => {
+        signal.throwIfAborted();
+        if ((clerk.user?.id ?? "signed-out") !== currentKey[1] ||
+            (clerk.session?.id ?? "") !== currentKey[2]) {
+          throw new DOMException("Identity changed", "AbortError");
+        }
+      };
+      assertCurrentIdentity();
+      // TanStack owns the shared retry, including its single-flight promise.
+      // Only a signed-in 401 gets one retry, after supported cookie-session
+      // readiness. No tokens or browser-supplied approval are involved.
+      if (queryClient.getQueryState(currentKey)?.fetchFailureCount) {
+        try {
+          if (!session) throw new SessionUnconfirmedError();
+          await withAuthDeadline(() => session.touch(), signal, 4_000);
+        } catch (error) {
+          if (signal.aborted) throw error;
+          throw new SessionUnconfirmedError();
+        }
+        assertCurrentIdentity();
+      }
+      const result = await fetchUser(signal, !!isSignedIn);
+      assertCurrentIdentity();
+      return result;
+    },
+    retry: (failureCount, error) => error instanceof SessionUnconfirmedError && failureCount < 1,
+    retryDelay: 200,
+    // Offline suspension must not pause the retry beyond our finite deadlines.
+    networkMode: "always",
     staleTime: 0,
-    refetchOnMount: "always",
+    retryOnMount: false,
+    refetchOnMount: (query) => !(query.state.error instanceof SessionUnconfirmedError),
+    refetchOnWindowFocus: (query) => !(query.state.error instanceof SessionUnconfirmedError),
+    refetchOnReconnect: (query) => !(query.state.error instanceof SessionUnconfirmedError),
     // Wait for Clerk before asking the app server.
-    enabled: isLoaded,
+    enabled: isLoaded && (!isSignedIn || !!authIdentity),
   });
 
   const refreshIdentity = useCallback(async (): Promise<QueryObserverResult<AuthUserState, Error>> => {
-    return refetch();
+    return refetch({ cancelRefetch: false });
   }, [refetch]);
 
-  const localUser = authState?.kind === "authenticated" ? authState.user : null;
+  const sessionUnconfirmed = identityError instanceof SessionUnconfirmedError ||
+    failureReason instanceof SessionUnconfirmedError;
+  // Cached approval cannot override a fresh denial or failed account check.
+  const localUser = isSignedIn && !identityError && !failureReason &&
+    authState?.kind === "authenticated" ? authState.user : null;
   const logout = useCallback(async () => {
     await clearClientState(queryClient);
     await signOut({ redirectUrl: import.meta.env.BASE_URL });
   }, [queryClient, signOut]);
+  const signInAgain = useCallback(async () => {
+    const basePath = import.meta.env.BASE_URL.replace(/\/$/, "");
+    const pathname = basePath && window.location.pathname.startsWith(`${basePath}/`)
+      ? window.location.pathname.slice(basePath.length)
+      : window.location.pathname;
+    const returnPath = pathname + window.location.search + window.location.hash;
+    await clearClientState(queryClient);
+    await signOut({ redirectUrl: buildSignInPath(returnPath, basePath) });
+  }, [queryClient, signOut]);
 
   // Existing app data uses the local user ID. For Clerk-native users that is
   // Clerk's external ID when present, otherwise its Clerk ID.
-  const identityId = localUser?.id ?? clerkUser?.externalId ?? clerkUser?.id;
+  const identityId = localUser?.id;
   const identityAliases = localUser?.identityAliases ?? NO_IDENTITY_ALIASES;
-  const authIdentity = clerkUser?.id ?? null;
-  const observedAuthState = [
-    authIdentity ?? "",
-    localUser?.id ?? "",
-    localUser ? "authorized" : "unauthorized",
-  ].join(":");
+  const confirmedAccount = localUser
+    ? `${localUser.id}:${localUser.approved}:${localUser.rejected}`
+    : authState?.kind === "not_provisioned" && !identityError ? null : undefined;
   const isLoading = !isLoaded || isLocalUserLoading;
 
   useEffect(() => {
-    if (!isLoaded || isLocalUserLoading) return;
+    if (!isLoaded || (isSignedIn && !authIdentity)) return;
+    // Session disagreement/service failures are not account transitions.
+    // Retain only the last confirmed cleanup baseline, never approval for use.
+    const account = !isSignedIn ? null : confirmedAccount === undefined
+      ? lastObservedIdentity?.clerkId === authIdentity ? lastObservedIdentity.account : null
+      : confirmedAccount;
     if (
       lastObservedIdentity !== undefined &&
-      lastObservedIdentity !== observedAuthState
+      (lastObservedIdentity.clerkId !== authIdentity || lastObservedIdentity.account !== account)
     ) {
-      // Wait for the local-user query to settle before recording the baseline.
-      // Later settled changes represent logout, expiry, rejected access, or
-      // an account switch and must clear protected browser state.
-      lastObservedIdentity = observedAuthState;
+      // A real Clerk identity or server-confirmed account/admission change
+      // must clear protected browser state, unlike temporary session loss.
+      lastObservedIdentity = { clerkId: authIdentity, account };
       void clearIdentityTransitionState(queryClient);
       return;
     }
-    lastObservedIdentity = observedAuthState;
-  }, [isLoaded, isLocalUserLoading, observedAuthState, queryClient]);
+    if (!isSignedIn || confirmedAccount !== undefined) {
+      lastObservedIdentity = { clerkId: authIdentity, account };
+    }
+  }, [isLoaded, isSignedIn, authIdentity, confirmedAccount, queryClient]);
 
   return {
     user: localUser,
@@ -176,15 +231,14 @@ export function useAuth() {
     isLoading,
     isAuthenticated: !!localUser,
     isClerkSignedIn: isSignedIn,
-    authState: authState?.kind ?? (identityError ? "bridge_error" : undefined),
+    authState: sessionUnconfirmed ? "session_unconfirmed" : identityError ? "bridge_error" : authState?.kind,
     identityError: identityError instanceof IdentityBridgeError,
     isNotProvisioned: authState?.kind === "not_provisioned",
-    // A 401 after Clerk has established a session is a genuine unauthorized
-    // response. It is distinct from a missing local row and a bridge failure.
-    accessDenied: !!isSignedIn && authState?.kind === "unauthenticated" && !isLoading,
+    sessionUnconfirmed,
     isRefreshingIdentity,
     refreshIdentity,
     logout,
+    signInAgain,
     isLoggingOut: false,
   };
 }

@@ -75,3 +75,4 @@
 - [Node filesystem probe cleanup](node-fs-probe-cleanup.md) — broad readdir instrumentation can reject Node's recursive rmSync cleanup rather than registry reads.
 - [Provider cancellation telemetry](provider-cancellation-telemetry.md) — snapshot caller cancellation before cleanup aborts an internal controller, or ordinary failures can be misclassified.
 - [Legacy column expansion](legacy-column-expansion.md) — keep retained sensitive fields out of runtime ORM models and inspect obsolete uniqueness constraints.
+- [Browser foreground events](browser-foreground-events.md) — synthetic document visibility events must bubble to reach Query's window focus listener.

@@ -245,10 +245,11 @@ test("active repository callers and instructions do not invoke retired operation
   }
 });
 test("all unrelated scripts, validation order/budgets and private-state ignore bytes are preserved", () => {
-  // Exact authorized deltas: four retired aliases and the approved test-heavy
-  // timeout increase. Future policy amendments must update these assertions.
+  // Exact authorized deltas: four retired aliases, the approved test-heavy
+  // timeout increase, and the subsequently approved storage-migration alias.
+  // Future policy amendments must update these assertions.
   assert.equal(sha(JSON.stringify(JSON.parse(readFileSync("package.json")).scripts)),
-    "8623eaaf2e0e200d9413d2ad07518a512b4f7697166725809304f054f81d3f1d");
+    "e6e6ae4d60296699603b21931824012c4984a9c737cb9730ee1c0cc78d66eecb");
   for (const [path, hash] of [
     ["docs/validation/manifest.json", "dd9f0837858a9ebb0a22067309a07f1ac4fad8293d6789a334a9555059a27b15"],
     [".gitignore", "bf0957e64dddaab8c18caeac8b9da5e975059598f3b1c4159fee2050b9ff869f"],
