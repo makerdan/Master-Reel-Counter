@@ -129,9 +129,16 @@ try {
       "sessions table, users.is_tester, and user_settings.tester_password; do not approve data loss blindly.",
     );
   }
+  if (publicationMode === "reviewed-additive") {
+    console.warn(
+      "[release-schema] REVIEW REQUIRED — the publishing database matches the reviewed pre-catalog schema. " +
+      "This build did not modify it. Publish must apply the reviewed additive shared_wire_catalogs table " +
+      "and unique index; no existing columns or tables need removal.",
+    );
+  }
   console.log(
     verifyPublicationSchema
-      ? `[release-schema] PASS — ${schema.databaseName}.${schema.schemaName} is initialized; publishing schema is ${publicationMode === "current" ? "current" : "the reviewed older version awaiting Publish migration review"}`
+      ? `[release-schema] PASS — ${schema.databaseName}.${schema.schemaName} is initialized; publishing schema is ${publicationMode === "current" ? "current" : publicationMode === "reviewed-additive" ? "the reviewed pre-catalog version awaiting additive Publish migration review" : "the reviewed older version awaiting Publish migration review"}`
       : `[release-schema] PASS — ${schema.databaseName}.${schema.schemaName} is initialized for isolated browser validation`,
   );
 } finally {

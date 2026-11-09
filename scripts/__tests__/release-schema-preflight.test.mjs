@@ -15,13 +15,14 @@ import {
   readReleaseSchema,
   releaseSchemaFingerprint,
   REVIEWED_PUBLICATION_TRANSITION,
+  REVIEWED_ADDITIVE_PUBLICATION_TRANSITION,
 } from "../release-schema-preflight.mjs";
 import {
   validateMigrationSet,
   validateSchemaWithDrizzle,
 } from "../validate-schema.mjs";
 import { createOwnedDatabase, dropOwnedDatabase } from "../release-smoke-database.mjs";
-import { reviewedPublicationFixture } from "./fixtures/reviewed-publication-schema.mjs";
+import { reviewedPublicationFixture, reviewedAdditivePublicationFixture } from "./fixtures/reviewed-publication-schema.mjs";
 
 const execFileAsync = promisify(execFile);
 const root = resolve(import.meta.dirname, "../..");
@@ -604,10 +605,26 @@ test("release-critical migration SQL executes against an isolated PostgreSQL tar
       try {
         await client.query("DROP TABLE shared_wire_catalogs");
         beforeShared = await readReleaseSchema(client);
+        assert.deepEqual(
+          compareReleaseSchema(beforeShared, reviewedAdditivePublicationFixture(schema)), [],
+          "the metadata fixture must equal the real pre-catalog PostgreSQL schema",
+        );
         assert.equal(
           releaseSchemaFingerprint(beforeShared),
-          "cfae49acdc69e95753285f0b88e2b3f1cf84824acc3066f4bee025fe2b10b660",
+          REVIEWED_ADDITIVE_PUBLICATION_TRANSITION.legacyFingerprint,
           "removing only shared catalogs must reproduce the prior reviewed candidate",
+        );
+        assert.equal(
+          (await assertPublicationSchema(client, { expectedSchema: schema })).mode,
+          "reviewed-additive",
+          "current production to shared catalogs must be accepted before Publish migrates it",
+        );
+        await assert.rejects(
+          assertPublicationSchema(client, {
+            expectedSchema: schema, transition: REVIEWED_PUBLICATION_TRANSITION,
+          }),
+          (error) => error.classification === "target-drift",
+          "the old single-pair check reproduces the reported publishing failure",
         );
         await client.query(await readFile(resolve(root, "migrations/0032_add_shared_wire_catalogs.sql"), "utf8"));
         assert.deepEqual(compareReleaseSchema(schema, await readReleaseSchema(client)), []);
@@ -641,6 +658,7 @@ test("release-critical migration SQL executes against an isolated PostgreSQL tar
         REVIEWED_PUBLICATION_TRANSITION.candidateFingerprint,
         "a changed candidate schema needs a fresh review of the transition pair",
       );
+      assert.equal(releaseSchemaFingerprint(schema), REVIEWED_ADDITIVE_PUBLICATION_TRANSITION.candidateFingerprint);
       await client.query("BEGIN");
       try {
         await client.query("ALTER TABLE pins ALTER COLUMN footage TYPE integer");
@@ -686,20 +704,26 @@ test("release-critical migration SQL executes against an isolated PostgreSQL tar
             : ["sessions"];
         },
       ];
-      for (const mutate of mutations) {
-        const changedCandidate = structuredClone(schema);
-        mutate(changedCandidate);
-        await assert.rejects(
-          assertPublicationSchema(readOnlySchemaClient(legacy), { expectedSchema: changedCandidate }),
-          (error) => error.classification === "target-drift",
+      for (const publication of [legacy, reviewedAdditivePublicationFixture(schema)]) {
+        assert.equal(
+          (await assertPublicationSchema(readOnlySchemaClient(publication), { expectedSchema: schema })).mode,
+          publication === legacy ? "reviewed-legacy" : "reviewed-additive",
         );
-        const changedPublication = structuredClone(legacy);
-        mutate(changedPublication);
-        assert.notEqual(releaseSchemaFingerprint(changedPublication), REVIEWED_PUBLICATION_TRANSITION.legacyFingerprint);
-        await assert.rejects(
-          assertPublicationSchema(readOnlySchemaClient(changedPublication), { expectedSchema: schema }),
-          (error) => error.classification === "target-drift",
-        );
+        for (const mutate of mutations) {
+          const changedCandidate = structuredClone(schema);
+          mutate(changedCandidate);
+          await assert.rejects(
+            assertPublicationSchema(readOnlySchemaClient(publication), { expectedSchema: changedCandidate }),
+            (error) => error.classification === "target-drift",
+          );
+          const changedPublication = structuredClone(publication);
+          mutate(changedPublication);
+          assert.notEqual(releaseSchemaFingerprint(changedPublication), releaseSchemaFingerprint(publication));
+          await assert.rejects(
+            assertPublicationSchema(readOnlySchemaClient(changedPublication), { expectedSchema: schema }),
+            (error) => error.classification === "target-drift",
+          );
+        }
       }
     } finally {
       await client.end();

@@ -1,5 +1,17 @@
 // Metadata-only production shape observed read-only on 2026-11-08.
 // No row values, identities or credentials are retained here.
+export function reviewedAdditivePublicationFixture(candidate) {
+  const beforeShared = structuredClone(candidate);
+  beforeShared.databaseName = "reviewed_additive_publication_fixture";
+  beforeShared.schemaState.columns = beforeShared.schemaState.columns.filter(
+    (c) => c.table_name !== "shared_wire_catalogs",
+  );
+  beforeShared.schemaState.indexes = beforeShared.schemaState.indexes.filter(
+    (i) => !["shared_wire_catalogs_pkey", "shared_wire_catalogs_identity_unique"].includes(i.indexname),
+  );
+  return beforeShared;
+}
+
 export function reviewedPublicationFixture(candidate) {
   return {
     ...structuredClone(candidate),

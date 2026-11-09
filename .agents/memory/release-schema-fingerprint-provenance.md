@@ -15,6 +15,20 @@ the candidate is published. If the query reports missing authentication, disting
 that access failure from a need to deploy; retry when the user resumes the session
 before imposing publication as a prerequisite.
 
+When a feature changes the isolated candidate, review the actual current
+production endpoint as well as historical transitions. Retain explicit, reviewed
+pairs rather than assuming production still has the oldest legacy shape or
+accepting arbitrary intermediate schemas.
+
+**Why:** After a successful typed-column publish, a later additive catalog release
+kept only the older legacy endpoint and rejected the already-published previous
+candidate as drift. Compilation succeeded but release preflight correctly refused
+the incomplete transition declaration.
+
+**How to apply:** Read production metadata without mutation, calculate both
+fingerprints through the canonicalizer, prove the exact additive round-trip in an
+isolated database, and retain negative drift controls on both endpoints.
+
 **Why:** A refused production query succeeded in the resumed session without any
 publish, and the read-only canonical digest confirmed the existing legacy pin.
 Requiring a publish first would make a pre-publication schema repair circular.

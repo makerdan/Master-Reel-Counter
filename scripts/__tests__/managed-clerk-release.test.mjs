@@ -62,6 +62,19 @@ const releaseSchemaPreparation = readFileSync(
   resolve(root, "scripts/prepare-release-test-database.mjs"),
   "utf8",
 );
+
+test("reviewed additive schema preparation reports only additive Publish review", () => {
+  const additiveBranch = releaseSchemaPreparation.match(
+    /if \(publicationMode === "reviewed-additive"\) \{([\s\S]*?)\n  \}/,
+  )?.[1];
+  assert.ok(additiveBranch, "the additive transition needs its own diagnostic");
+  assert.match(additiveBranch, /This build did not modify it/);
+  assert.match(additiveBranch, /shared_wire_catalogs table/);
+  assert.match(additiveBranch, /unique index/);
+  assert.match(additiveBranch, /no existing columns or tables need removal/);
+  assert.doesNotMatch(additiveBranch, /users\.is_tester|tester_password|sessions table/);
+  assert.match(releaseSchemaPreparation, /reviewed pre-catalog version awaiting additive Publish migration review/);
+});
 const candidateProxy = readFileSync(resolve(root, "scripts/release-candidate-https-proxy.mjs"), "utf8");
 const diagnosticRedactor = readFileSync(resolve(root, "scripts/redact-release-diagnostics.mjs"), "utf8");
 const candidateTesting = readFileSync(resolve(root, "tests/support/clerk-candidate-testing.ts"), "utf8");

@@ -38,6 +38,16 @@ export const REVIEWED_PUBLICATION_TRANSITION = Object.freeze({
   candidateFingerprint: "d8c0d7604b22e417c47d973c81bb3ec4d409d3029422ce1c1155cc51ef9e8046",
 });
 
+// Current production was read metadata-only on 2026-11-09. It is the prior
+// typed-column candidate, without shared catalogs. This is a second exact
+// reviewed pair, not permission for arbitrary intermediate schemas.
+// Provenance: docs/validation/catalog-publication-transition.md
+export const REVIEWED_ADDITIVE_PUBLICATION_TRANSITION = Object.freeze({
+  schemaName: "public",
+  legacyFingerprint: "cfae49acdc69e95753285f0b88e2b3f1cf84824acc3066f4bee025fe2b10b660",
+  candidateFingerprint: "d8c0d7604b22e417c47d973c81bb3ec4d409d3029422ce1c1155cc51ef9e8046",
+});
+
 export class ReleaseSchemaPreflightError extends Error {
   constructor(classification, message, options = {}) {
     super(`${message} [classification: ${classification}]`, options);
@@ -375,12 +385,17 @@ export function compareReleaseSchema(expected, actual) {
 
 export async function assertPublicationSchema(
   client,
-  { expectedSchema, transition = REVIEWED_PUBLICATION_TRANSITION } = {},
+  { expectedSchema, transition } = {},
 ) {
+  // An explicit override remains a single pair (used by isolated contracts).
+  const transitions = transition === undefined
+    ? [REVIEWED_PUBLICATION_TRANSITION, REVIEWED_ADDITIVE_PUBLICATION_TRANSITION]
+    : [transition];
   if (
-    !expectedSchema || !transition || transition.schemaName !== "public" ||
-    !/^[a-f0-9]{64}$/.test(transition.legacyFingerprint ?? "") ||
-    !/^[a-f0-9]{64}$/.test(transition.candidateFingerprint ?? "")
+    !expectedSchema || transitions.some((pair) =>
+      !pair || pair.schemaName !== "public" ||
+      !/^[a-f0-9]{64}$/.test(pair.legacyFingerprint ?? "") ||
+      !/^[a-f0-9]{64}$/.test(pair.candidateFingerprint ?? ""))
   ) {
     throw new ReleaseSchemaPreflightError(
       "target-drift",
@@ -390,8 +405,8 @@ export async function assertPublicationSchema(
   await verifyReviewedMigrations();
   const actual = await readReleaseSchema(client);
   if (
-    expectedSchema.schemaName !== transition.schemaName ||
-    actual.schemaName !== transition.schemaName ||
+    expectedSchema.schemaName !== "public" ||
+    actual.schemaName !== "public" ||
     !expectedSchema.databaseName ||
     !actual.databaseName
   ) {
@@ -410,15 +425,21 @@ export async function assertPublicationSchema(
     }
     return { mode: "current", schema: actual };
   }
-  if (
-    releaseSchemaFingerprint(expectedSchema) === transition.candidateFingerprint &&
-    releaseSchemaFingerprint(actual) === transition.legacyFingerprint
-  ) {
-    return { mode: "reviewed-legacy", schema: actual };
+  for (const pair of transitions) {
+    if (
+      releaseSchemaFingerprint(expectedSchema) === pair.candidateFingerprint &&
+      releaseSchemaFingerprint(actual) === pair.legacyFingerprint
+    ) {
+      return {
+        mode: pair === REVIEWED_ADDITIVE_PUBLICATION_TRANSITION
+          ? "reviewed-additive" : "reviewed-legacy",
+        schema: actual,
+      };
+    }
   }
   throw new ReleaseSchemaPreflightError(
     "target-drift",
-    `publishing schema differs from the reviewed isolated schema and the one approved legacy transition ` +
+    `publishing schema differs from the reviewed isolated schema and the approved exact transitions ` +
       `(candidate=${releaseSchemaFingerprint(expectedSchema)}, publishing=${releaseSchemaFingerprint(actual)}; ` +
       `${differences.join("; ")})`,
   );
