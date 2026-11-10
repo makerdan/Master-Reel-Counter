@@ -185,6 +185,60 @@ test("R1/R2 across-task/revision comparison, fail-fast unknowns and safe negativ
   const recent = record({ ...prior, runId: randomUUID(), finishedAt: "2026-01-02T01:00:00.000Z" });
   assert.equal(compareSummaries(next, [prior, recent]).priorRun, recent.runId);
 });
+test("R2 resumed history identifies reused steps and excludes them from fresh timing comparisons", (t) => {
+  const root = fixture(t), now = Date.now();
+  const priorStartedAt = new Date(now - 2000).toISOString();
+  const priorFinishedAt = new Date(now - 1000).toISOString();
+  const startedAt = new Date(now - 500).toISOString();
+  const finishedAt = new Date(now).toISOString();
+  const prior = record({ startedAt: priorStartedAt, finishedAt: priorFinishedAt });
+  const context = reportingContext(root, { steps: [{ name: "first", kind: "test" },
+    { name: "later", kind: "test" }] });
+  prior.runtime = context.runtime;
+  prior.steps = context.steps.map(({ key, label, kind }) => ({ key, label, kind,
+    outcome: "PASS", durationMs: 10, timedOut: false, interrupted: false, trustworthy: true }));
+  const resumed = deriveSummary({
+    id: randomUUID(), taskId: prior.taskId, purpose: "bound-tier", state: "PASS",
+    revision: prior.revision, planHash: prior.planHash, pin: prior.contract,
+    tier: prior.tier, workloadHash: prior.workload, reportingContext: context,
+    target: { head: prior.source.revision, filesHash: prior.source.fingerprint },
+    targetAfter: { head: prior.source.revision, filesHash: prior.source.fingerprint },
+    startedAt, finishedAt, interrupted: false,
+    resume: { sourceRunId: prior.runId,
+      reusedSteps: [{ name: "first", sourceRunId: prior.runId,
+        reason: "complete successful observation, matching run applicability, and intact evidence log" }],
+      rerunSteps: ["later"], fullTierCompletionState: "PASS" },
+    observations: [
+      { name: "first", kind: "test", result: "PASS", durationMs: 10,
+        cleanupComplete: true, reusedFromRunId: prior.runId },
+      { name: "later", kind: "test", result: "PASS", durationMs: 23, cleanupComplete: true },
+    ],
+  });
+  assert.equal(resumed.schemaVersion, 2);
+  assert.equal(eligibility(resumed), null);
+  assert.deepEqual(resumed.resume.reusedSteps.map(({ label, sourceRunId }) => ({ label, sourceRunId })),
+    [{ label: "first", sourceRunId: prior.runId }]);
+  assert.deepEqual(resumed.resume.rerunSteps.map(({ label }) => label), ["later"]);
+  assert.equal(resumed.resume.fullTierCompletionState, "PASS");
+  assert.equal(resumed.steps[0].execution, "REUSED");
+  assert.equal(resumed.steps[0].durationMs, null, "a prior run's duration is not fresh execution time");
+  const comparison = compareSummaries(resumed, [prior]);
+  assert.equal(comparison.priorRun, prior.runId);
+  assert.deepEqual(comparison.timing.map(({ step }) => step), ["later"]);
+  const rendered = renderComparison(resumed, comparison);
+  assert.match(rendered, new RegExp(`Resumed from ${prior.runId} \\(PASS\\); reused steps: first; rerun steps: later`));
+
+  saveSummary(root, prior, now);
+  saveSummary(root, resumed, now);
+  const history = summaryHistory(root, { runId: resumed.runId, now });
+  assert.deepEqual(history.warnings, []);
+  assert.equal(history.records[0].resume.sourceRunId, prior.runId);
+  assert.equal(history.comparison.timing.length, 1);
+  const corrupt = structuredClone(resumed);
+  corrupt.resume.reusedSteps[0].sourceRunId = corrupt.runId;
+  assert.throws(() => validateSummary(corrupt));
+  assert.equal(validateSummary(prior).schemaVersion, 1, "retained version-1 records remain readable");
+});
 test("R1 every incompatible/missing/unknown applicability and non-clean state is rejected", () => {
   const prior = record(), current = later(prior);
   const modifications = [

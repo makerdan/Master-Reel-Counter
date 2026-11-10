@@ -43,11 +43,15 @@ Informational step observations only; not identical-test, causal, pre-existing-f
 
 ## Meaning and equivalence
 
-Version 1 reports include run/task UUIDs, plan revision/hash, applicable gate pin,
+Version 2 reports include run/task UUIDs, plan revision/hash, applicable gate pin,
 tier/workload identity, source Git revision and bytes fingerprint, source dirtiness
 at start and observed changes, safe runtime profile, observed step outcomes and
 durations, not-reached steps, timeout/interruption/recovery flags, and the local
-evidence reference. Steps are identified by ordered name/kind fingerprints;
+evidence reference. Resumed runs also expose the source run and distinguish steps
+reused from verified checkpoints from steps actually rerun. Reused steps have no
+current-attempt duration, and timing comparisons include only steps executed in
+both runs. Older version 1 summaries remain readable as historical records.
+Steps are identified by ordered name/kind fingerprints;
 bounded identifier labels are displayed, with generic labels for unsafe names.
 No test identities or counts are parsed from stdout. Commands, selectors, arbitrary
 reasons/errors, output excerpts and environment values are never copied.
@@ -125,7 +129,10 @@ mechanism, automatic rerun, baseline classification or catalog edits.
 
 Abrupt termination can leave the authoritative run visibly `RUNNING` with **no
 terminal summary**. The existing `--recover` route waits for its bounded cleanup
-deadline and commits `INCOMPLETE`; only then is a recovered summary attempted.
+deadline, verifies each dispatched step's durable cleanup record and confirms its
+supervisor process has stopped before committing `INCOMPLETE`; only then is a
+recovered summary attempted. Missing, malformed or uncertain supervision evidence
+leaves the run unresolved rather than inferring cleanup from elapsed time alone.
 Uncommitted step observations remain unknown/not reached even if raw logs exist.
 Older historical records without applicability metadata are not reconstructed:
 recovery may warn that their summary is unavailable. No historical logs are
@@ -136,10 +143,52 @@ CI or task environments. An isolated environment starts without history unless
 it is already present there. This is expected, not failed validation or a reason
 to run an extra “before” check.
 
+## Explicitly resuming an interrupted bound-tier run
+
+Resume is a separate, operator-selected attempt. A run still recorded as
+`RUNNING` must first be terminalized with the existing recovery command. Recovery
+refuses to proceed until the recorded deadline and bounded cleanup allowance have
+elapsed, every dispatched step has one complete cleanup record, and each recorded
+supervisor process is confirmed stopped:
+
+```sh
+export TASK_ID=<task-id>
+export TASK_PLAN_FILE=.local/tasks/<task-id>.md
+npm run gate:run -- --tier <bound-tier> --recover
+npm run gate:run -- --tier <bound-tier> --resume <incomplete-run-uuid>
+```
+
+For a run that already ended as `INCOMPLETE`, skip `--recover` and pass that
+run's UUID to `--resume`. Resume accepts only the latest recorded run for the
+same task, and only when it is a terminal, full bound-tier `INCOMPLETE` attempt
+with confirmed cleanup. A running attempt, a run with uncertain cleanup, a
+diagnostic/filtered attempt, a completed PASS, or a superseded source run is
+refused. Recovery's cleanup confirmation means the independent step supervisor's
+durable cleanup records are complete and its process is confirmed stopped after
+the finite deadline and cleanup allowance; it is not a workspace or machine
+identity receipt.
+
+The new run is append-only and records its source run, each reused step and its
+eligibility reason, every step rerun, and its full-tier completion state. A step
+is reused only when its successful result is complete, has matching run-log
+evidence, and matches the current task identity, sealed plan revision/hash,
+gate contract, tier/workload, unchanged source target and allowlisted
+runtime/environment profile. Missing or changed applicability disables all
+reuse and records why the attempt starts from step one. Corrupt or incomplete
+per-step evidence is rerun, never inferred from output that merely exists.
+
+Interrupted, failed, blocked, uncertain and not-reached steps are run again
+according to the registered tier's normal order and timeout. Resume does not
+retry automatically, reopen a PASS, or treat filtered diagnostics as required
+validation. A resumed attempt can report `PASS` only when every required step is
+covered by an eligible reused PASS or a successful rerun for the same target.
+Resume is local to the current execution environment; it does not transfer
+checkpoints across workspaces.
+
 ## Maintenance coverage
 
 ```sh
-timeout 150s node --test \
+timeout 270s node --test \
   scripts/__tests__/unified-gate.test.mjs \
   scripts/__tests__/unified-gate-summaries.test.mjs \
   scripts/__tests__/unified-gate-retry.test.mjs

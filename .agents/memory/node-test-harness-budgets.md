@@ -26,3 +26,15 @@ the production workload.
 **How to apply:** Keep tool-startup fixtures bounded with realistic headroom;
 record an observed timeout as unsuccessful, change only the applicable fixture
 budget when justified, and rerun the affected check.
+
+The complete unified-gate fixture suite includes a scaled registry case and has
+taken over 2.5 minutes end-to-end; a 150-second outer limit is too short even when
+the individual assertions are healthy.
+
+**Why:** A successful full run took about 185 seconds, while the latest full run
+took about 157 seconds. Earlier short outer limits interrupted the suite without
+showing an assertion failure.
+
+**How to apply:** Give the full `unified-gate.test.mjs` suite at least a 270-second
+outer bound, and report timeout exit as incomplete rather than as a test failure
+or pass.

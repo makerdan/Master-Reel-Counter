@@ -6,10 +6,16 @@ const escape = (value) => value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 export function retryOptions(options = {}) {
   invariant(options && typeof options === "object" && !Array.isArray(options), "invalid run options");
   for (const key of Object.keys(options)) invariant(
-    ["stepName", "recoverOnly", "selector"].includes(key), `unknown run option: ${key}`);
+    ["stepName", "recoverOnly", "selector", "resumeRunId"].includes(key), `unknown run option: ${key}`);
   if (options.stepName !== undefined) invariant(
     typeof options.stepName === "string" && options.stepName.trim(), "invalid diagnostic step");
   if (options.recoverOnly !== undefined) invariant(typeof options.recoverOnly === "boolean", "invalid recovery option");
+  if (options.resumeRunId !== undefined) invariant(
+    typeof options.resumeRunId === "string" &&
+      /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(options.resumeRunId),
+    "invalid resume run ID");
+  invariant(!(options.resumeRunId && (options.recoverOnly || options.stepName || options.selector)),
+    "resume requires an unfiltered bound-tier run and cannot be combined with recovery");
   if (options.selector === undefined) return undefined;
   const selector = options.selector;
   invariant(selector && typeof selector === "object" && !Array.isArray(selector), "invalid selector");

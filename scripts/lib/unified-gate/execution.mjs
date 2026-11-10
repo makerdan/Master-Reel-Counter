@@ -1,6 +1,8 @@
 import { randomUUID } from "node:crypto";
-import { appendFileSync, mkdirSync, readFileSync, existsSync } from "node:fs";
+import { appendFileSync, closeSync, constants, existsSync, fsyncSync, mkdirSync, openSync,
+  readFileSync, statSync, writeFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
+import { platform } from "node:os";
 import { runOwnedProcessGroup } from "../owned-process-group.mjs";
 import { guard, baselineWarnings, classifyFailure } from "./plans.mjs";
 import { invariant, digest, hash, git, tierDefinition, safePath, taskState,
@@ -24,7 +26,167 @@ export function target(root) {
   });
   return { head, filesHash: digest(files) };
 }
-async function boundedStep(root, step, timeoutMs, outerSignal, logPath, context) {
+const HEX = /^[a-f0-9]{64}$/;
+function appendSupervision(root, relativePath, record) {
+  const file = safePath(root, relativePath);
+  const fd = openSync(file, constants.O_WRONLY | constants.O_APPEND | constants.O_NOFOLLOW);
+  try {
+    writeFileSync(fd, JSON.stringify(record) + "\n");
+    fsyncSync(fd);
+  } finally { closeSync(fd); }
+}
+function processStartTime(pid) {
+  if (platform() !== "linux") return null;
+  try {
+    const stat = readFileSync(`/proc/${pid}/stat`, "utf8");
+    const end = stat.lastIndexOf(")");
+    const fields = stat.slice(end + 1).trim().split(/\s+/);
+    return fields[19] || null;
+  } catch { return null; }
+}
+function processInstanceGone(pid, startTime) {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  if (platform() === "linux") {
+    if (typeof startTime !== "string" || !/^\d+$/.test(startTime)) return null;
+    try {
+      const stat = readFileSync(`/proc/${pid}/stat`, "utf8");
+      const end = stat.lastIndexOf(")");
+      if (end < 0) return null;
+      const fields = stat.slice(end + 1).trim().split(/\s+/);
+      if (fields[19] !== startTime) return true;
+      return fields[0] === "Z" || fields[0] === "X";
+    } catch (error) {
+      return error.code === "ENOENT" ? true : null;
+    }
+  }
+  try { process.kill(pid, 0); return false; }
+  catch (error) { return error.code === "ESRCH" ? true : null; }
+}
+function recoveredCleanupConfirmed(root, entry) {
+  try {
+    const expectedPath = `.local/failure-gate-unified/supervision/${entry.id}.jsonl`;
+    invariant(entry.supervisionPath === expectedPath, "supervision path mismatch");
+    const path = safePath(root, expectedPath);
+    const stat = statSync(path);
+    invariant(stat.isFile() && stat.size <= 1_000_000, "supervision journal missing or oversized");
+    const text = readFileSync(path, "utf8");
+    invariant(!text || text.endsWith("\n"), "supervision journal is incomplete");
+    const rows = text ? text.trimEnd().split("\n").map((line) => JSON.parse(line)) : [];
+    const intents = rows.filter((row) => row.type === "dispatch-intent");
+    invariant(new Set(intents.map((row) => row.stepName)).size === intents.length,
+      "duplicate dispatch intent");
+    const allowed = new Set(["dispatch-intent", "step-supervisor", "step-cleanup"]);
+    invariant(rows.every((row) => row && typeof row === "object" &&
+      allowed.has(row.type) && typeof row.stepName === "string"), "invalid supervision journal row");
+    for (const intent of intents) {
+      const supervisors = rows.filter((row) => row.type === "step-supervisor" &&
+        row.stepName === intent.stepName);
+      const cleanups = rows.filter((row) => row.type === "step-cleanup" &&
+        row.stepName === intent.stepName);
+      invariant(supervisors.length === 1 && cleanups.length === 1 &&
+        cleanups[0].cleanupComplete === true, "step cleanup is unverified");
+      invariant(Number.isInteger(supervisors[0].pid) &&
+        typeof supervisors[0].startTime === "string", "supervisor identity unavailable");
+      invariant(processInstanceGone(supervisors[0].pid, supervisors[0].startTime) === true,
+        "step supervisor may still be active or its identity is uncertain");
+    }
+    invariant(rows.every((row) => intents.some((intent) => intent.stepName === row.stepName)),
+      "supervision journal contains an unclaimed record");
+    return true;
+  } catch {
+    return false;
+  }
+}
+function evidenceObservations(root, entry) {
+  try {
+    invariant(entry.evidencePath === `.local/failure-gate-unified/runs/${entry.id}.jsonl`,
+      "evidence path mismatch");
+    const path = safePath(root, entry.evidencePath);
+    const stat = statSync(path);
+    invariant(stat.isFile() && stat.size > 0 && stat.size <= 4_000_000,
+      "evidence file missing, empty or oversized");
+    const text = readFileSync(path, "utf8");
+    invariant(text.endsWith("\n"), "evidence file is incomplete");
+    const records = text.trimEnd().split("\n").map((line) => JSON.parse(line));
+    invariant(records.every((record) => record && typeof record === "object" && !Array.isArray(record)),
+      "evidence record malformed");
+    return records;
+  } catch {
+    return null;
+  }
+}
+function trustworthyPass(root, runs, entry, step, observation, seen = new Set()) {
+  if (!observation || observation.name !== step.name || observation.kind !== step.kind ||
+    JSON.stringify(observation.command) !== JSON.stringify(step.command) ||
+    observation.result !== "PASS" || observation.code !== 0 ||
+    observation.cleanupComplete !== true || observation.timedOut !== false ||
+    observation.interrupted !== false || observation.truncated !== false ||
+    observation.error !== undefined || observation.dispatched === false ||
+    !Number.isSafeInteger(observation.durationMs) || observation.durationMs < 0 ||
+    !Number.isSafeInteger(observation.outputBytes) || observation.outputBytes < 0 ||
+    !HEX.test(observation.outputHash ?? "") || observation.purpose !== "bound-tier" ||
+    seen.has(entry.id)) return false;
+  const records = evidenceObservations(root, entry);
+  if (!records || records.filter((record) => digest(record) === digest(observation)).length !== 1) return false;
+  if (observation.reusedFromRunId === undefined) return true;
+  if (!entry.resume || entry.resume.sourceRunId !== observation.reusedFromRunId ||
+    entry.resume.sourceRunId === entry.id ||
+    !entry.resume.reusedSteps?.some((item) => item.name === step.name &&
+      item.sourceRunId === observation.reusedFromRunId)) return false;
+  const origin = runs.find((run) => run.id === observation.reusedFromRunId);
+  if (!origin || origin.state !== "INCOMPLETE" ||
+    (!origin.cleanupConfirmed && origin.recovery?.cleanupConfirmed !== true) ||
+    origin.taskId !== entry.taskId || origin.revision !== entry.revision ||
+    origin.planHash !== entry.planHash || origin.pin !== entry.pin ||
+    origin.tier !== entry.tier || origin.workloadHash !== entry.workloadHash ||
+    digest(origin.target) !== digest(origin.targetAfter) ||
+    digest(origin.targetAfter) !== digest(entry.target) ||
+    origin.reportingContext?.dirty !== false || entry.reportingContext?.dirty !== false ||
+    digest(origin.reportingContext?.runtime) !== digest(entry.reportingContext?.runtime)) return false;
+  const original = origin.observations?.find((item) => item.name === step.name);
+  if (!original) return false;
+  const withoutReuseOrigin = (item) => Object.fromEntries(Object.entries(item)
+    .filter(([key]) => key !== "reusedFromRunId"));
+  if (digest(withoutReuseOrigin(observation)) !== digest(withoutReuseOrigin(original))) return false;
+  const nextSeen = new Set(seen);
+  nextSeen.add(entry.id);
+  return trustworthyPass(root, runs, origin, step, original, nextSeen);
+}
+function resumeCheckpoints(root, state, source, definition, currentTarget, currentReport) {
+  const reject = (reason) => ({ checkpoints: new Map(), reason });
+  if (source.taskId !== state.id) return reject("task identity differs");
+  if (source.purpose !== "bound-tier") return reject("source run is not a full bound-tier workload");
+  if (source.tier !== state.tier || source.workloadHash !== state.workloadHash)
+    return reject("assigned tier or workload definition differs");
+  if (source.revision !== state.revision || source.planHash !== state.planHash)
+    return reject("sealed plan revision or hash differs");
+  if (source.pin !== state.pin) return reject("gate contract differs");
+  if (!source.cleanupConfirmed && source.recovery?.cleanupConfirmed !== true)
+    return reject("supervised workload cleanup is not confirmed");
+  if (!source.targetAfter || digest(source.target) !== digest(source.targetAfter) ||
+    digest(source.targetAfter) !== digest(currentTarget))
+    return reject("source target differs or changed during the prior run");
+  if (!source.reportingContext || !currentReport ||
+    digest(source.reportingContext.runtime) !== digest(currentReport.runtime))
+    return reject("runtime/environment applicability is unavailable or differs");
+  if (source.reportingContext.dirty !== false || currentReport.dirty !== false)
+    return reject("source applicability includes untracked or otherwise dirty files");
+  if (digest(source.reportingContext.steps) !== digest(currentReport.steps) ||
+    source.reportingContext.omittedSteps !== currentReport.omittedSteps)
+    return reject("registered ordered workload steps differ");
+  const checkpoints = new Map();
+  for (const step of definition.steps) {
+    const observations = source.observations?.filter((item) => item.name === step.name) ?? [];
+    if (observations.length !== 1) continue;
+    const observation = observations[0];
+    if (trustworthyPass(root, state.runs, source, step, observation))
+      checkpoints.set(step.name, { observation, sourceRunId: source.id });
+  }
+  return { checkpoints, reason: checkpoints.size
+    ? "applicability matches; only complete successful steps with matching evidence are reusable"
+    : "no complete trustworthy successful step evidence is eligible" };
+}
+async function boundedStep(root, step, timeoutMs, outerSignal, logPath, context, supervisionPath) {
   const started = Date.now();
   const controller = new AbortController();
   let timeout = false;
@@ -39,20 +201,33 @@ async function boundedStep(root, step, timeoutMs, outerSignal, logPath, context)
     else truncated = true;
   };
   let result;
+  let supervisionError;
   try {
     if (outerSignal.aborted) controller.abort();
+    appendSupervision(root, supervisionPath, { type: "dispatch-intent", stepName: step.name });
     // The detached step supervisor keeps its own deadline/cleanup monitor even
     // if the top-level runner is killed. It cannot admit tasks or publish PASS.
     const owned = await runOwnedProcessGroup(process.execPath,
       [resolve(root, "scripts/unified-step.mjs"), String(timeoutMs), JSON.stringify(step.command)], {
       cwd: root, env: { ...process.env, TASK_PLAN_FILE: "", TASK_ID: "",
         UNIFIED_TASK_ID: context.id, UNIFIED_TASK_PLAN_FILE: context.planPath,
-        UNIFIED_PLAN_REVISION: String(context.revision) },
+        UNIFIED_PLAN_REVISION: String(context.revision),
+        UNIFIED_STEP_CLEANUP_PATH: supervisionPath, UNIFIED_STEP_NAME: step.name },
       signal: controller.signal, terminationGraceMs: 250, terminationWaitMs: 1500,
       onOutput: capture,
+      onSpawn: (child) => {
+        try {
+          appendSupervision(root, supervisionPath, { type: "step-supervisor",
+            stepName: step.name, pid: child.pid, startTime: processStartTime(child.pid) });
+        } catch (error) {
+          supervisionError = error;
+          controller.abort();
+        }
+      },
     });
     if (owned.status === 124) timeout = true;
-    result = { code: owned.status, signal: owned.childSignal, cleanupComplete: owned.groupGone };
+    result = { code: owned.status, signal: owned.childSignal,
+      cleanupComplete: owned.groupGone && !supervisionError };
   } catch (error) {
     result = { code: null, error: error.message, cleanupComplete: false };
   } finally {
@@ -79,24 +254,40 @@ async function boundedStep(root, step, timeoutMs, outerSignal, logPath, context)
 }
 export async function run(root, context, options = {}) {
   const selector = retryOptions(options);
-  const { stepName, recoverOnly = false } = options;
+  const { stepName, recoverOnly = false, resumeRunId } = options;
   return withWriter(root, async (registry) => {
     let state = guard(root, context, registry, { allowUnresolvedRun: true }); // Before any workload.
     if (state.runs.at(-1)?.state === "RUNNING") {
       invariant(recoverOnly, "previous run unresolved; use --recover after its bounded deadline");
       invariant(Date.now() > Date.parse(state.runs.at(-1).cleanupDeadline),
         "previous supervised workload may still be stopping; bounded deadline has not elapsed");
+      invariant(recoveredCleanupConfirmed(root, state.runs.at(-1)),
+        "previous supervised workload cleanup is uncertain; run remains unresolved");
       // Exclusive writer lock + elapsed independent step-supervisor deadline.
       // No workspace receipt or copied PID is used as task authority.
       const runs = structuredClone(state.runs);
       runs.at(-1).state = "INCOMPLETE";
       runs.at(-1).reason = "previous runner stopped without a trustworthy terminal result";
       runs.at(-1).finishedAt = new Date().toISOString();
+      runs.at(-1).cleanupConfirmed = true;
+      runs.at(-1).recovery = { cleanupConfirmed: true,
+        method: "step cleanup records verified and all recorded supervisors confirmed stopped after their bounded deadline",
+        confirmedAt: runs.at(-1).finishedAt };
       append(registry, { ...state, runs }, "run"); saveRegistry(root, registry);
       reportRun(root, runs.at(-1), { recovered: true });
       return runs.at(-1);
     }
     invariant(!recoverOnly, "no unresolved run to recover");
+    const source = resumeRunId
+      ? state.runs.at(-1)?.id === resumeRunId ? state.runs.at(-1) : undefined
+      : undefined;
+    if (resumeRunId) {
+      invariant(source, "resume source must be the latest recorded run");
+      invariant(source.state === "INCOMPLETE", "only an incomplete run can be resumed; completed PASS runs cannot be reopened");
+      invariant(source.purpose === "bound-tier", "diagnostic or filtered runs cannot be resumed as full-tier validation");
+      invariant(source.cleanupConfirmed === true || source.recovery?.cleanupConfirmed === true,
+        "resume blocked: prior supervised workload cleanup is not confirmed");
+    }
     const definition = tierDefinition(root, state.tier);
     const steps = stepName ? definition.steps.filter((s) => s.name === stepName && s.kind === "test") : definition.steps;
     invariant(steps.length > 0, "diagnostic step is not a registered test in the bound tier");
@@ -104,14 +295,31 @@ export async function run(root, context, options = {}) {
     const runId = randomUUID(); // Run identity, not a task ID.
     const evidencePath = `.local/failure-gate-unified/runs/${runId}.jsonl`;
     const path = safePath(root, evidencePath); mkdirSync(dirname(path), { recursive: true });
+    const supervisionPath = `.local/failure-gate-unified/supervision/${runId}.jsonl`;
+    const supervisionFile = safePath(root, supervisionPath);
+    mkdirSync(dirname(supervisionFile), { recursive: true });
+    const supervisionFd = openSync(supervisionFile,
+      constants.O_CREAT | constants.O_EXCL | constants.O_WRONLY | constants.O_NOFOLLOW, 0o600);
+    try { fsyncSync(supervisionFd); } finally { closeSync(supervisionFd); }
     const before = target(root);
+    let currentReporting;
+    try { currentReporting = reportingContext(root, definition); } catch { /* resume decision records unavailable applicability */ }
+    const resume = source ? resumeCheckpoints(root, state, source, definition, before, currentReporting) : undefined;
+    const checkpoints = resume?.checkpoints ?? new Map();
     const entry = { id: runId, taskId: state.id, purpose: stepName ? "diagnostic" : "bound-tier",
       nativeAuthorizationObservation: "NOT_OBSERVED",
       state: "RUNNING", revision: state.revision, pin: state.pin, tier: state.tier,
       planHash: state.planHash, workloadHash: state.workloadHash, target: before,
       startedAt: new Date().toISOString(),
       cleanupDeadline: new Date(Date.now() + definition.timeoutMs + 3000).toISOString(),
-      evidencePath, observations: [] };
+      evidencePath, supervisionPath, observations: [] };
+    if (source) entry.resume = { sourceRunId: source.id,
+      plannedReusedSteps: [...checkpoints.keys()].map((name) => ({ name,
+        sourceRunId: checkpoints.get(name).sourceRunId,
+        reason: "complete successful observation, matching run applicability, and intact evidence log" })),
+      plannedRerunSteps: steps.filter((step) => !checkpoints.has(step.name)).map((step) => step.name),
+      reusedSteps: [], rerunSteps: [],
+      decisionReason: resume.reason };
     try { entry.reportingContext = reportingContext(root, { ...definition, steps }); }
     catch { console.warn("[validation reporting warning] Runtime applicability unavailable; summary reporting may be unavailable. Validation is unchanged."); }
     if (stepName) console.log("[DIAGNOSTIC ONLY] Retry evidence cannot satisfy required full-tier validation or establish pre-existing provenance.");
@@ -130,6 +338,15 @@ export async function run(root, context, options = {}) {
     try {
       for (const warning of baselineWarnings(root)) console.warn("[baseline warning]", JSON.stringify(warning));
       for (const step of steps) {
+        const checkpoint = checkpoints.get(step.name);
+        if (checkpoint) {
+          const reused = { ...structuredClone(checkpoint.observation), reusedFromRunId: checkpoint.sourceRunId };
+          appendFileSync(path, JSON.stringify(reused) + "\n");
+          entry.observations.push(reused);
+          entry.resume.reusedSteps.push({ name: step.name, sourceRunId: checkpoint.sourceRunId,
+            reason: "complete successful observation, matching run applicability, and intact evidence log" });
+          continue;
+        }
         if (adapter?.unsupported) {
           const observation = { name: step.name, kind: step.kind, command: step.command,
             purpose: "diagnostic", selector, runner: adapter.runner, result: "BLOCKED", diagnosticOutcome: "UNSUPPORTED",
@@ -145,7 +362,7 @@ export async function run(root, context, options = {}) {
           safePath(root, entry.executionEvidencePath)) } : step;
         if (adapter) entry.actualCommand = JSON.parse(selectedStep.command.at(-1)).command;
         const result = await boundedStep(root, selectedStep, left, controller.signal, path,
-          { ...state, purpose: entry.purpose });
+          { ...state, purpose: entry.purpose }, supervisionPath);
         if (adapter) {
           entry.diagnostic = readRetryEvidence(root, entry.executionEvidencePath, adapter);
           // Runner evidence is necessary, not sufficient: timeout, nonzero exit,
@@ -165,7 +382,7 @@ export async function run(root, context, options = {}) {
       entry.notReached = steps.filter((s) => !names.has(s.name)).map((s) => s.name);
       const after = target(root);
       guard(root, context, registry, { allowUnresolvedRun: true });
-      const changed = before.filesHash !== after.filesHash;
+      const changed = before.filesHash !== after.filesHash || before.head !== after.head;
       const incomplete = changed || controller.signal.aborted || entry.notReached.length > 0 ||
         entry.observations.some((r) => r.result === "INCOMPLETE");
       // A raw failure is not silently baseline-waived. Aggregate test output
@@ -175,6 +392,8 @@ export async function run(root, context, options = {}) {
       final = changed || entry.observations.some((r) => r.result === "INCOMPLETE") || controller.signal.aborted
         ? "INCOMPLETE" : blocked ? "BLOCKED" : failed ? "FAIL" : incomplete || stepName ? "INCOMPLETE" : "PASS";
       entry.targetAfter = after;
+      entry.cleanupConfirmed = entry.observations.every((observation) =>
+        observation.cleanupComplete === true || observation.dispatched === false);
       entry.reason = changed ? "tested source changed during execution"
         : stepName ? "filtered diagnostic cannot satisfy full-tier completion; a passing retry establishes intermittency only, not pre-existing provenance"
         : undefined;
@@ -184,6 +403,13 @@ export async function run(root, context, options = {}) {
       final = "BLOCKED"; entry.reason = error.message;
     } finally {
       process.removeListener("SIGTERM", onSignal); process.removeListener("SIGINT", onSignal);
+    }
+    if (entry.resume) {
+      entry.resume.rerunSteps = entry.observations
+        .filter((observation) => observation.reusedFromRunId === undefined &&
+          observation.result !== undefined)
+        .map((observation) => observation.name);
+      entry.resume.fullTierCompletionState = final;
     }
     entry.state = final; entry.finishedAt = new Date().toISOString();
     entry.interrupted = controller.signal.aborted;

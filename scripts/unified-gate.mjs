@@ -27,6 +27,7 @@ const context = { id, tier, planFile: process.env.TASK_PLAN_FILE };
 try {
   if (operation === "run") {
     const values = new Set(["id", "tier", "step", "file", "case", "pattern"]);
+    values.add("resume");
     const seen = new Set();
     for (let i = 0; i < args.length; i++) {
       const name = args[i].replace(/^--/, "");
@@ -75,6 +76,7 @@ try {
       break;
     case "run": result = await run(root, context, {
       stepName: option("step"), recoverOnly: args.includes("--recover"),
+      resumeRunId: option("resume"),
       ...(["file", "case", "pattern"].some((name) => option(name) !== undefined) ? {
         selector: Object.fromEntries(["file", "case", "pattern"]
           .filter((name) => option(name) !== undefined).map((name) => [name, option(name)])),

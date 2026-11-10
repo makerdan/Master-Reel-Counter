@@ -11,7 +11,7 @@ import { syncBuiltinESMExports } from "node:module";
 import { once } from "node:events";
 import { setTimeout as delay } from "node:timers/promises";
 import { emptyRegistry, readRegistry, taskState, pins, hash, TIERS, compareRegistry,
-  mergeGuard, withWriter, validateRegistry, git, environmentAvailability, migrateRegistryStorage,
+  mergeGuard, withWriter, validateRegistry, git, environmentAvailability, migrateRegistryStorage, digest,
   importLegacyRegistry }
   from "../lib/unified-gate/store.mjs";
 import { V2_DIRECTORY, validateV2Store } from "../lib/unified-gate/registry-v2.mjs";
@@ -400,6 +400,20 @@ function cli(root, args, state) {
     env: { PATH: process.env.PATH, ...(state ? { TASK_ID: state.id, TASK_PLAN_FILE: state.planPath } : {}) },
   });
 }
+async function interruptBoundRun(root, state, marker = ".local/second-started", resumeRunId) {
+  const args = ["scripts/unified-gate.mjs", "run", "--tier", state.tier,
+    ...(resumeRunId ? ["--resume", resumeRunId] : [])];
+  const child = spawn(process.execPath, args, {
+    cwd: root, env: { PATH: process.env.PATH, TASK_ID: state.id, TASK_PLAN_FILE: state.planPath },
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+  child.stdout.resume(); child.stderr.resume();
+  for (let i = 0; i < 200 && !existsSync(join(root, marker)); i++) await delay(10);
+  assert.ok(existsSync(join(root, marker)), "supervised step did not start");
+  child.kill("SIGTERM");
+  await once(child, "close");
+  return current(root, state.id).runs.at(-1);
+}
 function exportedRunWithoutHostIntegration(root, state, tier = state.tier) {
   const executionUrl = pathToFileURL(join(root, "scripts/lib/unified-gate/execution.mjs")).href;
   const source = `
@@ -778,14 +792,244 @@ test("abrupt runner loss leaves bounded supervision; recovery waits, records INC
   await delay(3700);
   const pid = Number(readFileSync(join(root, ".local/orphan.pid"), "utf8"));
   assert.throws(() => process.kill(pid, 0), /ESRCH/);
+  const runningEntry = current(root, state.id).runs.at(-1);
+  const supervisionFile = join(root, runningEntry.supervisionPath);
+  const supervision = readFileSync(supervisionFile, "utf8");
+  const supervisionRows = supervision.trimEnd().split("\n").map((line) => JSON.parse(line));
+  assert.equal(supervisionRows.filter((row) => row.type === "step-cleanup").length, 1);
+  writeFileSync(supervisionFile, supervisionRows
+    .filter((row) => row.type !== "step-cleanup")
+    .map((row) => JSON.stringify(row)).join("\n") + "\n");
+  await assert.rejects(run(root, ctx(state), { recoverOnly: true }), /cleanup is uncertain/);
+  await assert.rejects(run(root, ctx(state)), /previous run unresolved/);
+  assert.equal(current(root, state.id).runs.at(-1).state, "RUNNING");
+  writeFileSync(supervisionFile, supervision);
   const recovered = await run(root, ctx(state), { recoverOnly: true });
   assert.equal(recovered.state, "INCOMPLETE");
+  assert.equal(recovered.cleanupConfirmed, true);
   const summary = summaryHistory(root).records[0];
   assert.equal(summary.recovered, true);
   assert.equal(summary.interrupted, true);
   assert.equal(summary.steps[0].outcome, "NOT_REACHED", "uncommitted observations stay unknown");
   assert.notEqual(eligibility(summary), null);
   assert.equal(guard(root, ctx(state)).planHash, state.planHash);
+  const resumed = await run(root, ctx(state), { resumeRunId: recovered.id });
+  assert.equal(resumed.state, "INCOMPLETE");
+  assert.deepEqual(resumed.resume.reusedSteps, []);
+  assert.match(resumed.resume.decisionReason, /source target differs/);
+});
+
+test("explicit resume reuses only verified passing checkpoints and reruns the interrupted suffix", async (t) => {
+  const first = [process.execPath, "-e",
+    "const f=require('fs');f.appendFileSync('.local/first-runs','x\\n')"];
+  const second = [process.execPath, "-e",
+    "const f=require('fs');f.appendFileSync('.local/second-runs','x\\n');if(f.existsSync('.local/hold-second')){f.writeFileSync('.local/second-started','yes');setInterval(()=>{},50)}"];
+  const third = [process.execPath, "-e",
+    "require('fs').appendFileSync('.local/third-runs','x\\n')"];
+  const root = fixture(t, { timeoutMs: 5000, command: first, extra: [
+    { name: "second", kind: "test", command: second },
+    { name: "third", kind: "test", command: third },
+  ] });
+  const state = await provision(root, spec());
+  mkdirSync(join(root, ".local"), { recursive: true });
+  writeFileSync(join(root, ".local/hold-second"), "hold");
+  const interrupted = await interruptBoundRun(root, state);
+  assert.equal(interrupted.state, "INCOMPLETE");
+  assert.equal(interrupted.cleanupConfirmed, true);
+  assert.equal(interrupted.observations[0].result, "PASS");
+  assert.equal(interrupted.observations[1].result, "INCOMPLETE");
+  rmSync(join(root, ".local/hold-second"));
+
+  assert.equal(cli(root, ["run", "--tier", state.tier, "--resume", "not-a-run-id"], state).status, 2);
+  assert.equal(cli(root, ["run", "--tier", state.tier, "--resume", interrupted.id,
+    "--step", "fixture-probe"], state).status, 2);
+  const resumed = cli(root, ["run", "--tier", state.tier, "--resume", interrupted.id], state);
+  assert.equal(resumed.status, 0, resumed.stderr);
+  const result = JSON.parse(resumed.stdout);
+  assert.equal(result.state, "PASS");
+  assert.equal(result.resume.fullTierCompletionState, "PASS");
+  assert.equal(result.resume.sourceRunId, interrupted.id);
+  assert.deepEqual(result.resume.reusedSteps.map((item) => item.name), ["fixture-probe"]);
+  assert.deepEqual(result.resume.rerunSteps, ["second", "third"]);
+  assert.deepEqual(result.resume.plannedReusedSteps.map((item) => item.name), ["fixture-probe"]);
+  assert.deepEqual(result.resume.plannedRerunSteps, ["second", "third"]);
+  assert.match(result.resume.reusedSteps[0].reason, /evidence log/);
+  const summary = summaryHistory(root, { runId: result.id }).records[0];
+  assert.equal(summary.resume.sourceRunId, interrupted.id);
+  assert.deepEqual(summary.resume.reusedSteps.map((item) => item.label), ["fixture-probe"]);
+  assert.deepEqual(summary.resume.rerunSteps.map((item) => item.label), ["second", "third"]);
+  assert.equal(summary.steps[0].execution, "REUSED");
+  assert.equal(summary.steps[0].durationMs, null);
+  assert.deepEqual(summary.resume.fullTierCompletionState, "PASS");
+  assert.equal(readFileSync(join(root, ".local/first-runs"), "utf8"), "x\n");
+  assert.equal(readFileSync(join(root, ".local/second-runs"), "utf8"), "x\nx\n");
+  assert.equal(readFileSync(join(root, ".local/third-runs"), "utf8"), "x\n");
+  assert.deepEqual(result.observations.map((item) => item.name), ["fixture-probe", "second", "third"]);
+  await assert.rejects(run(root, ctx(state), { resumeRunId: result.id }), /only an incomplete run/);
+});
+
+test("resumed run lists only steps actually rerun after a fail-fast result", async (t) => {
+  const root = fixture(t, { timeoutMs: 5000, command: [process.execPath, "-e",
+    "require('fs').appendFileSync('.local/first-runs','x\\n')"],
+  extra: [
+    { name: "second", kind: "test", command: [process.execPath, "-e",
+      "const f=require('fs');f.appendFileSync('.local/second-runs','x\\n');if(f.existsSync('.local/hold-second')){f.writeFileSync('.local/second-started','yes');setInterval(()=>{},50)}if(f.existsSync('.local/fail-second'))process.exit(3)"] },
+    { name: "third", kind: "test", command: [process.execPath, "-e",
+      "require('fs').appendFileSync('.local/third-runs','x\\n')"] },
+  ] });
+  const state = await provision(root, spec());
+  mkdirSync(join(root, ".local"), { recursive: true });
+  writeFileSync(join(root, ".local/hold-second"), "hold");
+  const interrupted = await interruptBoundRun(root, state);
+  rmSync(join(root, ".local/hold-second"));
+  writeFileSync(join(root, ".local/fail-second"), "fail");
+
+  const resumed = await run(root, ctx(state), { resumeRunId: interrupted.id });
+  assert.equal(resumed.state, "FAIL");
+  assert.deepEqual(resumed.resume.reusedSteps.map((item) => item.name), ["fixture-probe"]);
+  assert.deepEqual(resumed.resume.plannedRerunSteps, ["second", "third"]);
+  assert.deepEqual(resumed.resume.rerunSteps, ["second"]);
+  assert.equal(resumed.notReached[0], "third");
+  const summary = summaryHistory(root, { runId: resumed.id }).records[0];
+  assert.deepEqual(summary.resume.rerunSteps.map((step) => step.label), ["second"]);
+  assert.equal(readFileSync(join(root, ".local/first-runs"), "utf8"), "x\n");
+  assert.equal(readFileSync(join(root, ".local/second-runs"), "utf8"), "x\nx\n");
+  assert.equal(existsSync(join(root, ".local/third-runs")), false);
+});
+
+test("repeated resume preserves checkpoint lineage across another interrupted attempt", async (t) => {
+  const root = fixture(t, { timeoutMs: 5000, command: [process.execPath, "-e",
+    "require('fs').appendFileSync('.local/first-runs','x\\n')"],
+  extra: [{ name: "second", kind: "test", command: [process.execPath, "-e",
+    "const f=require('fs');f.appendFileSync('.local/second-runs','x\\n');if(f.existsSync('.local/hold-second')){f.writeFileSync('.local/second-started','yes');setInterval(()=>{},50)}"] }] });
+  const state = await provision(root, spec());
+  mkdirSync(join(root, ".local"), { recursive: true });
+  writeFileSync(join(root, ".local/hold-second"), "hold");
+  const first = await interruptBoundRun(root, state);
+  rmSync(join(root, ".local/second-started"));
+  const second = await interruptBoundRun(root, state, ".local/second-started", first.id);
+  assert.equal(second.state, "INCOMPLETE");
+  assert.equal(second.resume.sourceRunId, first.id);
+  assert.deepEqual(second.resume.reusedSteps.map((item) => item.name), ["fixture-probe"]);
+  assert.equal(second.observations[0].reusedFromRunId, first.id);
+  assert.equal(second.observations[1].result, "INCOMPLETE");
+
+  rmSync(join(root, ".local/hold-second"));
+  const third = await run(root, ctx(state), { resumeRunId: second.id });
+  assert.equal(third.state, "PASS");
+  assert.deepEqual(third.resume.reusedSteps.map((item) => item.name), ["fixture-probe"]);
+  assert.equal(third.resume.reusedSteps[0].sourceRunId, second.id);
+  assert.equal(third.observations[0].reusedFromRunId, second.id);
+  assert.equal(third.observations[1].result, "PASS");
+  assert.equal(readFileSync(join(root, ".local/first-runs"), "utf8"), "x\n");
+  assert.equal(readFileSync(join(root, ".local/second-runs"), "utf8"), "x\nx\nx\n");
+});
+
+test("resume refuses uncertain cleanup and restarts from step one when checkpoint evidence is corrupt", async (t) => {
+  const command = [process.execPath, "-e",
+    "require('fs').appendFileSync('.local/checkpoint-runs','x\\n')"];
+  const root = fixture(t, { command, extra: [{ name: "second", kind: "test",
+    command: [process.execPath, "-e", "const f=require('fs');f.writeFileSync('.local/second-started','yes');setInterval(()=>{},50)"] }] });
+  const state = await provision(root, spec());
+  const interrupted = await interruptBoundRun(root, state);
+
+  const registryPath = join(root, "docs/validation/unified-registry.json");
+  const registry = JSON.parse(readFileSync(registryPath, "utf8"));
+  const event = registry.tasks[state.id].history.at(-1);
+  event.state.runs.at(-1).cleanupConfirmed = false;
+  delete event.digest;
+  event.digest = digest(event);
+  writeFileSync(registryPath, `${JSON.stringify(registry, null, 2)}\n`);
+  await assert.rejects(run(root, ctx(state), { resumeRunId: interrupted.id }), /cleanup is not confirmed/);
+  assert.equal(readFileSync(join(root, ".local/checkpoint-runs"), "utf8"), "x\n");
+
+  event.state.runs.at(-1).cleanupConfirmed = true;
+  delete event.digest;
+  event.digest = digest(event);
+  writeFileSync(registryPath, `${JSON.stringify(registry, null, 2)}\n`);
+  const evidence = join(root, interrupted.evidencePath);
+  writeFileSync(evidence, readFileSync(evidence, "utf8").replace('"result":"PASS"', '"result":"FAIL"'));
+  const resumed = await run(root, ctx(state), { resumeRunId: interrupted.id });
+  assert.equal(resumed.state, "INCOMPLETE");
+  assert.deepEqual(resumed.resume.reusedSteps, []);
+  assert.deepEqual(resumed.resume.rerunSteps, ["fixture-probe", "second"]);
+  assert.match(resumed.resume.decisionReason, /no complete trustworthy successful step/);
+  assert.equal(readFileSync(join(root, ".local/checkpoint-runs"), "utf8"), "x\nx\n");
+});
+
+test("resume records target and plan mismatches without reusing earlier outcomes", async (t) => {
+  const root = fixture(t, { command: [process.execPath, "-e",
+    "const f=require('fs');f.appendFileSync('.local/mismatch-runs','x\\n');f.appendFileSync('created-during-run','x')"] });
+  const state = await provision(root, spec());
+  const first = await run(root, ctx(state));
+  assert.equal(first.state, "INCOMPLETE");
+  const targetResume = await run(root, ctx(state), { resumeRunId: first.id });
+  assert.equal(targetResume.state, "INCOMPLETE");
+  assert.deepEqual(targetResume.resume.reusedSteps, []);
+  assert.match(targetResume.resume.decisionReason, /source target differs/);
+  assert.equal(readFileSync(join(root, ".local/mismatch-runs"), "utf8"), "x\nx\n");
+
+  const nextState = await amend(root, state.id, { ...spec(), scope: "A new sealed revision for resume applicability." },
+    "Fixture plan revision for resume mismatch coverage");
+  const planMismatch = await run(root, ctx(nextState), { resumeRunId: targetResume.id });
+  assert.equal(planMismatch.state, "INCOMPLETE");
+  assert.deepEqual(planMismatch.resume.reusedSteps, []);
+  assert.match(planMismatch.resume.decisionReason, /sealed plan revision or hash differs/);
+  assert.equal(readFileSync(join(root, ".local/mismatch-runs"), "utf8"), "x\nx\nx\n");
+});
+
+test("resume rejects an unknown runtime profile and reruns the complete tier", async (t) => {
+  const root = fixture(t, { command: [process.execPath, "-e",
+    "require('fs').appendFileSync('.local/runtime-runs','x\\n')"], extra: [
+    { name: "second", kind: "test", command: [process.execPath, "-e",
+      "const f=require('fs');if(f.existsSync('.local/hold-second')){f.writeFileSync('.local/second-started','yes');setInterval(()=>{},50)}"] },
+  ] });
+  const state = await provision(root, spec());
+  mkdirSync(join(root, ".local"), { recursive: true });
+  writeFileSync(join(root, ".local/hold-second"), "hold");
+  const interrupted = await interruptBoundRun(root, state);
+  rmSync(join(root, ".local/hold-second"));
+
+  const registryPath = join(root, "docs/validation/unified-registry.json");
+  const registry = JSON.parse(readFileSync(registryPath, "utf8"));
+  const event = registry.tasks[state.id].history.at(-1);
+  event.state.runs.at(-1).reportingContext.runtime.node = "21.0.0";
+  delete event.digest;
+  event.digest = digest(event);
+  writeFileSync(registryPath, `${JSON.stringify(registry, null, 2)}\n`);
+
+  const resumed = await run(root, ctx(state), { resumeRunId: interrupted.id });
+  assert.equal(resumed.state, "PASS");
+  assert.deepEqual(resumed.resume.reusedSteps, []);
+  assert.deepEqual(resumed.resume.rerunSteps, ["fixture-probe", "second"]);
+  assert.match(resumed.resume.decisionReason, /runtime\/environment applicability/);
+  assert.equal(readFileSync(join(root, ".local/runtime-runs"), "utf8"), "x\nx\n");
+});
+
+test("a supported workload amendment invalidates old checkpoints but allows a guarded full rerun", async (t) => {
+  const root = fixture(t, { command: [process.execPath, "-e",
+    "require('fs').appendFileSync('.local/workload-runs','old\\n')"], extra: [
+    { name: "second", kind: "test", command: [process.execPath, "-e",
+      "const f=require('fs');if(f.existsSync('.local/hold-second')){f.writeFileSync('.local/second-started','yes');setInterval(()=>{},50)}"] },
+  ] });
+  const state = await provision(root, spec());
+  mkdirSync(join(root, ".local"), { recursive: true });
+  writeFileSync(join(root, ".local/hold-second"), "hold");
+  const interrupted = await interruptBoundRun(root, state);
+  rmSync(join(root, ".local/hold-second"));
+
+  const manifestPath = "docs/validation/manifest.json";
+  const manifest = JSON.parse(readFileSync(join(root, manifestPath), "utf8"));
+  manifest.tiers[state.tier].steps[0].command = [process.execPath, "-e",
+    "require('fs').appendFileSync('.local/workload-runs','new\\n')"];
+  write(root, manifestPath, manifest);
+  const amended = await amend(root, state.id, spec(), "Bind the updated fixture workload before resuming");
+  const resumed = await run(root, ctx(amended), { resumeRunId: interrupted.id });
+  assert.equal(resumed.state, "PASS");
+  assert.deepEqual(resumed.resume.reusedSteps, []);
+  assert.deepEqual(resumed.resume.rerunSteps, ["fixture-probe", "second"]);
+  assert.match(resumed.resume.decisionReason, /tier or workload definition differs/);
+  assert.equal(readFileSync(join(root, ".local/workload-runs"), "utf8"), "old\nnew\n");
 });
 
 test("registry migration preserves the exact v1 source and recovers interrupted staging fail-closed", async (t) => {

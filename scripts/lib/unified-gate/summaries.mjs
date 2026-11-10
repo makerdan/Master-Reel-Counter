@@ -62,14 +62,32 @@ export function deriveSummary(entry, { recovered = false } = {}) {
     const observation = observations.find((o) => digest({
       index: context.steps.indexOf(step), name: o.name, kind: o.kind,
     }) === step.key);
+    const reused = typeof observation?.reusedFromRunId === "string";
     return { ...step, outcome: observation?.result ?? "NOT_REACHED",
-      durationMs: Number.isSafeInteger(observation?.durationMs) ? observation.durationMs : null,
+      durationMs: !reused && Number.isSafeInteger(observation?.durationMs) ? observation.durationMs : null,
       timedOut: observation?.timedOut === true, interrupted: observation?.interrupted === true,
       trustworthy: !!observation && observation.cleanupComplete === true &&
-        !observation.truncated && !observation.error && observation.dispatched !== false };
+        !observation.truncated && !observation.error && observation.dispatched !== false,
+      execution: reused ? "REUSED" : observation ? "EXECUTED"
+        : recovered ? "UNKNOWN" : "NOT_REACHED" };
   });
+  let resume = null;
+  if (entry.resume) {
+    const actualReused = context.steps.flatMap((step, index) => {
+      const observation = observations.find((item) => digest({
+        index, name: item.name, kind: item.kind,
+      }) === step.key);
+      if (observation?.reusedFromRunId !== entry.resume.sourceRunId) return [];
+      return [{ key: step.key, label: step.label, sourceRunId: observation.reusedFromRunId,
+        eligibility: "complete successful checkpoint with matching applicability and intact evidence" }];
+    });
+    const actualRerun = steps.filter((step) => step.execution === "EXECUTED")
+      .map(({ key, label }) => ({ key, label }));
+    resume = { sourceRunId: entry.resume.sourceRunId, reusedSteps: actualReused,
+      rerunSteps: actualRerun, fullTierCompletionState: entry.resume.fullTierCompletionState ?? null };
+  }
   const summary = {
-    schemaVersion: 1, comparisonVersion: 1, runId: entry.id, taskId: entry.taskId,
+    schemaVersion: 2, comparisonVersion: 2, runId: entry.id, taskId: entry.taskId,
     revision: entry.revision, planHash: entry.planHash, contract: entry.pin,
     tier: entry.tier, workload: entry.workloadHash, purpose: entry.purpose,
     state: entry.state, startedAt: entry.startedAt, finishedAt: entry.finishedAt,
@@ -77,7 +95,7 @@ export function deriveSummary(entry, { recovered = false } = {}) {
       dirty: context.dirty,
       changed: !entry.targetAfter || entry.target?.head !== entry.targetAfter.head ||
         entry.target?.filesHash !== entry.targetAfter.filesHash },
-    runtime: context.runtime, steps, omittedSteps: context.omittedSteps,
+    runtime: context.runtime, steps, resume, omittedSteps: context.omittedSteps,
     recovered, timedOut: steps.some((s) => s.timedOut),
     interrupted: recovered || entry.interrupted === true || steps.some((s) => s.interrupted),
     durationMs: Math.max(0, Date.parse(entry.finishedAt) - Date.parse(entry.startedAt)),
@@ -90,11 +108,16 @@ export function deriveSummary(entry, { recovered = false } = {}) {
 // Strict shape validation prevents future/unknown applicability fields or injected
 // report text from being treated as comparable evidence or rendered to operators.
 export function validateSummary(s) {
-  requireThat(exact(s, ["schemaVersion", "comparisonVersion", "runId", "taskId", "revision",
+  const version1 = s?.schemaVersion === 1 && s?.comparisonVersion === 1;
+  const version2 = s?.schemaVersion === 2 && s?.comparisonVersion === 2;
+  requireThat(version1 || version2);
+  const commonKeys = ["runId", "taskId", "revision",
     "planHash", "contract", "tier", "workload", "purpose", "state", "startedAt", "finishedAt",
     "source", "runtime", "steps", "omittedSteps", "recovered", "timedOut", "interrupted",
-    "durationMs", "evidencePath"]));
-  requireThat(s.schemaVersion === 1 && s.comparisonVersion === 1 && UUID.test(s.runId) &&
+    "durationMs", "evidencePath"];
+  requireThat(exact(s, [...(version1 ? ["schemaVersion", "comparisonVersion"] :
+    ["schemaVersion", "comparisonVersion", "resume"]), ...commonKeys]));
+  requireThat(UUID.test(s.runId) &&
     UUID.test(s.taskId) && Number.isSafeInteger(s.revision) && s.revision > 0 &&
     [s.planHash, s.contract, s.workload].every((v) => HEX.test(v)) &&
     TIERS.includes(s.tier) && ["bound-tier", "diagnostic"].includes(s.purpose) &&
@@ -116,14 +139,62 @@ export function validateSummary(s) {
   const keys = new Set();
   for (const step of s.steps) {
     requireThat(exact(step, ["key", "label", "kind", "outcome", "durationMs",
-      "timedOut", "interrupted", "trustworthy"]) &&
+      "timedOut", "interrupted", "trustworthy", ...(version2 ? ["execution"] : [])]) &&
       HEX.test(step.key) && !keys.has(step.key) &&
       /^[a-zA-Z0-9][a-zA-Z0-9_.:-]{0,63}$/.test(step.label) && KINDS.includes(step.kind) &&
       [...STATES, "NOT_REACHED"].includes(step.outcome) && duration(step.durationMs) &&
       [step.timedOut, step.interrupted, step.trustworthy].every(bool));
+    if (version2) {
+      requireThat(["REUSED", "EXECUTED", "NOT_REACHED", "UNKNOWN"].includes(step.execution));
+      if (step.execution === "REUSED")
+        requireThat(step.outcome === "PASS" && step.durationMs === null && step.trustworthy &&
+          !step.timedOut && !step.interrupted);
+      if (step.execution === "EXECUTED") requireThat(step.outcome !== "NOT_REACHED");
+      if (step.execution === "NOT_REACHED")
+        requireThat(step.outcome === "NOT_REACHED" && step.durationMs === null);
+      if (step.execution === "UNKNOWN")
+        requireThat(step.outcome === "NOT_REACHED" && step.durationMs === null && s.recovered);
+    }
     keys.add(step.key);
   }
+  if (version2) {
+    if (s.resume === null) {
+      requireThat(s.steps.every((step) => step.execution !== "REUSED"));
+    } else {
+      const resume = s.resume;
+      requireThat(exact(resume, ["sourceRunId", "reusedSteps", "rerunSteps", "fullTierCompletionState"]) &&
+        UUID.test(resume.sourceRunId) && resume.sourceRunId !== s.runId &&
+        (resume.fullTierCompletionState === null || STATES.includes(resume.fullTierCompletionState)) &&
+        (resume.fullTierCompletionState === null || resume.fullTierCompletionState === s.state));
+      const refs = (items, reused) => {
+        requireThat(Array.isArray(items) && items.length <= MAX_STEPS);
+        const seen = new Set();
+        for (const item of items) {
+          requireThat(exact(item, reused
+            ? ["key", "label", "sourceRunId", "eligibility"] : ["key", "label"]) &&
+            HEX.test(item.key) && /^[a-zA-Z0-9][a-zA-Z0-9_.:-]{0,63}$/.test(item.label) &&
+            !seen.has(item.key));
+          const step = s.steps.find((candidate) => candidate.key === item.key);
+          requireThat(step && step.label === item.label &&
+            step.execution === (reused ? "REUSED" : "EXECUTED"));
+          if (reused)
+            requireThat(UUID.test(item.sourceRunId) && item.sourceRunId === resume.sourceRunId &&
+              item.eligibility === "complete successful checkpoint with matching applicability and intact evidence");
+          seen.add(item.key);
+        }
+        return seen;
+      };
+      const reused = refs(resume.reusedSteps, true);
+      const rerun = refs(resume.rerunSteps, false);
+      requireThat(s.steps.every((step) =>
+        (step.execution === "REUSED") === reused.has(step.key) &&
+        (step.execution === "EXECUTED") === rerun.has(step.key)));
+    }
+  }
   return s;
+}
+function executionOf(summary, step) {
+  return step.execution ?? (step.outcome === "NOT_REACHED" ? "NOT_REACHED" : "EXECUTED");
 }
 export function eligibility(s) {
   try { validateSummary(s); } catch { return "missing or unsupported applicability data"; }
@@ -132,9 +203,12 @@ export function eligibility(s) {
   if (s.recovered || s.interrupted || s.timedOut) return "interrupted, recovered or timed-out workload";
   if (s.source.changed) return "source changed or completion target unavailable";
   if (s.omittedSteps || !s.steps.length) return "step detail omitted";
-  const executed = s.steps.filter((step) => step.outcome !== "NOT_REACHED");
+  const executed = s.steps.filter((step) => ["EXECUTED", "REUSED"].includes(executionOf(s, step)));
+  if (s.steps.some((step) => executionOf(s, step) === "UNKNOWN")) return "recovery observations are unknown";
   if (executed.some((step) => !step.trustworthy || step.timedOut || step.interrupted ||
-    step.durationMs === null || !["PASS", "FAIL"].includes(step.outcome))) return "untrustworthy step observations";
+    (executionOf(s, step) === "EXECUTED" && step.durationMs === null) ||
+    (executionOf(s, step) === "REUSED" && step.durationMs !== null) ||
+    !["PASS", "FAIL"].includes(step.outcome))) return "untrustworthy step observations";
   const failure = s.steps.findIndex((step) => step.outcome === "FAIL");
   if (s.state === "PASS" && s.steps.some((step) => step.outcome !== "PASS"))
     return "incomplete PASS observations";
@@ -181,8 +255,9 @@ export function compareSummaries(current, history) {
         change: step.outcome === "FAIL" ? before.outcome === "FAIL"
           ? "repeated step failure" : "newly observed failed step"
           : before.outcome === "FAIL" ? "previously failing step now passing" : "unchanged passing step" });
-      result.timing.push({ step: step.label, priorMs: before.durationMs, currentMs: step.durationMs,
-        deltaMs: step.durationMs - before.durationMs });
+      if (executionOf(current, step) === "EXECUTED" && executionOf(prior, before) === "EXECUTED")
+        result.timing.push({ step: step.label, priorMs: before.durationMs, currentMs: step.durationMs,
+          deltaMs: step.durationMs - before.durationMs });
     }
     return result;
   }
@@ -294,6 +369,11 @@ export function renderComparison(summary, comparison) {
     `[validation summary] ${summary.runId} ${summary.state}; ${summary.durationMs}ms; evidence: ${summary.evidencePath}`,
     `${comparison.message}${comparison.priorRun ? `: ${comparison.priorRun} -> ${comparison.currentRun}` : ` (${comparison.reasons.join("; ")})`}`,
   ];
+  if (summary.resume) {
+    lines.push(`Resumed from ${summary.resume.sourceRunId} (${summary.resume.fullTierCompletionState ?? summary.state}); reused steps: ${
+      summary.resume.reusedSteps.map((step) => step.label).join(", ") || "none"}; rerun steps: ${
+      summary.resume.rerunSteps.map((step) => step.label).join(", ") || "none"}`);
+  }
   if (comparison.priorRun) {
     for (const change of comparison.transitions) {
       if (change.change !== "unchanged passing step")
