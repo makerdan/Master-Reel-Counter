@@ -268,7 +268,7 @@ function beginShutdown(exitCode: number, reason: string) {
     {
       port,
       host: "0.0.0.0",
-      reusePort: true,
+      reusePort: process.env.BROWSER_TEST_ISOLATED !== "1",
     },
     () => {
       log(`serving on port ${port}`);

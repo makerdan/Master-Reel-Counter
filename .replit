@@ -39,7 +39,7 @@ run = ["node", "./dist/index.cjs"]
 build = ["npm", "run", "release:build"]
 
 [workflows]
-runButton = "Project"
+runButton = "Start application"
 
 [[workflows.workflow]]
 name = "Start application"

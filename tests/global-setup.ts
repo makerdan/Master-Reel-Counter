@@ -1,4 +1,4 @@
-import { chromium } from "@playwright/test";
+import { chromium, type FullConfig } from "@playwright/test";
 import { mkdir } from "fs/promises";
 import { execSync } from "child_process";
 import { randomUUID } from "node:crypto";
@@ -32,8 +32,6 @@ function findChromium(): string | undefined {
   }
 }
 
-const BASE_URL = process.env.TEST_BASE_URL || "http://localhost:5000";
-
 async function waitForServer(url: string, maxMs = 60_000): Promise<void> {
   const deadline = Date.now() + maxMs;
   while (Date.now() < deadline) {
@@ -46,11 +44,13 @@ async function waitForServer(url: string, maxMs = 60_000): Promise<void> {
   throw new Error(`Server at ${url} did not become ready within ${maxMs}ms`);
 }
 
-async function globalSetup() {
+async function globalSetup(config: FullConfig) {
   // The lock-collision check intentionally selects no browser tests. It must
   // not require tenant-specific Clerk configuration just to start Playwright.
   if (process.env.CI_SMOKE_TEST === "1") return;
 
+  const BASE_URL = config.projects[0]?.use.baseURL;
+  if (!BASE_URL) throw new Error("Browser setup requires the configured Playwright baseURL.");
   await waitForServer(`${BASE_URL}/api/healthz`);
   const missing = ["CLERK_SECRET_KEY", "DATABASE_URL"].filter(
     (field) => !process.env[field],

@@ -14,11 +14,11 @@ assertions in otherwise successful auth bootstrap and offline-cache tests.
 command, not a persistent project setting. Preserve proxy-domain configuration
 when actually testing the proxied preview.
 
-Browser validation prepares an isolated database, but Playwright can reuse an already running server at the test port. If that server is the development preview connected to a different database, the disposable approved test account is absent there, and protected requests return `pending_approval`. Stop the preview before browser validation and restore it afterward.
+Browser authorization failures can be environment identity mismatches, not account defects. A disposable approved browser account exists only in its test database; an approved real Admin may be absent from that database.
 
-**Why:** A locked heavy run passed with the test-owned server, while completion validation reused the subsequently restarted preview server and reported widespread 403 responses for the same browser suite. This is an environment identity mismatch, not a multipart parsing failure.
+**Why:** Validation previously reused the preview server while expecting its temporary database, and validation could also serve its temporary database through the preview binding. Both directions produced misleading approval failures.
 
-**How to apply:** For browser validation against an isolated database, ensure the test port is available before starting the tier. Check server ownership and the database target before treating mass authorization failures as application regressions.
+**How to apply:** Check actual routing, ownership and database isolation before changing approval or identity data. Do not repair a routing failure by promoting accounts. A stopped preview does not make its public binding available for disposable-database validation.
 
 A previously unmapped smoke-test port can also cause workspace port configuration
 to change during a run. An all-source validation fingerprint correctly treats

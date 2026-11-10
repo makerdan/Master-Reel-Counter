@@ -1,13 +1,11 @@
 import { defineConfig, devices } from "@playwright/test";
 import { getBrowserProjectCoverage } from "./scripts/lib/browser-project-coverage.mjs";
+import { resolveBrowserTestTarget } from "./scripts/lib/browser-test-port.mjs";
 
-const configuredPort = process.env.PORT;
-const TEST_PORT =
-  configuredPort && /^\d+$/.test(configuredPort) ? Number(configuredPort) : Number.NaN;
-if (!Number.isInteger(TEST_PORT) || TEST_PORT < 1 || TEST_PORT > 65535) {
-  throw new Error("Playwright requires PORT to be set to an integer from 1 to 65535.");
-}
-const BASE_URL = process.env.TEST_BASE_URL || `http://localhost:${TEST_PORT}`;
+const target = resolveBrowserTestTarget(process.env, {
+  allowExternal: process.env.BROWSER_TEST_ISOLATED !== "1",
+});
+const BASE_URL = target.baseUrl;
 
 // In NixOS/Replit the bundled Playwright browser may not be available; fall
 // back to the system Chromium installed via Nix if the env var is not already
@@ -78,10 +76,13 @@ export default defineConfig({
         }]
       : []),
   ],
-  webServer: {
-    command: "npm run dev",
+  webServer: target.external ? undefined : {
+    // Validation owns this single server. Do not run development port reclamation.
+    command: "node --import tsx server/index.ts",
     url: `${BASE_URL}/api/healthz`,
-    reuseExistingServer: true,
+    env: { PORT: String(target.port), REPLIT_DEV_DOMAIN: "", BROWSER_TEST_ISOLATED: "1" },
+    // The wrapper's free-port check is not a reservation; also reject late listeners.
+    reuseExistingServer: false,
     timeout: 120_000,
   },
 });

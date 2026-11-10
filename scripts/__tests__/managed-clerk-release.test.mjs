@@ -645,7 +645,9 @@ test("release candidate schema setup is isolated, migration-aware, and read-only
   );
   assert.match(browserRunner, /createTemporaryDatabase,[\s\S]*dropTemporaryDatabase,[\s\S]*from "\.\/lib\/browser-test-database\.mjs"/);
   assert.match(browserDatabaseBoundary, /CREATE DATABASE/);
-  const browserDatabaseCreate = browserRunner.indexOf("await createTemporaryDatabase(temporaryDatabase)");
+  assert.match(browserRunner, /createDatabase = createTemporaryDatabase/);
+  assert.match(browserRunner, /dropDatabase = dropTemporaryDatabase/);
+  const browserDatabaseCreate = browserRunner.indexOf("await createDatabase(temporaryDatabase)");
   assert.ok(browserDatabaseCreate >= 0, "browser runner must invoke its database boundary");
   assert(
     browserRunner.indexOf("assertIsolatedReleaseDatabase({", browserRunner.indexOf("else {")) <
@@ -655,7 +657,7 @@ test("release candidate schema setup is isolated, migration-aware, and read-only
   assert.ok(browserRunner.indexOf("temporaryDatabase = {") < browserDatabaseCreate,
     "ownership must be retained before an ambiguous CREATE result");
   assert.match(browserRunner, /prepare-release-test-database\.mjs/);
-  assert.match(browserRunner, /await dropTemporaryDatabase\(temporaryDatabase\)/);
+  assert.match(browserRunner, /await dropDatabase\(temporaryDatabase\)/);
   assert.match(browserDatabaseBoundary, /DROP DATABASE IF EXISTS/);
   assert.match(browserRunner, /RELEASE_SMOKE_DATABASE_URL/);
   assert.match(browserRunner, /RELEASE_PUBLICATION_DATABASE_URL/);
@@ -1189,7 +1191,11 @@ test("candidate readiness rejects a healthy process with the wrong build identit
 });
 
 test("ordinary and release Playwright configurations have disjoint discovery", () => {
-  const ordinary = listTests("playwright.config.ts");
+  // Listing does not bind a server. It still needs a non-preview target so it
+  // exercises the same configuration guard as an actual browser invocation.
+  const ordinary = listTests("playwright.config.ts", {
+    BROWSER_TEST_PORT: "41234", PORT: "41234", TEST_BASE_URL: "http://localhost:41234",
+  });
   const release = listTests("playwright.release.config.ts", {
     PRODUCTION_BASE_URL: "https://example.com",
   });

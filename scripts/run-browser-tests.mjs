@@ -2,18 +2,34 @@
 
 import { randomUUID } from "node:crypto";
 import { resolve } from "node:path";
+import { pathToFileURL } from "node:url";
 import {
   createTemporaryDatabase,
   dropTemporaryDatabase,
 } from "./lib/browser-test-database.mjs";
 import { assertIsolatedReleaseDatabase } from "./release-schema-preflight.mjs";
+import {
+  allocateFreePort,
+  assertPortFree,
+  browserTestEnvironment,
+  resolveBrowserTestTarget,
+} from "./lib/browser-test-port.mjs";
 import { formatBrowserProjectCoverage } from "./lib/browser-project-coverage.mjs";
 import {
   runOwnedProcessGroup,
   signalExitCode,
 } from "./lib/owned-process-group.mjs";
 
-const sourceDatabaseUrl = process.env.DATABASE_URL;
+// Explicit dependency arguments are only an import-time test seam, never env overrides.
+export async function runBrowserValidation({
+  env = process.env,
+  args = [],
+  createDatabase = createTemporaryDatabase,
+  dropDatabase = dropTemporaryDatabase,
+  runGroup = runOwnedProcessGroup,
+  logger = console,
+} = {}) {
+const sourceDatabaseUrl = env.DATABASE_URL;
 if (!sourceDatabaseUrl) {
   throw new Error(
     "Heavy browser validation requires DATABASE_URL as the publishing database target",
@@ -27,7 +43,7 @@ function databaseUrlWithName(urlString, databaseName) {
 }
 
 let temporaryDatabase;
-let browserDatabaseUrl = process.env.RELEASE_SMOKE_DATABASE_URL;
+let browserDatabaseUrl = env.RELEASE_SMOKE_DATABASE_URL;
 let mostRecentProcessGroup;
 let validationStatus = 0;
 let validationError;
@@ -54,7 +70,7 @@ async function run(command, args, env) {
       processGroupId: undefined,
     };
   }
-  const result = await runOwnedProcessGroup(command, args, {
+  const result = await runGroup(command, args, {
     cwd: resolve(import.meta.dirname, ".."),
     env,
     stdio: "inherit",
@@ -66,7 +82,12 @@ async function run(command, args, env) {
 
 try {
   if (!cancellation.signal.aborted) {
-    console.log(formatBrowserProjectCoverage(process.env));
+    const target = resolveBrowserTestTarget(env, {
+      allocatedPort: env.CI || env.BROWSER_TEST_PORT || env.TEST_BASE_URL
+        ? undefined : await allocateFreePort(),
+    });
+    await assertPortFree(target.port);
+    logger.log(formatBrowserProjectCoverage(env));
     if (browserDatabaseUrl) {
       assertIsolatedReleaseDatabase({
         releaseDatabaseUrl: browserDatabaseUrl,
@@ -86,7 +107,7 @@ try {
         databaseUrl: browserDatabaseUrl,
         adminUrl: databaseUrlWithName(sourceDatabaseUrl, "postgres"),
       };
-      await createTemporaryDatabase(temporaryDatabase);
+      await createDatabase(temporaryDatabase);
       browserDatabaseUrl = temporaryDatabase.databaseUrl;
     }
 
@@ -94,7 +115,7 @@ try {
       process.execPath,
       [resolve(import.meta.dirname, "prepare-release-test-database.mjs")],
       {
-        ...process.env,
+        ...env,
         DATABASE_URL: sourceDatabaseUrl,
         RELEASE_SMOKE_DATABASE_URL: browserDatabaseUrl,
         RELEASE_PUBLICATION_SCHEMA_PREFLIGHT: "0",
@@ -102,24 +123,12 @@ try {
     );
     validationStatus = setupResult.status;
     if (validationStatus === 0 && !cancellation.signal.aborted) {
-      const browserPort = process.env.PORT;
-      const parsedBrowserPort =
-        browserPort && /^\d+$/.test(browserPort) ? Number(browserPort) : Number.NaN;
-      if (
-        !Number.isInteger(parsedBrowserPort) ||
-        parsedBrowserPort < 1 ||
-        parsedBrowserPort > 65535
-      ) {
-        throw new Error("Browser validation requires PORT to be set to an integer from 1 to 65535.");
-      }
+      await assertPortFree(target.port);
       const browserResult = await run(
         process.execPath,
-        [resolve(import.meta.dirname, "../node_modules/@playwright/test/cli.js"), "test", ...process.argv.slice(2)],
+        [resolve(import.meta.dirname, "../node_modules/@playwright/test/cli.js"), "test", ...args],
         {
-          ...process.env,
-          PORT: browserPort,
-          TEST_BASE_URL:
-            process.env.TEST_BASE_URL ?? `http://localhost:${parsedBrowserPort}`,
+          ...browserTestEnvironment(env, target),
           DATABASE_URL: browserDatabaseUrl,
           RELEASE_SMOKE_DATABASE_URL: browserDatabaseUrl,
           RELEASE_PUBLICATION_DATABASE_URL: sourceDatabaseUrl,
@@ -141,7 +150,7 @@ try {
       }
     } else {
       try {
-        await dropTemporaryDatabase(temporaryDatabase);
+        await dropDatabase(temporaryDatabase);
       } catch (error) {
         cleanupError = error;
       }
@@ -152,14 +161,19 @@ try {
 }
 
 if (validationError) {
-  console.error("Browser validation failed:", validationError);
+  logger.error("Browser validation failed:", validationError);
   if (validationStatus === 0) validationStatus = 1;
 }
 if (cleanupError) {
-  console.error("Browser validation cleanup failed:", cleanupError);
+  logger.error("Browser validation cleanup failed:", cleanupError);
   if (validationStatus === 0) validationStatus = 1;
 }
 if (requestedSignal && validationStatus === 0) {
   validationStatus = signalExitCode(requestedSignal);
 }
-process.exitCode = validationStatus;
+return validationStatus;
+}
+
+if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
+  process.exitCode = await runBrowserValidation({ args: process.argv.slice(2) });
+}
