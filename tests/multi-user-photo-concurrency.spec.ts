@@ -1,0 +1,627 @@
+/**
+ * @feature multi-user-photo-concurrency
+ *
+ * Verifies that two approved collaborators can upload and annotate photos in
+ * one disposable session without losing attribution, images, pins, or entries.
+ * This is local browser coverage, not production or capacity testing.
+ */
+import sharp from "sharp";
+import { clerk as clerkTesting, setupClerkTestingToken } from "@clerk/testing/playwright";
+import { parsePublishableKey } from "@clerk/shared/keys";
+import type { APIRequestContext, BrowserContext, Page, Response } from "@playwright/test";
+import { BASE_URL, test, expect, createSessionViaApi } from "./fixtures";
+
+type SavedPhoto = {
+  id: number;
+  userId: string;
+  uploadedBy: string;
+  objectStorageKey: string;
+  originalFilename: string;
+  width: number;
+  height: number;
+  aisle: string;
+  section: string;
+  notes: string;
+};
+
+function isResponseFor(response: Response, pathname: string, method: string): boolean {
+  return new URL(response.url()).pathname === pathname &&
+    response.request().method() === method;
+}
+
+async function dismissWelcomeIfVisible(page: Page): Promise<void> {
+  const welcome = page.getByTestId("dialog-help-onboarding");
+  if (await welcome.isVisible().catch(() => false)) {
+    await welcome.getByRole("button", { name: "Not now", exact: true }).click();
+  }
+}
+
+async function enterMobileFlow(page: Page): Promise<void> {
+  const toggle = page.getByTestId("button-toggle-mobile");
+  await expect(toggle).toBeVisible();
+  if ((await toggle.textContent())?.trim() === "Mobile Flow") {
+    await toggle.click();
+  }
+  await expect(toggle).toHaveText("Reel IDs");
+  await expect(page.getByTestId("header-mobile-flow")).toBeVisible();
+}
+
+async function leaveMobileFlow(page: Page): Promise<void> {
+  const toggle = page.getByTestId("button-toggle-mobile");
+  await expect(toggle).toBeVisible();
+  if ((await toggle.textContent())?.trim() === "Reel IDs") {
+    await toggle.click();
+  }
+  await expect(toggle).toHaveText("Mobile Flow");
+}
+
+async function signInSecondCollaborator(
+  context: BrowserContext,
+  page: Page,
+  emailAddress: string,
+): Promise<string> {
+  const frontendApiUrl = parsePublishableKey(
+    process.env.VITE_CLERK_PUBLISHABLE_KEY,
+  )?.frontendApi;
+  if (!frontendApiUrl) {
+    throw new Error("Concurrent photo browser test requires a valid Clerk publishable key");
+  }
+  await setupClerkTestingToken({ context, options: { frontendApiUrl } });
+  await page.goto("/sign-in");
+  await clerkTesting.signIn({ page, emailAddress });
+  const identity = await context.request.get("/api/auth/user");
+  expect(identity.status(), "the second browser must authenticate as its own approved user").toBe(200);
+  const user = await identity.json() as { id?: string };
+  if (!user.id) throw new Error("The second browser resolved no local user identity");
+  return user.id;
+}
+
+async function generatedPhoto(
+  width: number,
+  height: number,
+  color: { r: number; g: number; b: number },
+): Promise<Buffer> {
+  return sharp({
+    create: { width, height, channels: 3, background: color },
+  }).jpeg({ quality: 92 }).toBuffer();
+}
+
+async function captureMobilePhoto(
+  page: Page,
+  input: {
+    aisle: string;
+    section: string;
+    note: string;
+    filename: string;
+    image: Buffer;
+  },
+): Promise<void> {
+  await page.getByTestId("input-mobile-aisle").fill(input.aisle);
+  await page.getByTestId("input-mobile-section").fill(input.section);
+  await page.getByTestId("input-mobile-capture-notes").fill(input.note);
+  const chooserPromise = page.waitForEvent("filechooser");
+  await page.getByTestId("button-mobile-upload").click();
+  const chooser = await chooserPromise;
+  await chooser.setFiles({
+    name: input.filename,
+    mimeType: "image/jpeg",
+    buffer: input.image,
+  });
+}
+
+async function readJson<T>(request: APIRequestContext, path: string): Promise<T> {
+  const response = await request.get(path);
+  expect(response.ok(), `GET ${path} returned ${response.status()}: ${await response.text()}`).toBe(true);
+  return response.json() as Promise<T>;
+}
+
+async function openTab(page: Page, testId: "tab-strip-mode" | "tab-photo-mode"): Promise<void> {
+  await leaveMobileFlow(page);
+  const tab = page.getByTestId(testId);
+  await expect(tab).toBeVisible();
+  await tab.click();
+  await expect(tab).toHaveAttribute("data-state", "active");
+}
+
+async function expectStripImages(page: Page, photoIds: number[]): Promise<void> {
+  await openTab(page, "tab-strip-mode");
+  for (const id of photoIds) {
+    const card = page.getByTestId(`strip-card-${id}`);
+    await expect(card).toBeVisible();
+    const image = page.getByTestId(`img-strip-thumb-${id}`);
+    await image.scrollIntoViewIfNeeded();
+    await expect.poll(() => image.evaluate((element: HTMLImageElement) => ({
+      decoded: element.complete && element.naturalWidth > 0 && element.naturalHeight > 0,
+      width: element.naturalWidth,
+      height: element.naturalHeight,
+    })), { timeout: 20_000 }).toMatchObject({ decoded: true });
+  }
+  await expect(page.locator('[data-testid^="strip-card-"]')).toHaveCount(photoIds.length);
+}
+
+async function expectPhotoModeImage(page: Page): Promise<void> {
+  await openTab(page, "tab-photo-mode");
+  await expect.poll(() => page.getByTestId("photo-viewer").locator("img").evaluate(
+    (image: HTMLImageElement) => image.complete && image.naturalWidth > 0 && image.naturalHeight > 0,
+  ), { timeout: 20_000 }).toBe(true);
+}
+
+async function expectStripNote(page: Page, photoId: number, note: string): Promise<void> {
+  await page.getByTestId(`strip-card-${photoId}`).scrollIntoViewIfNeeded();
+  const editor = page.getByTestId(`textarea-strip-notes-${photoId}`);
+  if (!(await editor.isVisible().catch(() => false))) {
+    await page.getByTestId(`button-strip-notes-${photoId}`).click();
+  }
+  await expect(editor).toHaveValue(note);
+}
+
+async function editPhotoNotes(
+  page: Page,
+  photoId: number,
+  note: string,
+): Promise<void> {
+  const notesButton = page.getByTestId(`button-strip-notes-${photoId}`);
+  if (!(await page.getByTestId(`textarea-strip-notes-${photoId}`).isVisible().catch(() => false))) {
+    await notesButton.click();
+  }
+  const saveResponse = page.waitForResponse(response =>
+    isResponseFor(response, `/api/photos/${photoId}`, "PATCH"));
+  const editor = page.getByTestId(`textarea-strip-notes-${photoId}`);
+  await editor.fill(note);
+  await editor.press("Tab");
+  const response = await saveResponse;
+  expect(response.ok(), `photo note save returned ${response.status()}`).toBe(true);
+}
+
+async function addEntryFromPhotoPin(
+  page: Page,
+  photoNumber: 1 | 2,
+  pinDetails: { wire: string; footage: string },
+  sessionId: number,
+): Promise<void> {
+  await openTab(page, "tab-photo-mode");
+  const photoNumberInput = page.getByTestId("input-photo-number-top");
+  await expect(photoNumberInput).toHaveValue("01");
+  if (photoNumber === 2) {
+    await page.getByTestId("button-next-photo").click();
+    await expect(photoNumberInput).toHaveValue("02");
+  }
+  await expect.poll(() => page.getByTestId("photo-viewer").locator("img").evaluate(
+    (image: HTMLImageElement) => image.complete && image.naturalWidth > 0 && image.naturalHeight > 0,
+  ), { timeout: 20_000 }).toBe(true);
+
+  const viewer = page.getByTestId("photo-viewer");
+  const bounds = await viewer.boundingBox();
+  if (!bounds) throw new Error("Reel IDs photo viewer has no visible bounds");
+  await viewer.click({ position: { x: bounds.width / 2, y: bounds.height / 2 } });
+  await expect(page.getByTestId("pin-entry-row-0")).toBeVisible();
+  await page.getByTestId("input-wire-details-0").fill(pinDetails.wire);
+  await page.getByTestId("input-footage-0").fill(pinDetails.footage);
+  const entriesPath = `/api/sessions/${sessionId}/entries`;
+  const entryResponse = page.waitForResponse(response =>
+    isResponseFor(response, entriesPath, "POST"));
+  await expect(page.getByTestId("button-create-entries-from-pins")).toBeEnabled();
+  await page.getByTestId("button-create-entries-from-pins").click();
+  const response = await entryResponse;
+  expect(response.ok(), `entry creation returned ${response.status()}: ${await response.text()}`).toBe(true);
+}
+
+async function readAndSortPhotos(request: APIRequestContext, sessionId: number): Promise<SavedPhoto[]> {
+  const photos = await readJson<SavedPhoto[]>(request, `/api/sessions/${sessionId}/photos`);
+  return [...photos].sort((a, b) => a.id - b.id);
+}
+
+test("two collaborators overlap Mobile Flow uploads and preserve shared photo and pin state @multi-user-photo-concurrency", async ({
+  page: ownerPage,
+  context: ownerContext,
+  browser,
+  request: ownerRequest,
+  secondApprovedIdentity,
+}, testInfo) => {
+  const observations: Record<string, unknown> = {
+    scope: "isolated local browser run; no production writes or capacity claim",
+    reproduction: [
+      "Sign in two approved identities with independent browser contexts.",
+      "Share one disposable session with the second identity as editor.",
+      "Hold both Mobile Flow direct uploads until both requests have arrived.",
+      "Switch between Photos Reel and Reel IDs, add entries on separate photos, then reload both clients.",
+    ],
+  };
+  const session = await createSessionViaApi(ownerRequest, `Concurrent Photos ${Date.now()}`);
+  let collaboratorId: number | undefined;
+  let secondContext: BrowserContext | undefined;
+  let releaseUploads!: () => void;
+  const bothUploadRequestsReleased = new Promise<void>(resolve => { releaseUploads = resolve; });
+  const uploadBodies: Buffer[] = [];
+  let uploadsStarted = 0;
+  const photoReadCounts = [0, 0];
+  const entryReadCounts = [0, 0];
+  const watchPhotoReads = (clientPage: Page, index: number) => {
+    clientPage.on("response", response => {
+      if (isResponseFor(response, `/api/sessions/${session.id}/photos`, "GET")) {
+        photoReadCounts[index]++;
+      }
+      if (isResponseFor(response, `/api/sessions/${session.id}/entries`, "GET")) {
+        entryReadCounts[index]++;
+      }
+    });
+  };
+  watchPhotoReads(ownerPage, 0);
+
+  try {
+    const ownerIdentityResponse = await ownerRequest.get("/api/auth/user");
+    expect(ownerIdentityResponse.status()).toBe(200);
+    const ownerIdentity = await ownerIdentityResponse.json() as { id: string };
+    const ownerSessionResponse = await ownerRequest.get(`/api/sessions/${session.id}`);
+    expect(ownerSessionResponse.status()).toBe(200);
+    expect((await ownerSessionResponse.json()).userId).toBe(ownerIdentity.id);
+
+    const added = await ownerRequest.post(`/api/sessions/${session.id}/collaborators`, {
+      data: { username: secondApprovedIdentity.userId, role: "editor" },
+    });
+    expect(added.ok(), `could not grant editor access: ${await added.text()}`).toBe(true);
+    collaboratorId = (await added.json() as { id: number }).id;
+
+    secondContext = await browser.newContext({
+      baseURL: BASE_URL,
+      storageState: { cookies: [], origins: [] },
+      extraHTTPHeaders: { "x-replit-e2e": "1" },
+      viewport: { width: 1280, height: 900 },
+    });
+    const collaboratorPage = await secondContext.newPage();
+    watchPhotoReads(collaboratorPage, 1);
+    const collaboratorIdentity = await signInSecondCollaborator(
+      secondContext,
+      collaboratorPage,
+      secondApprovedIdentity.email,
+    );
+    expect(collaboratorIdentity).toBe(secondApprovedIdentity.userId);
+    expect(collaboratorIdentity).not.toBe(ownerIdentity.id);
+
+    const collaboratorSessionResponse = await secondContext.request.get(`/api/sessions/${session.id}`);
+    expect(collaboratorSessionResponse.status()).toBe(200);
+    expect((await collaboratorSessionResponse.json()).role).toBe("editor");
+
+    await ownerPage.setViewportSize({ width: 1280, height: 900 });
+    await Promise.all([
+      ownerPage.goto(`/session/${session.id}?tab=strip`),
+      collaboratorPage.goto(`/session/${session.id}?tab=strip`),
+    ]);
+    await Promise.all([
+      dismissWelcomeIfVisible(ownerPage),
+      dismissWelcomeIfVisible(collaboratorPage),
+    ]);
+    await Promise.all([
+      expect(ownerPage.getByTestId("text-session-name")).toHaveText(session.name),
+      expect(collaboratorPage.getByTestId("text-session-name")).toHaveText(session.name),
+    ]);
+    await Promise.all([
+      enterMobileFlow(ownerPage),
+      enterMobileFlow(collaboratorPage),
+    ]);
+
+    const photoSpecs = [
+      {
+        page: ownerPage,
+        aisle: "A-OWNER",
+        section: "011",
+        note: "owner capture metadata",
+        filename: "owner-concurrent.jpg",
+        image: await generatedPhoto(41, 29, { r: 31, g: 91, b: 204 }),
+      },
+      {
+        page: collaboratorPage,
+        aisle: "B-EDITOR",
+        section: "022",
+        note: "editor capture metadata",
+        filename: "editor-concurrent.jpg",
+        image: await generatedPhoto(53, 37, { r: 208, g: 83, b: 34 }),
+      },
+    ] as const;
+
+    for (const { page: clientPage } of photoSpecs) {
+      await clientPage.route("**/api/uploads/direct", async route => {
+        if (route.request().method() !== "POST") {
+          await route.continue();
+          return;
+        }
+        uploadBodies.push(route.request().postDataBuffer() ?? Buffer.alloc(0));
+        uploadsStarted++;
+        if (uploadsStarted === 2) releaseUploads();
+        await bothUploadRequestsReleased;
+        await route.continue();
+      });
+    }
+    const photoRegistrationPath = `/api/sessions/${session.id}/photos`;
+    const registrationResponses = photoSpecs.map(({ page: clientPage }) =>
+      clientPage.waitForResponse(response => isResponseFor(response, photoRegistrationPath, "POST")));
+    const captureActions = Promise.all(photoSpecs.map(async ({ page: clientPage, ...input }) =>
+      captureMobilePhoto(clientPage, input)));
+    await expect.poll(() => uploadsStarted, {
+      message: "both direct upload requests must be waiting at the overlap barrier",
+      timeout: 30_000,
+    }).toBe(2);
+    releaseUploads();
+    await captureActions;
+    const registeredResponses = await Promise.all(registrationResponses);
+    for (const response of registeredResponses) {
+      expect(response.ok(), `photo registration returned ${response.status()}: ${await response.text()}`).toBe(true);
+    }
+    expect(uploadBodies).toHaveLength(2);
+    expect(uploadBodies.every(body => body.length > 0)).toBe(true);
+
+    const ownerPhotoIds = await readAndSortPhotos(ownerRequest, session.id);
+    const collaboratorPhotoIds = await readAndSortPhotos(secondContext.request, session.id);
+    expect(collaboratorPhotoIds).toEqual(ownerPhotoIds);
+    expect(ownerPhotoIds).toHaveLength(2);
+    expect(new Set(ownerPhotoIds.map(photo => photo.id)).size).toBe(2);
+    expect(new Set(ownerPhotoIds.map(photo => photo.objectStorageKey)).size).toBe(2);
+    const ownerPhoto = ownerPhotoIds.find(photo => photo.aisle === "A-OWNER");
+    const collaboratorPhoto = ownerPhotoIds.find(photo => photo.aisle === "B-EDITOR");
+    expect(ownerPhoto).toBeDefined();
+    expect(collaboratorPhoto).toBeDefined();
+    expect(ownerPhoto).toMatchObject({
+      userId: ownerIdentity.id,
+      uploadedBy: "Playwright Owner",
+      aisle: "A-OWNER",
+      section: "011",
+      notes: "owner capture metadata",
+      width: 41,
+      height: 29,
+    });
+    expect(collaboratorPhoto).toMatchObject({
+      userId: collaboratorIdentity,
+      uploadedBy: "Second Playwright",
+      aisle: "B-EDITOR",
+      section: "022",
+      notes: "editor capture metadata",
+      width: 53,
+      height: 37,
+    });
+    for (const photo of ownerPhotoIds) {
+      expect(photo.objectStorageKey).toMatch(/^\/uploads\/[A-Za-z0-9._-]+$/);
+      expect(photo.originalFilename).toContain(
+        `S${session.id}_P${String(photo.id).padStart(4, "0")}`,
+      );
+    }
+    observations.uploads = ownerPhotoIds.map(photo => ({
+      id: photo.id,
+      objectStorageKey: photo.objectStorageKey,
+      aisle: photo.aisle,
+      section: photo.section,
+      width: photo.width,
+      height: photo.height,
+      userId: photo.userId,
+      uploadedBy: photo.uploadedBy,
+    }));
+
+    const photoIds = ownerPhotoIds.map(photo => photo.id);
+    await Promise.all([
+      leaveMobileFlow(ownerPage),
+      leaveMobileFlow(collaboratorPage),
+    ]);
+    await Promise.all([
+      ownerPage.getByTestId("tab-strip-mode").click(),
+      collaboratorPage.getByTestId("tab-photo-mode").click(),
+    ]);
+    await Promise.all([
+      expectStripImages(ownerPage, photoIds),
+      expectPhotoModeImage(collaboratorPage),
+    ]);
+    await expect(collaboratorPage.getByTestId("online-users")).toBeVisible();
+    await expect(ownerPage.getByTestId("online-users")).toBeVisible();
+    await expect(collaboratorPage.getByTestId("avatar-online-0")).toBeVisible();
+
+    const firstRemoteReadCount = photoReadCounts[1];
+    const firstNote = "owner changed notes while editor used Reel IDs";
+    await editPhotoNotes(ownerPage, ownerPhoto!.id, firstNote);
+    await expect.poll(() => photoReadCounts[1], {
+      message: "the editor's independent session view should refresh after the owner's photo update",
+      timeout: 20_000,
+    }).toBeGreaterThan(firstRemoteReadCount);
+
+    const ownerEntryReadBaseline = entryReadCounts[0];
+    await addEntryFromPhotoPin(
+      collaboratorPage,
+      2,
+      { wire: "CONCURRENT-EDITOR-ENTRY", footage: "122" },
+      session.id,
+    );
+    const firstSavedEntries = await readJson<Array<{ id: number; userId: string; photoId: number | null }>>(
+      ownerRequest,
+      `/api/sessions/${session.id}/entries`,
+    );
+    expect(firstSavedEntries).toHaveLength(1);
+    expect(firstSavedEntries[0]).toMatchObject({
+      userId: collaboratorIdentity,
+      photoId: collaboratorPhoto!.id,
+    });
+    const firstSavedPins = await readJson<Array<{ id: number; photoId: number; entryId: number | null }>>(
+      ownerRequest,
+      `/api/sessions/${session.id}/pins`,
+    );
+    expect(firstSavedPins).toHaveLength(1);
+    expect(firstSavedPins[0]).toMatchObject({
+      photoId: collaboratorPhoto!.id,
+      entryId: firstSavedEntries[0]!.id,
+    });
+    await expect.poll(() => entryReadCounts[0], {
+      message: "the editor's saved entry should reach the owner's session view in real time",
+      timeout: 20_000,
+    }).toBeGreaterThan(ownerEntryReadBaseline);
+
+    await Promise.all([
+      openTab(ownerPage, "tab-photo-mode"),
+      expectStripImages(collaboratorPage, photoIds),
+    ]);
+    const collaboratorEntryReadBaseline = entryReadCounts[1];
+    await addEntryFromPhotoPin(
+      ownerPage,
+      1,
+      { wire: "CONCURRENT-OWNER-ENTRY", footage: "245" },
+      session.id,
+    );
+    await expect.poll(() => entryReadCounts[1], {
+      message: "the owner's saved entry should reach the editor's session view in real time",
+      timeout: 20_000,
+    }).toBeGreaterThan(collaboratorEntryReadBaseline);
+    const secondNote = "editor changed notes while owner used Reel IDs";
+    const ownerPhotoReadBaseline = photoReadCounts[0];
+    await editPhotoNotes(collaboratorPage, collaboratorPhoto!.id, secondNote);
+    await expect.poll(() => photoReadCounts[0], {
+      message: "the owner's Reel IDs view should refresh after the editor's photo update",
+      timeout: 20_000,
+    }).toBeGreaterThan(ownerPhotoReadBaseline);
+
+    const savedPhotos = await readAndSortPhotos(ownerRequest, session.id);
+    const collaboratorSavedPhotos = await readAndSortPhotos(secondContext.request, session.id);
+    expect(collaboratorSavedPhotos).toEqual(savedPhotos);
+    expect(savedPhotos).toHaveLength(2);
+    expect(savedPhotos.find(photo => photo.id === ownerPhoto!.id)).toMatchObject({
+      id: ownerPhoto!.id,
+      userId: ownerIdentity.id,
+      uploadedBy: "Playwright Owner",
+      objectStorageKey: ownerPhoto!.objectStorageKey,
+      originalFilename: ownerPhoto!.originalFilename,
+      width: 41,
+      height: 29,
+      aisle: "A-OWNER",
+      section: "011",
+      notes: firstNote,
+    });
+    expect(savedPhotos.find(photo => photo.id === collaboratorPhoto!.id)).toMatchObject({
+      id: collaboratorPhoto!.id,
+      userId: collaboratorIdentity,
+      uploadedBy: "Second Playwright",
+      objectStorageKey: collaboratorPhoto!.objectStorageKey,
+      originalFilename: collaboratorPhoto!.originalFilename,
+      width: 53,
+      height: 37,
+      aisle: "B-EDITOR",
+      section: "022",
+      notes: secondNote,
+    });
+
+    const savedEntries = await readJson<Array<{ id: number; userId: string; photoId: number | null }>>(
+      ownerRequest,
+      `/api/sessions/${session.id}/entries`,
+    );
+    const savedPins = await readJson<Array<{ id: number; photoId: number; entryId: number | null }>>(
+      ownerRequest,
+      `/api/sessions/${session.id}/pins`,
+    );
+    expect(savedEntries).toHaveLength(2);
+    expect(new Set(savedEntries.map(entry => entry.id)).size).toBe(2);
+    expect(new Set(savedPins.map(pin => pin.id)).size).toBe(2);
+    expect(savedEntries.map(entry => entry.userId).sort()).toEqual(
+      [ownerIdentity.id, collaboratorIdentity].sort(),
+    );
+    expect(savedPins.map(pin => pin.photoId).sort((a, b) => a - b)).toEqual(
+      [...photoIds].sort((a, b) => a - b),
+    );
+    expect(savedPins.every(pin => savedEntries.some(entry =>
+      entry.id === pin.entryId && entry.photoId === pin.photoId,
+    ))).toBe(true);
+
+    await Promise.all([
+      expectStripImages(ownerPage, photoIds),
+      openTab(collaboratorPage, "tab-photo-mode"),
+    ]);
+    await Promise.all([
+      ownerPage.reload(),
+      collaboratorPage.reload(),
+    ]);
+    await Promise.all([
+      dismissWelcomeIfVisible(ownerPage),
+      dismissWelcomeIfVisible(collaboratorPage),
+    ]);
+    await Promise.all([
+      expectStripImages(ownerPage, photoIds),
+      expect(collaboratorPage.getByTestId("tab-photo-mode")).toHaveAttribute("data-state", "active"),
+      expectPhotoModeImage(collaboratorPage),
+    ]);
+
+    for (const [clientPage, identityId] of [
+      [ownerPage, ownerIdentity.id],
+      [collaboratorPage, collaboratorIdentity],
+    ] as const) {
+      const saved = await readAndSortPhotos(clientPage.context().request, session.id);
+      expect(saved).toEqual(savedPhotos);
+      const entries = await readJson<Array<{ id: number; userId: string; photoId: number | null }>>(
+        clientPage.context().request,
+        `/api/sessions/${session.id}/entries`,
+      );
+      const pins = await readJson<Array<{ id: number; photoId: number; entryId: number | null }>>(
+        clientPage.context().request,
+        `/api/sessions/${session.id}/pins`,
+      );
+      expect(entries).toEqual(savedEntries);
+      expect(pins).toEqual(savedPins);
+      expect(entries.some(entry => entry.userId === identityId)).toBe(true);
+    }
+
+    await expectPhotoModeImage(ownerPage);
+    await openTab(collaboratorPage, "tab-strip-mode");
+    await expectStripImages(collaboratorPage, photoIds);
+    const photoOrder = [...savedPhotos].sort((a, b) =>
+      a.aisle.localeCompare(b.aisle) ||
+      Number.parseInt(a.section, 10) - Number.parseInt(b.section, 10) ||
+      a.id - b.id);
+    for (const [index, photo] of photoOrder.entries()) {
+      if (index > 0) {
+        await ownerPage.getByTestId("button-next-photo").click();
+        await expect(ownerPage.getByTestId("input-photo-number-top"))
+          .toHaveValue(String(index + 1).padStart(2, "0"));
+      }
+      await expect(ownerPage.locator('[data-testid^="pin-committed-"]')).toHaveCount(
+        savedPins.filter(pin => pin.photoId === photo.id).length,
+      );
+    }
+    for (const photo of savedPhotos) {
+      await expectStripNote(collaboratorPage, photo.id, photo.notes);
+    }
+    await expectPhotoModeImage(collaboratorPage);
+    for (const [index, photo] of photoOrder.entries()) {
+      if (index > 0) {
+        await collaboratorPage.getByTestId("button-next-photo").click();
+        await expect(collaboratorPage.getByTestId("input-photo-number-top"))
+          .toHaveValue(String(index + 1).padStart(2, "0"));
+      }
+      await expect(collaboratorPage.locator('[data-testid^="pin-committed-"]')).toHaveCount(
+        savedPins.filter(pin => pin.photoId === photo.id).length,
+      );
+    }
+
+    observations.persisted = {
+      photoIds: savedPhotos.map(photo => photo.id),
+      pinIds: savedPins.map(pin => pin.id),
+      entryIds: savedEntries.map(entry => entry.id),
+      ownerIdentity: ownerIdentity.id,
+      editorIdentity: collaboratorIdentity,
+      productionBehaviorVerified: false,
+      capacityTested: false,
+    };
+    await testInfo.attach("concurrent-photo-workflow-observation", {
+      body: JSON.stringify(observations, null, 2),
+      contentType: "application/json",
+    });
+  } catch (error) {
+    observations.failure = error instanceof Error ? error.message : String(error);
+    throw error;
+  } finally {
+    releaseUploads();
+    if (secondContext) await secondContext.close().catch(() => {});
+    if (collaboratorId !== undefined) {
+      const removed = await ownerRequest.delete(
+        `/api/sessions/${session.id}/collaborators/${collaboratorId}`,
+      ).catch(() => null);
+      if (removed && removed.status() !== 200 && removed.status() !== 404) {
+        observations.cleanupFailure = `collaborator cleanup returned HTTP ${removed.status()}`;
+      }
+    }
+    await testInfo.attach("concurrent-photo-workflow-observation", {
+      body: JSON.stringify(observations, null, 2),
+      contentType: "application/json",
+    }).catch(() => {});
+  }
+});

@@ -77,3 +77,4 @@
 - [Legacy column expansion](legacy-column-expansion.md) — keep retained sensitive fields out of runtime ORM models and inspect obsolete uniqueness constraints.
 - [Browser foreground events](browser-foreground-events.md) — synthetic document visibility events must bubble to reach Query's window focus listener.
 - [Imported Node case evidence](imported-node-case-evidence.md) — guarded entry-file retries can execute imported cases but reject their native module-file attribution.
+- [Realtime browser assertion baselines](realtime-browser-assertion-baselines.md) — snapshot the recipient's query counter before triggering a mutation to avoid missing fast WebSocket refreshes.
