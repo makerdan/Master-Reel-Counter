@@ -911,7 +911,7 @@ export default function FlaggedReels({ sessionId, onBack: _onBack, onReshoot, on
                       </span>
                     )}
                     <Badge
-                      className={`text-[9px] sm:text-[10px] px-1 ${isSameReel ? "bg-violet-900/50 text-violet-300 border-violet-700/40" : group.severity === "definite" ? "bg-orange-900/50 text-orange-300 border-orange-700/40" : group.severity === "probable" ? "bg-amber-900/50 text-amber-300 border-amber-700/40" : "bg-slate-700/50 text-slate-300 border-slate-600/40"}`}
+                      className={`text-[9px] sm:text-[10px] px-1 ${isSameReel ? "bg-white text-black border-gray-400 dark:bg-white dark:text-black dark:border-gray-500" : group.severity === "definite" ? "bg-orange-900/50 text-orange-300 border-orange-700/40" : group.severity === "probable" ? "bg-amber-900/50 text-amber-300 border-amber-700/40" : "bg-slate-700/50 text-slate-300 border-slate-600/40"}`}
                       data-testid={`badge-dup-type-${groupKey}`}
                     >
                       {isSameReel ? "Same Reel?" : group.severity === "definite" ? "Double Count" : group.severity === "probable" ? "Probable Duplicate" : "Check Needed"}
