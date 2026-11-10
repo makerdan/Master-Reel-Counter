@@ -222,6 +222,12 @@ function DupPinTile({
           <MapPin className="h-4 w-4 text-muted-foreground" />
         </div>
       )}
+      <p
+        id={`text-dup-action-effects-${pin.pinId}`}
+        className="px-1.5 pt-1 text-[9px] leading-tight text-muted-foreground"
+      >
+        Keep removes other duplicate pins and their entries. Delete removes this photo, its pins, and entries.
+      </p>
       <div className="hidden sm:block p-1.5 space-y-1">
         {pin.wireDetails && (
           <p className="text-[10px] font-mono font-semibold truncate" data-testid={`text-dup-wire-${pin.pinId}`}>
@@ -244,61 +250,69 @@ function DupPinTile({
         <p className="text-[10px] text-muted-foreground">
           {pin.entryId ? `Entry #${pin.entryId}` : "No entry"}
         </p>
-        <div className="flex gap-1 pt-0.5">
+        <div className="flex flex-col sm:flex-row gap-1 pt-0.5">
           {siblingPinIds.length > 0 && (
             <Button
               size="sm"
               variant="outline"
-              className="flex-1 h-6 text-[10px] px-1 text-green-600 !border-blue-600/50 hover:bg-green-50 dark:hover:bg-green-950/30"
+              className="flex-1 min-h-8 h-auto whitespace-normal text-center leading-tight text-[10px] px-1 py-1 text-green-600 !border-blue-600/50 hover:bg-green-50 dark:hover:bg-green-950/30"
               onClick={() => keepMutation.mutate()}
               disabled={keepMutation.isPending || deletePhotoMutation.isPending}
               data-testid={`button-keep-${pin.pinId}`}
-              title="Keep this pin, delete others"
+              title="Keep Pin, Remove Other Pins"
+              aria-label="Keep Pin, Remove Other Pins"
+              aria-describedby={`text-dup-action-effects-${pin.pinId}`}
             >
-              {keepMutation.isPending ? <Loader2 className="h-3 w-3 animate-spin" /> : <Check className="h-3 w-3 mr-0.5" />}
-              Keep
+              {keepMutation.isPending ? <Loader2 className="h-3 w-3 shrink-0 animate-spin" /> : <Check className="h-3 w-3 shrink-0" />}
+              <span>Keep Pin, Remove Other Pins</span>
             </Button>
           )}
           <Button
             size="sm"
             variant="outline"
-            className="flex-1 h-6 text-[10px] px-1 text-red-600 !border-blue-600/50 hover:bg-red-50 dark:hover:bg-red-950/30"
+            className="flex-1 min-h-8 h-auto whitespace-normal text-center leading-tight text-[10px] px-1 py-1 text-red-600 !border-blue-600/50 hover:bg-red-50 dark:hover:bg-red-950/30"
             onClick={() => deletePhotoMutation.mutate()}
             disabled={keepMutation.isPending || deletePhotoMutation.isPending}
             data-testid={`button-delete-photo-${pin.pinId}`}
-            title="Delete this photo entirely"
+            title="Delete Photo Entirely"
+            aria-label="Delete Photo Entirely"
+            aria-describedby={`text-dup-action-effects-${pin.pinId}`}
           >
-            {deletePhotoMutation.isPending ? <Loader2 className="h-3 w-3 animate-spin" /> : <Trash2 className="h-3 w-3 mr-0.5" />}
-            Delete
+            {deletePhotoMutation.isPending ? <Loader2 className="h-3 w-3 shrink-0 animate-spin" /> : <Trash2 className="h-3 w-3 shrink-0" />}
+            <span>Delete Photo Entirely</span>
           </Button>
         </div>
       </div>
-      <div className="sm:hidden flex gap-1 p-1">
+      <div className="sm:hidden flex flex-col gap-1 p-1">
         {siblingPinIds.length > 0 && (
           <Button
             size="sm"
             variant="outline"
-            className="flex-1 h-7 px-0 text-green-600 !border-blue-600/50 hover:bg-green-50 dark:hover:bg-green-950/30"
+            className="w-full min-h-8 h-auto whitespace-normal text-center leading-tight text-[10px] px-1 py-1 text-green-600 !border-blue-600/50 hover:bg-green-50 dark:hover:bg-green-950/30"
             onClick={() => keepMutation.mutate()}
             disabled={keepMutation.isPending || deletePhotoMutation.isPending}
             data-testid={`button-keep-mobile-${pin.pinId}`}
-            title="Keep this pin, delete others"
-            aria-label="Keep this pin, delete others"
+            title="Keep Pin, Remove Other Pins"
+            aria-label="Keep Pin, Remove Other Pins"
+            aria-describedby={`text-dup-action-effects-${pin.pinId}`}
           >
-            {keepMutation.isPending ? <Loader2 className="h-4 w-4 animate-spin" /> : <Check className="h-4 w-4" />}
+            {keepMutation.isPending ? <Loader2 className="h-3 w-3 shrink-0 animate-spin" /> : <Check className="h-3 w-3 shrink-0" />}
+            <span>Keep Pin, Remove Other Pins</span>
           </Button>
         )}
         <Button
           size="sm"
           variant="outline"
-          className="flex-1 h-7 px-0 text-red-600 !border-blue-600/50 hover:bg-red-50 dark:hover:bg-red-950/30"
+          className="w-full min-h-8 h-auto whitespace-normal text-center leading-tight text-[10px] px-1 py-1 text-red-600 !border-blue-600/50 hover:bg-red-50 dark:hover:bg-red-950/30"
           onClick={() => deletePhotoMutation.mutate()}
           disabled={keepMutation.isPending || deletePhotoMutation.isPending}
           data-testid={`button-delete-photo-mobile-${pin.pinId}`}
-          title="Delete this photo entirely"
-          aria-label="Delete this photo entirely"
+          title="Delete Photo Entirely"
+          aria-label="Delete Photo Entirely"
+          aria-describedby={`text-dup-action-effects-${pin.pinId}`}
         >
-          {deletePhotoMutation.isPending ? <Loader2 className="h-4 w-4 animate-spin" /> : <Trash2 className="h-4 w-4" />}
+          {deletePhotoMutation.isPending ? <Loader2 className="h-3 w-3 shrink-0 animate-spin" /> : <Trash2 className="h-3 w-3 shrink-0" />}
+          <span>Delete Photo Entirely</span>
         </Button>
       </div>
     </div>
@@ -918,14 +932,15 @@ export default function FlaggedReels({ sessionId, onBack: _onBack, onReshoot, on
                     </Badge>
                     <Button
                       size="sm"
-                      variant="ghost"
-                      className="ml-auto h-7 w-7 p-0 rounded-full !border-red-500 border-2 text-red-500 hover:bg-red-50 dark:hover:bg-red-950/30"
+                      variant="outline"
+                      className="ml-auto h-8 shrink-0 gap-1 px-2 text-xs !border-orange-600/50 text-orange-700 hover:bg-orange-50 dark:text-orange-300 dark:hover:bg-orange-950/30"
                       onClick={() => handleDisregard(group)}
                       data-testid={`button-disregard-${groupKey}`}
-                      title="Dismiss this duplicate warning"
-                      aria-label="Dismiss this duplicate warning"
+                      title="Dismiss Warning without changing photos, pins, or entries"
+                      aria-label="Dismiss Warning"
                     >
-                      <X className="h-4 w-4" />
+                      <X className="h-3.5 w-3.5 shrink-0" />
+                      <span>Dismiss Warning</span>
                     </Button>
                   </div>
                   <div className="flex gap-1.5 sm:gap-2 flex-wrap">

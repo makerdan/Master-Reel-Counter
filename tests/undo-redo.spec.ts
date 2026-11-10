@@ -6,6 +6,62 @@
  */
 import { test, expect, createSessionViaApi, createEntryViaApi, uploadTestPhoto } from "./fixtures";
 
+async function createDuplicateReviewFixture(
+  request: Parameters<typeof createSessionViaApi>[0],
+  sessionId: number,
+  label = "DUP-R",
+) {
+  const photos = [];
+  const entries = [];
+  const pins = [];
+
+  for (let index = 0; index < 2; index += 1) {
+    const photo = await uploadTestPhoto(request, sessionId);
+    const entry = await createEntryViaApi(request, sessionId, {
+      category: `DUPLICATE-${index}`,
+      aisle: "A",
+      section: "1",
+    });
+    const pinResponse = await request.post(`/api/photos/${photo.id}/pins`, {
+      data: {
+        xPercent: 25 + index * 50,
+        yPercent: 50,
+        label,
+        reelCount: 1,
+        entryId: entry.id,
+      },
+    });
+    expect(pinResponse.ok(), `Duplicate pin creation failed: ${await pinResponse.text()}`).toBe(true);
+    photos.push(photo);
+    entries.push(entry);
+    pins.push(await pinResponse.json() as { id: number });
+  }
+
+  return { photos, entries, pins };
+}
+
+async function readDuplicateReviewData(request: Parameters<typeof createSessionViaApi>[0], sessionId: number) {
+  const [photosResponse, pinsResponse, entriesResponse, dismissedResponse] = await Promise.all([
+    request.get(`/api/sessions/${sessionId}/photos`),
+    request.get(`/api/sessions/${sessionId}/pins`),
+    request.get(`/api/sessions/${sessionId}/entries`),
+    request.get(`/api/sessions/${sessionId}/dismissed-duplicates`),
+  ]);
+  for (const response of [photosResponse, pinsResponse, entriesResponse, dismissedResponse]) {
+    expect(response.ok(), `Duplicate review data request failed: ${response.status()}`).toBe(true);
+  }
+  return {
+    photos: await photosResponse.json() as { id: number }[],
+    pins: await pinsResponse.json() as { id: number; entryId: number | null; photoId: number }[],
+    entries: await entriesResponse.json() as { id: number }[],
+    dismissed: await dismissedResponse.json() as string[],
+  };
+}
+
+function sortedIds(items: { id: number }[]) {
+  return items.map((item) => item.id).sort((a, b) => a - b);
+}
+
 test.describe("undo/redo parity @undo", () => {
   test("deleting an entry shows undo toast and restoring it works", async ({
     page,
@@ -106,5 +162,126 @@ test.describe("undo/redo parity @undo", () => {
     // Clicking undo must restore the pin
     await undoBtn.click();
     await expect(pinEl).toBeVisible({ timeout: 8_000 });
+  });
+
+  test("dismissing a duplicate warning preserves data and can be undone @undo", async ({
+    page,
+    request,
+    cleanupIds,
+  }) => {
+    const session = await createSessionViaApi(request, `Dismiss Duplicate ${Date.now()}`);
+    cleanupIds.push(session.id);
+    const fixture = await createDuplicateReviewFixture(request, session.id);
+    await createDuplicateReviewFixture(request, session.id, "DUP-S");
+    const before = await readDuplicateReviewData(request, session.id);
+    const groupKey = "label||DUP-R||A||1";
+    const otherGroupKey = "label||DUP-S||A||1";
+
+    await page.setViewportSize({ width: 1280, height: 900 });
+    await page.goto(`/session/${session.id}?tab=flagged`);
+    const group = page.getByTestId(`dup-group-${groupKey}`);
+    await expect(group).toBeVisible({ timeout: 15_000 });
+    await expect(group.getByRole("button", { name: "Dismiss Warning", exact: true })).toBeVisible();
+    await group.getByRole("button", { name: "Dismiss Warning", exact: true }).click();
+
+    await expect(group).toHaveCount(0);
+    await expect(page.getByTestId(`dup-group-${otherGroupKey}`)).toBeVisible();
+    const undoButton = page.locator('[data-testid="button-undo"]');
+    await expect(undoButton).toBeEnabled({ timeout: 8_000 });
+    const dismissed = await readDuplicateReviewData(request, session.id);
+    expect(dismissed.dismissed).toContain(groupKey);
+    expect(sortedIds(dismissed.photos)).toEqual(sortedIds(before.photos));
+    expect(sortedIds(dismissed.pins)).toEqual(sortedIds(before.pins));
+    expect(sortedIds(dismissed.entries)).toEqual(sortedIds(before.entries));
+
+    await undoButton.click();
+    await expect(page.getByTestId(`dup-group-${groupKey}`)).toBeVisible({ timeout: 8_000 });
+    await expect(page.getByTestId(`dup-group-${otherGroupKey}`)).toBeVisible();
+    await expect.poll(async () => (await readDuplicateReviewData(request, session.id)).dismissed).not.toContain(groupKey);
+    const restored = await readDuplicateReviewData(request, session.id);
+    expect(sortedIds(restored.photos)).toEqual(sortedIds(before.photos));
+    expect(sortedIds(restored.pins)).toEqual(sortedIds(before.pins));
+    expect(sortedIds(restored.entries)).toEqual(sortedIds(before.entries));
+    expect(fixture.pins).toHaveLength(2);
+  });
+
+  test("keeping a duplicate pin removes other pins and their entries on mobile", async ({
+    page,
+    request,
+    cleanupIds,
+  }) => {
+    const session = await createSessionViaApi(request, `Keep Duplicate ${Date.now()}`);
+    cleanupIds.push(session.id);
+    const fixture = await createDuplicateReviewFixture(request, session.id);
+    const keeper = fixture.pins[0];
+    const keeperEntry = fixture.entries[0];
+    const removed = fixture.pins[1];
+    const removedEntry = fixture.entries[1];
+
+    await page.setViewportSize({ width: 390, height: 844 });
+    await page.goto(`/session/${session.id}?tab=flagged`);
+    const modeToggle = page.getByTestId("button-toggle-mobile");
+    await expect(modeToggle).toBeVisible();
+    await expect(modeToggle).toHaveText(/^(Mobile Flow|Reel IDs)$/);
+    if ((await modeToggle.textContent())?.trim() === "Reel IDs") await modeToggle.click();
+    const flaggedTab = page.getByTestId("tab-flagged-mode");
+    await expect(flaggedTab).toBeVisible();
+    await flaggedTab.click();
+    const group = page.getByTestId("dup-group-label||DUP-R||A||1");
+    await expect(group).toBeVisible({ timeout: 15_000 });
+    const dismissButton = group.getByRole("button", { name: "Dismiss Warning", exact: true });
+    await expect(dismissButton).toBeVisible();
+    await expect(dismissButton).toHaveAttribute("aria-label", "Dismiss Warning");
+    const keepButton = page.getByTestId(`button-keep-mobile-${keeper.id}`);
+    const deleteButton = page.getByTestId(`button-delete-photo-mobile-${keeper.id}`);
+    await expect(keepButton).toBeVisible();
+    await expect(keepButton).toHaveAttribute("aria-label", "Keep Pin, Remove Other Pins");
+    await expect(deleteButton).toBeVisible();
+    await expect(deleteButton).toHaveAttribute("aria-label", "Delete Photo Entirely");
+    await expect(group.getByText(/Keep removes other duplicate pins and their entries/i).first()).toBeVisible();
+    await expect(page.getByRole("button", { name: "Keep Pin, Remove Other Pins", exact: true }).first()).toBeVisible();
+    await expect(page.getByRole("button", { name: "Delete Photo Entirely", exact: true }).first()).toBeVisible();
+
+    await keepButton.click();
+    await expect.poll(async () => sortedIds((await readDuplicateReviewData(request, session.id)).pins)).toEqual([keeper.id]);
+    const after = await readDuplicateReviewData(request, session.id);
+    expect(sortedIds(after.photos)).toEqual(sortedIds(fixture.photos));
+    expect(sortedIds(after.entries)).toEqual([keeperEntry.id]);
+    expect(after.pins).toEqual([
+      expect.objectContaining({ id: keeper.id, photoId: fixture.photos[0].id, entryId: keeperEntry.id }),
+    ]);
+    expect(after.pins.some((pin) => pin.id === removed.id || pin.entryId === removedEntry.id)).toBe(false);
+  });
+
+  test("deleting a duplicate photo removes its pins and entries", async ({
+    page,
+    request,
+    cleanupIds,
+  }) => {
+    const session = await createSessionViaApi(request, `Delete Duplicate Photo ${Date.now()}`);
+    cleanupIds.push(session.id);
+    const fixture = await createDuplicateReviewFixture(request, session.id);
+    const deletedPhoto = fixture.photos[0];
+    const deletedPin = fixture.pins[0];
+    const deletedEntry = fixture.entries[0];
+    const survivorPhoto = fixture.photos[1];
+    const survivorPin = fixture.pins[1];
+    const survivorEntry = fixture.entries[1];
+
+    await page.setViewportSize({ width: 1280, height: 900 });
+    await page.goto(`/session/${session.id}?tab=flagged`);
+    const group = page.getByTestId("dup-group-label||DUP-R||A||1");
+    await expect(group).toBeVisible({ timeout: 15_000 });
+    const deleteButton = page.getByTestId(`button-delete-photo-${deletedPin.id}`);
+    await expect(deleteButton).toBeVisible();
+    await expect(deleteButton).toHaveAccessibleName("Delete Photo Entirely");
+    await deleteButton.click();
+
+    await expect.poll(async () => sortedIds((await readDuplicateReviewData(request, session.id)).photos)).toEqual([survivorPhoto.id]);
+    const after = await readDuplicateReviewData(request, session.id);
+    expect(sortedIds(after.pins)).toEqual([survivorPin.id]);
+    expect(sortedIds(after.entries)).toEqual([survivorEntry.id]);
+    expect(after.photos.some((photo) => photo.id === deletedPhoto.id)).toBe(false);
+    expect(after.pins.some((pin) => pin.id === deletedPin.id || pin.entryId === deletedEntry.id)).toBe(false);
   });
 });
