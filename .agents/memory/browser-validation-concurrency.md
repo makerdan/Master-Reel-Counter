@@ -18,3 +18,15 @@ owned task run and preserve its incomplete result; recover it only after its
 cleanup deadline and confirmed quiescence, then retry alone. Do not interpret
 collision-related authentication failures as production regressions or a
 successful retry as proof of pre-existing provenance.
+
+Use the managed-workflow API for that check; a shell process listing alone
+does not establish that managed browser validation is idle.
+
+**Why:** A concurrent managed heavy workflow was visible through its status
+API even though the assigned shell's process search showed only its own run.
+The complete diagnostic then lost its disposable login and subsequent cases
+failed at fixture creation.
+
+**How to apply:** Check managed workflow state immediately before dispatch and
+do not treat isolated shell process visibility as a replacement. Preserve
+conflicted run evidence and leave unrelated validation running until it ends.

@@ -290,6 +290,96 @@ test.describe("Photos Reel lightbox zoom @photos-reel-lightbox", () => {
     await expect(page.locator('[data-testid="lightbox-overlay"]')).toHaveCount(0);
   });
 
+  test("stays bounded, pin-aligned, resettable and navigable after viewport resizes while zoomed", async ({
+    page, request,
+  }) => {
+    const { session, firstPhoto, secondPhoto, firstPin, secondPin } = await createLightboxFixture(request);
+    await page.setViewportSize({ width: 1400, height: 900 });
+    const initialPhotoId = await openLightbox(page, session.id);
+    const initialPhoto = initialPhotoId === firstPhoto.id ? firstPhoto : secondPhoto;
+    const nextPhoto = initialPhotoId === firstPhoto.id ? secondPhoto : firstPhoto;
+    const pin = initialPhotoId === firstPhoto.id ? firstPin : secondPin;
+    const image = page.getByTestId("img-lightbox-full");
+    const group = page.getByTestId("lightbox-image-group");
+    const viewport = page.getByTestId("lightbox-image-viewport");
+    const scale = async () => Number(await group.getAttribute("data-zoom-scale"));
+    const expectPinAligned = async () => {
+      await expect.poll(async () => {
+        const box = (await image.boundingBox())!;
+        const marker = (await page.getByTestId(`lightbox-pin-${pin.id}`).boundingBox())!;
+        return Math.max(
+          Math.abs(marker.x + marker.width / 2 - (box.x + box.width * 0.35)),
+          Math.abs(marker.y + marker.height / 2 - (box.y + box.height * 0.64)),
+        );
+      }).toBeLessThan(2);
+    };
+    const expectBounded = async () => {
+      const value = await scale();
+      expect(value).toBeGreaterThanOrEqual(1);
+      expect(value).toBeLessThanOrEqual(8);
+    };
+
+    for (let i = 0; i < 5; i++) await page.getByTestId("button-lightbox-zoom-in").click();
+    const start = (await image.boundingBox())!;
+    const center = { x: start.x + start.width / 2, y: start.y + start.height / 2 };
+    await page.mouse.move(center.x, center.y);
+    await page.mouse.down();
+    await page.mouse.move(center.x + 40, center.y + 30);
+    await page.mouse.up();
+    await expect.poll(async () => (await image.boundingBox())!.x - start.x).toBeCloseTo(40, 5);
+    await expect.poll(async () => (await image.boundingBox())!.y - start.y).toBeCloseTo(30, 5);
+    await expectBounded();
+    await expectPinAligned();
+
+    for (const size of [
+      { width: 390, height: 700 },
+      { width: 1600, height: 900 },
+      { width: 480, height: 640 },
+    ]) {
+      await page.setViewportSize(size);
+      await expectBounded();
+      await expectPinAligned();
+      await expect(page.getByTestId("button-lightbox-close")).toBeVisible();
+    }
+
+    await page.getByTestId("button-lightbox-zoom-reset").click();
+    await expectCentered(page);
+    await expectPinAligned();
+    const expectResetFitsViewport = async () => {
+      await expectCentered(page);
+      await expect.poll(async () => {
+        const box = (await image.boundingBox())!;
+        const area = (await viewport.boundingBox())!;
+        return Math.max(
+          Math.abs(box.x + box.width / 2 - (area.x + area.width / 2)),
+          Math.abs(box.y + box.height / 2 - (area.y + area.height / 2)),
+        );
+      }).toBeLessThan(2);
+      const box = (await image.boundingBox())!;
+      const area = (await viewport.boundingBox())!;
+      expect(box.width).toBeGreaterThan(0);
+      expect(box.height).toBeGreaterThan(0);
+      expect(box.x).toBeGreaterThanOrEqual(area.x);
+      expect(box.y).toBeGreaterThanOrEqual(area.y);
+      expect(box.x + box.width).toBeLessThanOrEqual(area.x + area.width);
+      expect(box.y + box.height).toBeLessThanOrEqual(area.y + area.height);
+    };
+    await expectResetFitsViewport();
+
+    await page.setViewportSize({ width: 1400, height: 900 });
+    await expectResetFitsViewport();
+    await page.setViewportSize({ width: 390, height: 700 });
+    await expectResetFitsViewport();
+
+    await page.getByTestId("button-lightbox-next").click();
+    await expect(image).toHaveAttribute("src", nextPhoto.objectStorageKey);
+    await expectCentered(page);
+    await page.getByTestId("button-lightbox-prev").click();
+    await expect(image).toHaveAttribute("src", initialPhoto.objectStorageKey);
+    await page.getByTestId("button-lightbox-close").click();
+    await expect(page.getByTestId("lightbox-overlay")).toHaveCount(0);
+  });
+
   test("unzoomed touch swipe still navigates", async ({ page, request }) => {
     const { session, firstPhoto, secondPhoto } = await createLightboxFixture(request);
     const initialPhotoId = await openLightbox(page, session.id);

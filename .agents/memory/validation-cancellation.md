@@ -20,3 +20,12 @@ Foreground shell-tool timeouts can leave the same unresolved record. For a
 validation budget longer than the tool's foreground timeout, use a managed
 background shell and observe completion rather than letting the outer call
 terminate the recorder early.
+
+Keep the validation command in the foreground *inside* a managed background
+shell; do not add another shell `&` or rely on `nohup`.
+
+**Why:** A wrapper exited successfully without starting its detached validation
+command or creating its expected log. The wrapper's exit was not run evidence.
+
+**How to apply:** Let the managed tool own the long-running command directly;
+observe its real completion notification and the gate's terminal record.

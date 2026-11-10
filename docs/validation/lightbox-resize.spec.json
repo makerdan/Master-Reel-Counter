@@ -1,0 +1,28 @@
+{
+  "claim": "lightbox-resize-usable",
+  "title": "Confirm enlarged photos remain usable after resizing",
+  "scope": "Add browser coverage only in tests/photos-reel-lightbox.spec.ts for resizing the Photos Reel Lightbox after zooming and dragging. Resize between desktop-wide and narrow sizes; check scale stays bounded, pins stay attached to normalized image coordinates, reset returns a centered 1x image inside the resized viewport, and close/navigation controls remain usable. No new gestures, no resize behavior change, no product defect repairs under this test-only scope. The owner additionally authorized investigation of the full validation timeout. Inspect existing timings and code, and run the complete registered browser-tests step through the supported test-heavy diagnostic route to collect finished results and case durations. This investigation does not authorize production fixes, validation-limit changes, skipped checks, or treating a diagnostic as full-tier acceptance.",
+  "tier": "test-heavy",
+  "why": "Viewport resizing and rendered image/pin geometry require real browser execution.",
+  "coverage": "docs/validation/manifest.json browser-tests includes tests/photos-reel-lightbox.spec.ts in playwright.config.ts Chromium; lower tiers do not execute browser geometry.",
+  "approval": {
+    "reference": "Assigned task 1131 and owner answer Investigate validation timeout in the active conversation",
+    "direction": "Implement the resize regression coverage and investigate why full validation times out.",
+    "applicability": "Test-only Lightbox resize coverage, required admission/validation/handoff, and read-only timeout investigation with supported browser diagnostics. Any repair outside this scope requires renewed authorization."
+  },
+  "ignoredBaselines": [],
+  "ownedBaselines": [],
+  "assertions": [
+    {
+      "requirement": "Resize compatibility",
+      "check": "tests/photos-reel-lightbox.spec.ts: zoom and pan, page.setViewportSize to wide/narrow sizes; check 1-8 bounds, pin normalized coordinates within 2px, reset DOMMatrix scale 1 and zero translation with image center equal resized viewport center, then use navigation and close controls."
+    }
+  ],
+  "regression": {
+    "form": "self",
+    "material": false,
+    "rationale": "Entire scope is browser regression coverage for unchanged resize behavior; no production behavior change is authorized.",
+    "testLocation": "tests/photos-reel-lightbox.spec.ts — zoomed Lightbox viewport resize compatibility",
+    "assertion": "Resize after zoom/pan and assert bounds, pin-to-image alignment within 2px, centered 1x reset and working navigation/close."
+  }
+}
