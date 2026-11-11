@@ -90,6 +90,24 @@ export default function PhotoMode({ sessionId, photos, navigateToPhotoId, naviga
   const initialRestoredRef = useRef(false);
   const saveEnabledRef = useRef(false);
   const [viewingNearbyIdx, setViewingNearbyIdx] = useState<number | null>(null);
+  const pinFetchCache = useRef<Map<number, Pin[]>>(new Map());
+  const pinFetchVersionRef = useRef<Map<number, number>>(new Map());
+  const activePinPhotoIdRef = useRef<number | undefined>(undefined);
+  const nextPinFetchVersion = useCallback((photoId: number) => {
+    const next = (pinFetchVersionRef.current.get(photoId) ?? 0) + 1;
+    pinFetchVersionRef.current.set(photoId, next);
+    return next;
+  }, []);
+  const invalidatePinFetch = useCallback((photoId: number) => {
+    nextPinFetchVersion(photoId);
+    pinFetchCache.current.delete(photoId);
+  }, [nextPinFetchVersion]);
+  const invalidateAllPinFetches = useCallback(() => {
+    for (const photoId of pinFetchVersionRef.current.keys()) {
+      nextPinFetchVersion(photoId);
+    }
+    pinFetchCache.current.clear();
+  }, [nextPinFetchVersion]);
 
   const { data: incompletePinsData } = useQuery<{ photoId: number; incompleteCount: number }[]>({
     queryKey: ["/api/sessions", sessionId.toString(), "incomplete-pins"],
@@ -154,6 +172,8 @@ export default function PhotoMode({ sessionId, photos, navigateToPhotoId, naviga
   // server can delete those specific rows without touching any collaborator pins.
   const deletedDraftClientIdsRef = useRef<Set<string>>(new Set());
   const setLocalPins = useCallback((updater: LocalPin[] | ((prev: LocalPin[]) => LocalPin[])) => {
+    const photoId = activePinPhotoIdRef.current;
+    if (photoId !== undefined) invalidatePinFetch(photoId);
     _setLocalPins((prev) => {
       const next = typeof updater === "function" ? updater(prev) : updater;
       // Track pins explicitly removed from the local list so we can send
@@ -170,7 +190,7 @@ export default function PhotoMode({ sessionId, photos, navigateToPhotoId, naviga
       localPinsRef.current = next;
       return next;
     });
-  }, []);
+  }, [invalidatePinFetch]);
   /** Reset pins from a DB load — clears the pending-delete set so we don't
    *  accidentally delete pins that were just fetched from the server. */
   const resetLocalPins = useCallback((newPins: LocalPin[]) => {
@@ -188,11 +208,11 @@ export default function PhotoMode({ sessionId, photos, navigateToPhotoId, naviga
   const [committedPins, setCommittedPins] = useState<Array<{ id: string; dbId?: number; x: number; y: number; label: string; reelCount: number; entryId?: number; flagged?: boolean; updatedAt?: string }>>([]);
   const [pinLoadKey, setPinLoadKey] = useState(0);
   const [nearbyCommittedPins, setNearbyCommittedPins] = useState<Array<{ id: string; x: number; y: number; label: string; reelCount: number }>>([]);
-  const [pinsLoaded, setPinsLoaded] = useState(false);
+  const [pinsLoadedPhotoId, setPinsLoadedPhotoId] = useState<number | null>(null);
+  const [pinLoadErrorPhotoId, setPinLoadErrorPhotoId] = useState<number | null>(null);
   const autoSaveTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const skipAutoSave = useRef(false);
   const globalMaxPinRef = useRef<number>(0);
-  const pinFetchCache = useRef<Map<number, Pin[]>>(new Map());
   const rowRefs = useRef<Map<string, HTMLTableRowElement>>(new Map());
   const prevPhotoDbIdRef = useRef<number | undefined>(undefined);
   const [relabelPinId, setRelabelPinId] = useState<string | null>(null);
@@ -339,6 +359,9 @@ export default function PhotoMode({ sessionId, photos, navigateToPhotoId, naviga
   }, [scale, panX, panY, clampPan]);
 
   const currentPhoto = uploadedPhotos[currentPhotoIdx];
+  activePinPhotoIdRef.current = currentPhoto?.dbId;
+  const pinsLoaded = currentPhoto?.dbId != null && pinsLoadedPhotoId === currentPhoto.dbId;
+  const pinLoadError = currentPhoto?.dbId != null && pinLoadErrorPhotoId === currentPhoto.dbId;
   const effectiveCanEdit = canEdit;
   const otherPhotosIncompleteCount = totalIncompletePins - (currentPhoto?.dbId ? (incompletePinsMap.get(currentPhoto.dbId) || 0) : 0);
   const nextReelCount = localPins.length + otherPhotosIncompleteCount;
@@ -526,7 +549,7 @@ export default function PhotoMode({ sessionId, photos, navigateToPhotoId, naviga
     if (autoSaveTimer.current) clearTimeout(autoSaveTimer.current);
     const photoDbId = uploadedPhotos[currentPhotoIdx]?.dbId;
     const pins = localPinsRef.current;
-    if (!photoDbId) return;
+    if (!photoDbId || pinsLoadedPhotoId !== photoDbId) return;
     try {
       const deletedIds = [...deletedDraftClientIdsRef.current];
       deletedDraftClientIdsRef.current.clear();
@@ -553,7 +576,7 @@ export default function PhotoMode({ sessionId, photos, navigateToPhotoId, naviga
       }
     } catch {
     }
-  }, [uploadedPhotos, currentPhotoIdx]);
+  }, [uploadedPhotos, currentPhotoIdx, pinsLoadedPhotoId]);
 
   useEffect(() => {
     if (flushRef) flushRef.current = flushSavePins;
@@ -562,7 +585,7 @@ export default function PhotoMode({ sessionId, photos, navigateToPhotoId, naviga
 
   const detectReceivedLabels = useCallback(async () => {
     const photoId = currentPhoto?.dbId;
-    if (!photoId || isDetectingReceived) return;
+    if (!photoId || !pinsLoaded || isDetectingReceived) return;
     setIsDetectingReceived(true);
     setDetectedBoxes([]);
     try {
@@ -605,8 +628,7 @@ export default function PhotoMode({ sessionId, photos, navigateToPhotoId, naviga
       const merged = [...localPinsRef.current, ...newPins].sort(
         (a, b) => a.label.localeCompare(b.label, undefined, { numeric: true })
       );
-      localPinsRef.current = merged;
-      _setLocalPins(merged);
+      setLocalPins(merged);
       // Snapshot and clear before the async call so new deletions that arrive
       // during the await are not incorrectly discarded on retry.
       const deletedIds = [...deletedDraftClientIdsRef.current];
@@ -642,7 +664,7 @@ export default function PhotoMode({ sessionId, photos, navigateToPhotoId, naviga
     } finally {
       setIsDetectingReceived(false);
     }
-  }, [currentPhoto?.dbId, isDetectingReceived, toast]);
+  }, [currentPhoto?.dbId, isDetectingReceived, pinsLoaded, setLocalPins, toast]);
 
   const applyPins = useCallback((dbPins: Pin[]) => {
     const draftPins = dbPins.filter(p => !p.entryId);
@@ -684,7 +706,9 @@ export default function PhotoMode({ sessionId, photos, navigateToPhotoId, naviga
 
   useEffect(() => {
     if (!currentPhoto?.dbId) {
-      setPinsLoaded(false);
+      activePinPhotoIdRef.current = undefined;
+      setPinsLoadedPhotoId(null);
+      setPinLoadErrorPhotoId(null);
       return;
     }
     let isActive = true;
@@ -693,15 +717,17 @@ export default function PhotoMode({ sessionId, photos, navigateToPhotoId, naviga
     detectedPinIdsRef.current = new Set();
     // Evict the cache for the photo we just left (its pins may have been modified)
     if (prevPhotoDbIdRef.current && prevPhotoDbIdRef.current !== currentPhoto.dbId) {
-      pinFetchCache.current.delete(prevPhotoDbIdRef.current);
+      invalidatePinFetch(prevPhotoDbIdRef.current);
     }
     prevPhotoDbIdRef.current = currentPhoto.dbId;
 
     skipAutoSave.current = true;
     const cached = pinFetchCache.current.get(currentPhoto.dbId);
     if (cached) {
+      nextPinFetchVersion(currentPhoto.dbId);
       applyPins(cached);
-      setPinsLoaded(true);
+      setPinsLoadedPhotoId(currentPhoto.dbId);
+      setPinLoadErrorPhotoId(null);
       const saveSuppressionTimer = setTimeout(() => {
         if (isActive) skipAutoSave.current = false;
       }, 500);
@@ -710,20 +736,23 @@ export default function PhotoMode({ sessionId, photos, navigateToPhotoId, naviga
         clearTimeout(saveSuppressionTimer);
       };
     }
-    setPinsLoaded(false);
+    setPinsLoadedPhotoId(null);
+    setPinLoadErrorPhotoId(null);
+    const requestVersion = nextPinFetchVersion(currentPhoto.dbId);
     const loadPins = async () => {
       try {
         const res = await apiRequest("GET", `/api/photos/${currentPhoto.dbId}/pins`);
         const dbPins: Pin[] = await res.json();
-        if (!isActive) return;
+        if (!isActive || pinFetchVersionRef.current.get(currentPhoto.dbId!) !== requestVersion) return;
         pinFetchCache.current.set(currentPhoto.dbId!, dbPins);
         applyPins(dbPins);
+        setPinLoadErrorPhotoId(null);
+        setPinsLoadedPhotoId(currentPhoto.dbId!);
       } catch {
-        if (!isActive) return;
-        setLocalPins([]);
+        if (!isActive || pinFetchVersionRef.current.get(currentPhoto.dbId!) !== requestVersion) return;
+        setPinLoadErrorPhotoId(currentPhoto.dbId!);
       }
-      if (!isActive) return;
-      setPinsLoaded(true);
+      if (!isActive || pinFetchVersionRef.current.get(currentPhoto.dbId!) !== requestVersion) return;
       setTimeout(() => {
         if (isActive) skipAutoSave.current = false;
       }, 500);
@@ -732,7 +761,7 @@ export default function PhotoMode({ sessionId, photos, navigateToPhotoId, naviga
     return () => {
       isActive = false;
     };
-  }, [currentPhoto?.dbId, applyPins, pinLoadKey]);
+  }, [currentPhoto?.dbId, applyPins, invalidatePinFetch, nextPinFetchVersion, pinLoadKey]);
 
   useEffect(() => {
     setEditingCommittedPinId(null);
@@ -740,15 +769,15 @@ export default function PhotoMode({ sessionId, photos, navigateToPhotoId, naviga
 
   useEffect(() => {
     if (!pinRefreshSignal) return;
-    pinFetchCache.current.clear();
+    invalidateAllPinFetches();
     setPinLoadKey(k => k + 1);
-  }, [pinRefreshSignal]);
+  }, [pinRefreshSignal, invalidateAllPinFetches]);
 
   useEffect(() => {
     if (!undoRedoSignal || !currentPhoto?.dbId) return;
-    pinFetchCache.current.delete(currentPhoto.dbId);
+    invalidatePinFetch(currentPhoto.dbId);
     setPinLoadKey(k => k + 1);
-  }, [undoRedoSignal, currentPhoto?.dbId]);
+  }, [undoRedoSignal, currentPhoto?.dbId, invalidatePinFetch]);
 
   useEffect(() => {
     if (currentPhoto && onDraftPinsHint) {
@@ -768,13 +797,18 @@ export default function PhotoMode({ sessionId, photos, navigateToPhotoId, naviga
       img.src = photo.url;
       if (photo.dbId && !pinFetchCache.current.has(photo.dbId)) {
         const photoDbId = photo.dbId;
+        const requestVersion = nextPinFetchVersion(photoDbId);
         apiRequest("GET", `/api/photos/${photoDbId}/pins`)
           .then(res => res.json())
-          .then((dbPins: Pin[]) => { pinFetchCache.current.set(photoDbId, dbPins); })
+          .then((dbPins: Pin[]) => {
+            if (pinFetchVersionRef.current.get(photoDbId) !== requestVersion ||
+              pinFetchCache.current.has(photoDbId)) return;
+            pinFetchCache.current.set(photoDbId, dbPins);
+          })
           .catch(() => {});
       }
     }
-  }, [currentPhotoIdx, uploadedPhotos]);
+  }, [currentPhotoIdx, nextPinFetchVersion, uploadedPhotos]);
 
   useEffect(() => {
     if (pinScaleSaveTimer.current) {
@@ -993,6 +1027,7 @@ export default function PhotoMode({ sessionId, photos, navigateToPhotoId, naviga
     if (isPanning || panMode) return;
     if (lastTouchPanRef.current) { lastTouchPanRef.current = false; return; }
     if (viewingNearbyIdx !== null && viewingNearbyIdx !== currentPhotoIdx) return;
+    if (!pinsLoaded && !colorPickMode) return;
     if (!effectiveCanEdit && !colorPickMode) return;
     const rect = containerRef.current?.getBoundingClientRect();
     if (!rect) return;
@@ -1747,6 +1782,7 @@ export default function PhotoMode({ sessionId, photos, navigateToPhotoId, naviga
   });
 
   const handleCommitClick = useCallback(() => {
+    if (!pinsLoaded) return;
     const allPins = [...localPinsRef.current];
     const pinsToCommit = allPins.filter(p => p.wireDetails && p.wireDetails.trim().length > 0 && p.footage && p.footage > 0 && !p.flagged);
     if (!currentPhoto?.isDetailShot) {
@@ -1766,7 +1802,7 @@ export default function PhotoMode({ sessionId, photos, navigateToPhotoId, naviga
     } else {
       createEntries.mutate({});
     }
-  }, [committedPins, createEntries, currentPhoto?.isDetailShot, linkedPinShadeMapForPhoto]);
+  }, [committedPins, createEntries, currentPhoto?.isDetailShot, linkedPinShadeMapForPhoto, pinsLoaded]);
 
   const resetView = () => {
     setScale(1);
@@ -2210,9 +2246,32 @@ export default function PhotoMode({ sessionId, photos, navigateToPhotoId, naviga
                 onLoad={() => { setPhotoLoadedKey(displayedPhoto?.url || currentPhoto?.url || ""); setPhotoErrorKey(""); }}
                 onError={() => setPhotoErrorKey(displayedPhoto?.url || currentPhoto?.url || "")}
               />
+              {pinLoadError && !pinsLoaded && (
+                <div
+                  className="absolute top-3 left-3 right-3 z-20 flex items-center justify-center gap-2 rounded-md border border-destructive/50 bg-background/95 px-3 py-2 text-sm text-destructive shadow"
+                  role="alert"
+                  data-testid="alert-pin-load-error"
+                >
+                  <AlertCircle className="h-4 w-4 shrink-0" />
+                  <span>Could not load pins for this photo.</span>
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="outline"
+                    onClick={() => {
+                      setPinLoadErrorPhotoId(null);
+                      setPinsLoadedPhotoId(null);
+                      setPinLoadKey(key => key + 1);
+                    }}
+                    data-testid="button-retry-pin-load"
+                  >
+                    Retry
+                  </Button>
+                </div>
+              )}
               {viewingNearbyIdx === null || viewingNearbyIdx === currentPhotoIdx ? (
                 <>
-                  {photoLoaded && pinsVisible && localPins.map((pin) => (
+                  {photoLoaded && pinsLoaded && pinsVisible && localPins.map((pin) => (
                     <div
                       key={pin.id}
                       className={`pin-marker ${selectedPinId === pin.id ? "selected" : ""} ${pin.flagged ? "flagged" : ""}`}
@@ -2306,7 +2365,7 @@ export default function PhotoMode({ sessionId, photos, navigateToPhotoId, naviga
                       </div>
                     </div>
                   ))}
-                  {photoLoaded && pinsVisible && committedPins.map((pin) => {
+                  {photoLoaded && pinsLoaded && pinsVisible && committedPins.map((pin) => {
                     const shadeIdx = isDisplayedPhotoDetail ? detailShadeIndexForPhoto : linkedPinShadeMapForPhoto.get(pin.label);
                     const hasShade = shadeIdx !== undefined && shadeIdx >= 0;
                     return (
@@ -2452,7 +2511,7 @@ export default function PhotoMode({ sessionId, photos, navigateToPhotoId, naviga
                   <button
                     className="photo-overlay-btn"
                     onClick={(e) => { e.stopPropagation(); detectReceivedLabels(); }}
-                    disabled={isDetectingReceived}
+                    disabled={!pinsLoaded || isDetectingReceived}
                     title="Auto-detect green RECEIVED labels"
                     data-testid="button-detect-received"
                   >
@@ -2780,7 +2839,7 @@ export default function PhotoMode({ sessionId, photos, navigateToPhotoId, naviga
           })()}
 
           <div className="space-y-3">
-              {selectedPinId && localPins.length > 0 && currentPhoto && (() => {
+              {pinsLoaded && selectedPinId && localPins.length > 0 && currentPhoto && (() => {
                 const selectedPin = localPins.find(p => p.id === selectedPinId);
                 if (!selectedPin) return null;
                 return (
@@ -2822,7 +2881,7 @@ export default function PhotoMode({ sessionId, photos, navigateToPhotoId, naviga
                     </tr>
                   </thead>
                   <tbody>
-                    {localPins.map((pin, index) => (
+                    {(pinsLoaded ? localPins : []).map((pin, index) => (
                       <tr
                         key={pin.id}
                         ref={(el) => { if (el) rowRefs.current.set(pin.id, el); else rowRefs.current.delete(pin.id); }}
@@ -3208,7 +3267,7 @@ export default function PhotoMode({ sessionId, photos, navigateToPhotoId, naviga
                 <Button
                   className="bg-[hsl(145_60%_28%)] text-white border-[hsl(145_60%_22%)]"
                   onClick={handleCommitClick}
-                  disabled={createEntries.isPending || !aisle || !effectiveCanEdit || localPins.length === 0}
+                  disabled={!pinsLoaded || createEntries.isPending || !aisle || !effectiveCanEdit || localPins.length === 0}
                   data-testid="button-create-entries-from-pins"
                 >
                   {createEntries.isPending ? <Loader2 className="h-4 w-4 animate-spin" /> : <Plus className="h-4 w-4" />}
@@ -3245,7 +3304,7 @@ export default function PhotoMode({ sessionId, photos, navigateToPhotoId, naviga
                       reelCount: 1,
                     })));
                   }}
-                  disabled={createEntries.isPending || !localPins.some(p => p.wireDetails || p.vendorCode || p.footage != null || (p.reelCount ?? 1) !== 1)}
+                  disabled={!pinsLoaded || createEntries.isPending || !localPins.some(p => p.wireDetails || p.vendorCode || p.footage != null || (p.reelCount ?? 1) !== 1)}
                   data-testid="button-clear-pins"
                 >
                   Clear All Details
