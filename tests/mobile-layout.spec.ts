@@ -70,7 +70,7 @@ test.describe(`floor label regression ${browserMode}`, () => {
       await page.getByTestId("input-mobile-aisle").fill("12");
       await page.getByTestId("input-mobile-section").fill("7");
       const notes = page.getByTestId("input-mobile-capture-notes");
-      await notes.fill("Keep this user note.");
+      await notes.fill("Keep this user note.\nThis reel is on the floor in front of aisle 12, section 7.");
       const label = page.getByTestId("checkbox-on-floor");
       const labelText = label.getByText("On Floor, In Front Of", { exact: true });
       const checkbox = label.getByRole("checkbox");
@@ -94,11 +94,48 @@ test.describe(`floor label regression ${browserMode}`, () => {
       if (hasTouch) await labelText.tap(); else await labelText.click();
       await expect(checkbox).toBeChecked();
       await expect(notes).toHaveValue(
-        "Keep this user note.\nThis reel is on the floor in front of aisle 12, section 7.",
+        "Keep this user note.\nThis reel is on the floor in front of aisle 12, section 7.\nThis reel is on the floor in front of aisle 12, section 7.",
+      );
+      await page.getByTestId("input-mobile-aisle").fill("13");
+      await page.getByTestId("input-mobile-section").fill("8");
+      await expect(notes).toHaveValue(
+        "Keep this user note.\nThis reel is on the floor in front of aisle 12, section 7.\nThis reel is on the floor in front of aisle 13, section 8.",
       );
       if (hasTouch) await labelText.tap(); else await labelText.click();
       await expect(checkbox).not.toBeChecked();
-      await expect(notes).toHaveValue("Keep this user note.");
+      await expect(notes).toHaveValue(
+        "Keep this user note.\nThis reel is on the floor in front of aisle 12, section 7.",
+      );
+    });
+  }
+
+  for (const startingValues of [
+    { name: "populated", aisle: "A-12", section: "7" },
+    { name: "blank", aisle: "", section: "" },
+  ]) {
+    test(`Receiving restores ${startingValues.name} aisle and section over repeated toggles`, async ({
+      page, request, cleanupIds,
+    }) => {
+      const session = await createSessionViaApi(request, `Receiving restore ${startingValues.name} ${Date.now()}`);
+      cleanupIds.push(session.id);
+      await page.goto(`/session/${session.id}`);
+      const toggle = page.getByTestId("button-toggle-mobile");
+      await expect(toggle).toBeEnabled();
+      await expect(toggle).toHaveText(/^(Mobile Flow|Reel IDs)$/);
+      if ((await toggle.textContent())?.trim() === "Mobile Flow") await toggle.click();
+
+      const aisle = page.getByTestId("input-mobile-aisle");
+      const section = page.getByTestId("input-mobile-section");
+      await aisle.fill(startingValues.aisle);
+      await section.fill(startingValues.section);
+      for (let cycle = 0; cycle < 2; cycle++) {
+        await page.getByTestId("checkbox-receiving").click();
+        await expect(aisle).toHaveValue("Receiving");
+        await expect(section).toHaveValue("");
+        await page.getByTestId("checkbox-receiving").click();
+        await expect(aisle).toHaveValue(startingValues.aisle);
+        await expect(section).toHaveValue(startingValues.section);
+      }
     });
   }
 

@@ -31,6 +31,19 @@ import type { Photo } from "@shared/schema";
 
 const MAX_AUTO_RETRIES = 3;
 
+function replaceLastOccurrence(value: string, search: string, replacement: string): string {
+  const index = value.lastIndexOf(search);
+  if (index < 0) return value;
+  return value.slice(0, index) + replacement + value.slice(index + search.length);
+}
+
+function removeLastOccurrenceWithSeparator(value: string, search: string): string {
+  const index = value.lastIndexOf(search);
+  if (index < 0) return value;
+  const start = index > 0 && value[index - 1] === "\n" ? index - 1 : index;
+  return value.slice(0, start) + value.slice(index + search.length);
+}
+
 type UploadQueueItem = {
   queueId: string;
   registrationKey: string;
@@ -132,17 +145,12 @@ function MobileCaptureView({ sessionId, photos, initialAisle, initialSection, de
   const prevOnFloorTextRef = useRef("");
   useEffect(() => {
     if (!onFloorChecked || !prevOnFloorTextRef.current) return;
+    const oldText = prevOnFloorTextRef.current;
     const newText = aisle.trim() || section.trim()
       ? `This reel is on the floor in front of aisle ${aisle.trim() || "##"}, section ${section.trim() || "##"}.`
       : "This reel is on the floor in front of the recorded aisle and section.";
-    if (newText === prevOnFloorTextRef.current) return;
-    setCaptureNotes(prev => {
-      const old = prevOnFloorTextRef.current;
-      if (old && prev.includes(old)) {
-        return prev.replace(old, newText);
-      }
-      return prev;
-    });
+    if (newText === oldText) return;
+    setCaptureNotes(prev => replaceLastOccurrence(prev, oldText, newText));
     prevOnFloorTextRef.current = newText;
   }, [aisle, section, onFloorChecked]);
 
@@ -609,6 +617,7 @@ function MobileCaptureView({ sessionId, photos, initialAisle, initialSection, de
   const handleOnFloorToggle = useCallback((checked: boolean) => {
     setOnFloorChecked(checked);
     if (checked) {
+      if (prevOnFloorTextRef.current) return;
       const text = aisle.trim() || section.trim()
         ? `This reel is on the floor in front of aisle ${aisle.trim() || "##"}, section ${section.trim() || "##"}.`
         : "This reel is on the floor in front of the recorded aisle and section.";
@@ -616,9 +625,7 @@ function MobileCaptureView({ sessionId, photos, initialAisle, initialSection, de
       prevOnFloorTextRef.current = text;
     } else {
       const old = prevOnFloorTextRef.current;
-      if (old) {
-        setCaptureNotes(prev => prev.replace(`\n${old}`, "").replace(old, "").trim());
-      }
+      if (old) setCaptureNotes(prev => removeLastOccurrenceWithSeparator(prev, old));
       prevOnFloorTextRef.current = "";
     }
   }, [aisle, section]);
