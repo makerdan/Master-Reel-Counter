@@ -1,11 +1,14 @@
 import assert from "node:assert/strict";
+import { writeFileSync } from "node:fs";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { resolve } from "node:path";
 import test from "node:test";
+import { EventEmitter } from "node:events";
 import { createServer as createHttpServer } from "node:http";
 import { createServer } from "node:net";
 import { runBrowserValidation } from "../run-browser-tests.mjs";
+import { dropTemporaryDatabase } from "../lib/browser-test-database.mjs";
 import { readPlaywrightConfig, runInertPlaywright } from "./browser-validation-fixtures.mjs";
 import {
   allocateFreePort,
@@ -122,6 +125,78 @@ test("cancellation kills descendants and waits for the group before cleanup", as
   } finally {
     cancellation.abort("SIGTERM");
     if (running) await running.catch(() => {});
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+test("launcher exit cannot hide an unobserved listener in its owned process group", { timeout: 8_000 }, async () => {
+  const directory = await mkdtemp(resolve(tmpdir(), "browser-fast-launcher-"));
+  const parentScript = resolve(directory, "parent.mjs");
+  const launchGate = resolve(directory, "launch-child");
+  const childReady = resolve(directory, "child-ready.json");
+  const cancellation = new AbortController();
+  const childSource = [
+    'const net = require("node:net");',
+    'const { writeFileSync } = require("node:fs");',
+    'const server = net.createServer();',
+    `server.listen(0, "127.0.0.1", () => writeFileSync(${JSON.stringify(childReady)}, JSON.stringify({ pid: process.pid, port: server.address().port })));`,
+    "setInterval(() => {}, 1_000);",
+  ].join("\n");
+  await writeFile(
+    parentScript,
+    [
+      'import { spawn } from "node:child_process";',
+      'import { access } from "node:fs/promises";',
+      `while (true) { try { await access(${JSON.stringify(launchGate)}); break; } catch { await new Promise((resolve) => setTimeout(resolve, 1)); } }`,
+      `spawn(process.execPath, ["-e", ${JSON.stringify(childSource)}], { stdio: "ignore" });`,
+      "for (let i = 0; i < 500; i += 1) {",
+      `  try { await access(${JSON.stringify(childReady)}); process.exit(0); } catch { await new Promise((resolve) => setTimeout(resolve, 2)); }`,
+      "}",
+      "process.exit(99);",
+    ].join("\n"),
+  );
+
+  let running;
+  let childPid;
+  try {
+    running = runOwnedProcessGroup(process.execPath, [parentScript], {
+      cwd: root,
+      env: process.env,
+      stdio: "ignore",
+      signal: cancellation.signal,
+      terminationGraceMs: 100,
+      terminationWaitMs: 2_000,
+      onSpawn: () => writeFileSync(launchGate, "go"),
+    });
+
+    let child;
+    for (let attempt = 0; attempt < 500; attempt += 1) {
+      child = JSON.parse(await readFile(childReady, "utf8").catch(() => "null"));
+      if (child?.pid > 0 && child?.port > 0) break;
+      await new Promise((resolvePromise) => setTimeout(resolvePromise, 5));
+    }
+    assert.ok(child?.pid > 0 && child?.port > 0, "fixture listener did not become ready");
+    childPid = child.pid;
+
+    const startedAt = Date.now();
+    const result = await running;
+    assert.ok(Date.now() - startedAt < 3_000, "owned listener cleanup exceeded its bound");
+    assert.equal(result.groupGone, true, "a live owned listener must not be reported as stopped");
+    await assertPortFree(child.port);
+    const stat = await readFile(`/proc/${child.pid}/stat`, "utf8").catch(() => "");
+    if (stat) {
+      const closingParen = stat.lastIndexOf(")");
+      const state = stat.slice(closingParen + 2).split(/\s+/)[0];
+      assert.ok(["Z", "X"].includes(state), `owned listener process remained live in state ${state}`);
+    }
+  } finally {
+    cancellation.abort("SIGTERM");
+    if (running) await running.catch(() => {});
+    if (childPid) {
+      try { process.kill(childPid, "SIGKILL"); } catch (error) {
+        if (error?.code !== "ESRCH") throw error;
+      }
+    }
     await rm(directory, { recursive: true, force: true });
   }
 });
@@ -393,6 +468,73 @@ test("runner preserves setup, browser and cleanup failures, and retains database
     assert.equal(survivor.events.some((e) => e.kind === "drop"), false);
     assert.match(survivor.events.at(-1).message, /Refusing to drop/);
   }
+});
+
+test("uncertain app shutdown prevents all disposable-database connection termination and drop", async () => {
+  const events = [];
+  let adminClientCreated = false;
+  let processRuns = 0;
+  class FakeAdminClient extends EventEmitter {
+    constructor() {
+      super();
+      adminClientCreated = true;
+      this.connection = { stream: { destroy() {} } };
+    }
+    async connect() { events.push("connect"); }
+    async query(sql) { events.push(sql.includes("pg_terminate_backend") ? "terminate" : "drop"); }
+    async end() { events.push("end"); }
+  }
+
+  const status = await runBrowserValidation({
+    env: { PORT: "5000", DATABASE_URL: "postgresql://localhost/workspace_fixture" },
+    createDatabase: async () => {},
+    dropDatabase: (database) => dropTemporaryDatabase(database, {
+      createClient: () => new FakeAdminClient(),
+    }),
+    runGroup: async () => {
+      processRuns += 1;
+      return { status: 0, groupGone: false, processGroupId: 321 };
+    },
+    logger: { log() {}, error: (...args) => events.push(args.map(String).join(" ")) },
+  });
+
+  assert.equal(status, 1);
+  assert.equal(processRuns, 1, "later app startup must not run after uncertain shutdown");
+  assert.equal(adminClientCreated, false, "no PostgreSQL admin client may be opened");
+  assert.equal(events.length, 2);
+  assert.match(events[0], /Browser process group 321 could not be confirmed stopped/);
+  assert.match(events[1], /Refusing to drop .*browser process group .* could not be confirmed stopped/);
+});
+
+test("runner keeps the startup error visible when disposable database cleanup also fails", async () => {
+  const events = [];
+  const adminQueries = [];
+  class FakeAdminClient extends EventEmitter {
+    constructor() {
+      super();
+      this.connection = { stream: { destroy() {} } };
+    }
+    async connect() { adminQueries.push("connect"); }
+    async query(sql) {
+      adminQueries.push(sql.includes("pg_terminate_backend") ? "terminate" : "drop");
+      throw new Error("database cleanup failure");
+    }
+    async end() { adminQueries.push("end"); }
+  }
+  const status = await runBrowserValidation({
+    env: { PORT: "5000", DATABASE_URL: "postgresql://localhost/workspace_fixture" },
+    createDatabase: async () => {},
+    dropDatabase: (database) => dropTemporaryDatabase(database, {
+      createClient: () => new FakeAdminClient(),
+    }),
+    runGroup: async () => { throw new Error("application startup failure"); },
+    logger: { log() {}, error: (...args) => events.push(args.map(String).join(" ")) },
+  });
+
+  assert.equal(status, 1);
+  assert.deepEqual(adminQueries, ["connect", "terminate", "end"]);
+  assert.ok(events.some((event) => event.includes("application startup failure")));
+  assert.ok(events.some((event) => event.includes("database cleanup failure")));
 });
 
 test("occupied targets fail before database creation or subprocess dispatch", async () => {

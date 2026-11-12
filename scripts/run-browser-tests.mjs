@@ -77,6 +77,12 @@ async function run(command, args, env) {
     signal: cancellation.signal,
   });
   mostRecentProcessGroup = result;
+  validationStatus = result.status;
+  if (!result.groupGone) {
+    throw new Error(
+      `Browser process group ${result.processGroupId} could not be confirmed stopped`,
+    );
+  }
   return result;
 }
 

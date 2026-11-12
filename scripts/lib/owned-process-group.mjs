@@ -78,16 +78,16 @@ class OwnedProcessTree {
       for (const child of childrenByParent.get(pid) ?? []) pending.push(child.pid);
     }
 
-    // Forget process-group IDs as soon as all previously observed members
-    // disappear. Linux may later reuse that ID for an unrelated process group.
+    // Keep a known group while it has any live member, even if that member
+    // was not observed before its launcher exited. A process-group ID cannot
+    // be reused while the group still has members.
     for (const processGroupId of this.groups) {
-      const stillOwned = [...table.values()].some((info) =>
+      const stillActive = [...table.values()].some((info) =>
         info.processGroupId === processGroupId &&
-        this.processes.has(processIdentity(info)) &&
         info.state !== "Z" &&
         info.state !== "X",
       );
-      if (!stillOwned) this.groups.delete(processGroupId);
+      if (!stillActive) this.groups.delete(processGroupId);
     }
 
     // Some browser helpers create their own session/process group. Once a
@@ -283,11 +283,12 @@ export async function runOwnedProcessGroup(
 
   if (spawnError) throw spawnError;
 
-  const status = code !== null && code !== 0
+  let status = code !== null && code !== 0
     ? code
     : receivedSignal
       ? signalExitCode(receivedSignal)
       : code ?? (childSignal ? signalExitCode(childSignal) : 1);
+  if (!groupGone && status === 0) status = 1;
 
   return {
     status,
