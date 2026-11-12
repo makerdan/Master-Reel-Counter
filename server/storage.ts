@@ -78,6 +78,12 @@ export type InviteJoinResult =
   | { kind: "invalid" | "expired" | "missing_session" }
   | { kind: "joined" | "owner" | "member"; session: Session };
 
+export type CommentUpdateResult =
+  | { kind: "updated"; comment: Comment }
+  | { kind: "comment_not_found" }
+  | { kind: "session_not_found" }
+  | { kind: "forbidden"; reason: "view_only" | "not_author" };
+
 /**
  * Promote direct children and clear folder snapshots before removal. This
  * helper is exported so the destructive database operation can be exercised
@@ -310,7 +316,12 @@ export interface IStorage {
   createComment(comment: InsertComment): Promise<Comment>;
   getSessionComments(sessionId: number): Promise<Comment[]>;
   getComment(id: number): Promise<Comment | undefined>;
-  updateComment(id: number, data: Partial<Comment>): Promise<Comment | undefined>;
+  updateCommentWithCurrentAccess(
+    id: number,
+    userId: string,
+    text: string,
+    onUpdated: (comment: Comment) => void,
+  ): Promise<CommentUpdateResult>;
   deleteComment(id: number): Promise<void>;
 
   createFeedback(data: InsertFeedback): Promise<Feedback>;
@@ -1255,23 +1266,38 @@ export class DatabaseStorage implements IStorage {
   }
 
   async removeCollaborator(id: number, sessionId: number): Promise<Collaborator | undefined> {
-    const [result] = await db.delete(sessionCollaborators)
-      .where(and(eq(sessionCollaborators.id, id), eq(sessionCollaborators.sessionId, sessionId)))
-      .returning();
-    return result;
+    return db.transaction(async (tx) => {
+      const [session] = await tx.select({ id: countingSessions.id }).from(countingSessions)
+        .where(eq(countingSessions.id, sessionId)).for("update");
+      if (!session) return undefined;
+      const [result] = await tx.delete(sessionCollaborators)
+        .where(and(eq(sessionCollaborators.id, id), eq(sessionCollaborators.sessionId, sessionId)))
+        .returning();
+      return result;
+    });
   }
 
   async removeCollaboratorBySessionAndUser(sessionId: number, userId: string): Promise<void> {
-    await db.delete(sessionCollaborators)
-      .where(and(eq(sessionCollaborators.sessionId, sessionId), eq(sessionCollaborators.userId, userId)));
+    await db.transaction(async (tx) => {
+      const [session] = await tx.select({ id: countingSessions.id }).from(countingSessions)
+        .where(eq(countingSessions.id, sessionId)).for("update");
+      if (!session) return;
+      await tx.delete(sessionCollaborators)
+        .where(and(eq(sessionCollaborators.sessionId, sessionId), eq(sessionCollaborators.userId, userId)));
+    });
   }
 
   async updateCollaboratorRole(id: number, sessionId: number, role: string): Promise<Collaborator | undefined> {
-    const [result] = await db.update(sessionCollaborators)
-      .set({ role })
-      .where(and(eq(sessionCollaborators.id, id), eq(sessionCollaborators.sessionId, sessionId)))
-      .returning();
-    return result;
+    return db.transaction(async (tx) => {
+      const [session] = await tx.select({ id: countingSessions.id }).from(countingSessions)
+        .where(eq(countingSessions.id, sessionId)).for("update");
+      if (!session) return undefined;
+      const [result] = await tx.update(sessionCollaborators)
+        .set({ role })
+        .where(and(eq(sessionCollaborators.id, id), eq(sessionCollaborators.sessionId, sessionId)))
+        .returning();
+      return result;
+    });
   }
 
   async transferSessionOwnership(sessionId: number, newOwnerId: string, _newOwnerUsername: string): Promise<void> {
@@ -2034,12 +2060,60 @@ export class DatabaseStorage implements IStorage {
     return result;
   }
 
-  async updateComment(id: number, data: Partial<Comment>): Promise<Comment | undefined> {
-    const [result] = await db.update(comments)
-      .set({ ...data, updatedAt: new Date() })
-      .where(eq(comments.id, id))
-      .returning();
-    return result;
+  async updateCommentWithCurrentAccess(
+    id: number,
+    userId: string,
+    text: string,
+    onUpdated: (comment: Comment) => void,
+  ): Promise<CommentUpdateResult> {
+    const [initial] = await db.select({ sessionId: comments.sessionId }).from(comments)
+      .where(eq(comments.id, id));
+    if (!initial) return { kind: "comment_not_found" };
+
+    return db.transaction(async (tx) => {
+      // Comment edits and collaborator access reductions lock the same session
+      // row. An edit that locks first is broadcast before revocation can commit;
+      // an edit that locks afterward performs its access check after revocation.
+      const [session] = await tx.select({
+        id: countingSessions.id,
+        userId: countingSessions.userId,
+        deletedAt: countingSessions.deletedAt,
+      }).from(countingSessions)
+        .where(eq(countingSessions.id, initial.sessionId)).for("update");
+      if (!session || session.deletedAt) return { kind: "session_not_found" };
+
+      const [comment] = await tx.select().from(comments).where(eq(comments.id, id));
+      if (!comment) return { kind: "comment_not_found" };
+
+      let role: string | null = null;
+      if (session.userId === userId) {
+        role = "owner";
+      } else {
+        const [collaborator] = await tx.select({ role: sessionCollaborators.role })
+          .from(sessionCollaborators)
+          .where(and(
+            eq(sessionCollaborators.sessionId, session.id),
+            eq(sessionCollaborators.userId, userId),
+          ));
+        role = collaborator?.role ?? null;
+      }
+      if (!role) return { kind: "session_not_found" };
+      if (role !== "owner" && role !== "editor") {
+        return { kind: "forbidden", reason: "view_only" };
+      }
+      if (comment.userId !== userId) return { kind: "forbidden", reason: "not_author" };
+
+      const [updated] = await tx.update(comments)
+        .set({ text, updatedAt: new Date() })
+        .where(eq(comments.id, id))
+        .returning();
+      if (!updated) return { kind: "comment_not_found" };
+
+      // Keep the room event within the serialized section so it cannot arrive
+      // after a later access revocation has committed.
+      onUpdated(updated);
+      return { kind: "updated", comment: updated };
+    });
   }
 
   async deleteComment(id: number): Promise<void> {

@@ -372,25 +372,6 @@ export function canEdit(role: string): boolean {
   return role === "owner" || role === "editor";
 }
 
-export type CommentUpdateAuthorization =
-  | { allowed: true; access: { role: string } }
-  | { allowed: false; status: 403 | 404; message: string };
-
-export async function authorizeCommentUpdate(
-  comment: { sessionId: number; userId: string },
-  userId: string,
-  accessChecker: (
-    sessionId: number,
-    userId: string,
-  ) => Promise<{ role: string } | null>,
-): Promise<CommentUpdateAuthorization> {
-  const access = await accessChecker(comment.sessionId, userId);
-  if (!access) return { allowed: false, status: 404, message: "Session not found" };
-  if (!canEdit(access.role)) return { allowed: false, status: 403, message: "View-only access" };
-  if (comment.userId !== userId) return { allowed: false, status: 403, message: "Not authorized" };
-  return { allowed: true, access };
-}
-
 export type ScanResult = {
   pinId: number;
   pinLabel: string;
@@ -6888,24 +6869,22 @@ export async function registerRoutes(
     try {
       const userId = resolveUserId(req as AuthenticatedRequest);
       const commentId = parseInt(req.params.id);
-      const comment = await storage.getComment(commentId);
-      if (!comment) return res.status(404).json({ message: "Comment not found" });
-      const authorization = await authorizeCommentUpdate(
-        comment,
+      const text = (req.body ?? {}).text;
+      if (typeof text !== "string" || !text.trim()) return res.status(400).json({ message: "Comment text required" });
+      const result = await storage.updateCommentWithCurrentAccess(
+        commentId,
         userId,
-        (sessionId, requestingUserId) =>
-          verifySessionAccess(
-            sessionId,
-            requestingUserId,
-            getTesterOwner(req as AuthenticatedRequest),
-          ),
+        text.trim(),
+        (comment) => broadcastToSession(comment.sessionId, { type: "comment", action: "updated", comment }),
       );
-      if (!authorization.allowed) return res.status(authorization.status).json({ message: authorization.message });
-      const { text } = (req.body ?? {}) as any;
-      if (!text || !text.trim()) return res.status(400).json({ message: "Comment text required" });
-      const updated = await storage.updateComment(commentId, { text: text.trim() });
-      broadcastToSession(comment.sessionId, { type: "comment", action: "updated", comment: updated });
-      res.json(updated);
+      if (result.kind === "comment_not_found") return res.status(404).json({ message: "Comment not found" });
+      if (result.kind === "session_not_found") return res.status(404).json({ message: "Session not found" });
+      if (result.kind === "forbidden") {
+        return res.status(403).json({
+          message: result.reason === "view_only" ? "View-only access" : "Not authorized",
+        });
+      }
+      res.json(result.comment);
     } catch (error) {
       res.status(500).json({ message: "Failed to update comment" });
     }

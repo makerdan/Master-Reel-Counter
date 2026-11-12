@@ -9,9 +9,9 @@ import { clerkMiddleware } from "@clerk/express";
 import { buildPublishableKey } from "@clerk/shared/keys";
 import WebSocket, { WebSocketServer } from "ws";
 import { count, eq, or } from "drizzle-orm";
-import { db } from "../db";
-import { users } from "../../shared/models/auth";
-import { countingSessions, sessionCollaborators } from "../../shared/schema";
+import { db, pool } from "../db";
+import { ALL_USER_CAPABILITIES, users } from "../../shared/models/auth";
+import { comments, countingSessions, sessionCollaborators } from "../../shared/schema";
 import { registerRoutes } from "../routes";
 import { isAuthenticated } from "../replit_integrations/auth/replitAuth";
 import { authStorage } from "../replit_integrations/auth/storage";
@@ -219,6 +219,241 @@ export function registerRealtimeAuthAdapterTests(
       };
       return { socket, frames, wait, closed: () => closed, nativePingCount: () => nativePingCount, serverSocket };
     };
+
+    await db.update(users).set({ capabilities: ALL_USER_CAPABILITIES }).where(eq(users.id, localId));
+
+    await t.test("revoked editor cannot patch a comment or notify room clients", async (subtest) => {
+      const [commentRoom] = await db.insert(countingSessions).values({
+        userId: localId, name: "Disposable comment revocation room",
+      }).returning();
+      const [membership] = await db.insert(sessionCollaborators).values({
+        sessionId: commentRoom.id, userId: collaboratorId, username: "comment-editor", role: "editor",
+      }).returning();
+      const ownerObserver = connect(true, commentRoom.id, jwt);
+      const editorSocket = connect(true, commentRoom.id, collaboratorJwt);
+      subtest.after(() => {
+        ownerObserver.socket.terminate();
+        editorSocket.socket.terminate();
+      });
+      await Promise.all([
+        ownerObserver.wait(() => ownerObserver.frames.some((frame) => frame.type === "joined")),
+        editorSocket.wait(() => editorSocket.frames.some((frame) => frame.type === "joined")),
+      ]);
+
+      const createdResponse = await fetch(`${base}/api/sessions/${commentRoom.id}/comments`, {
+        method: "POST",
+        headers: { ...headers, "Content-Type": "application/json", Cookie: cookieHeader(collaboratorJwt) },
+        body: JSON.stringify({ text: "before revocation" }),
+        signal: AbortSignal.timeout(10000),
+      });
+      assert.equal(createdResponse.status, 201);
+      const created = await createdResponse.json() as { id: number };
+      await ownerObserver.wait(() => ownerObserver.frames.some((frame) =>
+        frame.type === "comment" && (frame as any).comment?.id === created.id));
+      const roomCommentEventsBeforePatch = ownerObserver.frames.filter((frame) => frame.type === "comment").length;
+
+      const removedResponse = await fetch(
+        `${base}/api/sessions/${commentRoom.id}/collaborators/${membership.id}`,
+        { method: "DELETE", headers, signal: AbortSignal.timeout(10000) },
+      );
+      assert.equal(removedResponse.status, 200);
+      const patchResponse = await fetch(`${base}/api/comments/${created.id}`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json", Cookie: cookieHeader(collaboratorJwt) },
+        body: JSON.stringify({ text: "after revocation" }),
+        signal: AbortSignal.timeout(10000),
+      });
+      assert.equal(patchResponse.status, 404);
+      assert.deepEqual(await patchResponse.json(), { message: "Session not found" });
+      const [stored] = await db.select().from(comments).where(eq(comments.id, created.id));
+      assert.equal(stored.text, "before revocation");
+      await delay(50);
+      assert.equal(
+        ownerObserver.frames.filter((frame) => frame.type === "comment").length,
+        roomCommentEventsBeforePatch,
+        "a revoked editor's PATCH must not broadcast a comment event",
+      );
+      await editorSocket.wait(() => editorSocket.closed() !== undefined);
+      ownerObserver.socket.close();
+      await ownerObserver.wait(() => ownerObserver.closed() !== undefined);
+    });
+
+    await t.test("session lock deterministically orders an edit behind collaborator revocation", { timeout: 30000 }, async (subtest) => {
+      const [commentRoom] = await db.insert(countingSessions).values({
+        userId: localId, name: "Disposable concurrent comment room",
+      }).returning();
+      const [membership] = await db.insert(sessionCollaborators).values({
+        sessionId: commentRoom.id, userId: collaboratorId, username: "comment-editor", role: "editor",
+      }).returning();
+      const ownerObserver = connect(true, commentRoom.id, jwt);
+      const editorSocket = connect(true, commentRoom.id, collaboratorJwt);
+      subtest.after(() => {
+        ownerObserver.socket.terminate();
+        editorSocket.socket.terminate();
+      });
+      await Promise.all([
+        ownerObserver.wait(() => ownerObserver.frames.some((frame) => frame.type === "joined")),
+        editorSocket.wait(() => editorSocket.frames.some((frame) => frame.type === "joined")),
+      ]);
+      const createdResponse = await fetch(`${base}/api/sessions/${commentRoom.id}/comments`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Cookie: cookieHeader(collaboratorJwt) },
+        body: JSON.stringify({ text: "before concurrent revocation" }),
+        signal: AbortSignal.timeout(10000),
+      });
+      assert.equal(createdResponse.status, 201);
+      const created = await createdResponse.json() as { id: number };
+      await ownerObserver.wait(() => ownerObserver.frames.some((frame) =>
+        frame.type === "comment" && (frame as any).comment?.id === created.id));
+      const roomCommentEventsBeforeRace = ownerObserver.frames.filter((frame) => frame.type === "comment").length;
+
+      const blocker = await pool.connect();
+      let blockerOpen = false;
+      let removePromise: Promise<Response> | undefined;
+      let patchPromise: Promise<Response> | undefined;
+      const waitForLockWaiters = async (expected: number) => {
+        const deadline = Date.now() + 5000;
+        let waiting = 0;
+        while (waiting < expected && Date.now() < deadline) {
+          const result = await pool.query(
+            "SELECT count(*)::int AS count FROM pg_stat_activity WHERE datname = current_database() AND wait_event_type = 'Lock' AND query ILIKE '%counting_sessions%for update%'",
+          );
+          waiting = result.rows[0].count as number;
+          if (waiting < expected) await delay(10);
+        }
+        assert.ok(waiting >= expected, `expected ${expected} request(s) to wait on the session lock; observed ${waiting}`);
+      };
+      try {
+        await blocker.query("BEGIN");
+        blockerOpen = true;
+        await blocker.query("SELECT id FROM counting_sessions WHERE id = $1 FOR UPDATE", [commentRoom.id]);
+
+        removePromise = fetch(
+          `${base}/api/sessions/${commentRoom.id}/collaborators/${membership.id}`,
+          { method: "DELETE", headers, signal: AbortSignal.timeout(20000) },
+        );
+        await waitForLockWaiters(1);
+        patchPromise = fetch(`${base}/api/comments/${created.id}`, {
+          method: "PATCH",
+          headers: { "Content-Type": "application/json", Cookie: cookieHeader(collaboratorJwt) },
+          body: JSON.stringify({ text: "losing concurrent edit" }),
+          signal: AbortSignal.timeout(20000),
+        });
+        await waitForLockWaiters(2);
+        await blocker.query("COMMIT");
+        blockerOpen = false;
+      } finally {
+        if (blockerOpen) await blocker.query("ROLLBACK").catch(() => {});
+        blocker.release();
+        await Promise.allSettled([removePromise, patchPromise].filter(Boolean) as Promise<Response>[]);
+      }
+
+      const [removedResponse, patchResponse] = await Promise.all([removePromise!, patchPromise!]);
+      assert.equal(removedResponse.status, 200);
+      assert.equal(patchResponse.status, 404);
+      assert.deepEqual(await patchResponse.json(), { message: "Session not found" });
+      const [stored] = await db.select().from(comments).where(eq(comments.id, created.id));
+      assert.equal(stored.text, "before concurrent revocation");
+      await delay(50);
+      assert.equal(
+        ownerObserver.frames.filter((frame) => frame.type === "comment").length,
+        roomCommentEventsBeforeRace,
+        "the edit that loses the session lock must not broadcast",
+      );
+      await editorSocket.wait(() => editorSocket.closed() !== undefined);
+      ownerObserver.socket.close();
+      await ownerObserver.wait(() => ownerObserver.closed() !== undefined);
+    });
+
+    await t.test("an edit that locks first persists and broadcasts before collaborator revocation", { timeout: 30000 }, async (subtest) => {
+      const [commentRoom] = await db.insert(countingSessions).values({
+        userId: localId, name: "Disposable concurrent comment winner room",
+      }).returning();
+      const [membership] = await db.insert(sessionCollaborators).values({
+        sessionId: commentRoom.id, userId: collaboratorId, username: "comment-editor", role: "editor",
+      }).returning();
+      const ownerObserver = connect(true, commentRoom.id, jwt);
+      const editorSocket = connect(true, commentRoom.id, collaboratorJwt);
+      subtest.after(() => {
+        ownerObserver.socket.terminate();
+        editorSocket.socket.terminate();
+      });
+      await Promise.all([
+        ownerObserver.wait(() => ownerObserver.frames.some((frame) => frame.type === "joined")),
+        editorSocket.wait(() => editorSocket.frames.some((frame) => frame.type === "joined")),
+      ]);
+      const createdResponse = await fetch(`${base}/api/sessions/${commentRoom.id}/comments`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Cookie: cookieHeader(collaboratorJwt) },
+        body: JSON.stringify({ text: "before edit-first race" }),
+        signal: AbortSignal.timeout(10000),
+      });
+      assert.equal(createdResponse.status, 201);
+      const created = await createdResponse.json() as { id: number };
+      await ownerObserver.wait(() => ownerObserver.frames.some((frame) =>
+        frame.type === "comment" && (frame as any).comment?.id === created.id));
+      const roomCommentEventsBeforeRace = ownerObserver.frames.filter((frame) => frame.type === "comment").length;
+
+      const blocker = await pool.connect();
+      let blockerOpen = false;
+      let patchPromise: Promise<Response> | undefined;
+      let removePromise: Promise<Response> | undefined;
+      const waitForLockWaiters = async (expected: number) => {
+        const deadline = Date.now() + 5000;
+        let waiting = 0;
+        while (waiting < expected && Date.now() < deadline) {
+          const result = await pool.query(
+            "SELECT count(*)::int AS count FROM pg_stat_activity WHERE datname = current_database() AND wait_event_type = 'Lock' AND query ILIKE '%counting_sessions%for update%'",
+          );
+          waiting = result.rows[0].count as number;
+          if (waiting < expected) await delay(10);
+        }
+        assert.ok(waiting >= expected, `expected ${expected} request(s) to wait on the session lock; observed ${waiting}`);
+      };
+      try {
+        await blocker.query("BEGIN");
+        blockerOpen = true;
+        await blocker.query("SELECT id FROM counting_sessions WHERE id = $1 FOR UPDATE", [commentRoom.id]);
+
+        patchPromise = fetch(`${base}/api/comments/${created.id}`, {
+          method: "PATCH",
+          headers: { "Content-Type": "application/json", Cookie: cookieHeader(collaboratorJwt) },
+          body: JSON.stringify({ text: "winning concurrent edit" }),
+          signal: AbortSignal.timeout(20000),
+        });
+        await waitForLockWaiters(1);
+        removePromise = fetch(
+          `${base}/api/sessions/${commentRoom.id}/collaborators/${membership.id}`,
+          { method: "DELETE", headers, signal: AbortSignal.timeout(20000) },
+        );
+        await waitForLockWaiters(2);
+        await blocker.query("COMMIT");
+        blockerOpen = false;
+      } finally {
+        if (blockerOpen) await blocker.query("ROLLBACK").catch(() => {});
+        blocker.release();
+        await Promise.allSettled([patchPromise, removePromise].filter(Boolean) as Promise<Response>[]);
+      }
+
+      const [patchResponse, removedResponse] = await Promise.all([patchPromise!, removePromise!]);
+      assert.equal(patchResponse.status, 200);
+      assert.equal(removedResponse.status, 200);
+      const updated = await patchResponse.json() as { id: number; text: string };
+      assert.equal(updated.text, "winning concurrent edit");
+      const [stored] = await db.select().from(comments).where(eq(comments.id, created.id));
+      assert.equal(stored.text, "winning concurrent edit");
+      await ownerObserver.wait(() => ownerObserver.frames.some((frame) =>
+        frame.type === "comment" && (frame as any).comment?.id === created.id &&
+        (frame as any).action === "updated"));
+      assert.equal(
+        ownerObserver.frames.filter((frame) => frame.type === "comment").length,
+        roomCommentEventsBeforeRace + 1,
+        "the edit that holds the session lock first emits one update before revocation",
+      );
+      await editorSocket.wait(() => editorSocket.closed() !== undefined);
+      ownerObserver.socket.close();
+      await ownerObserver.wait(() => ownerObserver.closed() !== undefined);
+    });
 
     await t.test("R1/R3 approved mapped cookie identity joins the exact room, presence and pong", async () => {
       const live = connect(true, owned.id);
