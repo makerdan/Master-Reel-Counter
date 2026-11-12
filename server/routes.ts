@@ -1164,6 +1164,14 @@ export async function registerRoutes(
     await objectStorageClient.bucket(BUCKET_NAME).file(toStorageObjectName(physicalKey)).delete({ ignoreNotFound: true }).catch(() => {});
     await fs.unlink(path.join(UPLOADS_DIR, filename)).catch(() => {});
   };
+  const deleteStorageFileIfUnreferenced = async (key: string): Promise<void> => {
+    try {
+      if (await storage.isStorageKeyReferenced(key)) return;
+      await deleteStorageFile(key);
+    } catch (error) {
+      console.warn("Failed to clean up an unreferenced profile image:", error);
+    }
+  };
 
   const SIDECAR_ENDPOINT = "http://127.0.0.1:1106";
   const putToObjectStorage = async (
@@ -6185,10 +6193,14 @@ export async function registerRoutes(
 
   // Upload user avatar
   app.post("/api/user/profile/avatar", isAuthenticated, upload.single("file"), async (req: any, res) => {
+    let replacementKey: string | undefined;
+    let replacementPersisted = false;
     try {
       if (!req.file) return res.status(400).json({ message: req._rejectedMimetype ? INVALID_IMAGE_CONTENT_MESSAGE : "No file provided" });
       await validateImageContent(req.file.buffer, req.file.mimetype);
       const userId = resolveUserId(req as AuthenticatedRequest);
+      const existingUser = await authStorage.getUser(userId);
+      const previousAvatarKey = existingUser?.customAvatarKey ?? null;
       const resizedBuffer = await sharp(req.file.buffer, {
         failOn: "warning",
         limitInputPixels: IMAGE_DECODE_MAX_PIXELS,
@@ -6200,13 +6212,23 @@ export async function registerRoutes(
         .toBuffer();
       const filename = `avatar-${randomUUID()}.jpg`;
       const avatarKey = `/uploads/${filename}`;
+      replacementKey = avatarKey;
       const objName = toAvatarObjectName(filename);
       const avatarLocalFallback = path.join(UPLOADS_DIR, filename);
       await putToObjectStorage(BUCKET_NAME, objName, resizedBuffer, "image/jpeg", avatarLocalFallback);
-      const { authStorage } = await import("./replit_integrations/auth/storage");
       const user = await authStorage.updateUserAvatar(userId, avatarKey);
+      replacementPersisted = true;
+      if (
+        previousAvatarKey
+        && canonicalPhysicalObjectKey(previousAvatarKey) !== canonicalPhysicalObjectKey(avatarKey)
+      ) {
+        await deleteStorageFileIfUnreferenced(previousAvatarKey);
+      }
       res.json(user);
     } catch (error) {
+      if (replacementKey && !replacementPersisted) {
+        await deleteStorageFileIfUnreferenced(replacementKey);
+      }
       if (error instanceof InvalidImageContentError) {
         return res.status(400).json({ message: INVALID_IMAGE_CONTENT_MESSAGE });
       }
@@ -6233,17 +6255,13 @@ export async function registerRoutes(
   });
 
   app.post("/api/settings/logo", isAuthenticated, upload.single("file"), async (req: any, res) => {
+    let replacementKey: string | undefined;
+    let replacementPersisted = false;
     try {
       if (!req.file) return res.status(400).json({ message: req._rejectedMimetype ? INVALID_IMAGE_CONTENT_MESSAGE : "No file provided" });
       await validateImageContent(req.file.buffer, req.file.mimetype);
       const userId = resolveUserId(req as AuthenticatedRequest);
       const existing = await storage.getUserSettings(userId);
-      if (existing?.companyLogoKey) {
-        const oldObj = toStorageObjectName(existing.companyLogoKey);
-        await objectStorageClient.bucket(BUCKET_NAME).file(oldObj).delete({ ignoreNotFound: true }).catch(() => {});
-        const oldFilename = existing.companyLogoKey.startsWith("/uploads/") ? existing.companyLogoKey.slice("/uploads/".length) : existing.companyLogoKey;
-        await fs.unlink(path.join(UPLOADS_DIR, oldFilename)).catch(() => {});
-      }
       const resizedBuffer = await sharp(req.file.buffer, {
         failOn: "warning",
         limitInputPixels: IMAGE_DECODE_MAX_PIXELS,
@@ -6255,12 +6273,23 @@ export async function registerRoutes(
         .toBuffer();
       const filename = `logo-${randomUUID()}.png`;
       const logoKey = `/uploads/${filename}`;
+      replacementKey = logoKey;
       const objName = toStorageObjectName(logoKey);
       const localFallback = path.join(UPLOADS_DIR, filename);
       await putToObjectStorage(BUCKET_NAME, objName, resizedBuffer, "image/png", localFallback);
       const result = await storage.upsertUserSettings(userId, { companyLogoKey: logoKey });
+      replacementPersisted = true;
+      if (
+        existing?.companyLogoKey
+        && canonicalPhysicalObjectKey(existing.companyLogoKey) !== canonicalPhysicalObjectKey(logoKey)
+      ) {
+        await deleteStorageFileIfUnreferenced(existing.companyLogoKey);
+      }
       res.json(result);
     } catch (error) {
+      if (replacementKey && !replacementPersisted) {
+        await deleteStorageFileIfUnreferenced(replacementKey);
+      }
       if (error instanceof InvalidImageContentError) {
         return res.status(400).json({ message: INVALID_IMAGE_CONTENT_MESSAGE });
       }

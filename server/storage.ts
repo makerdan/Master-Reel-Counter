@@ -356,6 +356,7 @@ export interface IStorage {
    * the second step (registering the photo) within the grace period.
    */
   getAllKnownStorageKeys(): Promise<Set<string>>;
+  isStorageKeyReferenced(key: string): Promise<boolean>;
   getExpiredUploadIntents(olderThanMs: number): Promise<UploadIntent[]>;
   /**
    * Bulk-deletes upload_intents rows by primary-key IDs. Used by the purge
@@ -2966,6 +2967,25 @@ export class DatabaseStorage implements IStorage {
       .where(isNotNull(userSettings.companyLogoKey));
     for (const row of logoRows) if (row.key) keys.add(canonicalPhysicalObjectKey(row.key));
     return keys;
+  }
+
+  async isStorageKeyReferenced(key: string): Promise<boolean> {
+    const aliases = physicalObjectKeyAliases(key);
+    const [photoRows, logoRows, avatarRows] = await Promise.all([
+      db.select({ id: photos.id })
+        .from(photos)
+        .where(inArray(photos.objectStorageKey, aliases))
+        .limit(1),
+      db.select({ userId: userSettings.userId })
+        .from(userSettings)
+        .where(inArray(userSettings.companyLogoKey, aliases))
+        .limit(1),
+      db.select({ id: users.id })
+        .from(users)
+        .where(inArray(users.customAvatarKey, aliases))
+        .limit(1),
+    ]);
+    return photoRows.length > 0 || logoRows.length > 0 || avatarRows.length > 0;
   }
 
   async getExpiredUploadIntents(olderThanMs: number): Promise<UploadIntent[]> {

@@ -7,6 +7,7 @@ import
 
 import assert from "node:assert/strict"
 ;
+import fsPromises from "node:fs/promises";
 import sharp from "sharp";
 import { deflateSync } from "node:zlib";
 import { INVALID_IMAGE_CONTENT_MESSAGE } from "../lib/imageUpload";
@@ -369,6 +370,7 @@ import
 import { buildPublishableKey } from "@clerk/shared/keys";
 import { CLERK_FRONTEND_API_HOST } from "@shared/clerk-config";
 import type { User } from "@shared/models/auth";
+import { users as authUsers } from "@shared/models/auth";
 
 import 
 {
@@ -2852,6 +2854,19 @@ function testPngWithDimensions(width: number, height: number): Buffer {
 
 test("production upload routes validate image content before all persistence and replacement effects", { timeout: 60_000 }, async () => {
   const context = await buildProductionPatchRouteContext();
+  const registeredPhoto = await storage.getPhoto(context.photoId);
+  assert.ok(registeredPhoto?.objectStorageKey);
+  assert.equal(await storage.isStorageKeyReferenced(registeredPhoto.objectStorageKey), true);
+  assert.equal(await storage.isStorageKeyReferenced(`/objects${registeredPhoto.objectStorageKey}`), true);
+  const referenceUserId = `profile-image-reference-${randomUUID()}`;
+  const referencedAvatarKey = `/uploads/${randomUUID()}.jpg`;
+  const referencedLogoKey = `/uploads/${randomUUID()}.png`;
+  await db.insert(authUsers).values({ id: referenceUserId, customAvatarKey: referencedAvatarKey });
+  await storage.upsertUserSettings(referenceUserId, { companyLogoKey: referencedLogoKey });
+  assert.equal(await storage.isStorageKeyReferenced(referencedAvatarKey), true);
+  assert.equal(await storage.isStorageKeyReferenced(`/objects${referencedAvatarKey}`), true);
+  assert.equal(await storage.isStorageKeyReferenced(referencedLogoKey), true);
+  assert.equal(await storage.isStorageKeyReferenced("/uploads/unreferenced-profile-image.png"), false);
   const mutableStorage = storage as any;
   const mutableAuthStorage = authStorage as any;
   const mutableObjectStorage = objectStorageClient as any;
@@ -2859,9 +2874,12 @@ test("production upload routes validate image content before all persistence and
     createUploadIntent: mutableStorage.createUploadIntent,
     getUserSettings: mutableStorage.getUserSettings,
     upsertUserSettings: mutableStorage.upsertUserSettings,
+    isStorageKeyReferenced: mutableStorage.isStorageKeyReferenced,
+    getUser: mutableAuthStorage.getUser,
     updateUserAvatar: mutableAuthStorage.updateUserAvatar,
     bucket: mutableObjectStorage.bucket,
     fetch: globalThis.fetch,
+    writeFile: fsPromises.writeFile,
   };
   const writes: Array<{ objectName: string; contentType: string; bytes: Buffer }> = [];
   const intents: Array<{ key: string; userId: string }> = [];
@@ -2869,9 +2887,19 @@ test("production upload routes validate image content before all persistence and
   const objects = new Map<string, Buffer>();
   const avatarChanges: Array<string | null> = [];
   const logoChanges: Array<string | null> = [];
+  const lifecycle: string[] = [];
+  const retainedKeys = new Set<string>();
   let directUploadCount = 0;
   let avatarKey: string | null = "/uploads/previous-avatar.jpg";
-  let settings: { companyLogoKey: string | null } = { companyLogoKey: null };
+  let settings: { companyLogoKey: string | null } = { companyLogoKey: "/uploads/previous-logo.png" };
+  let failNextStorageWrite = false;
+  let failLocalWrite = false;
+  let failLogoPersistence = false;
+  let failAvatarPersistence = false;
+  let failSharpToBufferCall: number | undefined;
+  let sharpToBufferCalls = 0;
+  const sharpPrototype = Object.getPrototypeOf(sharp(Buffer.from("test")));
+  const originalSharpToBuffer = sharpPrototype.toBuffer;
 
   try {
     mutableStorage.createUploadIntent = async (key: string, userId: string) => {
@@ -2879,23 +2907,56 @@ test("production upload routes validate image content before all persistence and
     };
     mutableStorage.getUserSettings = async () => ({ ...settings });
     mutableStorage.upsertUserSettings = async (_userId: string, patch: { companyLogoKey: string | null }) => {
+      lifecycle.push(`logo-save-attempt:${patch.companyLogoKey}`);
+      if (failLogoPersistence) {
+        failLogoPersistence = false;
+        throw new Error("injected logo persistence failure");
+      }
       settings = { ...settings, ...patch };
       logoChanges.push(settings.companyLogoKey);
+      lifecycle.push(`logo-saved:${settings.companyLogoKey}`);
       return { ...settings };
     };
+    mutableStorage.isStorageKeyReferenced = async (key: string) => {
+      lifecycle.push(`reference-check:${key}`);
+      return key === avatarKey || key === settings.companyLogoKey || retainedKeys.has(key);
+    };
+    mutableAuthStorage.getUser = async (userId: string) => {
+      const existingUser = await originals.getUser.call(mutableAuthStorage, userId);
+      return existingUser ? { ...existingUser, customAvatarKey: avatarKey } : undefined;
+    };
     mutableAuthStorage.updateUserAvatar = async (_userId: string, key: string | null) => {
+      lifecycle.push(`avatar-save-attempt:${key}`);
+      if (failAvatarPersistence) {
+        failAvatarPersistence = false;
+        throw new Error("injected avatar persistence failure");
+      }
       avatarKey = key;
       avatarChanges.push(key);
+      lifecycle.push(`avatar-saved:${key}`);
       return { customAvatarKey: key };
     };
     mutableObjectStorage.bucket = (_bucketName: string) => ({
       file: (objectName: string) => ({
         delete: async () => {
           deletes.push(objectName);
+          lifecycle.push(`delete:${objectName.split("/").at(-1)}`);
           objects.delete(objectName.split("/").at(-1)!);
         },
       }),
     });
+    (fsPromises as any).writeFile = (...args: any[]) => {
+      if (failLocalWrite) return Promise.reject(new Error("injected local storage failure"));
+      return (originals.writeFile as any)(...args);
+    };
+    sharpPrototype.toBuffer = function (...args: any[]) {
+      sharpToBufferCalls++;
+      if (failSharpToBufferCall === sharpToBufferCalls) {
+        failSharpToBufferCall = undefined;
+        return Promise.reject(new Error("injected image processing failure"));
+      }
+      return originalSharpToBuffer.apply(this, args);
+    };
 
     const originalFetch = originals.fetch;
     globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
@@ -2907,6 +2968,10 @@ test("production upload routes validate image content before all persistence and
         });
       }
       if (url === "https://upload-fixture.invalid/object" && init?.method === "PUT") {
+        if (failNextStorageWrite) {
+          failNextStorageWrite = false;
+          return new Response(null, { status: 500 });
+        }
         const body = init.body;
         const bytes = Buffer.isBuffer(body)
           ? Buffer.from(body)
@@ -2942,6 +3007,8 @@ test("production upload routes validate image content before all persistence and
       });
     }
 
+    objects.set("previous-avatar.jpg", Buffer.from("old avatar"));
+    objects.set("previous-logo.png", Buffer.from("old logo"));
     for (const image of validImages) {
       const direct = await postImage("/api/uploads/direct", image.bytes, image.contentType, "not-the-real-type.svg");
       assert.equal(direct.status, 200);
@@ -2960,13 +3027,20 @@ test("production upload routes validate image content before all persistence and
       assert.equal(writes.at(-1)?.contentType, "image/jpeg");
       assert.equal((await sharp(writes.at(-1)!.bytes).metadata()).format, "jpeg");
 
-      settings = { companyLogoKey: null };
       const logo = await postImage("/api/settings/logo", image.bytes, image.contentType, "logo-misleading.webp");
       assert.equal(logo.status, 200);
       assert.match(settings.companyLogoKey!, /^\/uploads\/logo-.*\.png$/);
       assert.equal(writes.at(-1)?.contentType, "image/png");
       assert.equal((await sharp(writes.at(-1)!.bytes).metadata()).format, "png");
     }
+    assert.ok(
+      lifecycle.indexOf(`avatar-saved:${avatarChanges[0]}`) < lifecycle.indexOf("delete:previous-avatar.jpg"),
+      "the new avatar reference is saved before deleting the previous avatar",
+    );
+    assert.ok(
+      lifecycle.indexOf(`logo-saved:${logoChanges[0]}`) < lifecycle.indexOf("delete:previous-logo.png"),
+      "the new logo reference is saved before deleting the previous logo",
+    );
 
     const png = validImages.find(image => image.format === "png")!.bytes;
     const jpeg = validImages.find(image => image.format === "jpeg")!.bytes;
@@ -2984,6 +3058,8 @@ test("production upload routes validate image content before all persistence and
 
     avatarKey = "/uploads/previous-avatar.jpg";
     settings = { companyLogoKey: "/uploads/legacy-logo.png" };
+    const existingAvatar = Buffer.from("existing avatar bytes");
+    objects.set("previous-avatar.jpg", existingAvatar);
     const existingLogo = Buffer.from("existing logo bytes");
     objects.set("legacy-logo.png", existingLogo);
     const before = {
@@ -3014,11 +3090,93 @@ test("production upload routes validate image content before all persistence and
     assert.equal(logoChanges.length, before.logoChanges, "rejected logos do not update settings");
     assert.equal(deletes.length, before.deletes, "rejected logos do not delete the existing object");
     assert.deepEqual([...objects.entries()], before.objects, "existing stored logo bytes remain unchanged");
+
+    const validImage = validImages[0];
+    for (const route of ["/api/user/profile/avatar", "/api/settings/logo"]) {
+      const oldAvatarKey: string | null = avatarKey;
+      const oldLogoKey: string | null = settings.companyLogoKey;
+      sharpToBufferCalls = 0;
+      failSharpToBufferCall = 2;
+      const response = await postImage(route, validImage.bytes, validImage.contentType, "processing-failure.png");
+      assert.equal(response.status, 500, `processing failure at ${route}`);
+      assert.equal(avatarKey, oldAvatarKey, `processing failure preserves the avatar at ${route}`);
+      assert.equal(settings.companyLogoKey, oldLogoKey, `processing failure preserves the logo at ${route}`);
+      assert.equal(failSharpToBufferCall, undefined, `processing failure was injected at ${route}`);
+      assert.deepEqual(objects.get("previous-avatar.jpg"), existingAvatar);
+      assert.deepEqual(objects.get("legacy-logo.png"), existingLogo);
+    }
+
+    for (const route of ["/api/user/profile/avatar", "/api/settings/logo"]) {
+      const oldAvatarKey: string | null = avatarKey;
+      const oldLogoKey: string | null = settings.companyLogoKey;
+      const deleteCount = deletes.length;
+      failNextStorageWrite = true;
+      failLocalWrite = true;
+      const response = await postImage(route, validImage.bytes, validImage.contentType, "storage-failure.png");
+      failLocalWrite = false;
+      assert.equal(response.status, 500, `storage failure at ${route}`);
+      assert.equal(avatarKey, oldAvatarKey, `storage failure preserves the avatar at ${route}`);
+      assert.equal(settings.companyLogoKey, oldLogoKey, `storage failure preserves the logo at ${route}`);
+      assert.deepEqual(objects.get("previous-avatar.jpg"), existingAvatar);
+      assert.deepEqual(objects.get("legacy-logo.png"), existingLogo);
+      assert.ok(deletes.length > deleteCount, `failed replacement storage is cleaned up at ${route}`);
+      assert.ok(
+        !deletes.slice(deleteCount).some(key => key.endsWith(oldAvatarKey!.split("/").at(-1)!))
+        && !deletes.slice(deleteCount).some(key => key.endsWith(oldLogoKey!.split("/").at(-1)!)),
+        `existing profile images are not deleted after storage failure at ${route}`,
+      );
+    }
+
+    for (const route of ["/api/user/profile/avatar", "/api/settings/logo"]) {
+      const oldAvatarKey: string | null = avatarKey;
+      const oldLogoKey: string | null = settings.companyLogoKey;
+      const deleteCount = deletes.length;
+      if (route.includes("avatar")) failAvatarPersistence = true;
+      else failLogoPersistence = true;
+      const response = await postImage(route, validImage.bytes, validImage.contentType, "persistence-failure.png");
+      assert.equal(response.status, 500, `persistence failure at ${route}`);
+      assert.equal(avatarKey, oldAvatarKey, `persistence failure preserves the avatar at ${route}`);
+      assert.equal(settings.companyLogoKey, oldLogoKey, `persistence failure preserves the logo at ${route}`);
+      assert.deepEqual(objects.get("previous-avatar.jpg"), existingAvatar);
+      assert.deepEqual(objects.get("legacy-logo.png"), existingLogo);
+      assert.ok(deletes.length > deleteCount, `unreferenced replacement is cleaned up at ${route}`);
+      assert.ok(
+        !deletes.slice(deleteCount).some(key => key.endsWith(oldAvatarKey!.split("/").at(-1)!))
+        && !deletes.slice(deleteCount).some(key => key.endsWith(oldLogoKey!.split("/").at(-1)!)),
+        `existing profile images are not deleted after persistence failure at ${route}`,
+      );
+    }
+
+    const sharedAvatarKey = "/uploads/shared-avatar.jpg";
+    const sharedLogoKey = "/uploads/shared-logo.png";
+    avatarKey = sharedAvatarKey;
+    settings = { companyLogoKey: sharedLogoKey };
+    retainedKeys.add(sharedAvatarKey);
+    retainedKeys.add(sharedLogoKey);
+    const sharedAvatar = Buffer.from("shared avatar");
+    const sharedLogo = Buffer.from("shared logo");
+    objects.set("shared-avatar.jpg", sharedAvatar);
+    objects.set("shared-logo.png", sharedLogo);
+    const sharedDeleteCount = deletes.length;
+    const avatarReplacement = await postImage("/api/user/profile/avatar", validImage.bytes, validImage.contentType, "shared-avatar-replacement.png");
+    assert.equal(avatarReplacement.status, 200);
+    const logoReplacement = await postImage("/api/settings/logo", validImage.bytes, validImage.contentType, "shared-logo-replacement.png");
+    assert.equal(logoReplacement.status, 200);
+    assert.ok(!deletes.slice(sharedDeleteCount).some(key => key.endsWith("shared-avatar.jpg")), "shared avatar objects are retained");
+    assert.ok(!deletes.slice(sharedDeleteCount).some(key => key.endsWith("shared-logo.png")), "shared logo objects are retained");
+    assert.deepEqual(objects.get("shared-avatar.jpg"), sharedAvatar);
+    assert.deepEqual(objects.get("shared-logo.png"), sharedLogo);
+    assert.ok(!deletes.slice(sharedDeleteCount).some(key => key.endsWith(avatarKey!.split("/").at(-1)!)), "replacement avatar remains referenced");
+    assert.ok(!deletes.slice(sharedDeleteCount).some(key => key.endsWith(settings.companyLogoKey!.split("/").at(-1)!)), "replacement logo remains referenced");
   } finally {
     globalThis.fetch = originals.fetch;
+    (fsPromises as any).writeFile = originals.writeFile;
+    sharpPrototype.toBuffer = originalSharpToBuffer;
     mutableStorage.createUploadIntent = originals.createUploadIntent;
     mutableStorage.getUserSettings = originals.getUserSettings;
     mutableStorage.upsertUserSettings = originals.upsertUserSettings;
+    mutableStorage.isStorageKeyReferenced = originals.isStorageKeyReferenced;
+    mutableAuthStorage.getUser = originals.getUser;
     mutableAuthStorage.updateUserAvatar = originals.updateUserAvatar;
     mutableObjectStorage.bucket = originals.bucket;
     await context.cleanup();
