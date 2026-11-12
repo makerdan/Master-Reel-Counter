@@ -9,7 +9,7 @@ import sharp from "sharp";
 import { clerk as clerkTesting, setupClerkTestingToken } from "@clerk/testing/playwright";
 import { parsePublishableKey } from "@clerk/shared/keys";
 import type { APIRequestContext, BrowserContext, Page, Response } from "@playwright/test";
-import { BASE_URL, test, expect, createSessionViaApi } from "./fixtures";
+import { BASE_URL, test, expect, createEntryViaApi, createSessionViaApi } from "./fixtures";
 
 type SavedPhoto = {
   id: number;
@@ -171,6 +171,57 @@ async function editPhotoNotes(
   await editor.press("Tab");
   const response = await saveResponse;
   expect(response.ok(), `photo note save returned ${response.status()}`).toBe(true);
+}
+
+async function editPhotoNotesWithOverlap(
+  pages: [Page, Page],
+  photoId: number,
+  notes: [string, string],
+): Promise<void> {
+  let arrivals = 0;
+  let releaseArrival!: () => void;
+  let releaseFirst!: () => void;
+  let releaseSecond!: () => void;
+  const bothArrived = new Promise<void>(resolve => { releaseArrival = resolve; });
+  const firstGate = new Promise<void>(resolve => { releaseFirst = resolve; });
+  const secondGate = new Promise<void>(resolve => { releaseSecond = resolve; });
+  const routePattern = `**/api/photos/${photoId}`;
+
+  await Promise.all(pages.map(async (page, index) => {
+    const editor = page.getByTestId(`textarea-strip-notes-${photoId}`);
+    if (!(await editor.isVisible().catch(() => false))) {
+      await page.getByTestId(`button-strip-notes-${photoId}`).click();
+    }
+    await page.route(routePattern, async route => {
+      if (route.request().method() !== "PATCH") {
+        await route.continue();
+        return;
+      }
+      arrivals++;
+      if (arrivals === 2) releaseArrival();
+      await bothArrived;
+      await (index === 0 ? firstGate : secondGate);
+      await route.continue();
+    });
+  }));
+
+  const firstSave = editPhotoNotes(pages[0], photoId, notes[0]);
+  const secondSave = editPhotoNotes(pages[1], photoId, notes[1]);
+  try {
+    await expect.poll(() => arrivals, {
+      message: "both collaborators' note saves must reach the controlled overlap barrier",
+      timeout: 20_000,
+    }).toBe(2);
+    releaseFirst();
+    await firstSave;
+    releaseSecond();
+    await secondSave;
+  } finally {
+    releaseArrival();
+    releaseFirst();
+    releaseSecond();
+    await Promise.all(pages.map(page => page.unroute(routePattern)));
+  }
 }
 
 async function addEntryFromPhotoPin(
@@ -473,6 +524,114 @@ test("two collaborators overlap Mobile Flow uploads and preserve shared photo an
       timeout: 20_000,
     }).toBeGreaterThan(ownerPhotoReadBaseline);
 
+    await Promise.all([
+      openTab(ownerPage, "tab-strip-mode"),
+      openTab(collaboratorPage, "tab-strip-mode"),
+    ]);
+    const concurrentNotes = [
+      "owner overlapping note save",
+      "editor overlapping note save",
+    ] as const;
+    const noteReadBaselines = [...photoReadCounts];
+    await editPhotoNotesWithOverlap(
+      [ownerPage, collaboratorPage],
+      ownerPhoto!.id,
+      [concurrentNotes[0], concurrentNotes[1]],
+    );
+    await Promise.all([0, 1].map(index => expect.poll(() => photoReadCounts[index], {
+      message: `client ${index + 1} should refetch the photo after overlapping note saves`,
+      timeout: 20_000,
+    }).toBeGreaterThan(noteReadBaselines[index]!)));
+    for (const clientRequest of [ownerRequest, secondContext.request]) {
+      const realtimePhotos = await readAndSortPhotos(clientRequest, session.id);
+      expect(realtimePhotos.find(photo => photo.id === ownerPhoto!.id)?.notes)
+        .toBe(concurrentNotes[1]);
+    }
+
+    const ownerPinEntry = await createEntryViaApi(ownerRequest, session.id, {
+      aisle: ownerPhoto!.aisle,
+      section: ownerPhoto!.section,
+      category: "CONCURRENT-OWNER-PIN",
+      photoId: ownerPhoto!.id,
+    });
+    const collaboratorPinEntry = await createEntryViaApi(secondContext.request, session.id, {
+      aisle: ownerPhoto!.aisle,
+      section: ownerPhoto!.section,
+      category: "CONCURRENT-EDITOR-PIN",
+      photoId: ownerPhoto!.id,
+    });
+    const concurrentPinBodies = [
+      {
+        photoId: ownerPhoto!.id,
+        entryId: ownerPinEntry.id,
+        draftClientId: `concurrent-owner-${Date.now()}`,
+        label: "CONCURRENT-OWNER-PIN",
+        xPercent: 23.25,
+        yPercent: 71.5,
+        reelCount: 1,
+      },
+      {
+        photoId: ownerPhoto!.id,
+        entryId: collaboratorPinEntry.id,
+        draftClientId: `concurrent-editor-${Date.now()}`,
+        label: "CONCURRENT-EDITOR-PIN",
+        xPercent: 76.75,
+        yPercent: 28.5,
+        reelCount: 1,
+      },
+    ] as const;
+    let pinRequestsStarted = 0;
+    let releasePinArrival!: () => void;
+    let releasePinRequests!: () => void;
+    const bothPinRequestsStarted = new Promise<void>(resolve => { releasePinArrival = resolve; });
+    const pinRequestGate = new Promise<void>(resolve => { releasePinRequests = resolve; });
+    const pinRoute = `**/api/photos/${ownerPhoto!.id}/pins`;
+    await Promise.all([ownerPage, collaboratorPage].map(page => page.route(pinRoute, async route => {
+      if (route.request().method() !== "POST") {
+        await route.continue();
+        return;
+      }
+      pinRequestsStarted++;
+      if (pinRequestsStarted === 2) releasePinArrival();
+      await bothPinRequestsStarted;
+      await pinRequestGate;
+      await route.continue();
+    })));
+    const pinWrites = [ownerPage, collaboratorPage].map(async (clientPage, index) =>
+      clientPage.evaluate(async ({ photoId, body }) => {
+        const response = await fetch(`/api/photos/${photoId}/pins`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(body),
+        });
+        return { status: response.status, body: await response.json() };
+      }, { photoId: ownerPhoto!.id, body: concurrentPinBodies[index]! }));
+    let createdPins: Array<Awaited<(typeof pinWrites)[number]>>;
+    try {
+      await expect.poll(() => pinRequestsStarted, {
+        message: "both collaborators' pin saves must wait at the same-photo overlap barrier",
+        timeout: 20_000,
+      }).toBe(2);
+      releasePinRequests();
+      createdPins = await Promise.all(pinWrites);
+    } finally {
+      releasePinArrival();
+      releasePinRequests();
+      await Promise.all([ownerPage, collaboratorPage].map(page => page.unroute(pinRoute)));
+    }
+    for (const [index, result] of createdPins.entries()) {
+      expect(result.status, `collaborator ${index + 1} pin save should succeed`).toBe(200);
+      expect(result.body).toMatchObject({
+        photoId: ownerPhoto!.id,
+        entryId: index === 0 ? ownerPinEntry.id : collaboratorPinEntry.id,
+        draftClientId: concurrentPinBodies[index]!.draftClientId,
+        label: concurrentPinBodies[index]!.label,
+        xPercent: concurrentPinBodies[index]!.xPercent,
+        yPercent: concurrentPinBodies[index]!.yPercent,
+      });
+    }
+    const concurrentPinIds = createdPins.map(result => (result.body as { id: number }).id);
+
     const savedPhotos = await readAndSortPhotos(ownerRequest, session.id);
     const collaboratorSavedPhotos = await readAndSortPhotos(secondContext.request, session.id);
     expect(collaboratorSavedPhotos).toEqual(savedPhotos);
@@ -487,7 +646,7 @@ test("two collaborators overlap Mobile Flow uploads and preserve shared photo an
       height: 29,
       aisle: "A-OWNER",
       section: "011",
-      notes: firstNote,
+      notes: concurrentNotes[1],
     });
     expect(savedPhotos.find(photo => photo.id === collaboratorPhoto!.id)).toMatchObject({
       id: collaboratorPhoto!.id,
@@ -506,19 +665,37 @@ test("two collaborators overlap Mobile Flow uploads and preserve shared photo an
       ownerRequest,
       `/api/sessions/${session.id}/entries`,
     );
-    const savedPins = await readJson<Array<{ id: number; photoId: number; entryId: number | null }>>(
+    const savedPins = await readJson<Array<{
+      id: number;
+      photoId: number;
+      entryId: number | null;
+      draftClientId: string | null;
+      label: string | null;
+      xPercent: number;
+      yPercent: number;
+    }>>(
       ownerRequest,
       `/api/sessions/${session.id}/pins`,
     );
-    expect(savedEntries).toHaveLength(2);
-    expect(new Set(savedEntries.map(entry => entry.id)).size).toBe(2);
-    expect(new Set(savedPins.map(pin => pin.id)).size).toBe(2);
-    expect(savedEntries.map(entry => entry.userId).sort()).toEqual(
-      [ownerIdentity.id, collaboratorIdentity].sort(),
-    );
-    expect(savedPins.map(pin => pin.photoId).sort((a, b) => a - b)).toEqual(
-      [...photoIds].sort((a, b) => a - b),
-    );
+    expect(savedEntries).toHaveLength(4);
+    expect(new Set(savedEntries.map(entry => entry.id)).size).toBe(4);
+    expect(new Set(savedPins.map(pin => pin.id)).size).toBe(4);
+    expect(savedEntries.filter(entry => entry.id === ownerPinEntry.id)[0]?.userId).toBe(ownerIdentity.id);
+    expect(savedEntries.filter(entry => entry.id === collaboratorPinEntry.id)[0]?.userId).toBe(collaboratorIdentity);
+    const samePhotoConcurrentPins = savedPins.filter(pin => concurrentPinIds.includes(pin.id));
+    expect(samePhotoConcurrentPins).toHaveLength(2);
+    for (const expectedPin of concurrentPinBodies) {
+      expect(samePhotoConcurrentPins).toContainEqual(expect.objectContaining({
+        photoId: ownerPhoto!.id,
+        entryId: expectedPin.entryId,
+        draftClientId: expectedPin.draftClientId,
+        label: expectedPin.label,
+        xPercent: expectedPin.xPercent,
+        yPercent: expectedPin.yPercent,
+      }));
+    }
+    expect(samePhotoConcurrentPins.every(pin => pin.photoId === ownerPhoto!.id)).toBe(true);
+    expect(savedPins).toHaveLength(4);
     expect(savedPins.every(pin => savedEntries.some(entry =>
       entry.id === pin.entryId && entry.photoId === pin.photoId,
     ))).toBe(true);
@@ -537,9 +714,14 @@ test("two collaborators overlap Mobile Flow uploads and preserve shared photo an
     ]);
     await Promise.all([
       expectStripImages(ownerPage, photoIds),
-      expect(collaboratorPage.getByTestId("tab-photo-mode")).toHaveAttribute("data-state", "active"),
-      expectPhotoModeImage(collaboratorPage),
+      expectStripImages(collaboratorPage, photoIds),
     ]);
+    for (const photo of savedPhotos) {
+      await Promise.all([
+        expectStripNote(ownerPage, photo.id, photo.notes),
+        expectStripNote(collaboratorPage, photo.id, photo.notes),
+      ]);
+    }
 
     for (const [clientPage, identityId] of [
       [ownerPage, ownerIdentity.id],
@@ -551,7 +733,15 @@ test("two collaborators overlap Mobile Flow uploads and preserve shared photo an
         clientPage.context().request,
         `/api/sessions/${session.id}/entries`,
       );
-      const pins = await readJson<Array<{ id: number; photoId: number; entryId: number | null }>>(
+      const pins = await readJson<Array<{
+        id: number;
+        photoId: number;
+        entryId: number | null;
+        draftClientId: string | null;
+        label: string | null;
+        xPercent: number;
+        yPercent: number;
+      }>>(
         clientPage.context().request,
         `/api/sessions/${session.id}/pins`,
       );
@@ -560,9 +750,10 @@ test("two collaborators overlap Mobile Flow uploads and preserve shared photo an
       expect(entries.some(entry => entry.userId === identityId)).toBe(true);
     }
 
-    await expectPhotoModeImage(ownerPage);
-    await openTab(collaboratorPage, "tab-strip-mode");
-    await expectStripImages(collaboratorPage, photoIds);
+    await Promise.all([
+      expectPhotoModeImage(ownerPage),
+      expectPhotoModeImage(collaboratorPage),
+    ]);
     const photoOrder = [...savedPhotos].sort((a, b) =>
       a.aisle.localeCompare(b.aisle) ||
       Number.parseInt(a.section, 10) - Number.parseInt(b.section, 10) ||
@@ -576,11 +767,18 @@ test("two collaborators overlap Mobile Flow uploads and preserve shared photo an
       await expect(ownerPage.locator('[data-testid^="pin-committed-"]')).toHaveCount(
         savedPins.filter(pin => pin.photoId === photo.id).length,
       );
+      for (const pin of samePhotoConcurrentPins.filter(candidate => candidate.photoId === photo.id)) {
+        const marker = ownerPage.getByTestId(`pin-committed-committed-${pin.id}`);
+        await expect(marker).toBeVisible();
+        await expect.poll(() => marker.evaluate(element => ({
+          left: (element as HTMLElement).style.left,
+          top: (element as HTMLElement).style.top,
+        }))).toEqual({
+          left: `${pin.xPercent}%`,
+          top: `${pin.yPercent}%`,
+        });
+      }
     }
-    for (const photo of savedPhotos) {
-      await expectStripNote(collaboratorPage, photo.id, photo.notes);
-    }
-    await expectPhotoModeImage(collaboratorPage);
     for (const [index, photo] of photoOrder.entries()) {
       if (index > 0) {
         await collaboratorPage.getByTestId("button-next-photo").click();
@@ -590,8 +788,31 @@ test("two collaborators overlap Mobile Flow uploads and preserve shared photo an
       await expect(collaboratorPage.locator('[data-testid^="pin-committed-"]')).toHaveCount(
         savedPins.filter(pin => pin.photoId === photo.id).length,
       );
+      for (const pin of samePhotoConcurrentPins.filter(candidate => candidate.photoId === photo.id)) {
+        const marker = collaboratorPage.getByTestId(`pin-committed-committed-${pin.id}`);
+        await expect(marker).toBeVisible();
+        await expect.poll(() => marker.evaluate(element => ({
+          left: (element as HTMLElement).style.left,
+          top: (element as HTMLElement).style.top,
+        }))).toEqual({
+          left: `${pin.xPercent}%`,
+          top: `${pin.yPercent}%`,
+        });
+      }
     }
 
+    observations.concurrentSamePhotoEdits = {
+      noteConflict: "last successful PATCH wins; writes were released owner first, editor second",
+      finalNote: concurrentNotes[1],
+      pinIds: concurrentPinIds,
+      pinClientIds: concurrentPinBodies.map(pin => pin.draftClientId),
+      pinPositions: concurrentPinBodies.map(pin => ({
+        xPercent: pin.xPercent,
+        yPercent: pin.yPercent,
+      })),
+      entryIds: [ownerPinEntry.id, collaboratorPinEntry.id],
+      realtimePhotoReadCounts: [...photoReadCounts],
+    };
     observations.persisted = {
       photoIds: savedPhotos.map(photo => photo.id),
       pinIds: savedPins.map(pin => pin.id),
