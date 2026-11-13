@@ -20,10 +20,13 @@
 import { test, describe, after } from "node:test";
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
+import express from "express";
+import http from "node:http";
 
 import {
   executePhotoDeletion,
   executeSessionPhotoFileCleanup,
+  registerRoutes,
   resolveLocalUploadPath,
   type PhotoDeletionDeps,
 } from "../routes.js";
@@ -32,6 +35,8 @@ import { db, pool } from "../db.js";
 import { countingSessions, photos, uploadIntents } from "@shared/schema";
 import { eq } from "drizzle-orm";
 import { canonicalPhysicalObjectKey } from "../replit_integrations/object_storage/index.js";
+import { authStorage } from "../replit_integrations/auth/storage.js";
+import { objectStorageClient } from "../replit_integrations/object_storage/objectStorageClient.mjs";
 
 // ---------------------------------------------------------------------------
 // Scenario 1: DB failure — storage must NOT be called
@@ -239,10 +244,6 @@ describe("executePhotoDeletion — storage failure after successful DB delete", 
     }
   }
 
-  after(async () => {
-    await pool.end().catch(() => {});
-  });
-
   test("ordinary deletion issues no restore proof; keep-file deletion binds proof to the authenticated deleter", async () => {
     await withPhotoFixture("no-restore-proof", async ({ photo }) => {
       await storage.deletePhoto(photo.id);
@@ -400,4 +401,267 @@ describe("executePhotoDeletion — storage failure after successful DB delete", 
       );
     });
   });
+});
+
+type PhotoDeleteRouteFixture = {
+  userId: string;
+  sessionId: number;
+  photo: { id: number; userId: string; objectStorageKey: string };
+};
+
+type DeletedObjectCall = { bucketName: string; objectName: string };
+
+type PhotoDeleteRouteContext = {
+  baseUrl: string;
+  deletedObjects: DeletedObjectCall[];
+  waitForActivityLogs: () => Promise<void>;
+  cleanup: () => Promise<void>;
+};
+
+async function createPhotoDeleteRouteFixture(
+  userId: string,
+  objectStorageKey: string,
+): Promise<PhotoDeleteRouteFixture> {
+  const [session] = await db.insert(countingSessions).values({
+    userId,
+    name: `__photo-delete-route-${randomUUID()}__`,
+  }).returning();
+  try {
+    const [photo] = await db.insert(photos).values({
+      sessionId: session.id,
+      userId,
+      objectStorageKey,
+    }).returning();
+    return { userId, sessionId: session.id, photo };
+  } catch (error) {
+    await db.delete(countingSessions).where(eq(countingSessions.id, session.id)).catch(() => {});
+    throw error;
+  }
+}
+
+async function cleanupPhotoDeleteRouteFixture(fixture: PhotoDeleteRouteFixture): Promise<void> {
+  await db.delete(countingSessions)
+    .where(eq(countingSessions.id, fixture.sessionId))
+    .catch(() => {});
+}
+
+async function buildPhotoDeleteRouteContext(userIds: string[]): Promise<PhotoDeleteRouteContext> {
+  const app = express();
+  app.use(express.json());
+
+  const testUsers = new Map(userIds.map((id) => [id, {
+    id,
+    approved: true,
+    rejected: false,
+    role: "User" as const,
+    capabilities: {
+      session_create: true,
+      session_delete: true,
+      exports: true,
+      photo_management: true,
+      ai_scanning: true,
+      collaborator_management: true,
+      statistics: true,
+      account_settings: true,
+    },
+  }]));
+  const originalGetUserByClerkUserId = authStorage.getUserByClerkUserId;
+  const originalGetUser = authStorage.getUser;
+  const originalCreateActivityLog = storage.createActivityLog;
+  const originalBucket = (objectStorageClient as any).bucket;
+  const pendingActivityLogs = new Set<Promise<unknown>>();
+  const deletedObjects: DeletedObjectCall[] = [];
+  let server: http.Server | undefined;
+  let methodsPatched = false;
+  let cleanedUp = false;
+
+  const waitForActivityLogs = async () => {
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    while (pendingActivityLogs.size > 0) {
+      await Promise.allSettled([...pendingActivityLogs]);
+    }
+  };
+
+  const cleanup = async () => {
+    if (cleanedUp) return;
+    cleanedUp = true;
+    try {
+      if (server?.listening) {
+        await new Promise<void>((resolve, reject) => {
+          server!.close((error) => error ? reject(error) : resolve());
+        });
+      }
+      await waitForActivityLogs();
+    } finally {
+      if (methodsPatched) {
+        authStorage.getUserByClerkUserId = originalGetUserByClerkUserId;
+        authStorage.getUser = originalGetUser;
+        storage.createActivityLog = originalCreateActivityLog;
+        (objectStorageClient as any).bucket = originalBucket;
+        methodsPatched = false;
+      }
+    }
+  };
+
+  try {
+    methodsPatched = true;
+    authStorage.getUserByClerkUserId = async (clerkUserId: string) =>
+      testUsers.get(clerkUserId) as any
+        ?? originalGetUserByClerkUserId.call(authStorage, clerkUserId);
+    authStorage.getUser = async (userId: string) =>
+      testUsers.get(userId) as any
+        ?? originalGetUser.call(authStorage, userId);
+    storage.createActivityLog = (log) => {
+      const pending = originalCreateActivityLog.call(storage, log);
+      pendingActivityLogs.add(pending);
+      pending.then(
+        () => pendingActivityLogs.delete(pending),
+        () => pendingActivityLogs.delete(pending),
+      );
+      return pending;
+    };
+    (objectStorageClient as any).bucket = (bucketName: string) => ({
+      file: (objectName: string) => ({
+        delete: async () => {
+          deletedObjects.push({ bucketName, objectName });
+        },
+      }),
+    });
+
+    app.use((req, _res, next) => {
+      const userId = req.headers["x-test-identity"] as string | undefined;
+      (req as any).auth = Object.assign(
+        () => ({
+          userId: userId ?? null,
+          sessionClaims: userId ? { sub: userId } : null,
+          tokenType: "session_token",
+        }),
+        { [Symbol.for("@clerk/express.auth")]: true },
+      );
+      next();
+    });
+
+    server = http.createServer(app);
+    await registerRoutes(server, app);
+    await new Promise<void>((resolve, reject) => {
+      server!.once("error", reject);
+      server!.listen(0, "127.0.0.1", () => resolve());
+    });
+    const address = server.address();
+    assert.ok(address && typeof address !== "string");
+    return {
+      baseUrl: `http://127.0.0.1:${address.port}`,
+      deletedObjects,
+      waitForActivityLogs,
+      cleanup,
+    };
+  } catch (error) {
+    await cleanup();
+    throw error;
+  }
+}
+
+async function deletePhotoRequest(
+  baseUrl: string,
+  photoId: number,
+  userId: string,
+): Promise<{ status: number; body: any }> {
+  const response = await fetch(`${baseUrl}/api/photos/${photoId}`, {
+    method: "DELETE",
+    headers: { "x-test-identity": userId },
+    signal: AbortSignal.timeout(15000),
+  });
+  return { status: response.status, body: await response.json() };
+}
+
+test("mounted authenticated photo DELETE authorizes ownership and removes its row and object", {
+  timeout: 60000,
+}, async () => {
+  const ownerId = `photo-delete-route-owner-${randomUUID()}`;
+  const otherId = `photo-delete-route-other-${randomUUID()}`;
+  const context = await buildPhotoDeleteRouteContext([ownerId, otherId]);
+  const objectKey = `/uploads/${randomUUID()}.jpg`;
+  let fixture: PhotoDeleteRouteFixture | undefined;
+  try {
+    fixture = await createPhotoDeleteRouteFixture(ownerId, objectKey);
+
+    const denied = await deletePhotoRequest(context.baseUrl, fixture.photo.id, otherId);
+    assert.equal(denied.status, 404);
+    assert.deepEqual(denied.body, { message: "Photo not found" });
+    assert.ok(await storage.getPhoto(fixture.photo.id), "a different account cannot delete the photo row");
+    assert.deepEqual(context.deletedObjects, [], "unauthorized deletion must not remove the storage object");
+
+    const deleted = await deletePhotoRequest(context.baseUrl, fixture.photo.id, ownerId);
+    assert.equal(deleted.status, 200);
+    assert.deepEqual(deleted.body, { success: true });
+    await context.waitForActivityLogs();
+    assert.equal(await storage.getPhoto(fixture.photo.id), undefined, "the owned photo row is removed");
+    assert.equal(context.deletedObjects.length, 1, "the owned object is cleaned up exactly once");
+    const ownedCleanup = context.deletedObjects[0] as DeletedObjectCall | undefined;
+    assert.ok(ownedCleanup);
+    assert.ok(
+      ownedCleanup.objectName.endsWith(objectKey.slice("/uploads".length)),
+      "cleanup targets the owned physical object",
+    );
+  } finally {
+    if (fixture) {
+      await context.waitForActivityLogs();
+      await cleanupPhotoDeleteRouteFixture(fixture);
+    }
+    await context.cleanup();
+  }
+});
+
+test("concurrent photo DELETE requests isolate distinct objects and preserve aliased references", {
+  timeout: 60000,
+}, async () => {
+  const firstOwnerId = `photo-delete-concurrent-a-${randomUUID()}`;
+  const secondOwnerId = `photo-delete-concurrent-b-${randomUUID()}`;
+  const retainedOwnerId = `photo-delete-concurrent-retained-${randomUUID()}`;
+  const context = await buildPhotoDeleteRouteContext([firstOwnerId, secondOwnerId]);
+  const distinctKey = `/uploads/${randomUUID()}-distinct.jpg`;
+  const sharedName = `${randomUUID()}-shared.jpg`;
+  const sharedAliasKey = `/objects/uploads/${sharedName}`;
+  const retainedSharedKey = `/uploads/${sharedName}`;
+  const fixtures: PhotoDeleteRouteFixture[] = [];
+  try {
+    fixtures.push(await createPhotoDeleteRouteFixture(firstOwnerId, distinctKey));
+    fixtures.push(await createPhotoDeleteRouteFixture(secondOwnerId, sharedAliasKey));
+    fixtures.push(await createPhotoDeleteRouteFixture(retainedOwnerId, retainedSharedKey));
+
+    const [firstResponse, secondResponse] = await Promise.all([
+      deletePhotoRequest(context.baseUrl, fixtures[0].photo.id, firstOwnerId),
+      deletePhotoRequest(context.baseUrl, fixtures[1].photo.id, secondOwnerId),
+    ]);
+    assert.equal(firstResponse.status, 200);
+    assert.deepEqual(firstResponse.body, { success: true });
+    assert.equal(secondResponse.status, 200);
+    assert.deepEqual(secondResponse.body, { success: true });
+    await context.waitForActivityLogs();
+
+    assert.equal(await storage.getPhoto(fixtures[0].photo.id), undefined, "the first account's intended row is removed");
+    assert.equal(await storage.getPhoto(fixtures[1].photo.id), undefined, "the second account's intended row is removed");
+    const retained = await storage.getPhoto(fixtures[2].photo.id);
+    assert.equal(retained?.userId, retainedOwnerId, "the unrelated account's aliased reference remains");
+    assert.equal(retained?.objectStorageKey, retainedSharedKey);
+
+    assert.equal(context.deletedObjects.length, 1, "only the exclusively owned physical object is removed");
+    assert.ok(
+      context.deletedObjects[0].objectName.endsWith(distinctKey.slice("/uploads".length)),
+      "the distinct object belonging only to the first account is removed",
+    );
+    assert.equal(
+      context.deletedObjects.some((call) => call.objectName.endsWith(`uploads/${sharedName}`)),
+      false,
+      "the shared object is retained when another account references its legacy alias",
+    );
+  } finally {
+    await context.waitForActivityLogs();
+    await Promise.all(fixtures.map(cleanupPhotoDeleteRouteFixture));
+    await context.cleanup();
+  }
+});
+
+after(async () => {
+  await pool.end().catch(() => {});
 });
