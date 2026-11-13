@@ -6,6 +6,12 @@ import { fileURLToPath } from "node:url";
 import { Client } from "pg";
 import { assertIsolatedReleaseDatabase } from "./release-schema-preflight.mjs";
 
+const DEFAULT_TIMEOUTS = Object.freeze({
+  connection: 5_000,
+  query: 10_000,
+  shutdown: 2_000,
+});
+
 function databaseUrlWithName(urlString, databaseName) {
   const url = new URL(urlString);
   url.pathname = `/${encodeURIComponent(databaseName)}`;
@@ -16,11 +22,67 @@ function quoteIdentifier(identifier) {
   return `"${identifier.replaceAll('"', '""')}"`;
 }
 
-function safeFailure(action, error) {
+function safeFailure(action, error, cleanupErrors = []) {
   const code = typeof error?.code === "string" ? ` (${error.code})` : "";
+  const cleanup = cleanupErrors.length
+    ? ` Cleanup also failed: ${cleanupErrors.map((cleanupError) => {
+      if (cleanupError.message?.startsWith("Managed Clerk release could not ")) {
+        return cleanupError.message;
+      }
+      const cleanupCode = typeof cleanupError.code === "string" ? ` (${cleanupError.code})` : "";
+      return `Temporary database cleanup failed${cleanupCode}.`;
+    }).join("; ")}`
+    : "";
   return new Error(
-    `Managed Clerk release could not ${action}${code}. Verify that DATABASE_URL is a PostgreSQL credential with permission to create and drop temporary databases. No publishing data was used.`,
+    `Managed Clerk release could not ${action}${code}.${cleanup} Verify that DATABASE_URL is a PostgreSQL credential with permission to create and drop temporary databases. No publishing data was used.`,
   );
+}
+
+function timeoutError(action) {
+  const error = new Error(`Timed out while attempting to ${action}`);
+  error.code = "ETIMEDOUT";
+  return error;
+}
+
+function destroyClientConnection(client) {
+  client.connection?.stream?.destroy();
+}
+
+async function callClientWithin(client, method, timeoutMs, action, ...args) {
+  let timer;
+  const operation = Promise.resolve().then(() => client[method](...args));
+  try {
+    return await Promise.race([
+      operation,
+      new Promise((_, reject) => {
+        timer = setTimeout(() => {
+          destroyClientConnection(client);
+          reject(timeoutError(action));
+        }, timeoutMs);
+      }),
+    ]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+function clientOptions(connectionString, timeouts) {
+  return {
+    connectionString,
+    connectionTimeoutMillis: timeouts.connection,
+    query_timeout: timeouts.query,
+    statement_timeout: timeouts.query,
+  };
+}
+
+function clientTimeouts(overrides) {
+  const timeouts = { ...DEFAULT_TIMEOUTS, ...overrides };
+  for (const [operation, timeoutMs] of Object.entries(timeouts)) {
+    if (!Number.isInteger(timeoutMs) || timeoutMs <= 0) {
+      throw new Error(`Release smoke database ${operation} timeout must be a positive integer`);
+    }
+  }
+  return timeouts;
 }
 
 async function writeState(statePath, state) {
@@ -44,8 +106,9 @@ async function writeState(statePath, state) {
 export async function createOwnedDatabase(
   publicationDatabaseUrl,
   statePath,
-  { ClientClass = Client, uuid = randomUUID } = {},
+  { ClientClass = Client, uuid = randomUUID, timeouts: timeoutOverrides } = {},
 ) {
+  const timeouts = clientTimeouts(timeoutOverrides);
   const databaseName = `release_smoke_${process.pid}_${uuid().replaceAll("-", "")}`;
   const adminUrl = databaseUrlWithName(publicationDatabaseUrl, "postgres");
   const state = {
@@ -53,18 +116,40 @@ export async function createOwnedDatabase(
     databaseName,
   };
   await writeState(statePath, state);
-  const admin = new ClientClass({ connectionString: adminUrl });
+  const admin = new ClientClass(clientOptions(adminUrl, timeouts));
+  let operationError;
+  const cleanupErrors = [];
   try {
-    await admin.connect();
-    await admin.query(`CREATE DATABASE ${quoteIdentifier(databaseName)}`);
+    await callClientWithin(admin, "connect", timeouts.connection, "connect to the release database server");
+    await callClientWithin(
+      admin,
+      "query",
+      timeouts.query,
+      "create the isolated temporary database",
+      `CREATE DATABASE ${quoteIdentifier(databaseName)}`,
+    );
   } catch (error) {
-    await dropOwnedDatabase(state, {
-      ClientClass,
-      publicationDatabaseUrl,
-    }).catch(() => undefined);
-    throw safeFailure("create its isolated temporary database", error);
-  } finally {
-    await admin.end().catch(() => undefined);
+    operationError = error;
+    try {
+      await dropOwnedDatabase(state, {
+        ClientClass,
+        publicationDatabaseUrl,
+        timeouts,
+      });
+    } catch (cleanupError) {
+      cleanupErrors.push(cleanupError);
+    }
+  }
+  try {
+    await callClientWithin(admin, "end", timeouts.shutdown, "close the release database client");
+  } catch (shutdownError) {
+    cleanupErrors.push(safeFailure("close its temporary database client", shutdownError));
+  }
+  if (operationError) {
+    throw safeFailure("create its isolated temporary database", operationError, cleanupErrors);
+  }
+  if (cleanupErrors.length) {
+    throw cleanupErrors[0];
   }
   return state;
 }
@@ -74,27 +159,50 @@ export async function dropOwnedDatabase(
   {
     ClientClass = Client,
     publicationDatabaseUrl = process.env.DATABASE_URL,
+    timeouts: timeoutOverrides,
   } = {},
 ) {
   if (!state.owned) return;
   if (!publicationDatabaseUrl) {
     throw new Error("DATABASE_URL is required to remove an owned release smoke database");
   }
+  const timeouts = clientTimeouts(timeoutOverrides);
   const adminUrl = databaseUrlWithName(publicationDatabaseUrl, "postgres");
-  const admin = new ClientClass({ connectionString: adminUrl });
+  const admin = new ClientClass(clientOptions(adminUrl, timeouts));
+  let operationError;
+  const cleanupErrors = [];
   try {
-    await admin.connect();
-    await admin.query(
+    await callClientWithin(admin, "connect", timeouts.connection, "connect to the release database server");
+    await callClientWithin(
+      admin,
+      "query",
+      timeouts.query,
+      "terminate connections to the temporary database",
       `SELECT pg_terminate_backend(pid)
        FROM pg_stat_activity
        WHERE datname = $1 AND pid <> pg_backend_pid()`,
       [state.databaseName],
     );
-    await admin.query(`DROP DATABASE IF EXISTS ${quoteIdentifier(state.databaseName)}`);
+    await callClientWithin(
+      admin,
+      "query",
+      timeouts.query,
+      "remove the isolated temporary database",
+      `DROP DATABASE IF EXISTS ${quoteIdentifier(state.databaseName)}`,
+    );
   } catch (error) {
-    throw safeFailure("remove its isolated temporary database", error);
-  } finally {
-    await admin.end().catch(() => undefined);
+    operationError = error;
+  }
+  try {
+    await callClientWithin(admin, "end", timeouts.shutdown, "close the release database client");
+  } catch (shutdownError) {
+    cleanupErrors.push(safeFailure("close its temporary database client", shutdownError));
+  }
+  if (operationError) {
+    throw safeFailure("remove its isolated temporary database", operationError, cleanupErrors);
+  }
+  if (cleanupErrors.length) {
+    throw cleanupErrors[0];
   }
 }
 

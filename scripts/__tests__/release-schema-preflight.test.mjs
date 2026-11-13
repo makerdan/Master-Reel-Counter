@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
 import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { resolve } from "node:path";
 import { Client } from "pg";
@@ -352,6 +353,85 @@ test("release target must be explicit, valid, and a different database", () => {
       /dedicated target distinct/,
     );
   }
+});
+
+test("release database creation bounds accepted PostgreSQL connections that never respond", async () => {
+  const directory = await mkdtemp(resolve(tmpdir(), "release-database-stalled-connect-"));
+  const statePath = resolve(directory, "state.json");
+  const sockets = new Set();
+  let acceptedConnections = 0;
+  const server = createServer((socket) => {
+    acceptedConnections += 1;
+    sockets.add(socket);
+    socket.on("close", () => sockets.delete(socket));
+  });
+  await new Promise((resolveListen, reject) => {
+    server.once("error", reject);
+    server.listen(0, "127.0.0.1", resolveListen);
+  });
+  const { port } = server.address();
+  const startedAt = Date.now();
+  try {
+    await assert.rejects(
+      createOwnedDatabase(
+        `postgresql://publisher:secret@127.0.0.1:${port}/publication`,
+        statePath,
+        {
+          uuid: () => "00000000-0000-0000-0000-000000000001",
+          timeouts: { connection: 100, query: 100, shutdown: 100 },
+        },
+      ),
+      (error) => {
+        assert.match(error.message, /could not create its isolated temporary database/);
+        assert.match(error.message, /Cleanup also failed: Managed Clerk release could not remove/);
+        assert.doesNotMatch(error.message, /publisher:secret/);
+        return true;
+      },
+    );
+    assert.equal(acceptedConnections, 2, "creation and rollback must reach the unresponsive server");
+    assert.ok(Date.now() - startedAt < 2_000, "stalled connection and rollback must remain bounded");
+  } finally {
+    for (const socket of sockets) socket.destroy();
+    await new Promise((resolveClose) => server.close(resolveClose));
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+test("release database removal bounds stalled queries and reports client shutdown failure", async () => {
+  let options;
+  class StalledClient {
+    constructor(clientOptions) {
+      options = clientOptions;
+    }
+    async connect() {}
+    query() {
+      return new Promise(() => {});
+    }
+    end() {
+      return new Promise(() => {});
+    }
+  }
+  const startedAt = Date.now();
+  await assert.rejects(
+    dropOwnedDatabase(
+      { owned: true, databaseName: "release_smoke_stalled" },
+      {
+        ClientClass: StalledClient,
+        publicationDatabaseUrl: "postgresql://publisher:secret@db.example/publication",
+        timeouts: { connection: 100, query: 50, shutdown: 50 },
+      },
+    ),
+    (error) => {
+      assert.match(error.message, /could not remove its isolated temporary database \(ETIMEDOUT\)/);
+      assert.match(error.message, /Cleanup also failed: Managed Clerk release could not close its temporary database client \(ETIMEDOUT\)/);
+      assert.doesNotMatch(error.message, /publisher:secret/);
+      return true;
+    },
+  );
+  assert.equal(options.connectionTimeoutMillis, 100);
+  assert.equal(options.query_timeout, 50);
+  assert.equal(options.statement_timeout, 50);
+  assert.ok(Date.now() - startedAt < 1_000, "stalled query and client shutdown must remain bounded");
 });
 
 test("unsafe release target stops schema preparation before the first DDL command", async () => {
