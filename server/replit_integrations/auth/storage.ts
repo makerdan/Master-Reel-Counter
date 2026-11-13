@@ -7,11 +7,17 @@ import {
 } from "@shared/models/auth";
 import { db } from "../../db";
 import { and, eq, isNull, ne, count, or, sql } from "drizzle-orm";
+import { normalizeUserCapabilities } from "./capabilities";
 
 export type AccountReductionResult =
   | { kind: "updated"; user: User }
   | { kind: "not_found" }
   | { kind: "final_admin" };
+
+export type CapabilityUpdateResult =
+  | { kind: "updated"; user: User }
+  | { kind: "not_found" }
+  | { kind: "admin" };
 
 export type ApprovalTransitionResult =
   | AccountReductionResult
@@ -28,7 +34,7 @@ export interface IAuthStorage {
   getAllUsers(): Promise<User[]>;
   getRejectedCount(): Promise<number>;
   setUserApproved(id: string, approved: boolean): Promise<ApprovalTransitionResult>;
-  setUserCapabilities(id: string, capabilities: UserCapabilities): Promise<User | undefined>;
+  setUserCapabilities(id: string, patch: Partial<UserCapabilities>): Promise<CapabilityUpdateResult>;
   rejectUser(id: string): Promise<AccountReductionResult>;
   clearAllRejected(): Promise<string[]>;
   ensureInitialAdmin(id: string): Promise<User | undefined>;
@@ -167,13 +173,22 @@ export class AuthStorage implements IAuthStorage {
     });
   }
 
-  async setUserCapabilities(id: string, capabilities: UserCapabilities): Promise<User | undefined> {
-    const [user] = await this.database
-      .update(users)
-      .set({ capabilities, updatedAt: new Date() })
-      .where(eq(users.id, id))
-      .returning();
-    return user;
+  async setUserCapabilities(id: string, patch: Partial<UserCapabilities>): Promise<CapabilityUpdateResult> {
+    return this.database.transaction(async (tx) => {
+      // Serialize with other capability and approval writes. Merge only after
+      // acquiring the row so disjoint patches cannot overwrite each other.
+      const [current] = await tx.select().from(users).where(eq(users.id, id)).for("update");
+      if (!current) return { kind: "not_found" };
+      if (current.role === "Admin") return { kind: "admin" };
+      const capabilities = normalizeUserCapabilities({
+        ...normalizeUserCapabilities(current.capabilities),
+        ...patch,
+      });
+      const [user] = await tx.update(users)
+        .set({ capabilities, updatedAt: new Date() })
+        .where(eq(users.id, id)).returning();
+      return { kind: "updated", user };
+    });
   }
 
   async rejectUser(id: string): Promise<AccountReductionResult> {

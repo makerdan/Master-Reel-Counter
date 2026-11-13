@@ -463,7 +463,7 @@ import
 ;
 
 import { buildSignInPath, getSafeReturnPath } from "../../shared/auth-routing.js";
-import { RESTRICTED_USER_CAPABILITIES } from "@shared/models/auth";
+import { RESTRICTED_USER_CAPABILITIES, USER_CAPABILITIES } from "@shared/models/auth";
 import { SESSION_VALIDATION_ERROR_CODE } from "@shared/schema";
 
 import 
@@ -712,6 +712,125 @@ test("approval transitions — persisted state and mounted HTTP boundaries", { t
     assert.deepEqual(events.slice(), []);
   });
 
+  const capabilityPath = "/api/admin/users/target/capabilities";
+  await isolated.createUserForClerkIdentity(
+    { id: "second-admin", role: "Admin", approved: true }, "second-admin",
+  );
+
+  await t.test("capability R1 disjoint concurrent HTTP edits compose from identical stale snapshots", async () => {
+    for (const reductionFirst of [false, true]) {
+      await isolated.setUserCapabilities("target", {
+        ...RESTRICTED_USER_CAPABILITIES, exports: reductionFirst,
+      });
+      const prior = await readTarget();
+      const snapshots: unknown[] = [];
+      const getUser = authStorage.getUser;
+      let release!: () => void;
+      const barrier = new Promise<void>((resolve) => { release = resolve; });
+      const timer = setTimeout(release, 5000);
+      authStorage.getUser = async (id) => {
+        const snapshot = await getUser.call(authStorage, id);
+        if (id === "target") {
+          snapshots.push(snapshot?.capabilities);
+          if (snapshots.length === 2) release();
+          await barrier;
+        }
+        return snapshot;
+      };
+      events.length = 0;
+      try {
+        const patches = reductionFirst
+          ? [{ exports: false }, { statistics: true }]
+          : [{ statistics: true }, { exports: true }];
+        const responses = await Promise.all(patches.map((patch, index) =>
+          request(capabilityPath, "PATCH", patch, index ? "second-admin" : "admin"),
+        ));
+        assert.deepEqual(responses.map((response) => response.status), [200, 200]);
+        assert.deepEqual(snapshots, [prior.capabilities, prior.capabilities],
+          "both real handlers must read the same stale capability object");
+        const expected = {
+          ...RESTRICTED_USER_CAPABILITIES, exports: !reductionFirst, statistics: true,
+        };
+        assert.deepEqual((await readTarget()).capabilities, expected,
+          "neither a disjoint grant nor a reduction may be lost");
+        assert.ok(responses.some((response) =>
+          USER_CAPABILITIES.every((key) => response.body.capabilities[key] === expected[key])),
+        "the final serialized save returns the composed persisted capabilities");
+        assert.deepEqual(events.slice(), [
+          ["target", "capabilities_changed"], ["target", "capabilities_changed"],
+        ]);
+      } finally {
+        clearTimeout(timer);
+        release();
+        authStorage.getUser = getUser;
+      }
+    }
+  });
+
+  await t.test("capability R2 HTTP denials preserve database state and emit no changes", async () => {
+    const before = await readTarget();
+    events.length = 0;
+    for (const [actor, status] of [
+      [null, 401], ["ordinary", 403], ["pending", 403], ["rejected-actor", 403],
+    ] as const) {
+      if (actor === "rejected-actor") await isolated.rejectUser(actor);
+      assert.equal((await request(capabilityPath, "PATCH", { exports: false }, actor)).status, status);
+      assert.deepEqual(await readTarget(), before);
+    }
+    for (const body of [{ unknown: true }, { exports: "true" }, { exports: null }, { exports: 1 }]) {
+      assert.equal((await request(capabilityPath, "PATCH", body)).status, 400);
+      assert.deepEqual(await readTarget(), before);
+    }
+    const admin = await isolated.getUser("admin");
+    assert.equal((await request("/api/admin/users/admin/capabilities", "PATCH", { exports: false })).status, 409);
+    assert.deepEqual(await isolated.getUser("admin"), admin);
+    assert.equal((await request("/api/admin/users/absent/capabilities", "PATCH", { exports: true })).status, 404);
+    assert.deepEqual(await isolated.setUserCapabilities("absent", { exports: true }), { kind: "not_found" });
+    assert.deepEqual(events.slice(), []);
+  });
+
+  await t.test("capability R2 saved malformed values deny by default and real reductions notify", async () => {
+    await isolatedPool!.query(
+      "UPDATE users SET capabilities = $1::jsonb WHERE id = 'target'",
+      [JSON.stringify({ exports: true, statistics: "true", photo_management: 1, unknown: true })],
+    );
+    events.length = 0;
+    const response = await request(capabilityPath, "PATCH", { exports: false, session_create: true });
+    assert.equal(response.status, 200);
+    const expected = Object.fromEntries(
+      USER_CAPABILITIES.map((key) => [key, key === "session_create"]),
+    );
+    assert.deepEqual(response.body.capabilities, expected);
+    assert.deepEqual((await readTarget()).capabilities, expected);
+    assert.deepEqual(events.slice(), [["target", "capabilities_changed"]]);
+  });
+
+  await t.test("capability R2 locked write rechecks Admin and missing targets after the route read", async () => {
+    for (const remove of [false, true]) {
+      const getUser = authStorage.getUser;
+      let afterInterveningWrite: Awaited<ReturnType<typeof isolated.getUser>>;
+      authStorage.getUser = async (id) => {
+        const snapshot = await getUser.call(authStorage, id);
+        if (id === "target") {
+          await isolatedPool!.query(remove
+            ? "DELETE FROM users WHERE id = 'target'"
+            : "UPDATE users SET role = 'Admin' WHERE id = 'target'");
+          afterInterveningWrite = await isolated.getUser("target");
+        }
+        return snapshot;
+      };
+      events.length = 0;
+      try {
+        const response = await request(capabilityPath, "PATCH", { exports: true });
+        assert.equal(response.status, remove ? 404 : 409);
+        assert.deepEqual(await isolated.getUser("target"), afterInterveningWrite!);
+        assert.deepEqual(events.slice(), []);
+      } finally {
+        authStorage.getUser = getUser;
+        if (!remove) await isolatedPool!.query("UPDATE users SET role = 'User' WHERE id = 'target'");
+      }
+    }
+  });
   const resetAdmins = async () => {
     // Every write in these cases is restricted to the disposable schema.
     await isolatedPool!.query("DELETE FROM users");

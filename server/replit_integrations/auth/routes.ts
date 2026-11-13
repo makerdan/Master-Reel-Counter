@@ -6,7 +6,6 @@ import { notifyAuthorizationChange } from "../../realtime-authorization";
 import {
   USER_CAPABILITIES,
   hasUserCapability,
-  normalizeUserCapabilities,
   type UserCapability,
 } from "./capabilities";
 
@@ -220,15 +219,13 @@ export function registerAuthRoutes(app: Express): void {
         if (Object.values(body).some((value) => typeof value !== "boolean")) {
           return res.status(400).json({ message: "Capabilities must be boolean values" });
         }
-        const current = normalizeUserCapabilities(target.capabilities);
-        const capabilities = {
-          ...current,
-          ...body,
-        };
-        const updatedUser = await authStorage.setUserCapabilities(targetId, capabilities);
-        if (!updatedUser) return res.status(404).json({ message: "User not found" });
+        const result = await authStorage.setUserCapabilities(targetId, body);
+        if (result.kind === "not_found") return res.status(404).json({ message: "User not found" });
+        if (result.kind === "admin") {
+          return res.status(409).json({ message: "Admin capabilities are always complete" });
+        }
         notifyAuthorizationChange(targetId, "capabilities_changed");
-        return res.json(updatedUser);
+        return res.json(result.user);
       } catch (error) {
         console.error("Error updating user capabilities:", error);
         return res.status(500).json({ message: "Failed to update user capabilities" });
