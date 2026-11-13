@@ -46,7 +46,9 @@ import {
   IMAGE_DECODE_TIMEOUT_SECONDS,
   INVALID_IMAGE_CONTENT_MESSAGE,
   InvalidImageContentError,
+  releaseImageUploadAdmission,
   validateImageContent,
+  withImageUploadAdmission,
 } from "./lib/imageUpload";
 import PDFDocument from "pdfkit";
 import { toDisplayUnit, unitLabel, type UnitType } from "./unit-conversion";
@@ -1199,7 +1201,7 @@ export async function registerRoutes(
 
   const upload = createImageUpload();
 
-  app.post("/api/uploads/direct", isAuthenticated, resourceRateLimiter, upload.single("file"), async (req: any, res) => {
+  app.post("/api/uploads/direct", isAuthenticated, resourceRateLimiter, withImageUploadAdmission(upload.single("file")), async (req: any, res) => {
     const authedReq = req as AuthenticatedRequest<UploadBody> & { file?: Express.Multer.File; _rejectedMimetype?: string };
     taskTracker.increment();
     try {
@@ -1248,6 +1250,7 @@ export async function registerRoutes(
       console.error("Error uploading file:", error?.message || error, error?.stack);
       res.status(500).json({ error: "Failed to upload file" });
     } finally {
+      releaseImageUploadAdmission(authedReq);
       taskTracker.decrement();
     }
   });
@@ -6241,7 +6244,7 @@ export async function registerRoutes(
   });
 
   // Upload user avatar
-  app.post("/api/user/profile/avatar", isAuthenticated, upload.single("file"), async (req: any, res) => {
+  app.post("/api/user/profile/avatar", isAuthenticated, withImageUploadAdmission(upload.single("file")), async (req: any, res) => {
     let replacementKey: string | undefined;
     let replacementPersisted = false;
     try {
@@ -6283,6 +6286,8 @@ export async function registerRoutes(
       }
       console.error("Avatar upload error:", error);
       res.status(500).json({ message: "Failed to upload avatar" });
+    } finally {
+      releaseImageUploadAdmission(req);
     }
   });
 
@@ -6303,7 +6308,7 @@ export async function registerRoutes(
     }
   });
 
-  app.post("/api/settings/logo", isAuthenticated, upload.single("file"), async (req: any, res) => {
+  app.post("/api/settings/logo", isAuthenticated, withImageUploadAdmission(upload.single("file")), async (req: any, res) => {
     let replacementKey: string | undefined;
     let replacementPersisted = false;
     try {
@@ -6344,6 +6349,8 @@ export async function registerRoutes(
       }
       console.error("Logo upload error:", error);
       res.status(500).json({ message: "Failed to upload logo" });
+    } finally {
+      releaseImageUploadAdmission(req);
     }
   });
 

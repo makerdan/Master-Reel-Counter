@@ -10,7 +10,10 @@ import assert from "node:assert/strict"
 import fsPromises from "node:fs/promises";
 import sharp from "sharp";
 import { deflateSync } from "node:zlib";
-import { INVALID_IMAGE_CONTENT_MESSAGE } from "../lib/imageUpload";
+import {
+  IMAGE_UPLOAD_BUSY_MESSAGE,
+  INVALID_IMAGE_CONTENT_MESSAGE,
+} from "../lib/imageUpload";
 import { committedPinFootagePatch } from "../../shared/committed-pin-footage";
 
 test("committed pin metadata/count-only edits omit rounded footage; explicit edits retain null and zero", () => {
@@ -2830,6 +2833,7 @@ test("production upload routes validate image content before all persistence and
   let failAvatarPersistence = false;
   let failSharpToBufferCall: number | undefined;
   let sharpToBufferCalls = 0;
+  let pauseNextSharpToBuffer: { started: () => void; wait: Promise<void> } | undefined;
   const sharpPrototype = Object.getPrototypeOf(sharp(Buffer.from("test")));
   const originalSharpToBuffer = sharpPrototype.toBuffer;
 
@@ -2883,6 +2887,12 @@ test("production upload routes validate image content before all persistence and
     };
     sharpPrototype.toBuffer = function (...args: any[]) {
       sharpToBufferCalls++;
+      if (pauseNextSharpToBuffer) {
+        const paused = pauseNextSharpToBuffer;
+        pauseNextSharpToBuffer = undefined;
+        paused.started();
+        return paused.wait.then(() => originalSharpToBuffer.apply(this, args));
+      }
       if (failSharpToBufferCall === sharpToBufferCalls) {
         failSharpToBufferCall = undefined;
         return Promise.reject(new Error("injected image processing failure"));
@@ -2938,6 +2948,67 @@ test("production upload routes validate image content before all persistence and
         })[format]().toBuffer(),
       });
     }
+
+    let startPausedDecode!: () => void;
+    let finishPausedDecode!: () => void;
+    const pausedDecodeStarted = new Promise<void>((resolve) => { startPausedDecode = resolve; });
+    const pausedDecodeGate = new Promise<void>((resolve) => { finishPausedDecode = resolve; });
+    pauseNextSharpToBuffer = { started: startPausedDecode, wait: pausedDecodeGate };
+    const heldUpload = postImage(
+      "/api/uploads/direct",
+      validImages[0].bytes,
+      validImages[0].contentType,
+      "held-upload.jpg",
+    );
+    await pausedDecodeStarted;
+    const busyRoutes = [
+      ["/api/uploads/direct", validImages[0]],
+      ["/api/user/profile/avatar", validImages[1]],
+      ["/api/settings/logo", validImages[2]],
+    ] as const;
+    try {
+      for (const [route, image] of busyRoutes) {
+        const rejectedBusyUpload = await postImage(
+          route,
+          image.bytes,
+          image.contentType,
+          `busy-${image.format}`,
+        );
+        assert.equal(rejectedBusyUpload.status, 503, `${image.format} upload is rejected while the slot is occupied`);
+        assert.deepEqual(await rejectedBusyUpload.json(), { message: IMAGE_UPLOAD_BUSY_MESSAGE });
+      }
+    } finally {
+      finishPausedDecode();
+    }
+    assert.equal((await heldUpload).status, 200, "the admitted upload completes after decoding");
+    assert.equal(
+      (await postImage("/api/uploads/direct", validImages[1].bytes, validImages[1].contentType, "after-success.png")).status,
+      200,
+      "the slot is available after successful decoding",
+    );
+    assert.equal(
+      (await postImage("/api/uploads/direct", Buffer.from("not an image"), "image/png", "invalid.png")).status,
+      400,
+      "invalid image content is rejected",
+    );
+    assert.equal(
+      (await postImage("/api/uploads/direct", validImages[2].bytes, validImages[2].contentType, "after-invalid.webp")).status,
+      200,
+      "the slot is available after invalid image content",
+    );
+    sharpToBufferCalls = 0;
+    failSharpToBufferCall = 1;
+    assert.equal(
+      (await postImage("/api/uploads/direct", validImages[0].bytes, validImages[0].contentType, "decoder-error.jpg")).status,
+      400,
+      "decoder errors are rejected as invalid image content",
+    );
+    assert.equal(failSharpToBufferCall, undefined, "the decoder error was injected");
+    assert.equal(
+      (await postImage("/api/uploads/direct", validImages[1].bytes, validImages[1].contentType, "after-decoder-error.png")).status,
+      200,
+      "the slot is available after a decoder error",
+    );
 
     objects.set("previous-avatar.jpg", Buffer.from("old avatar"));
     objects.set("previous-logo.png", Buffer.from("old logo"));

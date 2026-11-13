@@ -1,9 +1,13 @@
+import type { Request, RequestHandler } from "express";
 import multer from "multer";
 import sharp from "sharp";
 
 export const IMAGE_UPLOAD_MAX_BYTES = 50 * 1024 * 1024;
 export const IMAGE_DECODE_MAX_PIXELS = 20_000_000;
 export const IMAGE_DECODE_TIMEOUT_SECONDS = 10;
+// A single admitted request bounds native decoding to one 20 MP image at a time.
+export const IMAGE_UPLOAD_CONCURRENCY_LIMIT = 1;
+export const IMAGE_UPLOAD_BUSY_MESSAGE = "Image uploads are busy. Please retry shortly.";
 export const INVALID_IMAGE_CONTENT_MESSAGE =
   "Invalid image content. Upload an intact JPEG, PNG, or WebP image with a matching content type.";
 
@@ -21,6 +25,63 @@ export class InvalidImageContentError extends Error {
     super(INVALID_IMAGE_CONTENT_MESSAGE);
     this.name = "InvalidImageContentError";
   }
+}
+
+type ImageUploadAdmissionRequest = Request & {
+  _releaseImageUploadAdmission?: () => void;
+};
+
+let activeImageUploads = 0;
+
+function acquireImageUploadAdmission(): (() => void) | undefined {
+  if (activeImageUploads >= IMAGE_UPLOAD_CONCURRENCY_LIMIT) return undefined;
+
+  activeImageUploads++;
+  let released = false;
+  return () => {
+    if (released) return;
+    released = true;
+    activeImageUploads--;
+  };
+}
+
+/**
+ * Holds one process-wide image-upload slot from before multipart buffering
+ * through the route's response, preventing bursts from multiplying decode
+ * memory or memoryStorage buffers.
+ */
+export function withImageUploadAdmission(uploadParser: RequestHandler): RequestHandler {
+  return (req, res, next) => {
+    const release = acquireImageUploadAdmission();
+    if (!release) {
+      return res.status(503).json({ message: IMAGE_UPLOAD_BUSY_MESSAGE });
+    }
+
+    const admittedReq = req as ImageUploadAdmissionRequest;
+    admittedReq._releaseImageUploadAdmission = release;
+    let parserFinished = false;
+    const releaseIfAbortedBeforeRoute = () => {
+      if (!parserFinished) release();
+    };
+    req.once("aborted", releaseIfAbortedBeforeRoute);
+
+    uploadParser(req, res, (error?: unknown) => {
+      parserFinished = true;
+      req.off("aborted", releaseIfAbortedBeforeRoute);
+      if (error) {
+        release();
+        delete admittedReq._releaseImageUploadAdmission;
+        return next(error);
+      }
+      return next();
+    });
+  };
+}
+
+export function releaseImageUploadAdmission(req: Request): void {
+  const admittedReq = req as ImageUploadAdmissionRequest;
+  admittedReq._releaseImageUploadAdmission?.();
+  delete admittedReq._releaseImageUploadAdmission;
 }
 
 export interface ValidatedImageContent {
