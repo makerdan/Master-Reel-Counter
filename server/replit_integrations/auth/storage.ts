@@ -8,9 +8,13 @@ import {
 import { db } from "../../db";
 import { and, eq, isNull, ne, count, or, sql } from "drizzle-orm";
 
-export type ApprovalTransitionResult =
+export type AccountReductionResult =
   | { kind: "updated"; user: User }
   | { kind: "not_found" }
+  | { kind: "final_admin" };
+
+export type ApprovalTransitionResult =
+  | AccountReductionResult
   | { kind: "rejected" };
 
 export interface IAuthStorage {
@@ -25,7 +29,7 @@ export interface IAuthStorage {
   getRejectedCount(): Promise<number>;
   setUserApproved(id: string, approved: boolean): Promise<ApprovalTransitionResult>;
   setUserCapabilities(id: string, capabilities: UserCapabilities): Promise<User | undefined>;
-  rejectUser(id: string): Promise<User>;
+  rejectUser(id: string): Promise<AccountReductionResult>;
   clearAllRejected(): Promise<string[]>;
   ensureInitialAdmin(id: string): Promise<User | undefined>;
   canRemoveAdmin(id: string): Promise<boolean>;
@@ -144,6 +148,7 @@ export class AuthStorage implements IAuthStorage {
   }
 
   async setUserApproved(id: string, approved: boolean): Promise<ApprovalTransitionResult> {
+    if (!approved) return this.reduceUserAccess(id, false);
     return this.database.transaction(async (tx) => {
       // Decide from the locked row, not the route's earlier existence check.
       // Rejection and capability writes must finish before this read or wait
@@ -171,13 +176,35 @@ export class AuthStorage implements IAuthStorage {
     return user;
   }
 
-  async rejectUser(id: string): Promise<User> {
-    const [user] = await this.database
-      .update(users)
-      .set({ approved: false, rejected: true, updatedAt: new Date() })
-      .where(eq(users.id, id))
-      .returning();
-    return user;
+  async rejectUser(id: string): Promise<AccountReductionResult> {
+    return this.reduceUserAccess(id, true);
+  }
+
+  private async reduceUserAccess(id: string, reject: boolean): Promise<AccountReductionResult> {
+    return this.database.transaction(async (tx) => {
+      // All access reductions take the same transaction-scoped lock BEFORE
+      // any row locks. A target-row lock alone cannot protect two different
+      // Admins from being disabled concurrently. Count after acquiring the
+      // lock so READ COMMITTED sees the preceding reduction's committed state.
+      await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtext('master-reel-counter-usable-admin'))`);
+      const [current] = await tx.select().from(users).where(eq(users.id, id)).for("update");
+      if (!current) return { kind: "not_found" };
+      if (current.role === "Admin" && current.approved && !current.rejected) {
+        const [otherAdmins] = await tx.select({ value: count() }).from(users).where(and(
+          ne(users.id, id),
+          eq(users.role, "Admin"),
+          eq(users.approved, true),
+          eq(users.rejected, false),
+        ));
+        if (!otherAdmins?.value) return { kind: "final_admin" };
+      }
+      const [user] = await tx.update(users).set({
+        approved: false,
+        ...(reject ? { rejected: true } : { capabilities: { ...RESTRICTED_USER_CAPABILITIES } }),
+        updatedAt: new Date(),
+      }).where(eq(users.id, id)).returning();
+      return { kind: "updated", user };
+    });
   }
 
   async clearAllRejected(): Promise<string[]> {
@@ -210,13 +237,19 @@ export class AuthStorage implements IAuthStorage {
   }
 
   async canRemoveAdmin(id: string): Promise<boolean> {
+    // Advisory only: mutations enforce this policy atomically in reduceUserAccess.
     const user = await this.getUser(id);
-    if (user?.role !== "Admin") return true;
+    if (user?.role !== "Admin" || !user.approved || user.rejected) return true;
     const [adminCount] = await this.database
       .select({ value: count() })
       .from(users)
-      .where(eq(users.role, "Admin"));
-    return (adminCount?.value ?? 0) > 1;
+      .where(and(
+        ne(users.id, id),
+        eq(users.role, "Admin"),
+        eq(users.approved, true),
+        eq(users.rejected, false),
+      ));
+    return (adminCount?.value ?? 0) > 0;
   }
 }
 

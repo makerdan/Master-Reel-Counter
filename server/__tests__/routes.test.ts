@@ -711,6 +711,121 @@ test("approval transitions — persisted state and mounted HTTP boundaries", { t
     assert.deepEqual(after, { ...before, approved: false, rejected: true });
     assert.deepEqual(events.slice(), []);
   });
+
+  const resetAdmins = async () => {
+    // Every write in these cases is restricted to the disposable schema.
+    await isolatedPool!.query("DELETE FROM users");
+    for (const user of [
+      { id: "admin-a", role: "Admin" as const, approved: true },
+      { id: "admin-b", role: "Admin" as const, approved: true },
+      { id: "pending-admin", role: "Admin" as const },
+      { id: "rejected-admin", role: "Admin" as const, rejected: true },
+      { id: "inconsistent-admin", role: "Admin" as const, approved: true, rejected: true },
+      { id: "ordinary", approved: true },
+    ]) await isolated.createUserForClerkIdentity({
+      ...user, capabilities: { ...RESTRICTED_USER_CAPABILITIES, exports: true },
+    }, user.id);
+    events.length = 0;
+  };
+  const usableAdminIds = async () => {
+    const result = await isolatedPool!.query(
+      "SELECT id FROM users WHERE role = 'Admin' AND approved = true AND rejected = false ORDER BY id",
+    );
+    return result.rows.map((row) => row.id);
+  };
+
+  await t.test("final-Admin R1 storage counts usable access and denial preserves the whole row", async () => {
+    await resetAdmins();
+    assert.equal(await isolated.canRemoveAdmin("admin-a"), true);
+    assert.equal((await isolated.setUserApproved("admin-b", false)).kind, "updated");
+    assert.equal(await isolated.canRemoveAdmin("admin-a"), false);
+    const before = await isolated.getUser("admin-a");
+    assert.deepEqual(await isolated.setUserApproved("admin-a", false), { kind: "final_admin" });
+    assert.deepEqual(await isolated.rejectUser("admin-a"), { kind: "final_admin" });
+    assert.deepEqual(await isolated.getUser("admin-a"), before, "capabilities and timestamps must not change");
+    assert.deepEqual(await usableAdminIds(), ["admin-a"]);
+    for (const id of ["pending-admin", "rejected-admin", "inconsistent-admin", "ordinary"]) {
+      assert.equal(await isolated.canRemoveAdmin(id), true, `inactive or non-Admin ${id} is not the final usable Admin`);
+      assert.equal((await isolated.setUserApproved(id, false)).kind, "updated");
+      assert.equal((await isolated.rejectUser(id)).kind, "updated");
+    }
+    assert.deepEqual(await isolated.rejectUser("absent"), { kind: "not_found" });
+    assert.deepEqual(await isolated.setUserApproved("absent", false), { kind: "not_found" });
+    assert.deepEqual(await usableAdminIds(), ["admin-a"]);
+  });
+
+  await t.test("final-Admin R1 HTTP preserves self-target and ordinary reduction behavior", async () => {
+    await resetAdmins();
+    const before = await isolated.getUser("admin-a");
+    for (const method of ["PATCH", "DELETE"]) {
+      const suffix = method === "PATCH" ? "/approval" : "";
+      assert.equal((await request(`/api/admin/users/admin-a${suffix}`, method, { approved: false }, "admin-a")).status, 400);
+      assert.deepEqual(await isolated.getUser("admin-a"), before);
+      assert.equal((await request(`/api/admin/users/absent${suffix}`, method, { approved: false }, "admin-a")).status, 404);
+    }
+    assert.deepEqual(events.slice(), []);
+    assert.equal((await request("/api/admin/users/ordinary/approval", "PATCH", { approved: false }, "admin-a")).status, 200);
+    assert.equal((await isolated.getUser("ordinary"))?.approved, false);
+    assert.equal((await request("/api/admin/users/ordinary", "DELETE", {}, "admin-a")).status, 200);
+    assert.equal((await isolated.getUser("ordinary"))?.rejected, true);
+    assert.deepEqual(await usableAdminIds(), ["admin-a", "admin-b"]);
+  });
+
+  // Both actors must pass real persisted admission before either reduction
+  // commits. A transaction-held advisory barrier makes this deterministic.
+  // Observe database waits rather than depending on request timing or sleeps.
+  for (const [firstMethod, secondMethod] of [
+    ["PATCH", "PATCH"], ["DELETE", "DELETE"], ["PATCH", "DELETE"], ["DELETE", "PATCH"],
+  ] as const) {
+    await t.test(`final-Admin R2 overlapping HTTP ${firstMethod}/${secondMethod} preserves usable access`, async () => {
+      await resetAdmins();
+      const beforeA = await isolated.getUser("admin-a");
+      const barrier = await isolatedPool!.connect();
+      const pending: Array<ReturnType<typeof request>> = [];
+      const waitForReductions = async (expected: number) => {
+        const deadline = Date.now() + 5000;
+        while (Date.now() < deadline) {
+          const waiting = await setup.query(
+            `SELECT count(*)::int AS count FROM pg_stat_activity
+             WHERE application_name = $1 AND wait_event_type = 'Lock' AND wait_event = 'advisory'`,
+            [schema],
+          );
+          if (waiting.rows[0].count === expected) return;
+          await new Promise((resolve) => setTimeout(resolve, 10));
+        }
+        assert.fail(`${expected} reductions must reach the database serialization barrier`);
+      };
+      const start = (target: string, actor: string, method: string) => request(
+        `/api/admin/users/${target}${method === "PATCH" ? "/approval" : ""}`,
+        method, { approved: false }, actor,
+      );
+      try {
+        await barrier.query("BEGIN");
+        await barrier.query("SELECT pg_advisory_xact_lock(hashtext('master-reel-counter-usable-admin'))");
+        pending.push(start("admin-b", "admin-a", firstMethod));
+        await waitForReductions(1);
+        pending.push(start("admin-a", "admin-b", secondMethod));
+        await waitForReductions(2);
+        await barrier.query("COMMIT");
+        const [first, second] = await Promise.all(pending);
+        assert.equal(first.status, 200);
+        assert.equal(second.status, 409);
+        assert.equal(second.body.message, secondMethod === "PATCH"
+          ? "Cannot disable the final Admin" : "Cannot remove the final Admin");
+        assert.deepEqual(await isolated.getUser("admin-a"), beforeA, "denial must not write any fields");
+        assert.deepEqual(await usableAdminIds(), ["admin-a"]);
+        const reduced = await isolated.getUser("admin-b");
+        assert.equal(reduced?.approved, false);
+        assert.equal(reduced?.rejected, firstMethod === "DELETE");
+        if (firstMethod === "PATCH") assert.deepEqual(reduced?.capabilities, RESTRICTED_USER_CAPABILITIES);
+        assert.deepEqual(events.slice(), [["admin-b", firstMethod === "PATCH" ? "approval_removed" : "account_rejected"]]);
+      } finally {
+        await barrier.query("ROLLBACK");
+        barrier.release();
+        await Promise.allSettled(pending);
+      }
+    });
+  }
 });
 
 describe("Clerk identity and approval regression guard", () => {

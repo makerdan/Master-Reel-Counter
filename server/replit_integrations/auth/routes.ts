@@ -147,13 +147,13 @@ export function registerAuthRoutes(app: Express): void {
         if (targetId === req.user?.claims?.sub) {
           return res.status(400).json({ message: "Cannot reject your own account" });
         }
-        if (!(await authStorage.getUser(targetId))) {
+        const transition = await authStorage.rejectUser(targetId);
+        if (transition.kind === "not_found") {
           return res.status(404).json({ message: "User not found" });
         }
-        if (!(await authStorage.canRemoveAdmin(targetId))) {
+        if (transition.kind === "final_admin") {
           return res.status(409).json({ message: "Cannot remove the final Admin" });
         }
-        await authStorage.rejectUser(targetId);
         notifyAuthorizationChange(targetId, "account_rejected");
         return res.json({ success: true });
       } catch (error) {
@@ -178,18 +178,15 @@ export function registerAuthRoutes(app: Express): void {
         if (targetId === req.user?.claims?.sub) {
           return res.status(400).json({ message: "Cannot change your own admission" });
         }
-        if (!(await authStorage.getUser(targetId))) {
-          return res.status(404).json({ message: "User not found" });
-        }
-        if (!approved && !(await authStorage.canRemoveAdmin(targetId))) {
-          return res.status(409).json({ message: "Cannot disable the final Admin" });
-        }
         const transition = await authStorage.setUserApproved(targetId, approved);
         if (transition.kind === "not_found") {
           return res.status(404).json({ message: "User not found" });
         }
         if (transition.kind === "rejected") {
           return res.status(409).json({ message: "Clear rejection before approving this account" });
+        }
+        if (transition.kind === "final_admin") {
+          return res.status(409).json({ message: "Cannot disable the final Admin" });
         }
         if (!approved) notifyAuthorizationChange(targetId, "approval_removed");
         return res.json(transition.user);
