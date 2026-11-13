@@ -16,6 +16,7 @@ type FolderRecord = {
   name: string;
   parentFolderId: number | null;
   deletedAt: string | null;
+  sortOrder?: number;
   trashedFromParentFolderId?: number | null;
 };
 
@@ -187,7 +188,11 @@ test.describe("folder auto-expand @folder-expand", () => {
         trashedFromParentFolderId: parent.id,
       });
 
-      await expectOk(await request.post(`/api/folders/${parent.id}/restore`));
+      await page.goto("/");
+      await page.getByTestId("button-toggle-trash").click();
+      await expect(page.getByTestId(`card-trash-folder-${parent.id}`)).toBeVisible();
+      await page.getByTestId(`button-restore-folder-${parent.id}`).click();
+      await expect(page.getByTestId(`card-trash-folder-${parent.id}`)).not.toBeVisible();
       active = await getFolders(request);
       expect(active.find((folder) => folder.id === parent.id)).toMatchObject({
         parentFolderId: null,
@@ -245,6 +250,110 @@ test.describe("folder auto-expand @folder-expand", () => {
       }
     }
   });
+
+  for (const metadataEdit of [
+    {
+      label: "renaming",
+      update: (folder: FolderRecord) => ({ name: `${folder.name} renamed` }),
+      expectedName: (folder: FolderRecord) => `${folder.name} renamed`,
+      expectedSortOrder: undefined,
+    },
+    {
+      label: "changing only sort order",
+      update: () => ({ sortOrder: 37 }),
+      expectedName: (folder: FolderRecord) => folder.name,
+      expectedSortOrder: 37,
+    },
+  ]) {
+    test(`${metadataEdit.label} a promoted folder preserves its restoration snapshot`, async ({
+      page,
+      request,
+      cleanupIds,
+    }) => {
+      const suffix = `${Date.now()}-${Math.random().toString(36).slice(2)}`;
+      const folderIds: number[] = [];
+      const trackedFolder = async (name: string, parentFolderId: number | null = null) => {
+        const folder = await createFolder(request, `${name} ${suffix}`, parentFolderId);
+        folderIds.push(folder.id);
+        return folder;
+      };
+
+      try {
+        const parent = await trackedFolder("Metadata restore parent");
+        const child = await trackedFolder("Metadata restore child", parent.id);
+        const grandchild = await trackedFolder("Metadata restore grandchild", child.id);
+        const session = await createSessionViaApi(request, `Metadata restore session ${suffix}`);
+        cleanupIds.push(session.id);
+        await moveSessionToFolder(request, session.id, child.id);
+
+        await expectOk(await request.delete(`/api/folders/${parent.id}`));
+        const editResponse = await request.patch(`/api/folders/${child.id}`, {
+          data: metadataEdit.update(child),
+        });
+        await expectOk(editResponse);
+        expect(await editResponse.json()).toMatchObject({
+          id: child.id,
+          name: metadataEdit.expectedName(child),
+          parentFolderId: null,
+          trashedFromParentFolderId: parent.id,
+          ...(metadataEdit.expectedSortOrder === undefined
+            ? {}
+            : { sortOrder: metadataEdit.expectedSortOrder }),
+        });
+        let active = await getFolders(request);
+        expect(active.find((folder) => folder.id === child.id)).toMatchObject({
+          name: metadataEdit.expectedName(child),
+          parentFolderId: null,
+          trashedFromParentFolderId: parent.id,
+        });
+
+        await page.goto("/");
+        await page.getByTestId("button-toggle-trash").click();
+        await expect(page.getByTestId(`card-trash-folder-${parent.id}`)).toBeVisible();
+        await page.getByTestId(`button-restore-folder-${parent.id}`).click();
+        await expect(page.getByTestId(`card-trash-folder-${parent.id}`)).not.toBeVisible();
+        await page.reload();
+
+        active = await getFolders(request);
+        expect(active.find((folder) => folder.id === parent.id)).toMatchObject({
+          deletedAt: null,
+        });
+        expect(active.find((folder) => folder.id === child.id)).toMatchObject({
+          name: metadataEdit.expectedName(child),
+          parentFolderId: parent.id,
+          trashedFromParentFolderId: null,
+          deletedAt: null,
+        });
+        expect(active.find((folder) => folder.id === grandchild.id)).toMatchObject({
+          parentFolderId: child.id,
+          trashedFromParentFolderId: null,
+          deletedAt: null,
+        });
+        const sessionRead = await request.get(`/api/sessions/${session.id}`);
+        await expectOk(sessionRead);
+        expect(await sessionRead.json()).toMatchObject({
+          id: session.id,
+          folderId: child.id,
+          deletedAt: null,
+        });
+
+        await expect(page.getByTestId(`folder-header-${parent.id}`)).toBeVisible();
+        await page.getByTestId(`button-toggle-folder-${parent.id}`).click();
+        await expect(page.getByTestId(`folder-header-${child.id}`)).toBeVisible();
+        await page.getByTestId(`button-toggle-folder-${child.id}`).click();
+        await expect(page.getByTestId(`folder-header-${grandchild.id}`)).toBeVisible();
+        const sessionCard = page.getByTestId(`card-session-${session.id}`);
+        await expect(sessionCard).toBeVisible();
+        await sessionCard.click();
+        await expect(page).toHaveURL(new RegExp(`/session/${session.id}(?:\\?.*)?$`));
+        await expect(page.getByTestId("text-session-name")).toHaveText(session.name);
+      } finally {
+        for (const folderId of folderIds.reverse()) {
+          await permanentlyRemoveFolder(request, folderId);
+        }
+      }
+    });
+  }
 
   test("parent trash, restore, and permanent deletion preserve nested folders and sessions", async ({
     page,
