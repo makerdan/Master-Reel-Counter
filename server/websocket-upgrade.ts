@@ -7,6 +7,7 @@ import type { LiveConnectionLease } from "./lib/live-connections";
 interface WebSocketUpgradeOptions {
   acquire?: () => LiveConnectionLease | null;
   onLease?: (webSocket: WebSocket, lease: LiveConnectionLease) => void;
+  isShuttingDown?: () => boolean;
 }
 
 function rejectUpgrade(socket: Duplex, status: 400 | 404 | 503): void {
@@ -35,6 +36,16 @@ export function attachWebSocketServerAtPath(
   server.on("upgrade", (request: IncomingMessage, socket: Duplex, head: Buffer) => {
     const requestPath = (request.url ?? "/").split("?", 1)[0];
     if (requestPath !== path) {
+      return;
+    }
+
+    try {
+      if (options.isShuttingDown?.()) {
+        rejectUpgrade(socket, 503);
+        return;
+      }
+    } catch {
+      rejectUpgrade(socket, 503);
       return;
     }
 

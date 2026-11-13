@@ -183,6 +183,8 @@ export function registerRealtimeAuthAdapterTests(
 
     let heartbeat: (() => void) | undefined;
     let heartbeatTimer: ReturnType<typeof setInterval> | undefined;
+    let ghostPruner: (() => void) | undefined;
+    let ghostPrunerTimer: ReturnType<typeof setInterval> | undefined;
     let revalidate: (() => void) | undefined;
     const clearedIntervals = new Set<ReturnType<typeof setInterval>>();
     const originalInterval = globalThis.setInterval;
@@ -192,6 +194,10 @@ export function registerRealtimeAuthAdapterTests(
       if (ms === 20_000) {
         heartbeat = callback;
         heartbeatTimer = timer;
+      }
+      if (ms === 5 * 60 * 1000) {
+        ghostPruner = callback;
+        ghostPrunerTimer = timer;
       }
       if (ms === 10 * 60 * 1000) revalidate = callback;
       return timer;
@@ -208,7 +214,10 @@ export function registerRealtimeAuthAdapterTests(
     ) {
       const [request, socket, head, callback] = args;
       return originalHandleUpgrade.call(this, request, socket, head, (serverSocket, upgradedRequest) => {
-        webSocketServer = this;
+        if (!webSocketServer) {
+          webSocketServer = this;
+          this.once("close", () => { webSocketServerClosed = true; });
+        }
         productionSockets.push(serverSocket);
         productionRequests.push(upgradedRequest);
         callback(serverSocket, upgradedRequest);
@@ -861,7 +870,7 @@ export function registerRealtimeAuthAdapterTests(
     });
 
     // This case closes the shared server, so execute it after outage and first-login cases.
-    const runHeartbeat = () => t.test("native heartbeat removes unanswered peers, preserves pong peers, and clears on server close", async () => {
+    const runHeartbeat = () => t.test("native heartbeat and HTTP shutdown preserve bounded collaboration lifecycle", async () => {
       const dead = connect(true, owned.id, jwt, { autoPong: false });
       await dead.wait(() => dead.frames.some((f) => f.type === "joined") &&
         dead.frames.some((f) => f.type === "presence"));
@@ -924,18 +933,104 @@ export function registerRealtimeAuthAdapterTests(
       assert.equal(presenceAfterPingThrows?.users?.some((user) => user.userId === localId), false,
         "A socket whose native ping throws must be cleaned from presence");
 
-      live.socket.close();
-      await live.wait(() => live.closed() !== undefined);
+      const stale = connect(true, owned.id, jwt);
+      await stale.wait(() => stale.frames.some((frame) => frame.type === "joined") &&
+        stale.frames.some((frame) => frame.type === "presence"));
+      const secondStale = connect(true, owned.id, jwt);
+      await secondStale.wait(() => secondStale.frames.some((frame) => frame.type === "joined") &&
+        secondStale.frames.some((frame) => frame.type === "presence"));
+      const prunePeer = connect(true, owned.id, collaboratorJwt);
+      await prunePeer.wait(() => prunePeer.frames.some((frame) => frame.type === "joined") &&
+        prunePeer.frames.some((frame) => frame.type === "presence"));
+      const survivingLocalPeer = connect(true, owned.id, jwt);
+      await survivingLocalPeer.wait(() => survivingLocalPeer.frames.some((frame) =>
+        frame.type === "presence" && frame.users?.some((user) => user.userId === collaboratorId)));
+      const [unrelatedRoom] = await db.insert(countingSessions).values({
+        userId: localId, name: "Disposable unrelated pruner room",
+      }).returning();
+      const unrelatedPeer = connect(true, unrelatedRoom.id, jwt);
+      await unrelatedPeer.wait(() => unrelatedPeer.frames.some((frame) => frame.type === "joined") &&
+        unrelatedPeer.frames.some((frame) => frame.type === "presence"));
+
+      assert.ok(ghostPruner, "The fallback ghost-pruner callback must be scheduled");
+      assert.ok(ghostPrunerTimer, "The production ghost-pruner interval handle must be captured");
+      const peerPresenceBeforePrune = prunePeer.frames.filter((frame) => frame.type === "presence").length;
+      const unrelatedPresenceBeforePrune = unrelatedPeer.frames.filter((frame) => frame.type === "presence").length;
+      for (const staleConnection of [stale, secondStale]) {
+        Object.defineProperty(staleConnection.serverSocket(), "readyState", {
+          configurable: true,
+          value: WebSocket.CLOSED,
+        });
+      }
+      ghostPruner();
+      for (const staleConnection of [stale, secondStale]) {
+        Object.defineProperty(staleConnection.serverSocket(), "readyState", {
+          configurable: true,
+          value: WebSocket.OPEN,
+        });
+      }
+      await prunePeer.wait(() =>
+        prunePeer.frames.filter((frame) => frame.type === "presence").length > peerPresenceBeforePrune);
+      const refreshedPresence = [...prunePeer.frames].reverse().find((frame) => frame.type === "presence");
+      assert.equal(
+        prunePeer.frames.filter((frame) => frame.type === "presence").length,
+        peerPresenceBeforePrune + 1,
+        "Pruning multiple stale sockets must broadcast one fresh roster to their room",
+      );
+      assert.deepEqual(
+        refreshedPresence?.users?.map((user) => user.userId).sort(),
+        [collaboratorId, localId].sort(),
+        "The refreshed roster must retain live peers and remove the stale socket");
+      assert.equal(
+        unrelatedPeer.frames.filter((frame) => frame.type === "presence").length,
+        unrelatedPresenceBeforePrune,
+        "Pruning must not broadcast to unrelated rooms",
+      );
+
+      stale.socket.close();
+      secondStale.socket.close();
+      const shutdownSockets = [live, prunePeer, survivingLocalPeer, unrelatedPeer];
+      let gracefulCloseRequested = false;
+      let forcedTerminationRequested = false;
+      const unresponsiveServerSocket = unrelatedPeer.serverSocket();
+      const originalTerminate = unresponsiveServerSocket.terminate.bind(unresponsiveServerSocket);
+      unresponsiveServerSocket.close = (() => {
+        gracefulCloseRequested = true;
+      }) as typeof unresponsiveServerSocket.close;
+      unresponsiveServerSocket.terminate = (() => {
+        forcedTerminationRequested = true;
+        originalTerminate();
+      }) as typeof unresponsiveServerSocket.terminate;
+      const shutdownStartedAt = Date.now();
       await new Promise<void>((resolve, reject) => {
-        webSocketServer!.close((error) => {
-          webSocketServerClosed = true;
+        server!.close((error) => {
           if (error) reject(error);
           else resolve();
         });
       });
+      await Promise.all(shutdownSockets.map((connection) =>
+        connection.wait(() => connection.closed() !== undefined)));
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      assert.ok(webSocketServerClosed, "HTTP shutdown must close the mounted WebSocket server");
       assert.ok(clearedIntervals.has(heartbeatTimer),
-        "Closing the WebSocket server must cancel its actual heartbeat interval");
-// refused_by: statement_fold · collision: `await t.test("native heartbeat removes unanswered peers, preser…`
+        "HTTP shutdown must cancel the collaboration heartbeat interval");
+      assert.ok(clearedIntervals.has(ghostPrunerTimer),
+        "HTTP shutdown must cancel the collaboration ghost-pruner interval");
+      assert.ok(gracefulCloseRequested, "HTTP shutdown must first request a graceful socket close");
+      assert.ok(forcedTerminationRequested,
+        "An active socket that ignores the close request must be terminated within the shutdown bound");
+      assert.ok(Date.now() - shutdownStartedAt < 10_000,
+        "Unresponsive collaboration sockets must not hold HTTP shutdown indefinitely");
+
+      let rejectedUpgrade = "";
+      const upgradeSocket = {
+        destroyed: false,
+        end: (response: string) => { rejectedUpgrade = response; },
+        destroy: () => { rejectedUpgrade = "destroyed"; },
+      };
+      server!.emit("upgrade", { url: "/ws" }, upgradeSocket, Buffer.alloc(0));
+      assert.match(rejectedUpgrade, /^HTTP\/1\.1 503 Service Unavailable\r\n/,
+        "The mounted upgrade handler must refuse new connections after HTTP shutdown");
     });
     for (const phase of ["initial", "periodic"] as const) {
       await t.test(`identity bridge ${phase} lookup failure fails closed without residual presence`, async (outage) => {

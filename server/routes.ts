@@ -7164,10 +7164,12 @@ Master Reel Counter helps users photograph pallet sections in warehouses, annota
     noServer: true,
     maxPayload: PRE_AUTH_WEBSOCKET_LIMITS.maxPayloadBytes,
   });
+  let collaborationShuttingDown = false;
   const socketLeases = new WeakMap<WebSocket, LiveConnectionLease>();
   attachWebSocketServerAtPath(httpServer, wss, "/ws", {
     acquire: () => liveConnections.tryAcquire(),
     onLease: (webSocket, lease) => socketLeases.set(webSocket, lease),
+    isShuttingDown: () => collaborationShuttingDown,
   });
 
   const wsAlive = new WeakMap<WebSocket, boolean>();
@@ -7361,7 +7363,6 @@ Master Reel Counter helps users photograph pallet sections in warehouses, annota
     });
   }, WS_HEARTBEAT_INTERVAL_MS);
   wsHeartbeat.unref();
-  wss.on("close", () => { clearInterval(wsHeartbeat); });
 
   // Defensive ghost-entry pruner: walks sessionRooms and wsUserMap every
   // 5 minutes and removes any socket whose readyState is CLOSED or CLOSING.
@@ -7370,10 +7371,16 @@ Master Reel Counter helps users photograph pallet sections in warehouses, annota
   // could be registered) and leaves an orphaned entry in either map.
   const WS_PRUNE_INTERVAL_MS = 5 * 60 * 1000;
   const wsGhostPruner = setInterval(() => {
+    const affectedSessions = new Set<number>();
     // Prune sessionRooms — remove dead sockets from each room set.
     for (const [roomSessionId, room] of sessionRooms) {
       for (const ws of room) {
         if (ws.readyState === WebSocket.CLOSED || ws.readyState === WebSocket.CLOSING) {
+          affectedSessions.add(roomSessionId);
+          const info = wsUserMap.get(ws);
+          if (info?.sessionId !== null && info?.sessionId !== undefined) {
+            affectedSessions.add(info.sessionId);
+          }
           room.delete(ws);
           wsUserMap.delete(ws);
         }
@@ -7383,12 +7390,60 @@ Master Reel Counter helps users photograph pallet sections in warehouses, annota
     // Prune wsUserMap — remove any dead socket not already caught above.
     for (const [ws] of wsUserMap) {
       if (ws.readyState === WebSocket.CLOSED || ws.readyState === WebSocket.CLOSING) {
+        const info = wsUserMap.get(ws);
+        if (info?.sessionId !== null && info?.sessionId !== undefined) {
+          affectedSessions.add(info.sessionId);
+        }
         wsUserMap.delete(ws);
       }
     }
+    for (const sessionId of affectedSessions) broadcastPresence(sessionId);
   }, WS_PRUNE_INTERVAL_MS);
   wsGhostPruner.unref();
-  wss.on("close", () => { clearInterval(wsGhostPruner); });
+
+  let collaborationIntervalsCleared = false;
+  const clearCollaborationIntervals = () => {
+    if (collaborationIntervalsCleared) return;
+    collaborationIntervalsCleared = true;
+    clearInterval(wsHeartbeat);
+    clearInterval(wsGhostPruner);
+  };
+  wss.on("close", clearCollaborationIntervals);
+
+  const WS_SHUTDOWN_CLOSE_TIMEOUT_MS = 5_000;
+  let collaborationShutdownStarted = false;
+  const beginCollaborationShutdown = () => {
+    if (collaborationShutdownStarted) return;
+    collaborationShutdownStarted = true;
+    collaborationShuttingDown = true;
+    clearCollaborationIntervals();
+
+    const shutdownTimer = wss.clients.size > 0
+      ? setTimeout(() => {
+          for (const ws of wss.clients) {
+            try { ws.terminate(); } catch {}
+          }
+        }, WS_SHUTDOWN_CLOSE_TIMEOUT_MS)
+      : null;
+    shutdownTimer?.unref();
+
+    for (const ws of wss.clients) {
+      try {
+        ws.close(1012, "Service restarting");
+      } catch {
+        try { ws.terminate(); } catch {}
+      }
+    }
+    wss.close(() => {
+      if (shutdownTimer) clearTimeout(shutdownTimer);
+    });
+  };
+  const closeHttpServer = httpServer.close.bind(httpServer);
+  httpServer.close = ((callback?: (error?: Error) => void) => {
+    beginCollaborationShutdown();
+    return closeHttpServer(callback);
+  }) as typeof httpServer.close;
+  httpServer.once("close", beginCollaborationShutdown);
 
   const TRASH_PURGE_INTERVAL_MS = 60 * 60 * 1000;
   const TRASH_MAX_AGE_DAYS = 30;
