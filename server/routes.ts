@@ -4031,6 +4031,38 @@ export async function registerRoutes(
           return aN - bN;
         });
 
+      const pdfLocationSectionKey = (aisle: string, section: string) =>
+        JSON.stringify([aisle || "", section || ""]);
+      const pdfLocationSectionDestination = (aisle: string, section: string) =>
+        `location-section-${encodeURIComponent(pdfLocationSectionKey(aisle, section))}`;
+      const sectionDestinations = new Map(
+        sortedSections.map((sec) => [
+          pdfLocationSectionKey(sec.aisle, sec.section),
+          pdfLocationSectionDestination(sec.aisle, sec.section),
+        ]),
+      );
+      const pinnedEntryIds = new Set(
+        Array.from(allPinsMap.values())
+          .flat()
+          .filter((pin: any) => pin.entryId && pin.label)
+          .map((pin: any) => pin.entryId as number),
+      );
+      const renderedSectionDestinations = new Set<string>();
+      const entryPdfDestinations = new Map<number, string>();
+      const addEntryPdfDestination = (entryId: number, y: number) => {
+        if (!pinnedEntryIds.has(entryId)) return;
+        if (entryPdfDestinations.has(entryId)) return;
+        const destination = `location-entry-${entryId}`;
+        doc.addNamedDestination(destination, "XYZ", null, y, null);
+        entryPdfDestinations.set(entryId, destination);
+      };
+      const addSectionPdfDestination = (aisle: string, section: string, y: number) => {
+        const destination = sectionDestinations.get(pdfLocationSectionKey(aisle, section));
+        if (!destination || renderedSectionDestinations.has(destination)) return;
+        doc.addNamedDestination(destination, "XYZ", null, y, null);
+        renderedSectionDestinations.add(destination);
+      };
+
       // --- Table of Contents ---
       const tocSections = sortedSections.filter(sec => {
         const hasPhotos = (sec.photos || []).length > 0;
@@ -4474,6 +4506,7 @@ export async function registerRoutes(
             break;
           }
 
+          addEntryPdfDestination(e.id, listY);
           for (const ln of entryLines) {
             doc.font(ln.font).fontSize(ln.fontSize).fillColor(ln.color)
               .text(ln.indent ? `  ${ln.text}` : ln.text, listX, listY, { width: listW, lineBreak: false });
@@ -4523,6 +4556,7 @@ export async function registerRoutes(
           const measuredNotesH = notesText ? doc.heightOfString(notesText, { width: notesColWidth - 4 }) : 0;
           const actualRowH = Math.max(rH, measuredNotesH + 6);
           if (tblY + actualRowH > maxY) break;
+          addEntryPdfDestination(e.id, tblY);
           if (i % 2 === 1) doc.rect(tblX, tblY, tblW, actualRowH).fill("#fafaf8");
           doc.font('Helvetica-Bold').fontSize(fontSize).fillColor("#333333");
           let x = tblX;
@@ -4724,6 +4758,7 @@ export async function registerRoutes(
           doc.addPage({ size: "LETTER", layout: "landscape", margin: 36 });
           currentY = 36;
         }
+        addSectionPdfDestination(sec.aisle, sec.section, currentY);
         doc.addNamedDestination(`sec-${tocSecIdx}`);
         tocSecIdx++;
         const photoLabel = allPhotos.length > 0 ? `${allPhotos.length} photo${allPhotos.length !== 1 ? "s" : ""}` : undefined;
@@ -5097,6 +5132,7 @@ export async function registerRoutes(
             currentY += 22;
           }
 
+          addSectionPdfDestination(ums.aisle, ums.section, currentY);
           doc.rect(tableLeft, currentY, pageWidth, 22).fill("#e8e0d8");
           doc.fontSize(11).fillColor(accentHex).text(
             `${aisleDisplay} / Section ${ums.section || "—"}`,
@@ -5275,7 +5311,12 @@ export async function registerRoutes(
         if (color) entryBlueShadeMap.set(pin.entryId, color);
       }
 
-      const catalogMap = new Map<string, { vendorCode: string; totalFootage: number; reelCount: number; locations: { text: string; color?: string }[] }>();
+      const catalogMap = new Map<string, {
+        vendorCode: string;
+        totalFootage: number;
+        reelCount: number;
+        locations: { text: string; color?: string; entryId: number; aisle: string; section: string }[];
+      }>();
       for (const e of activeEntries) {
         const rawCat = e.reelTag || e.wireType;
         const cat = rawCat && !isSentinel(rawCat) ? rawCat : (isSentinel(rawCat) ? CORRUPT_DISPLAY : "Uncataloged");
@@ -5289,13 +5330,25 @@ export async function registerRoutes(
         if (existing) {
           existing.totalFootage += (e.footage || 0);
           existing.reelCount += (e.reelCount || 1);
-          if (loc) existing.locations.push({ text: loc, color: locColor });
+          if (loc) existing.locations.push({
+            text: loc,
+            color: locColor,
+            entryId: e.id,
+            aisle: e.aisle || "",
+            section: e.section || "",
+          });
         } else {
           catalogMap.set(groupKey, {
             vendorCode: vendor,
             totalFootage: e.footage || 0,
             reelCount: e.reelCount || 1,
-            locations: loc ? [{ text: loc, color: locColor }] : [],
+            locations: loc ? [{
+              text: loc,
+              color: locColor,
+              entryId: e.id,
+              aisle: e.aisle || "",
+              section: e.section || "",
+            }] : [],
           });
         }
       }
@@ -5451,6 +5504,21 @@ export async function registerRoutes(
                 locDrawY += locLineH;
               }
               doc.text(segment, locDrawX, locDrawY, { lineBreak: false, continued: false });
+              const destination = (pinnedEntryIds.has(locItem.entryId)
+                ? entryPdfDestinations.get(locItem.entryId)
+                : undefined)
+                || sectionDestinations.get(pdfLocationSectionKey(locItem.aisle, locItem.section));
+              if (!destination) {
+                throw new Error(`Missing PDF location destination for entry ${locItem.entryId}`);
+              }
+              doc.goTo(locDrawX, locDrawY, segW, locLineH, destination);
+              doc.save()
+                .moveTo(locDrawX, locDrawY + locLineH - 1)
+                .lineTo(locDrawX + segW, locDrawY + locLineH - 1)
+                .lineWidth(0.35)
+                .strokeColor(locItem.color || "#333333")
+                .stroke()
+                .restore();
               locDrawX += segW;
             }
           } else {

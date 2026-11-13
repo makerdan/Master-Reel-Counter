@@ -17,6 +17,47 @@ import {
 } from "./fixtures";
 import { createLinkedFootageEntry, readFootagePair, dismissWelcome } from "./footage-helpers";
 
+function readPdfInternalLinks(buffer: Buffer) {
+  const source = buffer.toString("latin1");
+  const objects = new Map<number, string>();
+  for (const match of source.matchAll(/(?:^|\n)(\d+) 0 obj\r?\n([\s\S]*?)\r?\nendobj/g)) {
+    objects.set(Number(match[1]), match[2]);
+  }
+
+  const destinations = new Map<string, number>();
+  for (const object of objects.values()) {
+    for (const match of object.matchAll(/\((location-(?:entry|section)-[^()]*)\)\s*\[\s*(\d+)\s+0\s+R/g)) {
+      destinations.set(match[1], Number(match[2]));
+    }
+  }
+
+  const linkTargetsByPage = new Map<number, string[]>();
+  const linkAnnotationsByPage = new Map<number, { destination: string; rect: number[] }[]>();
+  for (const [pageId, page] of objects) {
+    if (!/\/Type\s*\/Page\b/.test(page)) continue;
+    const annots = page.match(/\/Annots\s*\[([\s\S]*?)\]/)?.[1] || "";
+    for (const annotMatch of annots.matchAll(/(\d+)\s+0\s+R/g)) {
+      const annotation = objects.get(Number(annotMatch[1])) || "";
+      if (!/\/Subtype\s*\/Link\b/.test(annotation)) continue;
+      const actionId = Number(annotation.match(/\/A\s+(\d+)\s+0\s+R/)?.[1]);
+      const action = objects.get(actionId) || "";
+      const destination = action.match(/\/D\s*\(([^)]*)\)/)?.[1];
+      if (!destination) continue;
+      const pageLinks = linkTargetsByPage.get(pageId) || [];
+      pageLinks.push(destination);
+      linkTargetsByPage.set(pageId, pageLinks);
+      const rect = (annotation.match(/\/Rect\s*\[([^\]]+)\]/)?.[1] || "")
+        .trim()
+        .split(/\s+/)
+        .map(Number);
+      const pageAnnotations = linkAnnotationsByPage.get(pageId) || [];
+      pageAnnotations.push({ destination, rect });
+      linkAnnotationsByPage.set(pageId, pageAnnotations);
+    }
+  }
+  return { objects, destinations, linkTargetsByPage, linkAnnotationsByPage };
+}
+
 test("multi-reel workbook total agrees with persisted entries and Final Results after partial edits", async ({ page, request }) => {
   test.setTimeout(90_000);
   const settings = await (await request.get("/api/settings")).json();
@@ -218,6 +259,94 @@ test.describe("export checks @export", () => {
     const { statSync } = await import("fs");
     const { size } = statSync(path!);
     expect(size, "Downloaded PDF file must be non-empty").toBeGreaterThan(0);
+  });
+
+  test("PDF summary location links resolve to reels or their section pages across summary pages", async ({
+    request,
+    cleanupIds,
+  }) => {
+    test.setTimeout(120_000);
+    const session = await createSessionViaApi(request, `PDF location links ${Date.now()}`);
+    cleanupIds.push(session.id);
+
+    const exactEntry = await createLinkedFootageEntry(request, session.id);
+    const fallbackEntries: { id: number; aisle: string; section: string }[] = [];
+    for (let index = 1; index <= 28; index++) {
+      const section = String(index + 1);
+      const aisle = index <= 8
+        ? `FALLBACK-LOCATION-${String(index).padStart(2, "0")}`
+        : "F";
+      const entry = await createEntryViaApi(request, session.id, {
+        aisle,
+        section,
+        reelTag: index <= 8
+          ? "PDF-LINK-WRAPPED-LOCATIONS"
+          : `PDF-LINK-CATALOG-${String(index).padStart(2, "0")}X`,
+        manufacturer: "PDF-LINK-VENDOR",
+      });
+      fallbackEntries.push({ id: entry.id, aisle, section });
+    }
+
+    const startResponse = await request.post(`/api/sessions/${session.id}/export/pdf/start`);
+    expect(startResponse.ok(), await startResponse.text()).toBe(true);
+    const { jobId } = await startResponse.json() as { jobId: string };
+    const generateResponse = await request.get(
+      `/api/sessions/${session.id}/export/pdf?jobId=${encodeURIComponent(jobId)}&quality=standard`,
+    );
+    expect(generateResponse.ok(), await generateResponse.text()).toBe(true);
+
+    await expect.poll(async () => {
+      const response = await request.get(`/api/sessions/${session.id}/export/pdf/progress/${jobId}`);
+      if (!response.ok()) return false;
+      return (await response.json()).complete;
+    }, { timeout: 90_000 }).toBe(true);
+
+    const pdfResponse = await request.get(`/api/sessions/${session.id}/export/pdf/download/${jobId}`);
+    expect(pdfResponse.ok(), await pdfResponse.text()).toBe(true);
+    const pdf = readPdfInternalLinks(await pdfResponse.body());
+    const sectionDestination = (aisle: string, section: string) =>
+      `location-section-${encodeURIComponent(JSON.stringify([aisle, section]))}`;
+    const expectedTargets = [
+      `location-entry-${exactEntry.id}`,
+      ...fallbackEntries.map(({ aisle, section }) => sectionDestination(aisle, section)),
+    ];
+    const linkTargets = [...pdf.linkTargetsByPage.values()].flat();
+    const summaryPagesWithLinks = [...pdf.linkTargetsByPage.values()]
+      .filter((targets) => targets.some((target) => expectedTargets.includes(target))).length;
+
+    expect(linkTargets).toEqual(expect.arrayContaining(expectedTargets));
+    expect(summaryPagesWithLinks, "Location links should continue onto additional summary pages").toBeGreaterThan(1);
+    const wrappedTargets = fallbackEntries
+      .slice(0, 8)
+      .map(({ aisle, section }) => sectionDestination(aisle, section));
+    const wrappedLinkRows = [...pdf.linkAnnotationsByPage.values()]
+      .flat()
+      .filter(({ destination }) => wrappedTargets.includes(destination))
+      .map(({ rect }) => rect[1]);
+    expect(new Set(wrappedLinkRows).size, "Wrapped location labels should have clickable areas on each line").toBeGreaterThan(1);
+
+    const pageIds = new Set(
+      [...pdf.objects.entries()]
+        .filter(([, object]) => /\/Type\s*\/Page\b/.test(object))
+        .map(([id]) => id),
+    );
+    const summaryPageIds = new Set(
+      [...pdf.linkTargetsByPage.entries()]
+        .filter(([, targets]) => targets.some((target) => expectedTargets.includes(target)))
+        .map(([pageId]) => pageId),
+    );
+    for (const destination of expectedTargets) {
+      const targetPageId = pdf.destinations.get(destination);
+      expect(targetPageId, `Named destination ${destination} must exist`).toBeDefined();
+      expect(pageIds.has(targetPageId!), `Named destination ${destination} must point to a page`).toBe(true);
+      expect(summaryPageIds.has(targetPageId!), `Named destination ${destination} must point into report content`).toBe(false);
+      expect(linkTargets).toContain(destination);
+    }
+    expect(pdf.destinations.has(`location-entry-${exactEntry.id}`)).toBe(true);
+    expect(pdf.destinations.has(sectionDestination(
+      fallbackEntries[0].aisle,
+      fallbackEntries[0].section,
+    ))).toBe(true);
   });
 
   test("session PDF retry reconfirms unpinned entries and downloads a fresh job", async ({
