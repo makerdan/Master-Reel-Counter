@@ -19,11 +19,25 @@ import { resolveClerkEnvironmentPublishableKey } from "../../shared/clerk-config
 
 type Frame = { type: string; sessionId?: number; users?: Array<{ userId: string }>; outcome?: string };
 
+async function withTimeout<T>(promise: Promise<T>, timeoutMs: number, description: string): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      promise,
+      new Promise<never>((_resolve, reject) => {
+        timer = setTimeout(() => reject(new Error(`${description} timed out`)), timeoutMs);
+      }),
+    ]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
 /** Registered by routes.test.ts so this runs in the canonical unit-tests step. */
 export function registerRealtimeAuthAdapterTests(
   isolate: () => Promise<() => Promise<void>>,
 ): void {
-  test("real WebSocket adapter authentication and room admission integration", { timeout: 90000 }, async (t) => {
+  test("real WebSocket adapter authentication and room admission integration", { timeout: 150000 }, async (t) => {
     // Only issuer keys and provider profiles are fixtures: authentication, signature
     // verification, HTTP decoration, identity resolution and room admission
     // all execute production code. The browser guard separately uses Clerk's
@@ -34,27 +48,48 @@ export function registerRealtimeAuthAdapterTests(
     let server: http.Server | undefined;
     const sockets: WebSocket[] = [];
     const productionSockets: WebSocket[] = [];
+    const productionRequests: http.IncomingMessage[] = [];
     let webSocketServer: WebSocketServer | undefined;
     let webSocketServerClosed = false;
     t.after(async () => {
+      const teardownErrors: unknown[] = [];
       for (const socket of sockets) socket.terminate();
       if (webSocketServer && !webSocketServerClosed) {
-        await new Promise<void>((resolve) => {
-          webSocketServer!.close(() => {
-            webSocketServerClosed = true;
-            resolve();
-          });
-        }).catch(() => {});
+        try {
+          await withTimeout(new Promise<void>((resolve) => {
+            webSocketServer!.close(() => {
+              webSocketServerClosed = true;
+              resolve();
+            });
+          }), 5000, "Closing the realtime WebSocket server");
+        } catch (error) {
+          teardownErrors.push(error);
+        }
       }
       if (server?.listening) {
         server.closeAllConnections();
-        await new Promise<void>((resolve) => server!.close(() => resolve()));
+        try {
+          await withTimeout(
+            new Promise<void>((resolve) => server!.close(() => resolve())),
+            5000,
+            "Closing the realtime HTTP server",
+          );
+        } catch (error) {
+          teardownErrors.push(error);
+        }
       }
       for (const [name, value] of previousEnv) {
         if (value === undefined) delete process.env[name];
         else process.env[name] = value;
       }
-      await dispose();
+      try {
+        await withTimeout(dispose(), 5000, "Disposing the isolated realtime test schema");
+      } catch (error) {
+        teardownErrors.push(error);
+      }
+      if (teardownErrors.length > 0) {
+        throw new AggregateError(teardownErrors, "Realtime test fixture teardown failed");
+      }
     });
 
     try {
@@ -62,6 +97,8 @@ export function registerRealtimeAuthAdapterTests(
     const clerkId = `user_${randomUUID().replaceAll("-", "")}`;
     const collaboratorId = `realtime-adapter-collaborator-${randomUUID()}`;
     const collaboratorClerkId = `user_${randomUUID().replaceAll("-", "")}`;
+    const adminId = `realtime-adapter-admin-${randomUUID()}`;
+    const adminClerkId = `user_${randomUUID().replaceAll("-", "")}`;
     const issuer = "realtime-fixture.clerk.accounts.dev";
     const publishableKey = buildPublishableKey(issuer);
     process.env.NODE_ENV = "test";
@@ -106,6 +143,7 @@ export function registerRealtimeAuthAdapterTests(
     };
     const jwt = makeToken(600);
     const collaboratorJwt = makeToken(600, collaboratorClerkId);
+    const adminJwt = makeToken(600, adminClerkId);
     // Development cookie authentication also requires the normal browser
     // state cookies. Their presence does not bypass JWT signature validation.
     const clientUat = Math.floor(Date.now() / 1000) - 180;
@@ -116,6 +154,9 @@ export function registerRealtimeAuthAdapterTests(
     });
     await db.insert(users).values({
       id: collaboratorId, clerkUserId: collaboratorClerkId, approved: true, rejected: false, role: "User",
+    });
+    await db.insert(users).values({
+      id: adminId, clerkUserId: adminClerkId, approved: true, rejected: false, role: "Admin",
     });
     const [owned] = await db.insert(countingSessions).values({
       userId: localId, name: "Disposable realtime adapter room",
@@ -169,6 +210,7 @@ export function registerRealtimeAuthAdapterTests(
       return originalHandleUpgrade.call(this, request, socket, head, (serverSocket, upgradedRequest) => {
         webSocketServer = this;
         productionSockets.push(serverSocket);
+        productionRequests.push(upgradedRequest);
         callback(serverSocket, upgradedRequest);
       });
     });
@@ -207,8 +249,8 @@ export function registerRealtimeAuthAdapterTests(
         socket.send(JSON.stringify({ type: "ping" }));
       });
       const wait = async (predicate: () => boolean) => {
-        const deadline = Date.now() + 12000;
-        while (!predicate() && Date.now() < deadline && !socketError) await delay(10);
+        const deadline = performance.now() + 12000;
+        while (!predicate() && performance.now() < deadline && !socketError) await delay(10);
         // Do not include headers, JWTs or arbitrary provider errors in failures.
         assert.ok(predicate(), `Expected realtime event missing; types=${frames.map((f) => f.type).join(",")}; close=${closed?.code ?? "none"}`);
       };
@@ -217,7 +259,15 @@ export function registerRealtimeAuthAdapterTests(
         assert.ok(connectedSocket, "Expected the mounted production WebSocket to be captured");
         return connectedSocket;
       };
-      return { socket, frames, wait, closed: () => closed, nativePingCount: () => nativePingCount, serverSocket };
+      const serverRequest = () => {
+        const upgradedRequest = productionRequests[serverSocketIndex];
+        assert.ok(upgradedRequest, "Expected the mounted production WebSocket request to be captured");
+        return upgradedRequest;
+      };
+      return {
+        socket, frames, wait, closed: () => closed, nativePingCount: () => nativePingCount,
+        serverSocket, serverRequest,
+      };
     };
 
     await db.update(users).set({ capabilities: ALL_USER_CAPABILITIES }).where(eq(users.id, localId));
@@ -475,6 +525,304 @@ export function registerRealtimeAuthAdapterTests(
       assert.ok(live.frames.some((f) => f.type === "authorization_changed" && f.outcome === "rejected"));
     });
 
+    await t.test("mounted approval and rejection endpoints close real sockets and remove room access", async (endpoints) => {
+      for (const transition of [
+        {
+          name: "approval removal",
+          path: `/api/admin/users/${localId}/approval`,
+          method: "PATCH",
+          body: { approved: false },
+          reason: "Account approval removed",
+          outcome: "approval_removed",
+        },
+        {
+          name: "account rejection",
+          path: `/api/admin/users/${localId}`,
+          method: "DELETE",
+          body: {},
+          reason: "Account access rejected",
+          outcome: "account_rejected",
+        },
+      ] as const) {
+        await endpoints.test(transition.name, async (subtest) => {
+          await db.update(users).set({ approved: true, rejected: false })
+            .where(eq(users.id, localId));
+          const peer = connect(true, owned.id, collaboratorJwt);
+          const affected = connect(true, owned.id, jwt);
+          const close = async (connection: ReturnType<typeof connect>) => {
+            if (connection.closed()) return;
+            connection.socket.terminate();
+            await connection.wait(() => connection.closed() !== undefined);
+          };
+          subtest.after(async () => {
+            await Promise.all([close(peer), close(affected)]);
+          });
+          await Promise.all([
+            peer.wait(() => peer.frames.some((frame) => frame.type === "joined")),
+            affected.wait(() => affected.frames.some((frame) => frame.type === "joined")),
+          ]);
+          await peer.wait(() => peer.frames.some((frame) =>
+            frame.type === "presence" &&
+            frame.users?.some((user) => user.userId === localId) &&
+            frame.users?.some((user) => user.userId === collaboratorId)));
+
+          const response = await fetch(`${base}${transition.path}`, {
+            method: transition.method,
+            headers: {
+              "Content-Type": "application/json",
+              Cookie: cookieHeader(adminJwt),
+            },
+            body: JSON.stringify(transition.body),
+            signal: AbortSignal.timeout(10000),
+          });
+          assert.equal(response.status, 200, `${transition.name} must be accepted by the mounted HTTP route`);
+          await affected.wait(() => affected.closed() !== undefined);
+          assert.deepEqual(affected.closed(), { code: 1008, reason: transition.reason });
+          assert.ok(affected.frames.some((frame) =>
+            frame.type === "authorization_changed" && frame.outcome === transition.outcome));
+          await peer.wait(() => [...peer.frames].reverse().some((frame) =>
+            frame.type === "presence" &&
+            !frame.users?.some((user) => user.userId === localId)));
+
+          const commentsBefore = affected.frames.filter((frame) => frame.type === "comment").length;
+          const createdResponse = await fetch(`${base}/api/sessions/${owned.id}/comments`, {
+            method: "POST",
+            headers: {
+              "Content-Type": "application/json",
+              Cookie: cookieHeader(collaboratorJwt),
+            },
+            body: JSON.stringify({ text: `post-revocation ${transition.outcome}` }),
+            signal: AbortSignal.timeout(10000),
+          });
+          assert.equal(createdResponse.status, 201);
+          const created = await createdResponse.json() as { id: number };
+          await peer.wait(() => peer.frames.some((frame) =>
+            frame.type === "comment" && (frame as any).comment?.id === created.id));
+          await delay(30);
+          assert.equal(affected.closed()?.code, 1008, "The affected socket must complete a policy close handshake");
+          assert.equal(affected.frames.filter((frame) => frame.type === "comment").length, commentsBefore,
+            "No later room message may reach the revoked socket");
+          assert.equal(peer.closed(), undefined, "An unrelated collaborator remains connected");
+        });
+      }
+    });
+
+    // A separate room owner observes presence through the wire, so stale
+    // target membership cannot be hidden by same-user presence deduplication.
+    const observerId = `realtime-observer-${randomUUID()}`;
+    const observerClerkId = `user_${randomUUID().replaceAll("-", "")}`;
+    await db.insert(users).values({
+      id: observerId, clerkUserId: observerClerkId, approved: true, rejected: false, role: "User",
+    });
+    const [observedRoom] = await db.insert(countingSessions).values({
+      userId: observerId, name: "Disposable lookup-outage room",
+    }).returning();
+    await db.insert(sessionCollaborators).values({
+      sessionId: observedRoom.id, userId: localId, role: "editor",
+    });
+    const observerJwt = makeToken(600, observerClerkId);
+
+    const connectObservedPair = async () => {
+      await db.update(users).set({ approved: true, rejected: false }).where(eq(users.id, localId));
+      const observer = connect(true, observedRoom.id, observerJwt);
+      const priorCallback = revalidate;
+      await observer.wait(() => observer.frames.some((frame) =>
+        frame.type === "presence" && frame.users?.some((user) => user.userId === observerId)));
+      const deadline = performance.now() + 5000;
+      while ((!revalidate || revalidate === priorCallback) && performance.now() < deadline) await delay(10);
+      assert.ok(revalidate && revalidate !== priorCallback, "The observer connection must install its own periodic callback");
+      const observerCallback = revalidate;
+
+      const affected = connect(true, observedRoom.id, jwt);
+      await Promise.all([
+        observer.wait(() => observer.frames.some((frame) =>
+          frame.type === "presence" &&
+          frame.users?.some((user) => user.userId === observerId) &&
+          frame.users?.some((user) => user.userId === localId))),
+        affected.wait(() => affected.frames.some((frame) => frame.type === "joined")),
+      ]);
+      const targetDeadline = performance.now() + 5000;
+      while ((!revalidate || revalidate === observerCallback) && performance.now() < targetDeadline) await delay(10);
+      assert.ok(revalidate && revalidate !== observerCallback, "The target connection must install its production periodic callback");
+      return { observer, affected, periodic: revalidate };
+    };
+
+    await t.test("periodic revalidation closes expired and changed identities and denied accounts", async (revalidation) => {
+      await revalidation.test("an admitted token that expires is closed and removed from presence", async (subtest) => {
+        const { observer, affected, periodic } = await connectObservedPair();
+        const cleanup = async () => {
+          for (const connection of [observer, affected]) {
+            if (!connection.closed()) {
+              connection.socket.terminate();
+              await connection.wait(() => connection.closed() !== undefined);
+            }
+          }
+        };
+        subtest.after(cleanup);
+        const request = affected.serverRequest();
+        const previousCookie = request.headers.cookie;
+        request.headers.cookie = cookieHeader(makeToken(-60));
+        try {
+          periodic();
+          await affected.wait(() => affected.closed() !== undefined);
+        } finally {
+          request.headers.cookie = previousCookie;
+        }
+        assert.deepEqual(affected.closed(), { code: 1008, reason: "Authorization changed" });
+        assert.ok(affected.frames.some((frame) =>
+          frame.type === "authorization_changed" && frame.outcome === "identity_changed"));
+        await observer.wait(() => [...observer.frames].reverse().some((frame) =>
+          frame.type === "presence" &&
+          !frame.users?.some((user) => user.userId === localId)));
+      });
+
+      await revalidation.test("a changed signed-in identity is closed and removed from presence", async (subtest) => {
+        const { observer, affected, periodic } = await connectObservedPair();
+        const cleanup = async () => {
+          for (const connection of [observer, affected]) {
+            if (!connection.closed()) {
+              connection.socket.terminate();
+              await connection.wait(() => connection.closed() !== undefined);
+            }
+          }
+        };
+        subtest.after(cleanup);
+        const request = affected.serverRequest();
+        const previousCookie = request.headers.cookie;
+        request.headers.cookie = cookieHeader(collaboratorJwt);
+        try {
+          periodic();
+          await affected.wait(() => affected.closed() !== undefined);
+        } finally {
+          request.headers.cookie = previousCookie;
+        }
+        assert.deepEqual(affected.closed(), { code: 1008, reason: "Authorization changed" });
+        assert.ok(affected.frames.some((frame) =>
+          frame.type === "authorization_changed" && frame.outcome === "approved"));
+        await observer.wait(() => [...observer.frames].reverse().some((frame) =>
+          frame.type === "presence" &&
+          !frame.users?.some((user) => user.userId === localId)));
+      });
+
+      await revalidation.test("a newly rejected identity is closed and removed from presence", async (subtest) => {
+        const { observer, affected, periodic } = await connectObservedPair();
+        const cleanup = async () => {
+          for (const connection of [observer, affected]) {
+            if (!connection.closed()) {
+              connection.socket.terminate();
+              await connection.wait(() => connection.closed() !== undefined);
+            }
+          }
+        };
+        subtest.after(cleanup);
+        await db.update(users).set({ approved: false, rejected: true }).where(eq(users.id, localId));
+        periodic();
+        await affected.wait(() => affected.closed() !== undefined);
+        assert.deepEqual(affected.closed(), { code: 1008, reason: "Authorization changed" });
+        assert.ok(affected.frames.some((frame) =>
+          frame.type === "authorization_changed" && frame.outcome === "rejected"));
+        await observer.wait(() => [...observer.frames].reverse().some((frame) =>
+          frame.type === "presence" &&
+          !frame.users?.some((user) => user.userId === localId)));
+        assert.equal(observer.closed(), undefined);
+      });
+    });
+
+    await t.test("periodic persisted-approval read failures fail closed and delayed results after disconnect stay harmless", async (failures) => {
+      await failures.test("an unavailable approval lookup closes the socket and clears presence", async (subtest) => {
+        const { observer, affected, periodic } = await connectObservedPair();
+        const cleanup = async () => {
+          for (const connection of [observer, affected]) {
+            if (!connection.closed()) {
+              connection.socket.terminate();
+              await connection.wait(() => connection.closed() !== undefined);
+            }
+          }
+        };
+        subtest.after(cleanup);
+        const originalGetUser = authStorage.getUser.bind(authStorage);
+        const fault = subtest.mock.method(authStorage, "getUser", async (userId: string) => {
+          if (userId === localId) throw new Error("Disposable persisted approval read unavailable");
+          return originalGetUser(userId);
+        });
+        try {
+          periodic();
+          await affected.wait(() => affected.closed() !== undefined);
+        } finally {
+          fault.mock.restore();
+        }
+        assert.deepEqual(affected.closed(), { code: 1008, reason: "Session expired" });
+        await observer.wait(() => [...observer.frames].reverse().some((frame) =>
+          frame.type === "presence" &&
+          !frame.users?.some((user) => user.userId === localId)));
+        assert.equal(observer.closed(), undefined);
+      });
+
+      await failures.test("a delayed successful lookup after disconnect cannot restore room access", async (subtest) => {
+        const { observer, affected, periodic } = await connectObservedPair();
+        const cleanup = async () => {
+          for (const connection of [observer, affected]) {
+            if (!connection.closed()) {
+              connection.socket.terminate();
+              await connection.wait(() => connection.closed() !== undefined);
+            }
+          }
+        };
+        subtest.after(cleanup);
+        let release!: () => void;
+        let announceStart!: () => void;
+        let announceComplete!: () => void;
+        const gate = new Promise<void>((resolve) => { release = resolve; });
+        const started = new Promise<void>((resolve) => { announceStart = resolve; });
+        const completed = new Promise<void>((resolve) => { announceComplete = resolve; });
+        const originalGetUser = authStorage.getUser.bind(authStorage);
+        let completedReads = 0;
+        const fault = subtest.mock.method(authStorage, "getUser", async (userId: string) => {
+          if (userId !== localId) return originalGetUser(userId);
+          announceStart();
+          await gate;
+          const result = await originalGetUser(userId);
+          completedReads += 1;
+          if (completedReads >= 2) announceComplete();
+          return result;
+        });
+        try {
+          periodic();
+          await withTimeout(started, 5000, "Starting the periodic approval lookup");
+          affected.socket.terminate();
+          await affected.wait(() => affected.closed() !== undefined);
+          await observer.wait(() => [...observer.frames].reverse().some((frame) =>
+            frame.type === "presence" &&
+            !frame.users?.some((user) => user.userId === localId)));
+          release();
+          await withTimeout(completed, 5000, "Settling delayed approval reads");
+          await delay(30);
+        } finally {
+          release();
+          fault.mock.restore();
+        }
+        assert.equal(affected.closed()?.code, 1006, "The client disconnected before the delayed authorization result");
+        assert.equal(affected.frames.filter((frame) => frame.type === "joined").length, 1,
+          "A late approved result must not recreate room membership");
+        assert.equal(observer.closed(), undefined);
+        const commentResponse = await fetch(`${base}/api/sessions/${observedRoom.id}/comments`, {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            Cookie: cookieHeader(observerJwt),
+          },
+          body: JSON.stringify({ text: "after delayed authorization result" }),
+          signal: AbortSignal.timeout(10000),
+        });
+        assert.equal(commentResponse.status, 201);
+        const comment = await commentResponse.json() as { id: number };
+        await observer.wait(() => observer.frames.some((frame) =>
+          frame.type === "comment" && (frame as any).comment?.id === comment.id));
+        assert.equal(affected.frames.some((frame) =>
+          frame.type === "comment" && (frame as any).comment?.id === comment.id), false);
+      });
+    });
+
     await t.test("R2 rejected and pending accounts never join", async () => {
       for (const rejected of [true, false]) {
         await db.update(users).set({ approved: false, rejected }).where(eq(users.id, localId));
@@ -589,21 +937,6 @@ export function registerRealtimeAuthAdapterTests(
         "Closing the WebSocket server must cancel its actual heartbeat interval");
 // refused_by: statement_fold · collision: `await t.test("native heartbeat removes unanswered peers, preser…`
     });
-    // A distinct room owner observes presence through the wire, so a stale
-    // target membership cannot be hidden by same-user presence deduplication.
-    const observerId = `realtime-observer-${randomUUID()}`;
-    const observerClerkId = `user_${randomUUID().replaceAll("-", "")}`;
-    await db.insert(users).values({
-      id: observerId, clerkUserId: observerClerkId, approved: true, rejected: false, role: "User",
-    });
-    const [observedRoom] = await db.insert(countingSessions).values({
-      userId: observerId, name: "Disposable lookup-outage room",
-    }).returning();
-    await db.insert(sessionCollaborators).values({
-      sessionId: observedRoom.id, userId: localId, role: "editor",
-    });
-    const observerJwt = makeToken(600, observerClerkId);
-
     for (const phase of ["initial", "periodic"] as const) {
       await t.test(`identity bridge ${phase} lookup failure fails closed without residual presence`, async (outage) => {
         let unhandledRejections = 0;
