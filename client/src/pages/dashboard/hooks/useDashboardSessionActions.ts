@@ -55,23 +55,22 @@ export function useDashboardSessionActions({
     },
     onError: (error: unknown) => {
       const parsed = parseApiErrorPayload(error);
-      if (parsed?.code === SESSION_VALIDATION_ERROR_CODE) {
-        const fieldErrors = parsed.errors;
-        const messages = fieldErrors && typeof fieldErrors === "object"
-          ? Object.values(fieldErrors as Record<string, unknown>)
-            .flatMap((value) => Array.isArray(value) ? value : [])
-            .filter((value): value is string => typeof value === "string")
-          : [];
-        toast({
-          title: "Check session details",
-          description: messages[0] || "Enter a valid session name and try again.",
-          variant: "destructive",
-        });
-        return;
-      }
+      if (parsed?.code === SESSION_VALIDATION_ERROR_CODE) return;
       toast({ title: "Failed to create session", variant: "destructive" });
     },
   });
+  const createSessionErrorPayload = parseApiErrorPayload(createSession.error);
+  const createSessionFieldErrors = createSessionErrorPayload?.code === SESSION_VALIDATION_ERROR_CODE
+    && createSessionErrorPayload.errors
+    && typeof createSessionErrorPayload.errors === "object"
+    ? createSessionErrorPayload.errors as Record<string, unknown>
+    : {};
+  const getCreateSessionFieldError = (field: "name" | "location") => {
+    const errors = createSessionFieldErrors[field];
+    return Array.isArray(errors)
+      ? errors.find((message): message is string => typeof message === "string")
+      : undefined;
+  };
 
   const deleteSession = useMutation({
     mutationFn: async (id: number) => {
@@ -290,6 +289,10 @@ export function useDashboardSessionActions({
 
   return {
     createSession,
+    createSessionFieldErrors: {
+      name: getCreateSessionFieldError("name"),
+      location: getCreateSessionFieldError("location"),
+    },
     deleteSession,
     restoreSession,
     permanentDeleteSession,

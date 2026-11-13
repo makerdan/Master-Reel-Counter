@@ -1,6 +1,75 @@
 import { test, expect, createSessionViaApi } from "./fixtures";
 
 test.describe("dashboard session actions", () => {
+  test("shows session validation beside fields but keeps service failures generic", async ({
+    page,
+  }) => {
+    let postCount = 0;
+    await page.route("**/api/sessions", async (route) => {
+      if (route.request().method() !== "POST") {
+        await route.fallback();
+        return;
+      }
+      postCount += 1;
+      if (postCount === 1) {
+        await route.fulfill({
+          status: 400,
+          contentType: "application/json",
+          body: JSON.stringify({
+            code: "SESSION_VALIDATION_ERROR",
+            errors: {
+              name: ["Session name must be 500 characters or fewer"],
+              location: ["Location must be text"],
+            },
+            formErrors: [],
+          }),
+        });
+        return;
+      }
+      if (postCount === 2) {
+        await route.fulfill({
+          status: 503,
+          contentType: "application/json",
+          body: JSON.stringify({ message: "temporary service failure" }),
+        });
+        return;
+      }
+      await route.abort();
+    });
+
+    await page.goto("/");
+    await page.getByTestId("button-new-session").click();
+    const name = page.getByTestId("input-session-name");
+    const location = page.getByTestId("input-session-location");
+    await name.fill("A session");
+    await location.fill("Dock 4");
+    await page.getByTestId("button-create-session").click();
+
+    await expect(page.getByText("Session name must be 500 characters or fewer")).toBeVisible();
+    await expect(page.getByText("Location must be text")).toBeVisible();
+    await expect(name).toHaveAttribute("aria-invalid", "true");
+    await expect(location).toHaveAttribute("aria-invalid", "true");
+    await expect(name).toHaveAttribute("aria-describedby", "session-name-error");
+    await expect(location).toHaveAttribute("aria-describedby", "session-location-error");
+
+    await name.fill("Corrected name");
+    await expect(page.getByText("Session name must be 500 characters or fewer")).toHaveCount(0);
+    await expect(page.getByText("Location must be text")).toHaveCount(0);
+    await expect(name).toHaveAttribute("aria-invalid", "false");
+    await expect(location).toHaveAttribute("aria-invalid", "false");
+
+    await page.getByTestId("button-create-session").click();
+    await expect(page.getByText("Failed to create session", { exact: true })).toBeVisible();
+    await expect(name).toHaveAttribute("aria-invalid", "false");
+    await expect(location).toHaveAttribute("aria-invalid", "false");
+
+    await page.getByTestId("button-create-session").click();
+    await expect(page.getByText("Failed to create session", { exact: true })).toBeVisible();
+    await expect(name).toHaveAttribute("aria-invalid", "false");
+    await expect(location).toHaveAttribute("aria-invalid", "false");
+    expect(postCount).toBe(3);
+  });
+
   test("bulk completion updates the selected session", async ({ page, request }) => {
     const session = await createSessionViaApi(request, `Dashboard bulk ${Date.now()}`);
 

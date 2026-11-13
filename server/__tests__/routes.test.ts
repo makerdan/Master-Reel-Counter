@@ -2734,6 +2734,7 @@ describe("production Clerk proxy lifecycle guards", () => {
 type PatchRouteTestContext = {
   baseUrl: string;
   server: http.Server;
+  userId: string;
   photoId: number;
   pinId: number;
   entryId: number;
@@ -2973,6 +2974,7 @@ async function buildProductionPatchRouteContext(
     return {
       baseUrl,
       server,
+      userId,
       photoId: photo.id,
       pinId: pin.id,
       entryId: entry.id,
@@ -2983,6 +2985,62 @@ async function buildProductionPatchRouteContext(
     throw error;
   }
 }
+
+test("authenticated session creation validates and inserts through the mounted route", async (t) => {
+  const context = await buildProductionPatchRouteContext();
+  t.after(context.cleanup);
+
+  const originalCreateSession = storage.createSession;
+  let insertCalls = 0;
+  (storage as any).createSession = async (session: Parameters<typeof storage.createSession>[0]) => {
+    insertCalls++;
+    return originalCreateSession.call(storage, session);
+  };
+
+  try {
+    const invalid = await httpReq(context.baseUrl, "POST", "/api/sessions", {
+      body: { name: "  ", location: 42, userId: "attacker-controlled" },
+    });
+    assert.equal(invalid.status, 400);
+    assert.equal(invalid.body.code, SESSION_VALIDATION_ERROR_CODE);
+    assert.deepEqual(invalid.body.errors.name, ["Session name is required"]);
+    assert.ok(Array.isArray(invalid.body.errors.location));
+    assert.equal(typeof invalid.body.errors.location[0], "string");
+    assert.equal(insertCalls, 0, "invalid values must not reach storage");
+
+    const valid = await httpReq(context.baseUrl, "POST", "/api/sessions", {
+      body: { name: "  Valid endpoint session  ", location: "Dock 4", userId: "attacker-controlled" },
+    });
+    assert.equal(valid.status, 200);
+    assert.equal(valid.body.name, "Valid endpoint session");
+    assert.equal(valid.body.location, "Dock 4");
+    assert.equal(valid.body.userId, context.userId);
+    assert.ok(Number.isInteger(valid.body.id));
+    assert.equal(insertCalls, 1);
+  } finally {
+    (storage as any).createSession = originalCreateSession;
+  }
+});
+
+test("mounted session creation keeps storage failures generic", async (t) => {
+  const context = await buildProductionPatchRouteContext();
+  t.after(context.cleanup);
+
+  const originalCreateSession = storage.createSession;
+  (storage as any).createSession = async () => {
+    throw new Error("private database failure details");
+  };
+  try {
+    const response = await httpReq(context.baseUrl, "POST", "/api/sessions", {
+      body: { name: "Valid endpoint session", location: "Dock 4" },
+    });
+    assert.equal(response.status, 500);
+    assert.deepEqual(response.body, { message: "Failed to create session" });
+    assert.doesNotMatch(JSON.stringify(response.body), /private database failure details/);
+  } finally {
+    (storage as any).createSession = originalCreateSession;
+  }
+});
 
 function uploadMultipart(bytes: Buffer, mime: string, filename: string): Buffer {
   const boundary = "upload-route-fixture";

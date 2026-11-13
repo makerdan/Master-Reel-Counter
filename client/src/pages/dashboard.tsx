@@ -215,7 +215,7 @@ export default function Dashboard() {
     setBulkMoveOpen,
   });
   const {
-    createSession, deleteSession, restoreSession, permanentDeleteSession,
+    createSession, createSessionFieldErrors, deleteSession, restoreSession, permanentDeleteSession,
     resetSession, updateSession, editingSessionVersionRef, toggleStatus,
     toggleLock, duplicateSession, bulkUpdateStatus, bulkMove, bulkDelete,
     toggleSessionSelection,
@@ -500,7 +500,13 @@ export default function Dashboard() {
                 </form>
               </DialogContent>
             </Dialog>
-            <Dialog open={newDialogOpen} onOpenChange={setNewDialogOpen}>
+            <Dialog
+              open={newDialogOpen}
+              onOpenChange={(open) => {
+                setNewDialogOpen(open);
+                if (!open) createSession.reset();
+              }}
+            >
               <DialogTrigger asChild>
                 <Button data-testid="button-new-session" title="Create a new counting session" size="sm">
                   <Plus className="h-4 w-4" />
@@ -524,20 +530,40 @@ export default function Dashboard() {
                     <Input
                       id="session-name"
                       value={sessionName}
-                      onChange={(e) => setSessionName(e.target.value)}
+                      onChange={(e) => {
+                        createSession.reset();
+                        setSessionName(e.target.value);
+                      }}
                       placeholder="e.g., Warehouse A - Bay 3"
+                      aria-invalid={Boolean(createSessionFieldErrors.name)}
+                      aria-describedby={createSessionFieldErrors.name ? "session-name-error" : undefined}
                       data-testid="input-session-name"
                     />
+                    {createSessionFieldErrors.name && (
+                      <p id="session-name-error" role="alert" className="text-sm text-destructive">
+                        {createSessionFieldErrors.name}
+                      </p>
+                    )}
                   </div>
                   <div className="space-y-2">
                     <Label htmlFor="session-location">Location (optional)</Label>
                     <Input
                       id="session-location"
                       value={sessionLocation}
-                      onChange={(e) => setSessionLocation(e.target.value)}
+                      onChange={(e) => {
+                        createSession.reset();
+                        setSessionLocation(e.target.value);
+                      }}
                       placeholder="e.g., Building 2, Dock 5"
+                      aria-invalid={Boolean(createSessionFieldErrors.location)}
+                      aria-describedby={createSessionFieldErrors.location ? "session-location-error" : undefined}
                       data-testid="input-session-location"
                     />
+                    {createSessionFieldErrors.location && (
+                      <p id="session-location-error" role="alert" className="text-sm text-destructive">
+                        {createSessionFieldErrors.location}
+                      </p>
+                    )}
                   </div>
                   <Button
                     type="submit"
