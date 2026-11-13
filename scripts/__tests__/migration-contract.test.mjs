@@ -1,0 +1,162 @@
+import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import { mkdtemp, mkdir, readFile, rm, writeFile } from "node:fs/promises";
+import { resolve } from "node:path";
+import { tmpdir } from "node:os";
+import test from "node:test";
+import { validateMigrationSet } from "../validate-schema.mjs";
+
+async function writeMigrationFixture(directory, fileName, sql) {
+  await mkdir(resolve(directory, "meta"), { recursive: true });
+  const tag = fileName.replace(/\.sql$/, "");
+  await Promise.all([
+    writeFile(resolve(directory, "meta/_journal.json"), JSON.stringify({
+      version: "7",
+      dialect: "postgresql",
+      entries: [{ idx: 0, version: "7", when: 1, tag, breakpoints: true }],
+    })),
+    writeFile(resolve(directory, fileName), sql),
+  ]);
+}
+
+async function assertMigrationAccepted(sql) {
+  const directory = await mkdtemp(resolve(tmpdir(), "migration-contract-accepted-"));
+  const fileName = "0001_supported_forms.sql";
+  try {
+    await writeMigrationFixture(directory, fileName, sql);
+    const result = validateMigrationSet({
+      migrationsPath: directory,
+      journalPath: resolve(directory, "meta/_journal.json"),
+    });
+    assert.deepEqual(result.migrations, [fileName]);
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+}
+
+async function assertMigrationRejected(fileName, sql, expectedError) {
+  const directory = await mkdtemp(resolve(tmpdir(), "migration-contract-rejected-"));
+  try {
+    await writeMigrationFixture(directory, fileName, sql);
+    assert.throws(
+      () => validateMigrationSet({
+        migrationsPath: directory,
+        journalPath: resolve(directory, "meta/_journal.json"),
+      }),
+      (error) => {
+        assert.match(error.message, new RegExp(fileName.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")));
+        assert.match(error.message, expectedError);
+        return true;
+      },
+    );
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+}
+
+test("migration parser accepts quoted identifiers, nested comments, and nested parentheses", async () => {
+  await assertMigrationAccepted(`
+    /* Header comment with nesting: /* inner */ still outer. */
+    CREATE TABLE "Odd.Schema"."table ""with"" spaces" (
+      "value" text DEFAULT $$semi; -- not a comment /* still body */$$,
+      "depth" integer CHECK ((("depth" > 0) AND ("depth" < 10)))
+    );
+    -- comments may separate SQL tokens:
+    ALTER /* outer /* nested */ done */ TABLE
+      "Odd.Schema"."table ""with"" spaces"
+      ADD COLUMN "new""value" text;
+    DO $migration$
+    BEGIN
+      PERFORM 'semicolon; and -- text' || (SELECT 'inner'::text);
+      -- A procedural comment and semicolon are inside the body.
+      PERFORM 1;
+    END
+    $migration$;
+    BEGIN;
+    SET LOCAL statement_timeout = '30s';
+    COMMIT;
+  `);
+});
+
+test("migration parser rejects unsupported or incomplete statement shapes with filenames", async (t) => {
+  const cases = [
+    ["0001_select.sql", 'SELECT "value" FROM "contracts";', /unsupported or malformed SQL statement/],
+    ["0002_with.sql", "WITH recent AS (SELECT 1) DELETE FROM contracts;", /unsupported or malformed SQL statement/],
+    ["0003_create.sql", "CREATE TABLE;", /incomplete CREATE statement/],
+    ["0004_alter.sql", 'ALTER TABLE "contracts";', /incomplete ALTER statement/],
+    ["0005_insert.sql", 'INSERT INTO "contracts";', /incomplete INSERT statement/],
+    ["0006_update.sql", 'UPDATE "contracts" "value" = 1;', /incomplete UPDATE statement/],
+    ["0007_dollar.sql", "DO $migration$ BEGIN;", /unterminated dollar-quoted body/],
+    ["0008_parentheses.sql", "CREATE TABLE contracts (id integer));", /unmatched closing parenthesis/],
+    ["0009_create_body.sql", 'CREATE TABLE "contracts";', /incomplete CREATE statement/],
+    ["0010_alter_action.sql", 'ALTER TABLE "contracts" ADD;', /incomplete ALTER statement/],
+    ["0011_insert_values.sql", 'INSERT INTO "contracts" VALUES;', /incomplete INSERT statement/],
+    ["0012_update_assignment.sql", 'UPDATE "contracts" SET "value" =;', /incomplete UPDATE statement/],
+  ];
+
+  for (const [fileName, sql, expectedError] of cases) {
+    await t.test(fileName, async () => {
+      await assertMigrationRejected(fileName, sql, expectedError);
+    });
+  }
+});
+
+test("heavy validation isolates migration and release-schema contracts before browser tests", async () => {
+  const root = resolve(import.meta.dirname, "../..");
+  const [manifestText, packageText] = await Promise.all([
+    readFile(resolve(root, "docs/validation/manifest.json"), "utf8"),
+    readFile(resolve(root, "package.json"), "utf8"),
+  ]);
+  const manifest = JSON.parse(manifestText);
+  const packageJson = JSON.parse(packageText);
+  const steps = manifest.tiers["test-heavy"].steps;
+  const names = steps.map(({ name }) => name);
+  const migrationIndex = names.indexOf("migration-contract");
+  const schemaIndex = names.indexOf("release-schema-contract");
+  const browserIndex = names.indexOf("browser-tests");
+
+  assert.ok(migrationIndex >= 0 && migrationIndex < browserIndex);
+  assert.ok(schemaIndex >= 0 && schemaIndex < browserIndex);
+  assert.deepEqual(steps[migrationIndex].command, ["npm", "run", "test:migration-contract"]);
+  assert.deepEqual(steps[schemaIndex].command, ["npm", "run", "test:release-schema-contract"]);
+  assert.match(packageJson.scripts["test:migration-contract"], /migration-contract\.test\.mjs/);
+  assert.match(packageJson.scripts["test:release-schema-contract"], /release-schema-preflight\.test\.mjs/);
+});
+
+test("migration contract failures retain their own validation classification", async () => {
+  const root = resolve(import.meta.dirname, "../..");
+  const directory = await mkdtemp(resolve(tmpdir(), "migration-contract-runner-"));
+  const manifestPath = resolve(directory, "manifest.json");
+  try {
+    await writeFile(manifestPath, JSON.stringify({
+      tiers: {
+        "test-heavy": {
+          packageScript: "npm run test-heavy",
+          resource: "validation",
+          priority: 3,
+          timeoutMs: 10000,
+          steps: [{
+            name: "migration-contract",
+            kind: "test",
+            command: [process.execPath, "-e", "console.error('fixture migration contract failure'); process.exitCode = 1"],
+          }],
+        },
+      },
+    }));
+    const result = spawnSync(process.execPath, ["scripts/run-tier.mjs", "--execute", "test-heavy"], {
+      cwd: root,
+      encoding: "utf8",
+      env: {
+        ...process.env,
+        VALIDATION_MANIFEST_PATH: manifestPath,
+        CI_SMOKE_TEST: "",
+      },
+    });
+    assert.equal(result.status, 1, result.stderr);
+    assert.match(result.stdout, /\[validation\] Step: migration-contract/);
+    assert.match(result.stderr, /fixture migration contract failure/);
+    assert.match(result.stderr, /\[validation\] FAIL: migration-contract ended with exit 1/);
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+});
