@@ -1410,7 +1410,13 @@ export class DatabaseStorage implements IStorage {
     // Keep descendants reachable while the parent is in trash. Only direct
     // children move; deeper relationships and sessions remain attached.
     await db.update(folders)
-      .set({ parentFolderId: folder.parentFolderId, trashedFromParentFolderId: id })
+      .set({
+        parentFolderId: folder.parentFolderId,
+        // A descendant may already have been promoted by a trashed child.
+        // Keep its original restoration target while promoting it again for
+        // this ancestor; overwriting the marker would flatten the hierarchy.
+        trashedFromParentFolderId: sql`COALESCE(${folders.trashedFromParentFolderId}, ${id})`,
+      })
       .where(and(
         eq(folders.parentFolderId, id),
         eq(folders.userId, folder.userId),
@@ -1439,17 +1445,15 @@ export class DatabaseStorage implements IStorage {
         eq(folders.id, id),
         eq(folders.userId, folder.userId),
       ));
-    // Reattach only children still at the automatically promoted location.
-    // Explicit folder moves clear this snapshot in updateFolder and survive
-    // restoring the old parent.
+    // The saved parent marker, rather than the current parent pointer, owns
+    // restoration: another ancestor may have promoted the same descendant
+    // since its immediate parent was trashed. Explicit moves clear this marker
+    // in updateFolder and therefore survive restoration.
     await db.update(folders)
       .set({ parentFolderId: id, trashedFromParentFolderId: null })
       .where(and(
         eq(folders.trashedFromParentFolderId, id),
         eq(folders.userId, folder.userId),
-        folder.parentFolderId === null
-          ? isNull(folders.parentFolderId)
-          : eq(folders.parentFolderId, folder.parentFolderId),
       ));
     await db.update(folders)
       .set({ trashedFromParentFolderId: null })

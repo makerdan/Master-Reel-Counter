@@ -355,6 +355,153 @@ test.describe("folder auto-expand @folder-expand", () => {
     });
   }
 
+  test("parent-first and child-first trash and restore orders preserve the same hierarchy", async ({
+    page,
+    request,
+  }) => {
+    const suffix = `${Date.now()}-${Math.random().toString(36).slice(2)}`;
+    const folderIds: number[] = [];
+    const scenarios = [
+      {
+        label: "parent-first",
+        trashOrder: ["parent", "child"],
+        restoreOrder: ["child", "parent"],
+      },
+      {
+        label: "child-first",
+        trashOrder: ["child", "parent"],
+        restoreOrder: ["parent", "child"],
+      },
+    ] as const;
+
+    try {
+      for (const scenario of scenarios) {
+        const trackedFolder = async (name: string, parentFolderId: number | null = null) => {
+          const folder = await createFolder(
+            request,
+            `${scenario.label} ${name} ${suffix}`,
+            parentFolderId,
+          );
+          folderIds.push(folder.id);
+          return folder;
+        };
+        const parent = await trackedFolder("parent");
+        const child = await trackedFolder("child", parent.id);
+        const grandchild = await trackedFolder("grandchild", child.id);
+        const sibling = await trackedFolder("sibling", parent.id);
+        const siblingGrandchild = await trackedFolder("sibling grandchild", sibling.id);
+        const folders = { parent, child };
+
+        for (const key of scenario.trashOrder) {
+          await expectOk(await request.delete(`/api/folders/${folders[key].id}`));
+        }
+        for (const key of scenario.restoreOrder) {
+          await expectOk(await request.post(`/api/folders/${folders[key].id}/restore`));
+        }
+
+        const active = await getFolders(request);
+        expect(active.find((folder) => folder.id === parent.id)).toMatchObject({
+          parentFolderId: null,
+          deletedAt: null,
+        });
+        expect(active.find((folder) => folder.id === child.id)).toMatchObject({
+          parentFolderId: parent.id,
+          trashedFromParentFolderId: null,
+          deletedAt: null,
+        });
+        expect(active.find((folder) => folder.id === grandchild.id)).toMatchObject({
+          parentFolderId: child.id,
+          trashedFromParentFolderId: null,
+          deletedAt: null,
+        });
+        expect(active.find((folder) => folder.id === sibling.id)).toMatchObject({
+          parentFolderId: parent.id,
+          trashedFromParentFolderId: null,
+          deletedAt: null,
+        });
+        expect(active.find((folder) => folder.id === siblingGrandchild.id)).toMatchObject({
+          parentFolderId: sibling.id,
+          trashedFromParentFolderId: null,
+          deletedAt: null,
+        });
+
+        await page.reload();
+        await expect(page.getByTestId(`folder-header-${parent.id}`)).toBeVisible();
+        await page.getByTestId(`button-toggle-folder-${parent.id}`).click();
+        await expect(page.getByTestId(`folder-header-${child.id}`)).toBeVisible();
+        await expect(page.getByTestId(`folder-header-${sibling.id}`)).toBeVisible();
+        await page.getByTestId(`button-toggle-folder-${child.id}`).click();
+        await expect(page.getByTestId(`folder-header-${grandchild.id}`)).toBeVisible();
+        await page.getByTestId(`button-toggle-folder-${sibling.id}`).click();
+        await expect(page.getByTestId(`folder-header-${siblingGrandchild.id}`)).toBeVisible();
+      }
+    } finally {
+      for (const folderId of folderIds.reverse()) {
+        await permanentlyRemoveFolder(request, folderId);
+      }
+    }
+  });
+
+  test("a concurrent child move survives ancestor restoration without detaching siblings", async ({
+    page,
+    request,
+  }) => {
+    const suffix = `${Date.now()}-${Math.random().toString(36).slice(2)}`;
+    const folderIds: number[] = [];
+    const trackedFolder = async (name: string, parentFolderId: number | null = null) => {
+      const folder = await createFolder(request, `${name} ${suffix}`, parentFolderId);
+      folderIds.push(folder.id);
+      return folder;
+    };
+
+    try {
+      const parent = await trackedFolder("Concurrent restore parent");
+      const child = await trackedFolder("Concurrent restore child", parent.id);
+      const grandchild = await trackedFolder("Concurrent restore grandchild", child.id);
+      const sibling = await trackedFolder("Concurrent restore sibling", parent.id);
+      const destination = await trackedFolder("Concurrent restore destination");
+      await expectOk(await request.delete(`/api/folders/${parent.id}`));
+
+      const [move, restore] = await Promise.all([
+        request.patch(`/api/folders/${child.id}`, { data: { parentFolderId: destination.id } }),
+        request.post(`/api/folders/${parent.id}/restore`),
+      ]);
+      await expectOk(move);
+      await expectOk(restore);
+
+      const active = await getFolders(request);
+      expect(active.find((folder) => folder.id === child.id)).toMatchObject({
+        parentFolderId: destination.id,
+        trashedFromParentFolderId: null,
+        deletedAt: null,
+      });
+      expect(active.find((folder) => folder.id === grandchild.id)).toMatchObject({
+        parentFolderId: child.id,
+        trashedFromParentFolderId: null,
+        deletedAt: null,
+      });
+      expect(active.find((folder) => folder.id === sibling.id)).toMatchObject({
+        parentFolderId: parent.id,
+        trashedFromParentFolderId: null,
+        deletedAt: null,
+      });
+
+      await page.reload();
+      await expect(page.getByTestId(`folder-header-${parent.id}`)).toBeVisible();
+      await page.getByTestId(`button-toggle-folder-${parent.id}`).click();
+      await expect(page.getByTestId(`folder-header-${sibling.id}`)).toBeVisible();
+      await expect(page.getByTestId(`folder-header-${child.id}`)).not.toBeVisible();
+      await page.getByTestId(`button-toggle-folder-${destination.id}`).click();
+      await expect(page.getByTestId(`folder-header-${child.id}`)).toBeVisible();
+      await page.getByTestId(`button-toggle-folder-${child.id}`).click();
+      await expect(page.getByTestId(`folder-header-${grandchild.id}`)).toBeVisible();
+    } finally {
+      for (const folderId of folderIds.reverse()) {
+        await permanentlyRemoveFolder(request, folderId);
+      }
+    }
+  });
+
   test("parent trash, restore, and permanent deletion preserve nested folders and sessions", async ({
     page,
     request,
