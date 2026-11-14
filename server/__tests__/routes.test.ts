@@ -67,6 +67,92 @@ test("label scan identifiers reject malformed and duplicate inputs before lookup
   }
 });
 
+test("folder expiry honors its exact retention boundary across accounts", { timeout: 30000 }, async (t) => {
+  const schema = `folder_expiry_${randomUUID().replaceAll("-", "")}`;
+  const fixturePool = new pg.Pool({
+    connectionString: process.env.DATABASE_URL,
+    options: "-c statement_timeout=10000 -c lock_timeout=8000",
+    connectionTimeoutMillis: 5000,
+  });
+  let isolatedPool: pg.Pool | undefined;
+  // Top-level tests in this file run serially; restore the shared method and
+  // clock before releasing fixture resources, including on assertion failure.
+  t.after(async () => {
+    t.mock.restoreAll();
+    try {
+      await isolatedPool?.end();
+    } finally {
+      try {
+        await fixturePool.query(`DROP SCHEMA IF EXISTS "${schema}" CASCADE`);
+      } finally {
+        await fixturePool.end();
+      }
+    }
+  });
+  await fixturePool.query(`CREATE SCHEMA "${schema}"`);
+  await fixturePool.query(`
+    CREATE TABLE "${schema}".folders (
+      id serial PRIMARY KEY,
+      user_id varchar NOT NULL,
+      name text NOT NULL,
+      parent_folder_id integer,
+      trashed_from_parent_folder_id integer,
+      sort_order integer NOT NULL DEFAULT 0,
+      created_at timestamp NOT NULL,
+      deleted_at timestamp
+    )
+  `);
+  isolatedPool = new pg.Pool({
+    connectionString: process.env.DATABASE_URL,
+    options: `-c search_path=${schema} -c timezone=UTC -c statement_timeout=10000 -c lock_timeout=8000`,
+    connectionTimeoutMillis: 5000,
+    application_name: schema,
+  });
+  const isolatedDb = drizzle(isolatedPool, { schema: databaseSchema });
+  const now = Date.parse("2026-06-15T12:00:00.000Z");
+  const retentionDays = 30;
+  const cutoff = now - retentionDays * 24 * 60 * 60 * 1000;
+  const owners = ["expiry-owner-one", "expiry-owner-two"];
+  const expectedIds: number[] = [];
+  for (const owner of owners) {
+    for (const [name, deletedAt] of [
+      ["older", new Date(cutoff - 1)],
+      ["equal", new Date(cutoff)],
+      ["newer", new Date(cutoff + 1)],
+      ["active", null],
+    ] as const) {
+      const inserted = await isolatedPool.query(
+        `INSERT INTO folders (user_id, name, sort_order, created_at, deleted_at)
+         VALUES ($1, $2, $3, $4, $5) RETURNING id`,
+        [owner, name, 7, new Date(cutoff - 86400000), deletedAt],
+      );
+      if (name === "older") expectedIds.push(inserted.rows[0].id);
+    }
+  }
+  const before = await isolatedPool.query("SELECT * FROM folders ORDER BY id");
+  assert.equal(before.rows.length, 8);
+  const selectMock = t.mock.method(db, "select", isolatedDb.select.bind(isolatedDb));
+  const clockMock = t.mock.method(Date, "now", () => now);
+  let expired: Awaited<ReturnType<typeof storage.getExpiredTrashFolders>>;
+  try {
+    // Execute the real storage method and PostgreSQL predicate, not a fake
+    // selector or the scheduled destructive purge.
+    expired = await storage.getExpiredTrashFolders(retentionDays);
+  } finally {
+    clockMock.mock.restore();
+    selectMock.mock.restore();
+  }
+  assert.deepEqual(expired.map(folder => folder.id).sort((a, b) => a - b), expectedIds);
+  for (const owner of owners) {
+    assert.deepEqual(
+      expired.filter(folder => folder.userId === owner).map(folder => folder.name),
+      ["older"],
+    );
+  }
+  const after = await isolatedPool.query("SELECT * FROM folders ORDER BY id");
+  assert.deepEqual(after.rows, before.rows, "expiry selection must not modify any persisted folder field");
+});
+
 test("permanent folder deletion promotes descendants in an isolated database", { timeout: 30000 }, async (t) => {
   const schema = `folder_lifecycle_${process.pid}_${randomUUID().replaceAll("-", "")}`;
   const setup = await pool.connect();
@@ -3397,7 +3483,8 @@ test("production upload routes validate image content before all persistence and
 
     objects.set("previous-avatar.jpg", Buffer.from("old avatar"));
     objects.set("previous-logo.png", Buffer.from("old logo"));
-    const directUploadIntentBaseline = intents.length;
+    assert.equal(directUploadCount, 4, "four setup uploads succeeded");
+    assert.equal(intents.length, directUploadCount, "four successful setup uploads each create an intent");
     for (const image of validImages) {
       const direct = await postImage("/api/uploads/direct", image.bytes, image.contentType, "not-the-real-type.svg");
       assert.equal(direct.status, 200);
@@ -3410,7 +3497,7 @@ test("production upload routes validate image content before all persistence and
       assert.equal(writes.at(-1)?.contentType, image.contentType);
       assert.equal(
         intents.length,
-        directUploadIntentBaseline + directUploadCount,
+        directUploadCount,
         "each stored direct photo gets an intent",
       );
 
