@@ -1,4 +1,5 @@
 export { accountRoleEnum, users } from "./models/auth";
+import { users as authUsers } from "./models/auth";
 import { sql } from "drizzle-orm";
 import {
   pgTable,
@@ -569,6 +570,30 @@ export const storageCleanupRetries = pgTable("storage_cleanup_retries", {
 ]);
 
 export type StorageCleanupRetry = typeof storageCleanupRetries.$inferSelect;
+
+export const profileImageRevisions = pgTable("profile_image_revisions", {
+  userId: varchar("user_id").notNull().references(() => authUsers.id, { onDelete: "cascade" }),
+  imageType: varchar("image_type", { length: 16 }).notNull(),
+  revision: integer("revision").notNull().default(0),
+  updatedAt: timestamp("updated_at").defaultNow().notNull(),
+}, (table) => [
+  uniqueIndex("profile_image_revisions_user_type_unique").on(table.userId, table.imageType),
+  check("profile_image_revisions_type_check", sql`${table.imageType} IN ('avatar', 'logo')`),
+  check("profile_image_revisions_revision_check", sql`${table.revision} >= 0`),
+]);
+
+export const profileImageCleanupJobs = pgTable("profile_image_cleanup_jobs", {
+  id: serial("id").primaryKey(),
+  objectPath: text("object_path").notNull().unique(),
+  retryCount: integer("retry_count").notNull().default(0),
+  nextAttemptAt: timestamp("next_attempt_at"),
+  createdAt: timestamp("created_at").defaultNow().notNull(),
+}, (table) => [
+  index("profile_image_cleanup_jobs_due_idx").on(table.nextAttemptAt, table.id),
+  check("profile_image_cleanup_jobs_retry_count_check", sql`${table.retryCount} >= 0`),
+]);
+
+export type ProfileImageCleanupJob = typeof profileImageCleanupJobs.$inferSelect;
 
 export const conversations = pgTable("conversations", {
   id: serial("id").primaryKey(),

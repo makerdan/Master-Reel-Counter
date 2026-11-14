@@ -267,6 +267,13 @@
       "when": 1794672000000,
       "tag": "0033_add_storage_cleanup_retries",
       "breakpoints": true
+    },
+    {
+      "idx": 36,
+      "version": "7",
+      "when": 1794682744929,
+      "tag": "0033_reliable_profile_image_cleanup",
+      "breakpoints": true
     }
   ]
 }

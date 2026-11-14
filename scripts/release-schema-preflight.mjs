@@ -33,20 +33,21 @@ const REVIEWED_MIGRATION_NAMES = [
 // Additive shared catalog and durable photo-cleanup candidate proofs:
 // docs/validation/shared-wire-catalogs-migration.md
 // docs/validation/photo-storage-cleanup-retry-schema.md
+// docs/validation/profile-image-cleanup-migration.md
 export const REVIEWED_PUBLICATION_TRANSITION = Object.freeze({
   schemaName: "public",
   legacyFingerprint: "9b605fe3851fd0942a62a67403d963f16f2c67bcb76640f8b2bc70d4535c401f",
-  candidateFingerprint: "5dc0315385d92aa1e9deff52429446323f37af4b82b6bcdd592fc16bfa2f08c0",
+  candidateFingerprint: "475a6fcbb49db6c20a9cf93c9c773934d94cab5eb6dc3cdaa5ba5e80cc28783f",
 });
 
 // Current production was read metadata-only on 2026-11-09. It is the prior
-// typed-column schema, before shared catalogs and durable photo-cleanup retries.
+// typed-column schema, before shared catalogs and durable photo/profile cleanup.
 // This remains an exact reviewed pair, not permission for arbitrary schemas.
 // Provenance: docs/validation/catalog-publication-transition.md
 export const REVIEWED_ADDITIVE_PUBLICATION_TRANSITION = Object.freeze({
   schemaName: "public",
   legacyFingerprint: "cfae49acdc69e95753285f0b88e2b3f1cf84824acc3066f4bee025fe2b10b660",
-  candidateFingerprint: "5dc0315385d92aa1e9deff52429446323f37af4b82b6bcdd592fc16bfa2f08c0",
+  candidateFingerprint: "475a6fcbb49db6c20a9cf93c9c773934d94cab5eb6dc3cdaa5ba5e80cc28783f",
 });
 
 // The catalog-only candidate is also an exact supported source schema for
@@ -54,7 +55,15 @@ export const REVIEWED_ADDITIVE_PUBLICATION_TRANSITION = Object.freeze({
 export const REVIEWED_CLEANUP_RETRY_PUBLICATION_TRANSITION = Object.freeze({
   schemaName: "public",
   legacyFingerprint: "d8c0d7604b22e417c47d973c81bb3ec4d409d3029422ce1c1155cc51ef9e8046",
-  candidateFingerprint: "5dc0315385d92aa1e9deff52429446323f37af4b82b6bcdd592fc16bfa2f08c0",
+  candidateFingerprint: "475a6fcbb49db6c20a9cf93c9c773934d94cab5eb6dc3cdaa5ba5e80cc28783f",
+});
+
+// Preserve the exact candidate accepted on main before profile cleanup was
+// added. The isolated migration contract proves this additive source shape.
+export const REVIEWED_PROFILE_CLEANUP_PUBLICATION_TRANSITION = Object.freeze({
+  schemaName: "public",
+  legacyFingerprint: "5dc0315385d92aa1e9deff52429446323f37af4b82b6bcdd592fc16bfa2f08c0",
+  candidateFingerprint: "475a6fcbb49db6c20a9cf93c9c773934d94cab5eb6dc3cdaa5ba5e80cc28783f",
 });
 
 export class ReleaseSchemaPreflightError extends Error {
@@ -402,6 +411,7 @@ export async function assertPublicationSchema(
         REVIEWED_PUBLICATION_TRANSITION,
         REVIEWED_ADDITIVE_PUBLICATION_TRANSITION,
         REVIEWED_CLEANUP_RETRY_PUBLICATION_TRANSITION,
+        REVIEWED_PROFILE_CLEANUP_PUBLICATION_TRANSITION,
       ]
     : [transition];
   if (
@@ -445,7 +455,8 @@ export async function assertPublicationSchema(
     ) {
       return {
         mode: pair === REVIEWED_ADDITIVE_PUBLICATION_TRANSITION ||
-          pair === REVIEWED_CLEANUP_RETRY_PUBLICATION_TRANSITION
+          pair === REVIEWED_CLEANUP_RETRY_PUBLICATION_TRANSITION ||
+          pair === REVIEWED_PROFILE_CLEANUP_PUBLICATION_TRANSITION
           ? "reviewed-additive" : "reviewed-legacy",
         schema: actual,
       };

@@ -4,7 +4,13 @@ import { WebSocketServer, WebSocket, type RawData } from "ws";
 import { LiveConnectionTracker, type LiveConnectionLease } from "./lib/live-connections";
 import { attachWebSocketServerAtPath } from "./websocket-upgrade";
 import rateLimit, { ipKeyGenerator } from "express-rate-limit";
-import { storage, pinRetryStats, getPinRetryBuckets, InvalidPhotoUploadIntentError, consumePhotoUploadIntent } from "./storage";
+import {
+  storage,
+  pinRetryStats,
+  getPinRetryBuckets,
+  InvalidPhotoUploadIntentError,
+  consumePhotoUploadIntent,
+} from "./storage";
 import { getTimezoneConsistentStats } from "./activity-statistics";
 import { createPageViewHandler } from "./pageview-tracking";
 import { registerSharedWireCatalogRoutes } from "./shared-wire-catalogs";
@@ -38,6 +44,7 @@ import {
   aggregateSections, sectionKey, createResourceProtection, loadBoundedExcelData,
   selectBackfillBatch, ExportWorkLimitError, RESOURCE_WORK_LIMITS,
 } from "./lib/boundedResourceWork";
+import { cleanupSupersededProfileImage, retryProfileImageCleanup } from "./lib/profileImageCleanup";
 import { authorizeLabelScanPins } from "./lib/labelScanAuthorization";
 import { generateSalt, generateDataKey, deriveKEK, wrapKey, unwrapKey, encryptEntry, decryptEntry, UNREADABLE_SENTINEL } from "./encryption";
 import {
@@ -1204,15 +1211,12 @@ export async function registerRoutes(
       if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
     }
   };
-  const deleteStorageFileIfUnreferenced = async (key: string): Promise<void> => {
-    try {
-      if (await storage.isStorageKeyReferenced(key)) return;
-      await deleteStorageFile(key);
-    } catch (error) {
-      console.warn("Failed to clean up an unreferenced profile image:", error);
-    }
+  const deleteProfileImageObject = async (key: string): Promise<void> => {
+    const physicalKey = canonicalPhysicalObjectKey(key);
+    await objectStorageClient.bucket(BUCKET_NAME).file(toStorageObjectName(physicalKey)).delete({ ignoreNotFound: true });
+    const localFile = resolveLocalUploadPath(UPLOADS_DIR, physicalKey);
+    if (localFile) await fs.unlink(localFile.path).catch(() => {});
   };
-
   const SIDECAR_ENDPOINT = "http://127.0.0.1:1106";
   const putToObjectStorage = async (
     bucketName: string,
@@ -6324,8 +6328,7 @@ export async function registerRoutes(
       if (!req.file) return res.status(400).json({ message: req._rejectedMimetype ? INVALID_IMAGE_CONTENT_MESSAGE : "No file provided" });
       await validateImageContent(req.file.buffer, req.file.mimetype);
       const userId = resolveUserId(req as AuthenticatedRequest);
-      const existingUser = await authStorage.getUser(userId);
-      const previousAvatarKey = existingUser?.customAvatarKey ?? null;
+      const revision = await storage.beginProfileImageReplacement(userId, "avatar");
       const resizedBuffer = await sharp(req.file.buffer, {
         failOn: "warning",
         limitInputPixels: IMAGE_DECODE_MAX_PIXELS,
@@ -6348,18 +6351,29 @@ export async function registerRoutes(
         avatarLocalFallback,
         getImageUploadSignal(req),
       );
-      const user = await authStorage.updateUserAvatar(userId, avatarKey);
+      const result = await storage.completeProfileImageReplacement(userId, "avatar", revision, avatarKey);
       replacementPersisted = true;
-      if (
-        previousAvatarKey
-        && canonicalPhysicalObjectKey(previousAvatarKey) !== canonicalPhysicalObjectKey(avatarKey)
-      ) {
-        await deleteStorageFileIfUnreferenced(previousAvatarKey);
+      if (result.kind === "stale") {
+        await cleanupSupersededProfileImage(avatarKey, {
+          store: storage,
+          deleteObject: deleteProfileImageObject,
+          logError: (message, error) => console.warn(message, error),
+        });
+        return res.json(result.user);
       }
-      res.json(user);
+      await cleanupSupersededProfileImage(result.previousKey, {
+        store: storage,
+        deleteObject: deleteProfileImageObject,
+        logError: (message, error) => console.warn(message, error),
+      });
+      res.json(result.user);
     } catch (error) {
       if (replacementKey && !replacementPersisted) {
-        await deleteStorageFileIfUnreferenced(replacementKey);
+        await cleanupSupersededProfileImage(replacementKey, {
+          store: storage,
+          deleteObject: deleteProfileImageObject,
+          logError: (message, cleanupError) => console.warn(message, cleanupError),
+        });
       }
       if (error instanceof InvalidImageContentError) {
         return res.status(400).json({ message: INVALID_IMAGE_CONTENT_MESSAGE });
@@ -6395,7 +6409,7 @@ export async function registerRoutes(
       if (!req.file) return res.status(400).json({ message: req._rejectedMimetype ? INVALID_IMAGE_CONTENT_MESSAGE : "No file provided" });
       await validateImageContent(req.file.buffer, req.file.mimetype);
       const userId = resolveUserId(req as AuthenticatedRequest);
-      const existing = await storage.getUserSettings(userId);
+      const revision = await storage.beginProfileImageReplacement(userId, "logo");
       const resizedBuffer = await sharp(req.file.buffer, {
         failOn: "warning",
         limitInputPixels: IMAGE_DECODE_MAX_PIXELS,
@@ -6418,18 +6432,29 @@ export async function registerRoutes(
         localFallback,
         getImageUploadSignal(req),
       );
-      const result = await storage.upsertUserSettings(userId, { companyLogoKey: logoKey });
+      const result = await storage.completeProfileImageReplacement(userId, "logo", revision, logoKey);
       replacementPersisted = true;
-      if (
-        existing?.companyLogoKey
-        && canonicalPhysicalObjectKey(existing.companyLogoKey) !== canonicalPhysicalObjectKey(logoKey)
-      ) {
-        await deleteStorageFileIfUnreferenced(existing.companyLogoKey);
+      if (result.kind === "stale") {
+        await cleanupSupersededProfileImage(logoKey, {
+          store: storage,
+          deleteObject: deleteProfileImageObject,
+          logError: (message, error) => console.warn(message, error),
+        });
+        return res.json(result.settings);
       }
-      res.json(result);
+      await cleanupSupersededProfileImage(result.previousKey, {
+        store: storage,
+        deleteObject: deleteProfileImageObject,
+        logError: (message, error) => console.warn(message, error),
+      });
+      res.json(result.settings);
     } catch (error) {
       if (replacementKey && !replacementPersisted) {
-        await deleteStorageFileIfUnreferenced(replacementKey);
+        await cleanupSupersededProfileImage(replacementKey, {
+          store: storage,
+          deleteObject: deleteProfileImageObject,
+          logError: (message, cleanupError) => console.warn(message, cleanupError),
+        });
       }
       if (error instanceof InvalidImageContentError) {
         return res.status(400).json({ message: INVALID_IMAGE_CONTENT_MESSAGE });
@@ -7548,7 +7573,6 @@ Master Reel Counter helps users photograph pallet sections in warehouses, annota
   async function purgeOrphanedUploads() {
     try {
       const expired = await storage.getExpiredUploadIntents(ORPHAN_INTENT_MAX_AGE_MS);
-      if (expired.length === 0) return;
       const purged: number[] = [];
       for (const intent of expired) {
         const key = canonicalPhysicalObjectKey(intent.objectPath);
@@ -7571,6 +7595,20 @@ Master Reel Counter helps users photograph pallet sections in warehouses, annota
       }
     } catch (err) {
       console.error("Orphan upload purge error:", err);
+    }
+    try {
+      const result = await retryProfileImageCleanup({
+        store: storage,
+        deleteObject: deleteProfileImageObject,
+        logError: (message, error) => console.warn(message, error),
+      });
+      if (result.processed > 0) {
+        console.log(
+          `Profile image cleanup retry: processed ${result.processed}, deleted ${result.deleted}, failed ${result.failed}`,
+        );
+      }
+    } catch (err) {
+      console.error("Profile image cleanup retry pass failed:", err);
     }
   }
 

@@ -602,6 +602,7 @@ import
 ;
 import { eq } from "drizzle-orm";
 import { permanentlyDeleteFolderData, storage } from "../storage.js";
+import { cleanupSupersededProfileImage, retryProfileImageCleanup } from "../lib/profileImageCleanup.js";
 import { getPoeProvider } from "../providers/poe.js";
 import { objectStorageClient } from "../replit_integrations/object_storage/objectStorageClient.mjs";
 
@@ -3263,6 +3264,13 @@ test("production upload routes validate image content before all persistence and
   const mutableObjectStorage = objectStorageClient as any;
   const originals = {
     createUploadIntent: mutableStorage.createUploadIntent,
+    beginProfileImageReplacement: mutableStorage.beginProfileImageReplacement,
+    completeProfileImageReplacement: mutableStorage.completeProfileImageReplacement,
+    enqueueProfileImageCleanup: mutableStorage.enqueueProfileImageCleanup,
+    getDueProfileImageCleanupJobs: mutableStorage.getDueProfileImageCleanupJobs,
+    recordProfileImageCleanupFailure: mutableStorage.recordProfileImageCleanupFailure,
+    deleteProfileImageCleanupJob: mutableStorage.deleteProfileImageCleanupJob,
+    deleteProfileImageCleanupJobForKey: mutableStorage.deleteProfileImageCleanupJobForKey,
     getUserSettings: mutableStorage.getUserSettings,
     upsertUserSettings: mutableStorage.upsertUserSettings,
     isStorageKeyReferenced: mutableStorage.isStorageKeyReferenced,
@@ -3280,6 +3288,9 @@ test("production upload routes validate image content before all persistence and
   const logoChanges: Array<string | null> = [];
   const lifecycle: string[] = [];
   const retainedKeys = new Set<string>();
+  const imageRevisions = new Map<string, number>();
+  const cleanupJobs = new Map<string, { id: number; objectPath: string; retryCount: number; nextAttemptAt: Date | null; createdAt: Date }>();
+  let nextCleanupJobId = 1;
   let directUploadCount = 0;
   let avatarKey: string | null = "/uploads/previous-avatar.jpg";
   let settings: { companyLogoKey: string | null } = { companyLogoKey: "/uploads/previous-logo.png" };
@@ -3297,6 +3308,79 @@ test("production upload routes validate image content before all persistence and
   try {
     mutableStorage.createUploadIntent = async (key: string, userId: string) => {
       intents.push({ key, userId });
+    };
+    mutableStorage.beginProfileImageReplacement = async (userId: string, imageType: "avatar" | "logo") => {
+      const revisionKey = `${userId}:${imageType}`;
+      const revision = (imageRevisions.get(revisionKey) ?? 0) + 1;
+      imageRevisions.set(revisionKey, revision);
+      return revision;
+    };
+    mutableStorage.completeProfileImageReplacement = async (
+      userId: string,
+      imageType: "avatar" | "logo",
+      revision: number,
+      objectPath: string,
+    ) => {
+      const revisionKey = `${userId}:${imageType}`;
+      const currentKey = imageType === "avatar" ? avatarKey : settings.companyLogoKey;
+      if (revision !== imageRevisions.get(revisionKey)) {
+        return imageType === "avatar"
+          ? { kind: "stale", currentKey, user: { customAvatarKey: currentKey } }
+          : { kind: "stale", currentKey, settings: { companyLogoKey: currentKey } };
+      }
+      if (imageType === "avatar" && failAvatarPersistence) {
+        failAvatarPersistence = false;
+        throw new Error("injected avatar persistence failure");
+      }
+      if (imageType === "logo" && failLogoPersistence) {
+        failLogoPersistence = false;
+        throw new Error("injected logo persistence failure");
+      }
+      const previousKey = currentKey;
+      if (imageType === "avatar") {
+        avatarKey = objectPath;
+        avatarChanges.push(objectPath);
+        lifecycle.push(`avatar-saved:${objectPath}`);
+        return { kind: "applied", currentKey: objectPath, previousKey, user: { customAvatarKey: objectPath } };
+      }
+      settings = { ...settings, companyLogoKey: objectPath };
+      logoChanges.push(objectPath);
+      lifecycle.push(`logo-saved:${objectPath}`);
+      return { kind: "applied", currentKey: objectPath, previousKey, settings: { ...settings } };
+    };
+    mutableStorage.enqueueProfileImageCleanup = async (objectPath: string) => {
+      if (!cleanupJobs.has(objectPath)) {
+        cleanupJobs.set(objectPath, {
+          id: nextCleanupJobId++,
+          objectPath,
+          retryCount: 0,
+          nextAttemptAt: new Date(0),
+          createdAt: new Date(),
+        });
+      }
+    };
+    mutableStorage.getDueProfileImageCleanupJobs = async (now = new Date()) =>
+      [...cleanupJobs.values()].filter(job => job.nextAttemptAt && job.nextAttemptAt <= now).slice(0, 50);
+    mutableStorage.recordProfileImageCleanupFailure = async (
+      job: { id: number; objectPath: string; retryCount: number },
+      now = new Date(),
+    ) => {
+      const retryCount = Math.min(6, job.retryCount + 1);
+      cleanupJobs.set(job.objectPath, {
+        ...job,
+        retryCount,
+        nextAttemptAt: retryCount >= 6
+          ? null
+          : new Date(now.getTime() + Math.min(60 * 60 * 1000, 60 * 1000 * 2 ** (retryCount - 1))),
+        createdAt: cleanupJobs.get(job.objectPath)?.createdAt ?? new Date(),
+      });
+    };
+    mutableStorage.deleteProfileImageCleanupJob = async (id: number) => {
+      for (const [key, job] of cleanupJobs) if (job.id === id) cleanupJobs.delete(key);
+    };
+    mutableStorage.deleteProfileImageCleanupJobForKey = async (objectPath: string) => {
+      cleanupJobs.delete(objectPath);
+      cleanupJobs.delete(objectPath.startsWith("/objects/") ? objectPath.slice("/objects".length) : `/objects${objectPath}`);
     };
     mutableStorage.getUserSettings = async () => ({ ...settings });
     mutableStorage.upsertUserSettings = async (_userId: string, patch: { companyLogoKey: string | null }) => {
@@ -3678,6 +3762,13 @@ test("production upload routes validate image content before all persistence and
     (fsPromises as any).writeFile = originals.writeFile;
     sharpPrototype.toBuffer = originalSharpToBuffer;
     mutableStorage.createUploadIntent = originals.createUploadIntent;
+    mutableStorage.beginProfileImageReplacement = originals.beginProfileImageReplacement;
+    mutableStorage.completeProfileImageReplacement = originals.completeProfileImageReplacement;
+    mutableStorage.enqueueProfileImageCleanup = originals.enqueueProfileImageCleanup;
+    mutableStorage.getDueProfileImageCleanupJobs = originals.getDueProfileImageCleanupJobs;
+    mutableStorage.recordProfileImageCleanupFailure = originals.recordProfileImageCleanupFailure;
+    mutableStorage.deleteProfileImageCleanupJob = originals.deleteProfileImageCleanupJob;
+    mutableStorage.deleteProfileImageCleanupJobForKey = originals.deleteProfileImageCleanupJobForKey;
     mutableStorage.getUserSettings = originals.getUserSettings;
     mutableStorage.upsertUserSettings = originals.upsertUserSettings;
     mutableStorage.isStorageKeyReferenced = originals.isStorageKeyReferenced;
@@ -3775,6 +3866,117 @@ test("cross-account folder mutations — production HTTP and PostgreSQL", { time
     Object.assign(expected.folders.find(folder => folder.id === ownedFolder.id)!, patch);
     assert.deepEqual(await readControls(), expected, "only the authorized folder may change");
   });
+});
+
+test("profile image revisions keep the newest replacement and retry only superseded files", { timeout: 30_000 }, async (t) => {
+  const disposeSchema = await createIsolatedPatchTestSchema();
+  t.after(disposeSchema);
+  const userId = `profile-image-lifecycle-${randomUUID()}`;
+  const oldAvatar = `/uploads/${userId}-old-avatar.jpg`;
+  const activeAvatar = `/uploads/${userId}-active-avatar.jpg`;
+  const lateAvatar = `/uploads/${userId}-late-avatar.jpg`;
+  const oldLogo = `/uploads/${userId}-old-logo.png`;
+  const activeLogo = `/uploads/${userId}-active-logo.png`;
+  const lateLogo = `/uploads/${userId}-late-logo.png`;
+
+  await db.insert(databaseSchema.users).values({ id: userId, customAvatarKey: oldAvatar });
+  await storage.upsertUserSettings(userId, { companyLogoKey: oldLogo });
+
+  const avatarEarlier = await storage.beginProfileImageReplacement(userId, "avatar");
+  const avatarLatest = await storage.beginProfileImageReplacement(userId, "avatar");
+  const avatarWinner = await storage.completeProfileImageReplacement(userId, "avatar", avatarLatest, activeAvatar);
+  assert.equal(avatarWinner.kind, "applied");
+  assert.equal(avatarWinner.previousKey, oldAvatar);
+  const avatarLoser = await storage.completeProfileImageReplacement(userId, "avatar", avatarEarlier, lateAvatar);
+  assert.equal(avatarLoser.kind, "stale");
+  assert.equal(avatarLoser.currentKey, activeAvatar);
+
+  const logoEarlier = await storage.beginProfileImageReplacement(userId, "logo");
+  const logoLatest = await storage.beginProfileImageReplacement(userId, "logo");
+  const logoWinner = await storage.completeProfileImageReplacement(userId, "logo", logoLatest, activeLogo);
+  assert.equal(logoWinner.kind, "applied");
+  assert.equal(logoWinner.previousKey, oldLogo);
+  const logoLoser = await storage.completeProfileImageReplacement(userId, "logo", logoEarlier, lateLogo);
+  assert.equal(logoLoser.kind, "stale");
+  assert.equal(logoLoser.currentKey, activeLogo);
+
+  const [savedUser] = await db.select().from(databaseSchema.users).where(eq(databaseSchema.users.id, userId));
+  const [savedSettings] = await db.select().from(databaseSchema.userSettings).where(eq(databaseSchema.userSettings.userId, userId));
+  assert.equal(savedUser.customAvatarKey, activeAvatar, "late completion cannot replace the newest avatar");
+  assert.equal(savedSettings.companyLogoKey, activeLogo, "late completion cannot replace the newest logo");
+
+  const objects = new Set([oldAvatar, oldLogo, activeAvatar, activeLogo, lateAvatar, lateLogo]);
+  const deleteIntermediate = async (key: string) => { objects.delete(key); };
+  await cleanupSupersededProfileImage(lateAvatar, { store: storage, deleteObject: deleteIntermediate });
+  await cleanupSupersededProfileImage(lateLogo, { store: storage, deleteObject: deleteIntermediate });
+  assert.ok(!objects.has(lateAvatar), "a stale intermediate avatar upload is removed");
+  assert.ok(!objects.has(lateLogo), "a stale intermediate logo upload is removed");
+  const deleteAttempts: string[] = [];
+  let failAvatarCleanup = true;
+  const now = new Date(Date.now() + 10_000);
+  const deleteObject = async (key: string) => {
+    deleteAttempts.push(key);
+    if (key === oldAvatar && failAvatarCleanup) {
+      failAvatarCleanup = false;
+      throw new Error("injected object-storage outage");
+    }
+    objects.delete(key);
+  };
+
+  const firstPass = await retryProfileImageCleanup({ store: storage, deleteObject, now });
+  assert.equal(firstPass.failed, 1, "the first attempt records the unavailable object for retry");
+  assert.equal(firstPass.deleted, 1, "the other superseded object is cleaned");
+  const [pendingAvatar] = await db.select()
+    .from(databaseSchema.profileImageCleanupJobs)
+    .where(eq(databaseSchema.profileImageCleanupJobs.objectPath, oldAvatar));
+  assert.equal(pendingAvatar.retryCount, 1);
+  assert.ok(pendingAvatar.nextAttemptAt, "failed cleanup remains scheduled");
+  assert.equal(await storage.isStorageKeyReferenced(activeAvatar), true);
+  assert.equal(await storage.isStorageKeyReferenced(activeLogo), true);
+  assert.ok(objects.has(activeAvatar));
+  assert.ok(objects.has(activeLogo));
+
+  const recovered = await retryProfileImageCleanup({
+    store: storage,
+    deleteObject,
+    now: new Date(now.getTime() + 60_001),
+  });
+  assert.equal(recovered.deleted, 1, "the due retry deletes the formerly unavailable superseded object");
+  assert.equal(recovered.failed, 0);
+  assert.ok(!objects.has(oldAvatar));
+  assert.ok(objects.has(activeAvatar), "retry never deletes the active avatar");
+  assert.ok(objects.has(activeLogo), "retry never deletes the active logo");
+  assert.deepEqual(deleteAttempts.filter(key => key === oldAvatar), [oldAvatar, oldAvatar]);
+  assert.equal(await storage.isStorageKeyReferenced(activeAvatar), true);
+  assert.equal(await storage.isStorageKeyReferenced(activeLogo), true);
+
+  const exhaustedKey = `/uploads/${userId}-persistent-storage-outage.png`;
+  await storage.enqueueProfileImageCleanup(exhaustedKey);
+  const exhaustedAttempts: string[] = [];
+  let retryAt = new Date(Date.now() + 1_000);
+  for (let attempt = 0; attempt < 6; attempt++) {
+    await retryProfileImageCleanup({
+      store: storage,
+      deleteObject: async (key) => {
+        exhaustedAttempts.push(key);
+        throw new Error("injected persistent storage outage");
+      },
+      now: retryAt,
+    });
+    retryAt = new Date(retryAt.getTime() + 60 * 60 * 1000 + 1);
+  }
+  const [exhaustedJob] = await db.select()
+    .from(databaseSchema.profileImageCleanupJobs)
+    .where(eq(databaseSchema.profileImageCleanupJobs.objectPath, exhaustedKey));
+  assert.equal(exhaustedAttempts.length, 6, "each cleanup has a fixed retry limit");
+  assert.equal(exhaustedJob.retryCount, 6);
+  assert.equal(exhaustedJob.nextAttemptAt, null, "exhausted work remains recorded but is no longer retried automatically");
+  const afterLimit = await retryProfileImageCleanup({
+    store: storage,
+    deleteObject: async () => { throw new Error("exhausted cleanup must not run again"); },
+    now: new Date(retryAt.getTime() + 24 * 60 * 60 * 1000),
+  });
+  assert.equal(afterLimit.processed, 0);
 });
 
 describe("restore and invite authorization — production HTTP and PostgreSQL", () => {

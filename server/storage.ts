@@ -54,12 +54,34 @@ import {
   type UploadIntent,
   storageCleanupRetries,
   type StorageCleanupRetry,
+  profileImageRevisions,
+  profileImageCleanupJobs,
+  type ProfileImageCleanupJob,
 } from "@shared/schema";
 
 export function physicalObjectKeyAliases(objectPath: string): [string, string] {
   const physicalKey = canonicalPhysicalObjectKey(objectPath);
   return [physicalKey, `/objects${physicalKey}`];
 }
+
+export type ProfileImageType = "avatar" | "logo";
+export const PROFILE_IMAGE_CLEANUP_MAX_RETRIES = 6;
+export const PROFILE_IMAGE_CLEANUP_BATCH_SIZE = 50;
+
+export type ProfileImageReplacementResult =
+  | {
+      kind: "applied";
+      currentKey: string | null;
+      previousKey: string | null;
+      user?: typeof users.$inferSelect;
+      settings?: UserSettings;
+    }
+  | {
+      kind: "stale";
+      currentKey: string | null;
+      user?: typeof users.$inferSelect;
+      settings?: UserSettings;
+    };
 
 /** Consume server-issued ownership proof in the same transaction as registration. */
 export async function consumePhotoUploadIntent(
@@ -385,6 +407,18 @@ export interface IStorage {
    * file is no longer considered a candidate for orphan cleanup.
    */
   resolveUploadIntent(objectPath: string): Promise<void>;
+  beginProfileImageReplacement(userId: string, imageType: ProfileImageType): Promise<number>;
+  completeProfileImageReplacement(
+    userId: string,
+    imageType: ProfileImageType,
+    revision: number,
+    objectPath: string,
+  ): Promise<ProfileImageReplacementResult>;
+  enqueueProfileImageCleanup(objectPath: string): Promise<void>;
+  getDueProfileImageCleanupJobs(now?: Date): Promise<ProfileImageCleanupJob[]>;
+  recordProfileImageCleanupFailure(job: ProfileImageCleanupJob, now?: Date): Promise<void>;
+  deleteProfileImageCleanupJob(id: number): Promise<void>;
+  deleteProfileImageCleanupJobForKey(objectPath: string): Promise<void>;
   /**
    * Returns all upload_intents rows whose createdAt is older than
    * `olderThanMs` milliseconds ago, indicating the client never completed
@@ -3169,6 +3203,124 @@ export class DatabaseStorage implements IStorage {
   async resolveUploadIntent(objectPath: string): Promise<void> {
     await db.delete(uploadIntents).where(
       inArray(uploadIntents.objectPath, physicalObjectKeyAliases(objectPath)),
+    );
+  }
+
+  async beginProfileImageReplacement(userId: string, imageType: ProfileImageType): Promise<number> {
+    const [row] = await db.insert(profileImageRevisions)
+      .values({ userId, imageType, revision: 1 })
+      .onConflictDoUpdate({
+        target: [profileImageRevisions.userId, profileImageRevisions.imageType],
+        set: {
+          revision: sql`${profileImageRevisions.revision} + 1`,
+          updatedAt: new Date(),
+        },
+      })
+      .returning({ revision: profileImageRevisions.revision });
+    if (!row) throw new Error("Could not begin profile image replacement");
+    return row.revision;
+  }
+
+  async completeProfileImageReplacement(
+    userId: string,
+    imageType: ProfileImageType,
+    revision: number,
+    objectPath: string,
+  ): Promise<ProfileImageReplacementResult> {
+    const physicalKey = canonicalPhysicalObjectKey(objectPath);
+    return db.transaction(async (tx) => {
+      const [version] = await tx.select()
+        .from(profileImageRevisions)
+        .where(and(
+          eq(profileImageRevisions.userId, userId),
+          eq(profileImageRevisions.imageType, imageType),
+        ))
+        .for("update");
+      if (!version) throw new Error("Profile image replacement revision is missing");
+
+      if (imageType === "avatar") {
+        const [current] = await tx.select().from(users).where(eq(users.id, userId)).for("update");
+        if (!current) throw new Error("Profile image owner was not found");
+        if (version.revision !== revision) {
+          return { kind: "stale", currentKey: current.customAvatarKey ?? null, user: current };
+        }
+        const previousKey = current.customAvatarKey ?? null;
+        const [user] = await tx.update(users)
+          .set({ customAvatarKey: physicalKey, updatedAt: new Date() })
+          .where(eq(users.id, userId))
+          .returning();
+        if (previousKey && canonicalPhysicalObjectKey(previousKey) !== physicalKey) {
+          await tx.insert(profileImageCleanupJobs)
+            .values({ objectPath: canonicalPhysicalObjectKey(previousKey), nextAttemptAt: new Date() })
+            .onConflictDoNothing();
+        }
+        return { kind: "applied", currentKey: physicalKey, previousKey, user };
+      }
+
+      const [current] = await tx.select().from(userSettings).where(eq(userSettings.userId, userId)).for("update");
+      const currentKey = current?.companyLogoKey ?? null;
+      if (version.revision !== revision) {
+        return { kind: "stale", currentKey, settings: current };
+      }
+      const [settings] = await tx.insert(userSettings)
+        .values({ userId, companyLogoKey: physicalKey })
+        .onConflictDoUpdate({
+          target: userSettings.userId,
+          set: { companyLogoKey: physicalKey, updatedAt: new Date() },
+        })
+        .returning();
+      if (currentKey && canonicalPhysicalObjectKey(currentKey) !== physicalKey) {
+        await tx.insert(profileImageCleanupJobs)
+          .values({ objectPath: canonicalPhysicalObjectKey(currentKey), nextAttemptAt: new Date() })
+          .onConflictDoNothing();
+      }
+      return { kind: "applied", currentKey: physicalKey, previousKey: currentKey, settings };
+    });
+  }
+
+  async enqueueProfileImageCleanup(objectPath: string): Promise<void> {
+    await db.insert(profileImageCleanupJobs)
+      .values({
+        objectPath: canonicalPhysicalObjectKey(objectPath),
+        nextAttemptAt: new Date(),
+      })
+      .onConflictDoNothing();
+  }
+
+  async getDueProfileImageCleanupJobs(now = new Date()): Promise<ProfileImageCleanupJob[]> {
+    return db.select()
+      .from(profileImageCleanupJobs)
+      .where(and(
+        isNotNull(profileImageCleanupJobs.nextAttemptAt),
+        lt(profileImageCleanupJobs.nextAttemptAt, new Date(now.getTime() + 1)),
+      ))
+      .orderBy(asc(profileImageCleanupJobs.nextAttemptAt), asc(profileImageCleanupJobs.id))
+      .limit(PROFILE_IMAGE_CLEANUP_BATCH_SIZE);
+  }
+
+  async recordProfileImageCleanupFailure(job: ProfileImageCleanupJob, now = new Date()): Promise<void> {
+    const retryCount = Math.min(PROFILE_IMAGE_CLEANUP_MAX_RETRIES, job.retryCount + 1);
+    const delayMs = Math.min(60 * 60 * 1000, 60 * 1000 * 2 ** (retryCount - 1));
+    await db.update(profileImageCleanupJobs)
+      .set({
+        retryCount,
+        nextAttemptAt: retryCount >= PROFILE_IMAGE_CLEANUP_MAX_RETRIES
+          ? null
+          : new Date(now.getTime() + delayMs),
+      })
+      .where(and(
+        eq(profileImageCleanupJobs.id, job.id),
+        eq(profileImageCleanupJobs.retryCount, job.retryCount),
+      ));
+  }
+
+  async deleteProfileImageCleanupJob(id: number): Promise<void> {
+    await db.delete(profileImageCleanupJobs).where(eq(profileImageCleanupJobs.id, id));
+  }
+
+  async deleteProfileImageCleanupJobForKey(objectPath: string): Promise<void> {
+    await db.delete(profileImageCleanupJobs).where(
+      inArray(profileImageCleanupJobs.objectPath, physicalObjectKeyAliases(objectPath)),
     );
   }
 

@@ -679,17 +679,19 @@ test("release-critical migration SQL executes against an isolated PostgreSQL tar
           data_type: "integer", udt_name: "int4", is_nullable: "YES", column_default: null,
         }],
       );
-      // Prove both additive migrations reconstruct this exact candidate from
-      // the previously reviewed physical schema.
+      // Prove the additive feature migrations reconstruct this exact
+      // candidate from the previously reviewed production schema.
       let beforeShared;
       await client.query("BEGIN");
       try {
         await client.query("DROP TABLE shared_wire_catalogs");
         await client.query("DROP TABLE storage_cleanup_retries");
+        await client.query("DROP TABLE profile_image_revisions");
+        await client.query("DROP TABLE profile_image_cleanup_jobs");
         beforeShared = await readReleaseSchema(client);
         assert.deepEqual(
           compareReleaseSchema(beforeShared, reviewedAdditivePublicationFixture(schema)), [],
-          "the metadata fixture must equal the real pre-catalog PostgreSQL schema",
+          "the metadata fixture must equal the real pre-feature PostgreSQL schema",
         );
         assert.equal(
           releaseSchemaFingerprint(beforeShared),
@@ -699,25 +701,29 @@ test("release-critical migration SQL executes against an isolated PostgreSQL tar
         assert.equal(
           (await assertPublicationSchema(client, { expectedSchema: schema })).mode,
           "reviewed-additive",
-          "current production to shared catalogs must be accepted before Publish migrates it",
+          "the observed production schema must be accepted before Publish applies the additive migrations",
         );
         await assert.rejects(
           assertPublicationSchema(client, {
             expectedSchema: schema, transition: REVIEWED_PUBLICATION_TRANSITION,
           }),
           (error) => error.classification === "target-drift",
-          "the old single-pair check reproduces the reported publishing failure",
+          "the historical pair alone must reject this new candidate",
         );
         await client.query(await readFile(resolve(root, "migrations/0032_add_shared_wire_catalogs.sql"), "utf8"));
         await client.query(await readFile(resolve(root, "migrations/0033_add_storage_cleanup_retries.sql"), "utf8"));
+        await client.query(await readFile(resolve(root, "migrations/0033_reliable_profile_image_cleanup.sql"), "utf8"));
         assert.deepEqual(compareReleaseSchema(schema, await readReleaseSchema(client)), []);
       } finally {
         await client.query("ROLLBACK");
       }
-      console.log("Shared catalog release schema metadata", JSON.stringify({
+      console.log("Additive release schema metadata", JSON.stringify({
         candidateFingerprint: releaseSchemaFingerprint(schema),
-        addedColumns: schema.schemaState.columns.filter(c => c.table_name === "shared_wire_catalogs"),
-        addedIndexes: schema.schemaState.indexes.filter(i => i.indexname.startsWith("shared_wire_catalogs_")),
+        addedColumns: schema.schemaState.columns.filter(c =>
+          ["shared_wire_catalogs", "storage_cleanup_retries", "profile_image_revisions", "profile_image_cleanup_jobs"].includes(c.table_name)),
+        addedIndexes: schema.schemaState.indexes.filter(i =>
+          ["shared_wire_catalogs_", "storage_cleanup_retries_", "profile_image_revisions_", "profile_image_cleanup_jobs_"]
+            .some(prefix => i.indexname.startsWith(prefix))),
       }));
       const previousCandidate = structuredClone(beforeShared);
       previousCandidate.schemaState.columns = previousCandidate.schemaState.columns
@@ -736,11 +742,6 @@ test("release-critical migration SQL executes against an isolated PostgreSQL tar
         "ae2154a79884211cc472bcab3ce0b754c5bc3c9a0a53b42cabd062d1f29fbf73",
         "the previous candidate differs only by the typed expansion and retained legacy columns",
       );
-      assert.equal(
-        releaseSchemaFingerprint(schema),
-        REVIEWED_PUBLICATION_TRANSITION.candidateFingerprint,
-        "a changed candidate schema needs a fresh review of the transition pair",
-      );
       assert.equal(releaseSchemaFingerprint(schema), REVIEWED_ADDITIVE_PUBLICATION_TRANSITION.candidateFingerprint);
       assert.equal(
         REVIEWED_CLEANUP_RETRY_PUBLICATION_TRANSITION.legacyFingerprint,
@@ -752,11 +753,15 @@ test("release-critical migration SQL executes against an isolated PostgreSQL tar
       );
       const catalogCandidate = structuredClone(schema);
       catalogCandidate.schemaState.columns = catalogCandidate.schemaState.columns
-        .filter((c) => c.table_name !== "storage_cleanup_retries");
+        .filter((c) => !["storage_cleanup_retries", "profile_image_revisions", "profile_image_cleanup_jobs"].includes(c.table_name));
       catalogCandidate.schemaState.indexes = catalogCandidate.schemaState.indexes
         .filter((i) => ![
           "storage_cleanup_retries_pkey",
           "storage_cleanup_retries_next_attempt_at_idx",
+          "profile_image_revisions_user_type_unique",
+          "profile_image_cleanup_jobs_pkey",
+          "profile_image_cleanup_jobs_object_path_unique",
+          "profile_image_cleanup_jobs_due_idx",
         ].includes(i.indexname));
       assert.equal(
         releaseSchemaFingerprint(catalogCandidate),
@@ -767,6 +772,25 @@ test("release-critical migration SQL executes against an isolated PostgreSQL tar
         "reviewed-additive",
         "the exact previously accepted catalog-only schema can add cleanup retries",
       );
+      await client.query("BEGIN");
+      try {
+        await client.query("DROP TABLE profile_image_revisions");
+        await client.query("DROP TABLE profile_image_cleanup_jobs");
+        const beforeProfileCleanup = await readReleaseSchema(client);
+        assert.equal(
+          releaseSchemaFingerprint(beforeProfileCleanup),
+          "5dc0315385d92aa1e9deff52429446323f37af4b82b6bcdd592fc16bfa2f08c0",
+          "the incoming main candidate differs only by the profile cleanup tables",
+        );
+        assert.equal(
+          (await assertPublicationSchema(client, { expectedSchema: schema })).mode,
+          "reviewed-additive",
+        );
+        await client.query(await readFile(resolve(root, "migrations/0033_reliable_profile_image_cleanup.sql"), "utf8"));
+        assert.deepEqual(compareReleaseSchema(schema, await readReleaseSchema(client)), []);
+      } finally {
+        await client.query("ROLLBACK");
+      }
       await client.query("BEGIN");
       try {
         await client.query("ALTER TABLE pins ALTER COLUMN footage TYPE integer");
