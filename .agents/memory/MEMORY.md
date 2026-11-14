@@ -80,3 +80,4 @@
 - [Browser foreground events](browser-foreground-events.md) — synthetic document visibility events must bubble to reach Query's window focus listener.
 - [Imported Node case evidence](imported-node-case-evidence.md) — guarded entry-file retries can execute imported cases but reject their native module-file attribution.
 - [Realtime browser assertion baselines](realtime-browser-assertion-baselines.md) — snapshot the recipient's query counter before triggering a mutation to avoid missing fast WebSocket refreshes.
+- [UI refresh browser-test settling](ui-refresh-playwright-settled-state.md) — wait for a refresh to settle before starting the next browser action; request counts show dispatch, not completion.

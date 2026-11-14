@@ -60,6 +60,7 @@ import { useDashboardSessionActions } from "./dashboard/hooks/useDashboardSessio
 import { DashboardPdfQualityDialog } from "./dashboard/components/DashboardPdfQualityDialog";
 import { DashboardFolderTree } from "./dashboard/components/DashboardFolderTree";
 import { DashboardSessionCard } from "./dashboard/components/DashboardSessionCard";
+import { PullToRefresh } from "@/components/PullToRefresh";
 import type { SessionWithStats, SharedSessionWithStats, SortField } from "./dashboard/types";
 
 export default function Dashboard() {
@@ -134,8 +135,21 @@ export default function Dashboard() {
   const {
     PAGE_SIZE, sessions, setSessionsOffset, sessionsTotal,
     hasMoreSessions, isLoading, isFetchingSessions, sessionsError,
-    sharedSessions, userFolders, trashedFolders, invalidateAll,
+    sessionsData, sharedSessions, userFolders, trashedFolders, refreshSessions, invalidateAll,
   } = sessionData;
+  const refreshDashboard = async () => {
+    await Promise.all([
+      refreshSessions(),
+      queryClient.refetchQueries({
+      type: "all",
+      predicate: ({ queryKey }) => {
+        if (queryKey[0] === "/api/folders" && queryKey.length === 1) return true;
+        if (showTrash && queryKey[0] === "/api/folders/trash" && queryKey.length === 1) return true;
+        return !showTrash && queryKey[0] === "/api/sessions/shared" && queryKey.length === 1;
+      },
+      }, { throwOnError: true }),
+    ]);
+  };
 
   const search = useDashboardSearch({
     userEnabled: !!user,
@@ -394,6 +408,7 @@ export default function Dashboard() {
         </div>
       </header>
 
+      <PullToRefresh onRefresh={refreshDashboard} testId="button-refresh-dashboard">
       <main className="max-w-5xl mx-auto px-4 py-6 pb-[50vh]">
         <div className="flex items-center justify-between gap-2 mb-4 flex-wrap">
           <h1 className="text-2xl font-bold" data-testid="text-dashboard-title">
@@ -1151,7 +1166,7 @@ export default function Dashboard() {
               <Skeleton key={i} className="h-24 w-full rounded-xl" />
             ))}
           </div>
-        ) : sessionsError ? (
+        ) : sessionsError && !sessionsData ? (
           <Card className="border border-destructive/30">
             <CardContent className="py-12 text-center">
               <AlertTriangle className="h-10 w-10 mx-auto mb-3 text-destructive" />
@@ -1300,6 +1315,7 @@ export default function Dashboard() {
         </>
         )}
       </main>
+      </PullToRefresh>
 
       <Dialog open={!!editingSession} onOpenChange={(o) => {
         if (!o && editingSession && editName.trim() && (editName !== editingSession.name || (editLocation || "") !== (editingSession.location || ""))) {

@@ -5,8 +5,45 @@
  *   2. WS reconnect countdown banner (text-ws-reconnecting-mobile) renders when
  *      wsStatus=reconnecting (browser online, WS dropped).
  */
-import { test, expect, createSessionViaApi } from "./fixtures";
+import { test, expect, createSessionViaApi, uploadTestPhoto } from "./fixtures";
 import type { Page } from "@playwright/test";
+
+async function dispatchTouchGesture(
+  page: Page,
+  selector: string,
+  deltaX: number,
+  deltaY: number,
+) {
+  await page.locator(selector).evaluate((element, delta) => {
+    const target = element;
+    const makeTouch = (x: number, y: number) => new Touch({
+      identifier: 1,
+      target,
+      clientX: x,
+      clientY: y,
+    });
+    const start = makeTouch(120, 40);
+    target.dispatchEvent(new TouchEvent("touchstart", {
+      bubbles: true,
+      cancelable: true,
+      touches: [start],
+      changedTouches: [start],
+    }));
+    const end = makeTouch(120 + delta.x, 40 + delta.y);
+    target.dispatchEvent(new TouchEvent("touchmove", {
+      bubbles: true,
+      cancelable: true,
+      touches: [end],
+      changedTouches: [end],
+    }));
+    target.dispatchEvent(new TouchEvent("touchend", {
+      bubbles: true,
+      cancelable: true,
+      touches: [],
+      changedTouches: [end],
+    }));
+  }, { x: deltaX, y: deltaY });
+}
 
 async function floorLabelMetrics(page: Page) {
   return page.getByTestId("checkbox-on-floor").evaluate((label) => {
@@ -538,6 +575,263 @@ test.describe("mobile layout parity @mobile", () => {
     await page.waitForTimeout(1_500);
     expect(connectionCount, "terminal authorization changes must not reconnect").toBe(1);
     await expect(page.locator('[data-testid="text-ws-reconnecting"]')).toHaveCount(0);
+  });
+
+  test("Dashboard pull refresh is top-only, reports failure, and supports keyboard refresh", async ({
+    page, request,
+  }) => {
+    const names = Array.from({ length: 8 }, (_, index) => `Pull refresh session ${index} ${Date.now()}`);
+    await Promise.all(names.map(name => createSessionViaApi(request, name)));
+    let sessionReads = 0;
+    let trashSessionReads = 0;
+    let trashFolderReads = 0;
+    let failNextRead = false;
+    await page.route("**/api/sessions?*", async route => {
+      if (route.request().method() === "GET") {
+        sessionReads++;
+        if (new URL(route.request().url()).searchParams.has("trash")) trashSessionReads++;
+        if (failNextRead) {
+          failNextRead = false;
+          await route.fulfill({ status: 503, body: "temporary refresh failure" });
+          return;
+        }
+      }
+      await route.continue();
+    });
+    await page.route("**/api/folders/trash", async route => {
+      if (route.request().method() === "GET") trashFolderReads++;
+      await route.continue();
+    });
+
+    await page.goto("/");
+    await expect(page.getByTestId("button-refresh-dashboard")).toBeVisible();
+    await expect(page.getByText(names[0], { exact: true })).toBeVisible();
+    const initialReads = sessionReads;
+
+    await dispatchTouchGesture(page, '[data-testid="pull-to-refresh-area"]', 0, 100);
+    await expect.poll(() => sessionReads).toBeGreaterThan(initialReads);
+    const afterTopPull = sessionReads;
+
+    await page.evaluate(() => window.scrollTo(0, 250));
+    await dispatchTouchGesture(page, '[data-testid="pull-to-refresh-area"]', 0, 110);
+    await expect.poll(() => page.evaluate(() => window.scrollY)).toBeGreaterThan(0);
+    expect(sessionReads, "a pull from mid-scroll must not refetch sessions").toBe(afterTopPull);
+
+    await page.evaluate(() => window.scrollTo(0, 0));
+    await dispatchTouchGesture(page, '[data-testid="input-search-sessions"]', 0, 100);
+    expect(sessionReads, "touching and pulling a form control must not refetch sessions").toBe(afterTopPull);
+
+    failNextRead = true;
+    await page.getByTestId("button-refresh-dashboard").click();
+    await expect(page.getByTestId("text-refresh-error")).toBeVisible();
+    await expect(page.getByText(names[0], { exact: true })).toBeVisible();
+
+    const beforeKeyboardRefresh = sessionReads;
+    const refreshButton = page.getByTestId("button-refresh-dashboard");
+    await refreshButton.focus();
+    await page.keyboard.press("Enter");
+    await expect.poll(() => sessionReads).toBeGreaterThan(beforeKeyboardRefresh);
+
+    const beforeTrashSessionRead = trashSessionReads;
+    const beforeTrashFolderRead = trashFolderReads;
+    await page.getByTestId("button-toggle-trash").click();
+    await expect.poll(() => trashSessionReads).toBeGreaterThan(beforeTrashSessionRead);
+    await expect.poll(() => trashFolderReads).toBeGreaterThan(beforeTrashFolderRead);
+    const beforeTrashRefresh = { sessions: trashSessionReads, folders: trashFolderReads };
+    await page.getByTestId("button-refresh-dashboard").click();
+    await expect.poll(() => trashSessionReads).toBeGreaterThan(beforeTrashRefresh.sessions);
+    await expect.poll(() => trashFolderReads).toBeGreaterThan(beforeTrashRefresh.folders);
+  });
+
+  test("Dashboard refresh keeps loaded session pages and includes new sessions", async ({ page, request }) => {
+    const seed = await createSessionViaApi(request, `Paged refresh seed ${Date.now()}`);
+    const sessionsResponse = await request.get("/api/sessions?limit=50&offset=0");
+    expect(sessionsResponse.ok()).toBe(true);
+    const sessionsPayload = await sessionsResponse.json() as { sessions: Record<string, unknown>[] };
+    const sample = sessionsPayload.sessions.find(session => session.id === seed.id);
+    if (!sample) throw new Error("Could not load a dashboard session fixture");
+
+    const pageNames = Array.from({ length: 51 }, (_, index) => `Paged refresh session ${index}`);
+    const rows = pageNames.map((name, index) => ({
+      ...sample,
+      id: 900_000_000 + index,
+      name,
+    }));
+    let pageZeroReads = 0;
+    let pageOneReads = 0;
+    await page.route("**/api/sessions?*", async route => {
+      const url = new URL(route.request().url());
+      if (route.request().method() !== "GET") {
+        await route.continue();
+        return;
+      }
+      const offset = Number(url.searchParams.get("offset") || 0);
+      if (offset === 0) pageZeroReads++;
+      if (offset === 50) pageOneReads++;
+      await route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify({
+          sessions: rows.slice(offset, offset + 50),
+          total: rows.length,
+          limit: 50,
+          offset,
+        }),
+      });
+    });
+
+    await page.goto("/");
+    await expect(page.getByText(pageNames[0], { exact: true })).toBeVisible();
+    await expect(page.getByTestId("button-load-more-sessions")).toBeVisible();
+    await page.getByTestId("button-load-more-sessions").click();
+    await expect(page.getByText(pageNames[50], { exact: true })).toBeVisible();
+    const beforeRefresh = { pageZero: pageZeroReads, pageOne: pageOneReads };
+
+    rows.unshift({
+      ...sample,
+      id: 900_001_000,
+      name: "Paged refresh newly added session",
+    });
+    await page.getByTestId("button-refresh-dashboard").click();
+    await expect.poll(() => pageZeroReads).toBeGreaterThan(beforeRefresh.pageZero);
+    await expect.poll(() => pageOneReads).toBeGreaterThan(beforeRefresh.pageOne);
+    await expect(page.getByText("Paged refresh newly added session", { exact: true })).toBeVisible();
+    for (const name of pageNames) {
+      await expect(page.getByText(name, { exact: true })).toHaveCount(1);
+    }
+  });
+
+  test("Stats refresh remains usable and keeps existing content after failure", async ({ page }) => {
+    await page.setViewportSize({ width: 1280, height: 844 });
+    let statsReads = 0;
+    let failNextRead = false;
+    let delayNextRead = false;
+    await page.route("**/api/stats", async route => {
+      if (route.request().method() === "GET") {
+        statsReads++;
+        if (failNextRead) {
+          failNextRead = false;
+          await route.fulfill({ status: 503, body: "temporary stats failure" });
+          return;
+        }
+        if (delayNextRead) {
+          delayNextRead = false;
+          await new Promise(resolve => setTimeout(resolve, 300));
+        }
+      }
+      await route.continue();
+    });
+    await page.goto("/stats");
+    const refreshButton = page.getByTestId("button-refresh-stats");
+    await expect(refreshButton).toBeVisible();
+    await expect(page.getByTestId("text-stats-title")).toBeVisible();
+    const initialReads = statsReads;
+    await refreshButton.focus();
+    await page.keyboard.press("Enter");
+    await expect.poll(() => statsReads).toBeGreaterThan(initialReads);
+    await expect(refreshButton).toBeEnabled();
+
+    const beforeOverlapCheck = statsReads;
+    delayNextRead = true;
+    await page.evaluate(() => {
+      const button = document.querySelector<HTMLButtonElement>('[data-testid="button-refresh-stats"]');
+      if (!button) throw new Error("Missing Stats refresh control");
+      button.click();
+      button.click();
+    });
+    await expect(refreshButton).toBeDisabled();
+    await expect(page.getByTestId("pull-to-refresh-area").getByRole("status")).toHaveText("Refreshing…");
+    await expect.poll(() => statsReads).toBe(beforeOverlapCheck + 1);
+    await expect(refreshButton).toBeEnabled();
+
+    await page.setViewportSize({ width: 390, height: 844 });
+    await page.evaluate(() => window.scrollTo(0, 0));
+    const beforePull = statsReads;
+    await dispatchTouchGesture(page, '[data-testid="pull-to-refresh-area"]', 0, 100);
+    await expect.poll(() => statsReads).toBeGreaterThan(beforePull);
+
+    failNextRead = true;
+    await refreshButton.click();
+    await expect(page.getByTestId("text-refresh-error")).toBeVisible();
+    await expect(page.getByTestId("text-stats-title")).toBeVisible();
+  });
+
+  test("Flagged refresh preserves active edits and horizontal tab swipes", async ({
+    page, request,
+  }) => {
+    const session = await createSessionViaApi(request, `Flagged pull refresh ${Date.now()}`);
+    const photo = await uploadTestPhoto(request, session.id);
+    const pinResponse = await request.post(`/api/photos/${photo.id}/pins`, {
+      data: { xPercent: 50, yPercent: 50, label: "PULL-1", reelCount: 1 },
+    });
+    expect(pinResponse.ok()).toBe(true);
+    const pin = await pinResponse.json() as { id: number };
+    const flagResponse = await request.patch(`/api/pins/${pin.id}/flag`, {
+      data: { flagged: true, flagReason: "Refresh test" },
+    });
+    expect(flagResponse.ok()).toBe(true);
+
+    let flaggedReads = 0;
+    let failNextRead = false;
+    await page.route(`**/api/sessions/${session.id}/flagged-pins`, async route => {
+      if (route.request().method() === "GET") {
+        flaggedReads++;
+        if (failNextRead) {
+          failNextRead = false;
+          await route.fulfill({ status: 503, body: "temporary flagged data failure" });
+          return;
+        }
+      }
+      await route.continue();
+    });
+    await page.goto(`/session/${session.id}?tab=flagged`);
+    const welcomeDialog = page.getByRole("dialog", { name: "Welcome to Master Reel Counter" });
+    if (await welcomeDialog.isVisible()) {
+      await welcomeDialog.getByRole("button", { name: "Not now", exact: true }).click();
+    }
+    await page.getByTestId("button-toggle-mobile").click();
+    await expect(page.getByTestId("button-refresh-flagged")).toBeVisible();
+    const pinLabel = page.getByTestId(`text-pin-label-mobile-${pin.id}`);
+    await expect(pinLabel).toBeVisible();
+    const initialReads = flaggedReads;
+    await dispatchTouchGesture(page, '[data-testid="pull-to-refresh-area"]', 0, 100);
+    await expect.poll(() => flaggedReads).toBeGreaterThan(initialReads);
+    const beforeButtonRefresh = flaggedReads;
+    const refreshButton = page.getByTestId("button-refresh-flagged");
+    await refreshButton.click();
+    await expect.poll(() => flaggedReads).toBeGreaterThan(beforeButtonRefresh);
+    await expect(refreshButton).toBeEnabled();
+
+    const beforeKeyboardRefresh = flaggedReads;
+    await refreshButton.focus();
+    await page.keyboard.press("Enter");
+    await expect.poll(() => flaggedReads).toBeGreaterThan(beforeKeyboardRefresh);
+    await expect(refreshButton).toBeEnabled();
+
+    failNextRead = true;
+    await refreshButton.click();
+    await expect(page.getByTestId("text-refresh-error")).toBeVisible();
+    await expect(pinLabel).toBeVisible();
+
+    const editButton = page.locator(
+      `[data-testid="button-edit-${pin.id}"]:visible, [data-testid="button-edit-mobile-${pin.id}"]:visible`,
+    ).first();
+    await editButton.click();
+    const editField = page.locator(
+      `[data-testid="input-wire-details-${pin.id}"]:visible, [data-testid="input-wire-details-mobile-${pin.id}"]:visible`,
+    ).first();
+    await editField.fill("Unsaved local edit");
+    await expect(page.getByTestId("button-refresh-flagged")).toBeDisabled();
+    const beforeSuppressedPull = flaggedReads;
+    await dispatchTouchGesture(page, '[data-testid="pull-to-refresh-area"]', 0, 100);
+    expect(flaggedReads, "pulling during an active edit must not refetch data").toBe(beforeSuppressedPull);
+    await expect(editField).toHaveValue("UNSAVED LOCAL EDIT");
+    await editButton.click();
+
+    const beforeSwipe = flaggedReads;
+    await dispatchTouchGesture(page, '[data-testid="tab-flagged-mode"]', -100, 2);
+    await expect(page.getByTestId("tab-review-mode")).toHaveAttribute("aria-selected", "true");
+    expect(flaggedReads, "a horizontal tab swipe must not refresh Flagged data").toBe(beforeSwipe);
   });
 });
 

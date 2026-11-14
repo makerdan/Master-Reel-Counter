@@ -9,6 +9,7 @@ import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Skeleton } from "@/components/ui/skeleton";
 import { ThemeToggle } from "@/components/theme-toggle";
+import { PullToRefresh } from "@/components/PullToRefresh";
 import { formatDateOnly, getDateKeyInTimezone, shiftDateKey } from "@/lib/timezone";
 import { toDisplayUnit, unitLabel, type UnitType } from "@/lib/unit-conversion";
 
@@ -103,9 +104,14 @@ export default function StatsPage() {
   const currentUnit: UnitType = settings?.defaultUnit === "meters" ? "meters" : "feet";
   const timezone = settings?.timezone || "UTC";
   const formatFootage = (value: number) => `${toDisplayUnit(value, currentUnit).toLocaleString()} ${unitLabel(currentUnit)}`;
+  const refreshStats = async () => {
+    const result = await refetch({ throwOnError: true });
+    if (result.isError) throw result.error;
+  };
 
   if (isLoading) {
     return (
+      <PullToRefresh onRefresh={refreshStats} testId="button-refresh-stats">
       <div className="min-h-screen bg-background p-4 space-y-4">
         <Skeleton className="h-10 w-64" />
         <div className="grid grid-cols-2 md:grid-cols-4 gap-3">
@@ -113,11 +119,13 @@ export default function StatsPage() {
         </div>
         <Skeleton className="h-64 w-full" />
       </div>
+      </PullToRefresh>
     );
   }
 
-  if (isError) {
+  if (isError && !stats) {
     return (
+      <PullToRefresh onRefresh={refreshStats} testId="button-refresh-stats">
       <div className="min-h-screen bg-background flex flex-col">
         <header className="sticky top-0 z-50 border-b bg-background/95 backdrop-blur">
           <div className="flex items-center justify-between gap-2 px-4 py-2">
@@ -152,11 +160,13 @@ export default function StatsPage() {
           </Card>
         </div>
       </div>
+      </PullToRefresh>
     );
   }
 
   if (!stats) {
     return (
+      <PullToRefresh onRefresh={refreshStats} testId="button-refresh-stats">
       <div className="min-h-screen bg-background p-4 space-y-4">
         <Skeleton className="h-10 w-64" />
         <div className="grid grid-cols-2 md:grid-cols-4 gap-3">
@@ -164,6 +174,7 @@ export default function StatsPage() {
         </div>
         <Skeleton className="h-64 w-full" />
       </div>
+      </PullToRefresh>
     );
   }
 
@@ -178,6 +189,7 @@ export default function StatsPage() {
   const avgReelsPerEntry = stats.totalEntries > 0 ? (stats.totalReels / stats.totalEntries).toFixed(1) : "0";
 
   return (
+    <PullToRefresh onRefresh={refreshStats} testId="button-refresh-stats">
     <div className="min-h-screen bg-background flex flex-col dashboard-theme">
       <header className="sticky top-0 z-50 border-b bg-background/95 backdrop-blur">
         <div className="flex items-center justify-between gap-2 px-4 py-2">
@@ -554,6 +566,7 @@ export default function StatsPage() {
         {stats.roleComparison && <RoleComparisonSection roleComparison={stats.roleComparison} unit={currentUnit} />}
       </div>
     </div>
+    </PullToRefresh>
   );
 }
 

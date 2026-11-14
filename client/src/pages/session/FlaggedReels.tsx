@@ -2,6 +2,7 @@ import { useState, useCallback, useMemo, useEffect, useRef } from "react";
 import { useQuery, useMutation } from "@tanstack/react-query";
 import { Flag, Loader2, MapPin, Eye, X, Check, Share2, Camera, AlertTriangle, Pencil, ChevronDown, ChevronUp, Save, Copy, Trash2, ScanSearch, ArrowUpDown, CheckCircle2, ImageIcon, ZoomIn, ZoomOut } from "lucide-react";
 import { Button } from "@/components/ui/button";
+import { PullToRefresh } from "@/components/PullToRefresh";
 import { Badge } from "@/components/ui/badge";
 import { Input } from "@/components/ui/input";
 import { Textarea } from "@/components/ui/textarea";
@@ -365,6 +366,7 @@ export default function FlaggedReels({ sessionId, onBack: _onBack, onReshoot, on
     queryKey: ["/api/sessions", sessionId.toString(), "dismissed-duplicates"],
   });
   const [localDismissed, setLocalDismissed] = useState<Set<string>>(new Set());
+  const [pendingDismissalCount, setPendingDismissalCount] = useState(0);
   const [migrated, setMigrated] = useState(false);
 
   useEffect(() => {
@@ -752,6 +754,7 @@ export default function FlaggedReels({ sessionId, onBack: _onBack, onReshoot, on
   function handleDisregard(group: DuplicateGroup) {
     const key = dupGroupKey(group);
     setLocalDismissed(prev => new Set(prev).add(key));
+    setPendingDismissalCount(count => count + 1);
     apiRequest("POST", `/api/sessions/${sessionId}/dismissed-duplicates`, { key })
       .then(() => {
         queryClient.invalidateQueries({ queryKey: ["/api/sessions", sessionId.toString(), "dismissed-duplicates"] });
@@ -771,7 +774,8 @@ export default function FlaggedReels({ sessionId, onBack: _onBack, onReshoot, on
           return next;
         });
         toast({ title: "Failed to save dismissal", variant: "destructive" });
-      });
+      })
+      .finally(() => setPendingDismissalCount(count => Math.max(0, count - 1)));
   }
 
   const photoGroups = useMemo(() => {
@@ -815,8 +819,35 @@ export default function FlaggedReels({ sessionId, onBack: _onBack, onReshoot, on
 
   const pinnedEntryIds = new Set(sessionPins.filter(p => p.entryId).map(p => p.entryId!));
   const unpinnedEntries = sessionEntries.filter(e => !pinnedEntryIds.has(e.id));
+  const refreshFlagged = async () => {
+    const sessionRefreshKeys = new Set([
+      "dismissed-duplicates", "flagged-pins", "review-responses", "entries", "pins", "photos",
+    ]);
+    const sharedRefreshKeys = new Set(["/api/settings", "/api/wire-catalogs", "/api/shared-wire-catalogs"]);
+    await queryClient.refetchQueries({
+      type: "active",
+      predicate: ({ queryKey }) => {
+        if (sharedRefreshKeys.has(String(queryKey[0])) && queryKey.length === 1) return true;
+        return queryKey[0] === "/api/sessions" &&
+          queryKey[1] === sessionId.toString() &&
+          queryKey.length === 3 &&
+          sessionRefreshKeys.has(String(queryKey[2]));
+      },
+    }, { throwOnError: true });
+  };
+  const flaggedEditActive =
+    editingPinId !== null ||
+    editingReviewEntryId !== null ||
+    previewPin !== null ||
+    previewPhotoUrl !== null ||
+    pendingDismissalCount > 0;
 
   return (
+    <PullToRefresh
+      onRefresh={refreshFlagged}
+      disabled={flaggedEditActive}
+      testId="button-refresh-flagged"
+    >
     <div className="space-y-4">
       <SharedWireCatalogStatus error={sharedError} retry={retryShared} />
       <div className="flex flex-col items-center gap-2">
@@ -2043,5 +2074,6 @@ export default function FlaggedReels({ sessionId, onBack: _onBack, onReshoot, on
         ))}
       </datalist>
     </div>
+    </PullToRefresh>
   );
 }

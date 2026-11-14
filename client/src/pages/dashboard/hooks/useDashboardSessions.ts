@@ -76,6 +76,34 @@ export function useDashboardSessions(userEnabled: boolean, showTrash: boolean) {
     placeholderData: [],
   });
 
+  const refreshSessions = useCallback(async () => {
+    const matchesSessionPage = ({ queryKey }: { queryKey: readonly unknown[] }) =>
+      queryKey[0] === "/api/sessions" &&
+      typeof queryKey[1] === "boolean" &&
+      queryKey[1] === showTrash &&
+      queryKey.length === 3 &&
+      typeof queryKey[2] === "number";
+    await queryClient.refetchQueries({
+      type: "all",
+      predicate: matchesSessionPage,
+    }, { throwOnError: true });
+
+    const refreshedPages = queryClient.getQueriesData<SessionsResponse>({
+      predicate: matchesSessionPage,
+    });
+    const seenIds = new Set<number>();
+    const refreshedSessions = refreshedPages
+      .filter((entry): entry is [readonly unknown[], SessionsResponse] => entry[1] !== undefined)
+      .sort(([a], [b]) => Number(a[2]) - Number(b[2]))
+      .flatMap(([, page]) => page.sessions)
+      .filter((session) => {
+        if (seenIds.has(session.id)) return false;
+        seenIds.add(session.id);
+        return true;
+      });
+    setAllLoadedSessions(refreshedSessions);
+  }, [showTrash]);
+
   const invalidateAll = useCallback(() => {
     setSessionsOffset(0);
     setAllLoadedSessions([]);
@@ -98,6 +126,7 @@ export function useDashboardSessions(userEnabled: boolean, showTrash: boolean) {
     sharedSessions,
     userFolders,
     trashedFolders,
+    refreshSessions,
     invalidateAll,
   };
 }
