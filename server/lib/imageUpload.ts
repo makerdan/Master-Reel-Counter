@@ -5,6 +5,7 @@ import sharp from "sharp";
 export const IMAGE_UPLOAD_MAX_BYTES = 50 * 1024 * 1024;
 export const IMAGE_DECODE_MAX_PIXELS = 20_000_000;
 export const IMAGE_DECODE_TIMEOUT_SECONDS = 10;
+export const IMAGE_STORAGE_WRITE_TIMEOUT_MS = 10_000;
 // A single admitted request bounds native decoding to one 20 MP image at a time.
 export const IMAGE_UPLOAD_CONCURRENCY_LIMIT = 1;
 export const IMAGE_UPLOAD_BUSY_MESSAGE = "Image uploads are busy. Please retry shortly.";
@@ -29,6 +30,7 @@ export class InvalidImageContentError extends Error {
 
 type ImageUploadAdmissionRequest = Request & {
   _releaseImageUploadAdmission?: () => void;
+  _imageUploadSignal?: AbortSignal;
 };
 
 let activeImageUploads = 0;
@@ -52,25 +54,37 @@ function acquireImageUploadAdmission(): (() => void) | undefined {
  */
 export function withImageUploadAdmission(uploadParser: RequestHandler): RequestHandler {
   return (req, res, next) => {
-    const release = acquireImageUploadAdmission();
-    if (!release) {
+    const releaseSlot = acquireImageUploadAdmission();
+    if (!releaseSlot) {
       return res.status(503).json({ message: IMAGE_UPLOAD_BUSY_MESSAGE });
     }
 
     const admittedReq = req as ImageUploadAdmissionRequest;
-    admittedReq._releaseImageUploadAdmission = release;
-    let parserFinished = false;
-    const releaseIfAbortedBeforeRoute = () => {
-      if (!parserFinished) release();
+    const controller = new AbortController();
+    let released = false;
+    const release = () => {
+      if (released) return;
+      released = true;
+      releaseSlot();
+      req.off("aborted", abortRequest);
+      res.off("close", abortResponse);
     };
-    req.once("aborted", releaseIfAbortedBeforeRoute);
+    const abortUpload = (reason: Error) => {
+      if (!controller.signal.aborted) controller.abort(reason);
+      releaseImageUploadAdmission(req);
+    };
+    const abortRequest = () => abortUpload(new Error("Image upload request was aborted"));
+    const abortResponse = () => {
+      if (!res.writableEnded) abortUpload(new Error("Image upload response was closed"));
+    };
+    admittedReq._releaseImageUploadAdmission = release;
+    admittedReq._imageUploadSignal = controller.signal;
+    req.once("aborted", abortRequest);
+    res.once("close", abortResponse);
 
     uploadParser(req, res, (error?: unknown) => {
-      parserFinished = true;
-      req.off("aborted", releaseIfAbortedBeforeRoute);
       if (error) {
-        release();
-        delete admittedReq._releaseImageUploadAdmission;
+        releaseImageUploadAdmission(req);
         return next(error);
       }
       return next();
@@ -82,6 +96,50 @@ export function releaseImageUploadAdmission(req: Request): void {
   const admittedReq = req as ImageUploadAdmissionRequest;
   admittedReq._releaseImageUploadAdmission?.();
   delete admittedReq._releaseImageUploadAdmission;
+  delete admittedReq._imageUploadSignal;
+}
+
+export function getImageUploadSignal(req: Request): AbortSignal | undefined {
+  return (req as ImageUploadAdmissionRequest)._imageUploadSignal;
+}
+
+/**
+ * Runs one cancellable upload operation with a deadline and optional request
+ * cancellation. The underlying I/O receives the same signal as the deadline.
+ */
+export async function runBoundedImageUploadOperation<T>(
+  operation: (signal: AbortSignal) => Promise<T>,
+  parentSignal?: AbortSignal,
+  timeoutMs = IMAGE_STORAGE_WRITE_TIMEOUT_MS,
+): Promise<T> {
+  const controller = new AbortController();
+  let timeout: ReturnType<typeof setTimeout> | undefined;
+  const onParentAbort = () => controller.abort(parentSignal?.reason);
+  if (parentSignal?.aborted) onParentAbort();
+  else parentSignal?.addEventListener("abort", onParentAbort, { once: true });
+
+  const aborted = new Promise<never>((_resolve, reject) => {
+    if (controller.signal.aborted) {
+      reject(controller.signal.reason ?? new Error("Image upload operation was cancelled"));
+      return;
+    }
+    controller.signal.addEventListener("abort", () => {
+      reject(controller.signal.reason ?? new Error("Image upload operation was cancelled"));
+    }, { once: true });
+  });
+
+  timeout = setTimeout(() => {
+    controller.abort(new Error("Image upload storage operation timed out"));
+  }, timeoutMs);
+  try {
+    return await Promise.race([
+      Promise.resolve().then(() => operation(controller.signal)),
+      aborted,
+    ]);
+  } finally {
+    if (timeout) clearTimeout(timeout);
+    parentSignal?.removeEventListener("abort", onParentAbort);
+  }
 }
 
 export interface ValidatedImageContent {

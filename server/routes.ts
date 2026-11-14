@@ -42,11 +42,14 @@ import { authorizeLabelScanPins } from "./lib/labelScanAuthorization";
 import { generateSalt, generateDataKey, deriveKEK, wrapKey, unwrapKey, encryptEntry, decryptEntry, UNREADABLE_SENTINEL } from "./encryption";
 import {
   createImageUpload,
+  getImageUploadSignal,
   IMAGE_DECODE_MAX_PIXELS,
   IMAGE_DECODE_TIMEOUT_SECONDS,
+  IMAGE_STORAGE_WRITE_TIMEOUT_MS,
   INVALID_IMAGE_CONTENT_MESSAGE,
   InvalidImageContentError,
   releaseImageUploadAdmission,
+  runBoundedImageUploadOperation,
   validateImageContent,
   withImageUploadAdmission,
 } from "./lib/imageUpload";
@@ -1162,14 +1165,12 @@ export async function registerRoutes(
     objectName: string,
     buffer: Buffer,
     contentType: string,
-    localFallbackPath?: string
+    localFallbackPath?: string,
+    requestSignal?: AbortSignal,
   ): Promise<void> => {
     try {
-      const signController = new AbortController();
-      const signTimeoutId = setTimeout(() => signController.abort(), 5000);
-      let signRes: Response;
-      try {
-        signRes = await fetch(`${SIDECAR_ENDPOINT}/object-storage/signed-object-url`, {
+      const { signed_url: signedUrl } = await runBoundedImageUploadOperation(async (signal) => {
+        const signRes = await fetch(`${SIDECAR_ENDPOINT}/object-storage/signed-object-url`, {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({
@@ -1178,24 +1179,28 @@ export async function registerRoutes(
             method: "PUT",
             expires_at: new Date(Date.now() + 900_000).toISOString(),
           }),
-          signal: signController.signal,
+          signal,
         });
-      } finally {
-        clearTimeout(signTimeoutId);
-      }
-      if (!signRes.ok) throw new Error(`Sidecar sign: ${signRes.status}`);
-      const { signed_url: signedUrl } = await signRes.json();
-      const uploadRes = await fetch(signedUrl, {
+        if (!signRes.ok) throw new Error(`Sidecar sign: ${signRes.status}`);
+        return signRes.json() as Promise<{ signed_url: string }>;
+      }, requestSignal, 5_000);
+      const uploadRes = await runBoundedImageUploadOperation((signal) => fetch(signedUrl, {
         method: "PUT",
         headers: { "Content-Type": contentType },
         body: buffer,
-      });
+        signal,
+      }), requestSignal, IMAGE_STORAGE_WRITE_TIMEOUT_MS);
       if (!uploadRes.ok) throw new Error(`GCS PUT: ${uploadRes.status}`);
     } catch (gcsErr) {
+      if (requestSignal?.aborted) throw gcsErr;
       if (!localFallbackPath) throw gcsErr;
       console.warn(`Object storage unavailable (${(gcsErr as Error).message}), writing to local disk: ${localFallbackPath}`);
       await fs.mkdir(path.dirname(localFallbackPath), { recursive: true });
-      await fs.writeFile(localFallbackPath, buffer);
+      await runBoundedImageUploadOperation(
+        (signal) => fs.writeFile(localFallbackPath, buffer, { signal }),
+        requestSignal,
+        IMAGE_STORAGE_WRITE_TIMEOUT_MS,
+      );
     }
   };
 
@@ -1217,7 +1222,14 @@ export async function registerRoutes(
       const objectPath = `/uploads/${objectId}`;
       const objectName = toStorageObjectName(objectPath);
       const localFallback = path.join(UPLOADS_DIR, objectId);
-      await putToObjectStorage(BUCKET_NAME, objectName, authedReq.file.buffer, verifiedImage.contentType, localFallback);
+      await putToObjectStorage(
+        BUCKET_NAME,
+        objectName,
+        authedReq.file.buffer,
+        verifiedImage.contentType,
+        localFallback,
+        getImageUploadSignal(req),
+      );
       console.log(`Upload success: file="${objectId}", size=${authedReq.file.size}, type=${verifiedImage.contentType}`);
 
       // Track the pending upload so orphan cleanup can delete the file if the
@@ -6267,7 +6279,14 @@ export async function registerRoutes(
       replacementKey = avatarKey;
       const objName = toAvatarObjectName(filename);
       const avatarLocalFallback = path.join(UPLOADS_DIR, filename);
-      await putToObjectStorage(BUCKET_NAME, objName, resizedBuffer, "image/jpeg", avatarLocalFallback);
+      await putToObjectStorage(
+        BUCKET_NAME,
+        objName,
+        resizedBuffer,
+        "image/jpeg",
+        avatarLocalFallback,
+        getImageUploadSignal(req),
+      );
       const user = await authStorage.updateUserAvatar(userId, avatarKey);
       replacementPersisted = true;
       if (
@@ -6330,7 +6349,14 @@ export async function registerRoutes(
       replacementKey = logoKey;
       const objName = toStorageObjectName(logoKey);
       const localFallback = path.join(UPLOADS_DIR, filename);
-      await putToObjectStorage(BUCKET_NAME, objName, resizedBuffer, "image/png", localFallback);
+      await putToObjectStorage(
+        BUCKET_NAME,
+        objName,
+        resizedBuffer,
+        "image/png",
+        localFallback,
+        getImageUploadSignal(req),
+      );
       const result = await storage.upsertUserSettings(userId, { companyLogoKey: logoKey });
       replacementPersisted = true;
       if (

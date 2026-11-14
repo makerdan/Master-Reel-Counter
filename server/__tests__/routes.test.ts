@@ -11,8 +11,13 @@ import fsPromises from "node:fs/promises";
 import sharp from "sharp";
 import { deflateSync } from "node:zlib";
 import {
+  createImageUpload,
+  getImageUploadSignal,
+  IMAGE_STORAGE_WRITE_TIMEOUT_MS,
   IMAGE_UPLOAD_BUSY_MESSAGE,
   INVALID_IMAGE_CONTENT_MESSAGE,
+  releaseImageUploadAdmission,
+  withImageUploadAdmission,
 } from "../lib/imageUpload";
 import { committedPinFootagePatch } from "../../shared/committed-pin-footage";
 
@@ -359,6 +364,79 @@ describe("patched Express parser HTTP compatibility", () => {
       await new Promise<void>(resolve => server.close(() => resolve()));
     }
   });
+});
+
+test("failed multipart parsing, oversized files, and disconnects release shared upload capacity", { timeout: 15_000 }, async () => {
+  const app = express();
+  const upload = createImageUpload(1_024);
+  let uploadStarted!: () => void;
+  let disconnectObserved!: () => void;
+  const started = new Promise<void>(resolve => { uploadStarted = resolve; });
+  const disconnected = new Promise<void>(resolve => { disconnectObserved = resolve; });
+  app.post("/upload", withImageUploadAdmission(upload.single("file")), async (req: any, res) => {
+    const signal = getImageUploadSignal(req)!;
+    try {
+      if (req.file?.originalname === "disconnect.png") {
+        uploadStarted();
+        if (signal.aborted) disconnectObserved();
+        else signal.addEventListener("abort", disconnectObserved, { once: true });
+        await disconnected;
+        return;
+      }
+      if (!req.file) return res.status(400).json({ message: "No file provided" });
+      return res.json({ accepted: req.file.originalname });
+    } finally {
+      releaseImageUploadAdmission(req);
+    }
+  });
+  app.use(createApiErrorHandler(() => {}));
+  const server = http.createServer(app);
+  await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
+  const { port } = server.address() as { port: number };
+  const url = `http://127.0.0.1:${port}/upload`;
+  const post = (body: Buffer, contentType = "multipart/form-data; boundary=upload-route-fixture") =>
+    fetch(url, { method: "POST", headers: { "content-type": contentType }, body, signal: AbortSignal.timeout(3_000) });
+  const png = await sharp({ create: { width: 4, height: 3, channels: 3, background: "red" } }).png().toBuffer();
+  const multipart = (bytes: Buffer, filename: string) => uploadMultipart(bytes, "image/png", filename);
+  try {
+    const malformed = await post(Buffer.from("--upload-route-fixture\\r\\ninvalid"));
+    assert.ok(malformed.status >= 400, "malformed multipart input is rejected");
+    assert.equal(
+      (await (await post(multipart(png, "after-malformed.png"))).json()).accepted,
+      "after-malformed.png",
+      "a valid request succeeds immediately after parse failure",
+    );
+
+    const oversized = await post(multipart(Buffer.alloc(2_048), "too-large.png"));
+    assert.equal(oversized.status, 413);
+    assert.equal(
+      (await (await post(multipart(png, "after-oversized.png"))).json()).accepted,
+      "after-oversized.png",
+      "a valid request succeeds immediately after the size limit rejects a file",
+    );
+
+    const body = multipart(png, "disconnect.png");
+    const request = http.request(url, {
+      method: "POST",
+      headers: { "content-type": "multipart/form-data; boundary=upload-route-fixture", "content-length": body.length },
+    });
+    request.on("error", error => {
+      if ((error as NodeJS.ErrnoException).code !== "ECONNRESET") throw error;
+    });
+    request.end(body);
+    await started;
+    request.destroy();
+    await disconnected;
+    await new Promise<void>(resolve => setImmediate(resolve));
+    assert.equal(
+      (await (await post(multipart(png, "after-disconnect.png"))).json()).accepted,
+      "after-disconnect.png",
+      "a valid request succeeds after the client disconnects during storage work",
+    );
+  } finally {
+    server.closeAllConnections();
+    await new Promise<void>(resolve => server.close(() => resolve()));
+  }
 });
 
 import helmet from "helmet"
@@ -3079,7 +3157,7 @@ function testPngWithDimensions(width: number, height: number): Buffer {
   ]);
 }
 
-test("production upload routes validate image content before all persistence and replacement effects", { timeout: 60_000 }, async () => {
+test("production upload routes validate image content before all persistence and replacement effects", { timeout: 90_000 }, async () => {
   const context = await buildProductionPatchRouteContext();
   const registeredPhoto = await storage.getPhoto(context.photoId);
   assert.ok(registeredPhoto?.objectStorageKey);
@@ -3121,6 +3199,7 @@ test("production upload routes validate image content before all persistence and
   let settings: { companyLogoKey: string | null } = { companyLogoKey: "/uploads/previous-logo.png" };
   let failNextStorageWrite = false;
   let failLocalWrite = false;
+  let stallLocalWrite = false;
   let failLogoPersistence = false;
   let failAvatarPersistence = false;
   let failSharpToBufferCall: number | undefined;
@@ -3174,6 +3253,15 @@ test("production upload routes validate image content before all persistence and
       }),
     });
     (fsPromises as any).writeFile = (...args: any[]) => {
+      if (stallLocalWrite) {
+        const signal = args[2]?.signal as AbortSignal | undefined;
+        if (!signal) return Promise.reject(new Error("bounded storage write did not receive an abort signal"));
+        return new Promise((_, reject) => {
+          const abort = () => reject(signal.reason ?? new Error("storage write aborted"));
+          if (signal.aborted) abort();
+          else signal.addEventListener("abort", abort, { once: true });
+        });
+      }
       if (failLocalWrite) return Promise.reject(new Error("injected local storage failure"));
       return (originals.writeFile as any)(...args);
     };
@@ -3304,6 +3392,7 @@ test("production upload routes validate image content before all persistence and
 
     objects.set("previous-avatar.jpg", Buffer.from("old avatar"));
     objects.set("previous-logo.png", Buffer.from("old logo"));
+    const directUploadIntentBaseline = intents.length;
     for (const image of validImages) {
       const direct = await postImage("/api/uploads/direct", image.bytes, image.contentType, "not-the-real-type.svg");
       assert.equal(direct.status, 200);
@@ -3314,7 +3403,11 @@ test("production upload routes validate image content before all persistence and
       assert.match(directBody.objectPath, new RegExp(`${image.format === "jpeg" ? "\\.jpg" : `\\.${image.format}`}\\s*$`));
       assert.deepEqual(writes.at(-1)?.bytes, image.bytes, "direct uploads keep original bytes");
       assert.equal(writes.at(-1)?.contentType, image.contentType);
-      assert.equal(intents.length, directUploadCount, "each stored direct photo gets an intent");
+      assert.equal(
+        intents.length,
+        directUploadIntentBaseline + directUploadCount,
+        "each stored direct photo gets an intent",
+      );
 
       const avatar = await postImage("/api/user/profile/avatar", image.bytes, image.contentType, "avatar-misleading.gif");
       assert.equal(avatar.status, 200);
@@ -3441,6 +3534,31 @@ test("production upload routes validate image content before all persistence and
         `existing profile images are not deleted after persistence failure at ${route}`,
       );
     }
+
+    const oldAvatarKey = avatarKey;
+    const oldLogoKey = settings.companyLogoKey;
+    stallLocalWrite = true;
+    failNextStorageWrite = true;
+    const stalledAvatar = await postImage(
+      "/api/user/profile/avatar",
+      validImage.bytes,
+      validImage.contentType,
+      "stalled-storage.png",
+    );
+    stallLocalWrite = false;
+    assert.equal(stalledAvatar.status, 500, "a storage write that exceeds its deadline ends with a safe failure");
+    assert.equal(avatarKey, oldAvatarKey, "a timed-out replacement does not change the existing avatar reference");
+    assert.equal(settings.companyLogoKey, oldLogoKey, "a timed-out avatar does not change the existing logo reference");
+    assert.deepEqual(objects.get("previous-avatar.jpg"), existingAvatar);
+    assert.deepEqual(objects.get("legacy-logo.png"), existingLogo);
+    const recoveredAvatar = await postImage(
+      "/api/user/profile/avatar",
+      validImage.bytes,
+      validImage.contentType,
+      "after-storage-stall.png",
+    );
+    assert.equal(recoveredAvatar.status, 200, "a later profile upload succeeds without a server restart");
+    assert.notEqual(avatarKey, oldAvatarKey, "the avatar reference changes only after replacement storage succeeds");
 
     const sharedAvatarKey = "/uploads/shared-avatar.jpg";
     const sharedLogoKey = "/uploads/shared-logo.png";
