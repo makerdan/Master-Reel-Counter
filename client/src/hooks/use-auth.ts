@@ -3,6 +3,7 @@ import { useAuth as useClerkAuth, useClerk, useUser } from "@clerk/react";
 import { useQuery, useQueryClient, type QueryObserverResult } from "@tanstack/react-query";
 import type { User } from "@shared/models/auth";
 import { clearIdentityScopedBrowserState } from "@/lib/storageKeys";
+import { clearFlaggedParentPhotoCache } from "@/lib/flaggedPhotoCache";
 import { SessionUnconfirmedError, withAuthDeadline } from "@/lib/auth-recovery";
 import { buildSignInPath } from "@shared/auth-routing";
 
@@ -57,6 +58,7 @@ async function fetchUser(signal: AbortSignal, signedIn: boolean): Promise<AuthUs
 }
 
 async function clearProtectedOfflineData() {
+  await clearFlaggedParentPhotoCache();
   if (!("serviceWorker" in navigator)) return;
 
   const controller = navigator.serviceWorker.controller;

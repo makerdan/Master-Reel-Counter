@@ -55,6 +55,11 @@
  * Store: entry-queue  — offline entry creation queue
  * Both stores are scoped by item.userId. Clearing on logout is an explicit
  * product decision that is OUT OF SCOPE for this registry.
+ *
+ * INDEXEDDB (reel-counter-flagged-photos, version 1)
+ * ────────────────────────────────────────────────────────────────────────────
+ * Store: parent-photos — bounded, identity-scoped mobile Flagged parent images
+ * Cleared on logout and confirmed identity/account changes.
  */
 
 // ─── Low-level helpers ────────────────────────────────────────────────────────
@@ -168,6 +173,11 @@ export const HELP_CHAT_MAX_MESSAGES = 50;
 
 /** Last tracked route and timestamp; prevents reload/rerender duplicates. */
 export const PAGEVIEW_LAST_KEY = "pageview-last";
+
+/** Protected mobile Flagged-tab parent-image cache; cleared with identity state. */
+export const FLAGGED_PHOTO_CACHE_DB_NAME = "reel-counter-flagged-photos";
+export const FLAGGED_PHOTO_CACHE_DB_VERSION = 1;
+export const FLAGGED_PHOTO_CACHE_STORE_NAME = "parent-photos";
 
 // ─── Session-scoped localStorage key factories ────────────────────────────────
 

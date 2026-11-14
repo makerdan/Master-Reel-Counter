@@ -13,6 +13,7 @@ import { useAuth } from "@/hooks/use-auth";
 import type { Entry, Pin, Photo, ReviewResponse } from "@shared/schema";
 import { detectDuplicatePins, detectSameReelDuplicates, loadScannerResults, type DuplicateGroup, type DuplicatePinInfo } from "@/lib/duplicateDetector";
 import { disregardedDupsKey } from "@/lib/storageKeys";
+import { loadFlaggedParentPhoto } from "@/lib/flaggedPhotoCache";
 import { lookupCatalog, type ParsedCatalogEntry } from "@/lib/wireReference";
 import { toDisplayUnit, toBaseFeet, unitLabel } from "@/lib/unit-conversion";
 import type { UnitType } from "@/lib/unit-conversion";
@@ -74,6 +75,9 @@ function PinLocationPhoto({
   containerClass,
   imgClass,
   dotClass,
+  loading,
+  cacheIdentityId,
+  testId,
   children,
 }: {
   photoUrl: string;
@@ -84,14 +88,54 @@ function PinLocationPhoto({
   containerClass?: string;
   imgClass?: string;
   dotClass?: string;
+  loading?: "eager" | "lazy";
+  cacheIdentityId?: string | null;
+  testId?: string;
   children?: React.ReactNode;
 }) {
   const [loaded, setLoaded] = useState(false);
-  useEffect(() => { setLoaded(false); }, [photoUrl]);
+  const [resolvedPhoto, setResolvedPhoto] = useState<{
+    photoUrl: string;
+    identityId?: string | null;
+    src: string;
+  } | null>(null);
+  useEffect(() => {
+    let active = true;
+    let objectUrl: string | null = null;
+    setLoaded(false);
+    if (cacheIdentityId) {
+      setResolvedPhoto({ photoUrl, identityId: cacheIdentityId, src: "" });
+    } else {
+      setResolvedPhoto({ photoUrl, identityId: cacheIdentityId, src: photoUrl });
+      return () => { active = false; };
+    }
+
+    void loadFlaggedParentPhoto(cacheIdentityId, photoUrl).then(blob => {
+      if (!active) return;
+      if (!blob) {
+        setResolvedPhoto({ photoUrl, identityId: cacheIdentityId, src: photoUrl });
+        return;
+      }
+      objectUrl = URL.createObjectURL(blob);
+      setLoaded(false);
+      setResolvedPhoto({ photoUrl, identityId: cacheIdentityId, src: objectUrl });
+    }).catch(() => {
+      if (active) setResolvedPhoto({ photoUrl, identityId: cacheIdentityId, src: photoUrl });
+    });
+    return () => {
+      active = false;
+      if (objectUrl) URL.revokeObjectURL(objectUrl);
+    };
+  }, [photoUrl, cacheIdentityId]);
+  const imageSrc = resolvedPhoto?.photoUrl === photoUrl &&
+      resolvedPhoto.identityId === cacheIdentityId
+    ? resolvedPhoto.src || null
+    : cacheIdentityId ? null : photoUrl;
   const isInteractive = !!onClick;
   return (
     <div
       className={`relative ${containerClass ?? ""}`}
+      data-testid={testId}
       onClick={onClick}
       {...(isInteractive ? {
         role: "button",
@@ -100,15 +144,20 @@ function PinLocationPhoto({
         onKeyDown: (e: React.KeyboardEvent) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); onClick!(); } },
       } : {})}
     >
-      <img
-        src={photoUrl}
-        alt={photoFilename || "Photo"}
-        className={imgClass ?? "w-full h-full object-cover"}
-        onLoad={() => setLoaded(true)}
-      />
+      {imageSrc && (
+        <img
+          key={imageSrc}
+          src={imageSrc}
+          alt={photoFilename || "Photo"}
+          className={imgClass ?? "w-full h-full object-cover"}
+          loading={loading ?? "eager"}
+          onLoad={() => setLoaded(true)}
+        />
+      )}
       {loaded && (
         <div
           className="absolute pointer-events-none"
+          data-testid={testId ? `${testId}-pin-marker` : undefined}
           style={{ left: `${xPercent}%`, top: `${yPercent}%`, transform: "translate(-50%, -50%)" }}
         >
           <div className={dotClass ?? "w-8 h-8 rounded-full animate-pulse"} style={{ border: "4px solid #f97316" }} />
@@ -1078,6 +1127,7 @@ export default function FlaggedReels({ sessionId, onBack: _onBack, onReshoot, on
                           photoFilename={pin.photoFilename}
                           onClick={() => setPreviewPin(pin)}
                           containerClass="w-20 h-20 rounded overflow-hidden border border-blue-600/50 shrink-0 cursor-pointer"
+                          loading="lazy"
                         >
                           <div className="absolute inset-0 flex items-center justify-center opacity-0 hover:opacity-100 bg-black/30 transition-opacity pointer-events-none">
                             <Eye className="h-4 w-4 text-white" />
@@ -1351,6 +1401,8 @@ export default function FlaggedReels({ sessionId, onBack: _onBack, onReshoot, on
                           onClick={() => setPreviewPin(pin)}
                           containerClass="w-full rounded overflow-hidden border border-blue-600/50 cursor-pointer"
                           imgClass="w-full h-auto block"
+                          cacheIdentityId={identityId}
+                          testId={`flagged-parent-photo-${pin.id}`}
                         />
                       ) : (
                         <div className="w-full h-24 rounded bg-muted flex items-center justify-center">
