@@ -6925,15 +6925,17 @@ export async function registerRoutes(
       if (!commentParse.success) return res.status(400).json({ message: "Invalid request body", errors: commentParse.error.flatten().fieldErrors });
       const { text, entryId, photoId, parentCommentId } = commentParse.data;
       const username = (req as AuthenticatedRequest).user.claims.first_name || (req as AuthenticatedRequest).user.claims.email || userId;
-      const comment = await storage.createComment({
+      const result = await storage.createCommentWithCurrentAccess({
         sessionId, userId, username,
         text: text.trim(),
         entryId: entryId || null,
         photoId: photoId || null,
         parentCommentId: parentCommentId || null,
-      });
+      }, (comment) => broadcastToSession(sessionId, { type: "comment", action: "created", comment }));
+      if (result.kind === "session_not_found") return res.status(404).json({ message: "Session not found" });
+      if (result.kind === "forbidden") return res.status(403).json({ message: "View-only access" });
+      const comment = result.comment;
       await logActivity(sessionId, userId, username, "comment_added", "comment", comment.id, text.trim().substring(0, 100));
-      broadcastToSession(sessionId, { type: "comment", action: "created", comment });
       res.status(201).json(comment);
     } catch (error) {
       res.status(500).json({ message: "Failed to create comment" });
@@ -6969,13 +6971,18 @@ export async function registerRoutes(
     try {
       const userId = resolveUserId(req as AuthenticatedRequest);
       const commentId = parseInt(req.params.id);
-      const comment = await storage.getComment(commentId);
-      if (!comment) return res.status(404).json({ message: "Comment not found" });
-      const access = await verifySessionAccess(comment.sessionId, userId, getTesterOwner(req as AuthenticatedRequest));
-      if (!access) return res.status(404).json({ message: "Session not found" });
-      if (comment.userId !== userId && !isOwner(access.role)) return res.status(403).json({ message: "Not authorized" });
-      await storage.deleteComment(commentId);
-      broadcastToSession(comment.sessionId, { type: "comment", action: "deleted", commentId });
+      const result = await storage.deleteCommentWithCurrentAccess(
+        commentId,
+        userId,
+        (sessionId, deletedCommentId) => broadcastToSession(sessionId, {
+          type: "comment",
+          action: "deleted",
+          commentId: deletedCommentId,
+        }),
+      );
+      if (result.kind === "comment_not_found") return res.status(404).json({ message: "Comment not found" });
+      if (result.kind === "session_not_found") return res.status(404).json({ message: "Session not found" });
+      if (result.kind === "forbidden") return res.status(403).json({ message: "Not authorized" });
       res.json({ success: true });
     } catch (error) {
       res.status(500).json({ message: "Failed to delete comment" });

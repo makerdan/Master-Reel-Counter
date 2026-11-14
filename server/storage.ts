@@ -84,6 +84,17 @@ export type CommentUpdateResult =
   | { kind: "session_not_found" }
   | { kind: "forbidden"; reason: "view_only" | "not_author" };
 
+export type CommentCreateResult =
+  | { kind: "created"; comment: Comment }
+  | { kind: "session_not_found" }
+  | { kind: "forbidden"; reason: "view_only" };
+
+export type CommentDeleteResult =
+  | { kind: "deleted" }
+  | { kind: "comment_not_found" }
+  | { kind: "session_not_found" }
+  | { kind: "forbidden"; reason: "not_author" };
+
 /**
  * Promote direct children and clear folder snapshots before removal. This
  * helper is exported so the destructive database operation can be exercised
@@ -313,7 +324,10 @@ export interface IStorage {
   getSessionActivityLogs(sessionId: number, limit?: number, offset?: number, userId?: string): Promise<{ logs: ActivityLog[]; total: number }>;
   getSessionActivityUsers(sessionId: number): Promise<Array<{ userId: string; username: string | null }>>;
 
-  createComment(comment: InsertComment): Promise<Comment>;
+  createCommentWithCurrentAccess(
+    comment: InsertComment,
+    onCreated: (comment: Comment) => void,
+  ): Promise<CommentCreateResult>;
   getSessionComments(sessionId: number): Promise<Comment[]>;
   getComment(id: number): Promise<Comment | undefined>;
   updateCommentWithCurrentAccess(
@@ -322,7 +336,11 @@ export interface IStorage {
     text: string,
     onUpdated: (comment: Comment) => void,
   ): Promise<CommentUpdateResult>;
-  deleteComment(id: number): Promise<void>;
+  deleteCommentWithCurrentAccess(
+    id: number,
+    userId: string,
+    onDeleted: (sessionId: number, commentId: number) => void,
+  ): Promise<CommentDeleteResult>;
 
   createFeedback(data: InsertFeedback): Promise<Feedback>;
   listFeedback(): Promise<Feedback[]>;
@@ -2048,9 +2066,42 @@ export class DatabaseStorage implements IStorage {
     return rows;
   }
 
-  async createComment(comment: InsertComment): Promise<Comment> {
-    const [result] = await db.insert(comments).values(comment).returning();
-    return result;
+  async createCommentWithCurrentAccess(
+    comment: InsertComment,
+    onCreated: (comment: Comment) => void,
+  ): Promise<CommentCreateResult> {
+    return db.transaction(async (tx) => {
+      // Keep comment creation serialized with collaborator revocation and role
+      // changes, then authorize against the membership that won the lock.
+      const [session] = await tx.select({
+        id: countingSessions.id,
+        userId: countingSessions.userId,
+        deletedAt: countingSessions.deletedAt,
+      }).from(countingSessions)
+        .where(eq(countingSessions.id, comment.sessionId)).for("update");
+      if (!session || session.deletedAt) return { kind: "session_not_found" };
+
+      let role: string | null = null;
+      if (session.userId === comment.userId) {
+        role = "owner";
+      } else {
+        const [collaborator] = await tx.select({ role: sessionCollaborators.role })
+          .from(sessionCollaborators)
+          .where(and(
+            eq(sessionCollaborators.sessionId, session.id),
+            eq(sessionCollaborators.userId, comment.userId),
+          ));
+        role = collaborator?.role ?? null;
+      }
+      if (!role) return { kind: "session_not_found" };
+      if (role !== "owner" && role !== "editor") {
+        return { kind: "forbidden", reason: "view_only" };
+      }
+
+      const [created] = await tx.insert(comments).values(comment).returning();
+      onCreated(created);
+      return { kind: "created", comment: created };
+    });
   }
 
   async getSessionComments(sessionId: number): Promise<Comment[]> {
@@ -2120,10 +2171,52 @@ export class DatabaseStorage implements IStorage {
     });
   }
 
-  async deleteComment(id: number): Promise<void> {
-    await db.transaction(async (tx) => {
+  async deleteCommentWithCurrentAccess(
+    id: number,
+    userId: string,
+    onDeleted: (sessionId: number, commentId: number) => void,
+  ): Promise<CommentDeleteResult> {
+    const [initial] = await db.select({ sessionId: comments.sessionId }).from(comments)
+      .where(eq(comments.id, id));
+    if (!initial) return { kind: "comment_not_found" };
+
+    return db.transaction(async (tx) => {
+      // Match collaborator access changes on the session row, then re-read the
+      // comment and membership so stale route-level checks cannot authorize it.
+      const [session] = await tx.select({
+        id: countingSessions.id,
+        userId: countingSessions.userId,
+        deletedAt: countingSessions.deletedAt,
+      }).from(countingSessions)
+        .where(eq(countingSessions.id, initial.sessionId)).for("update");
+      if (!session || session.deletedAt) return { kind: "session_not_found" };
+
+      const [comment] = await tx.select().from(comments).where(eq(comments.id, id));
+      if (!comment) return { kind: "comment_not_found" };
+
+      let role: string | null = null;
+      if (session.userId === userId) {
+        role = "owner";
+      } else {
+        const [collaborator] = await tx.select({ role: sessionCollaborators.role })
+          .from(sessionCollaborators)
+          .where(and(
+            eq(sessionCollaborators.sessionId, session.id),
+            eq(sessionCollaborators.userId, userId),
+          ));
+        role = collaborator?.role ?? null;
+      }
+      if (!role) return { kind: "session_not_found" };
+      if (comment.userId !== userId && role !== "owner") {
+        return { kind: "forbidden", reason: "not_author" };
+      }
+
       await tx.delete(comments).where(eq(comments.parentCommentId, id));
       await tx.delete(comments).where(eq(comments.id, id));
+      // Publish while holding the same lock; a later revocation cannot commit
+      // before this event has been emitted.
+      onDeleted(comment.sessionId, id);
+      return { kind: "deleted" };
     });
   }
 

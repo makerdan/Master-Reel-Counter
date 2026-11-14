@@ -281,6 +281,157 @@ export function registerRealtimeAuthAdapterTests(
 
     await db.update(users).set({ capabilities: ALL_USER_CAPABILITIES }).where(eq(users.id, localId));
 
+    const runCommentRevocationRace = async (
+      subtest: import("node:test").TestContext,
+      action: "create" | "delete",
+      winner: "revocation" | "comment",
+    ) => {
+      const [commentRoom] = await db.insert(countingSessions).values({
+        userId: localId,
+        name: `Disposable ${action} comment race`,
+      }).returning();
+      const [membership] = await db.insert(sessionCollaborators).values({
+        sessionId: commentRoom.id,
+        userId: collaboratorId,
+        username: "comment-editor",
+        role: "editor",
+      }).returning();
+      const ownerObserver = connect(true, commentRoom.id, jwt);
+      const editorSocket = connect(true, commentRoom.id, collaboratorJwt);
+      subtest.after(() => {
+        ownerObserver.socket.terminate();
+        editorSocket.socket.terminate();
+      });
+      await Promise.all([
+        ownerObserver.wait(() => ownerObserver.frames.some((frame) => frame.type === "joined")),
+        editorSocket.wait(() => editorSocket.frames.some((frame) => frame.type === "joined")),
+      ]);
+
+      let targetCommentId: number | undefined;
+      if (action === "delete") {
+        const seededResponse = await fetch(`${base}/api/sessions/${commentRoom.id}/comments`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json", Cookie: cookieHeader(collaboratorJwt) },
+          body: JSON.stringify({ text: "comment to delete" }),
+          signal: AbortSignal.timeout(10000),
+        });
+        assert.equal(seededResponse.status, 201);
+        targetCommentId = (await seededResponse.json() as { id: number }).id;
+        await ownerObserver.wait(() => ownerObserver.frames.some((frame) =>
+          frame.type === "comment" && (frame as any).comment?.id === targetCommentId));
+      }
+      const eventCountBeforeRace = ownerObserver.frames.filter((frame) => frame.type === "comment").length;
+      const blocker = await pool.connect();
+      let blockerOpen = false;
+      let mutationPromise: Promise<Response> | undefined;
+      let removePromise: Promise<Response> | undefined;
+      const waitForLockWaiters = async (expected: number) => {
+        const deadline = Date.now() + 5000;
+        let waiting = 0;
+        while (waiting < expected && Date.now() < deadline) {
+          const result = await pool.query(
+            "SELECT count(*)::int AS count FROM pg_stat_activity WHERE datname = current_database() AND wait_event_type = 'Lock' AND query ILIKE '%counting_sessions%for update%'",
+          );
+          waiting = result.rows[0].count as number;
+          if (waiting < expected) await delay(10);
+        }
+        assert.ok(waiting >= expected, `expected ${expected} request(s) to wait on the session lock; observed ${waiting}`);
+      };
+      const startMutation = () => {
+        mutationPromise = action === "create"
+          ? fetch(`${base}/api/sessions/${commentRoom.id}/comments`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json", Cookie: cookieHeader(collaboratorJwt) },
+            body: JSON.stringify({ text: "concurrent comment" }),
+            signal: AbortSignal.timeout(20000),
+          })
+          : fetch(`${base}/api/comments/${targetCommentId}`, {
+            method: "DELETE",
+            headers: { Cookie: cookieHeader(collaboratorJwt) },
+            signal: AbortSignal.timeout(20000),
+          });
+      };
+      const startRevocation = () => {
+        removePromise = fetch(
+          `${base}/api/sessions/${commentRoom.id}/collaborators/${membership.id}`,
+          { method: "DELETE", headers, signal: AbortSignal.timeout(20000) },
+        );
+      };
+
+      try {
+        await blocker.query("BEGIN");
+        blockerOpen = true;
+        await blocker.query("SELECT id FROM counting_sessions WHERE id = $1 FOR UPDATE", [commentRoom.id]);
+        if (winner === "revocation") {
+          startRevocation();
+          await waitForLockWaiters(1);
+          startMutation();
+        } else {
+          startMutation();
+          await waitForLockWaiters(1);
+          startRevocation();
+        }
+        await waitForLockWaiters(2);
+        await blocker.query("COMMIT");
+        blockerOpen = false;
+      } finally {
+        if (blockerOpen) await blocker.query("ROLLBACK").catch(() => {});
+        blocker.release();
+        await Promise.allSettled([mutationPromise, removePromise].filter(Boolean) as Promise<Response>[]);
+      }
+
+      const [mutationResponse, removedResponse] = await Promise.all([mutationPromise!, removePromise!]);
+      assert.equal(removedResponse.status, 200);
+      assert.equal(await db.select().from(sessionCollaborators).where(eq(sessionCollaborators.id, membership.id))
+        .then((rows) => rows.length), 0);
+      const mutationEvents = ownerObserver.frames.filter((frame) => frame.type === "comment");
+      if (winner === "revocation") {
+        assert.equal(mutationResponse.status, 404);
+        assert.deepEqual(await mutationResponse.json(), { message: "Session not found" });
+        assert.equal(mutationEvents.length, eventCountBeforeRace, "a request losing to revocation emits no comment event");
+        if (action === "create") {
+          assert.equal((await db.select().from(comments).where(eq(comments.sessionId, commentRoom.id))).length, 0);
+        } else {
+          assert.equal((await db.select().from(comments).where(eq(comments.id, targetCommentId!))).length, 1);
+        }
+      } else if (action === "create") {
+        assert.equal(mutationResponse.status, 201);
+        const created = await mutationResponse.json() as { id: number };
+        assert.equal((await db.select().from(comments).where(eq(comments.id, created.id))).length, 1);
+        await ownerObserver.wait(() => ownerObserver.frames.some((frame) =>
+          frame.type === "comment" && (frame as any).action === "created" &&
+          (frame as any).comment?.id === created.id));
+        assert.equal(
+          ownerObserver.frames.filter((frame) => frame.type === "comment").length,
+          eventCountBeforeRace + 1,
+          "the create that locks first emits one event before revocation commits",
+        );
+      } else {
+        assert.equal(mutationResponse.status, 200);
+        assert.equal((await db.select().from(comments).where(eq(comments.id, targetCommentId!))).length, 0);
+        assert.equal(
+          mutationEvents.filter((frame) =>
+            (frame as any).action === "deleted" && (frame as any).commentId === targetCommentId).length,
+          1,
+          "the delete that locks first emits one event before revocation commits",
+        );
+        assert.equal(mutationEvents.length, eventCountBeforeRace + 1);
+      }
+      await editorSocket.wait(() => editorSocket.closed() !== undefined);
+      ownerObserver.socket.close();
+      await ownerObserver.wait(() => ownerObserver.closed() !== undefined);
+    };
+
+    await t.test("revocation wins races against comment creation and deletion", { timeout: 60000 }, async (subtest) => {
+      await runCommentRevocationRace(subtest, "create", "revocation");
+      await runCommentRevocationRace(subtest, "delete", "revocation");
+    });
+
+    await t.test("comment creation and deletion win races before revocation", { timeout: 60000 }, async (subtest) => {
+      await runCommentRevocationRace(subtest, "create", "comment");
+      await runCommentRevocationRace(subtest, "delete", "comment");
+    });
+
     await t.test("revoked editor cannot patch a comment or notify room clients", async (subtest) => {
       const [commentRoom] = await db.insert(countingSessions).values({
         userId: localId, name: "Disposable comment revocation room",
