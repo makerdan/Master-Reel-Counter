@@ -3361,11 +3361,13 @@ test("production upload routes validate image content before all persistence and
       finishPausedDecode();
     }
     assert.equal((await heldUpload).status, 200, "the admitted upload completes after decoding");
+    directUploadCount++;
     assert.equal(
       (await postImage("/api/uploads/direct", validImages[1].bytes, validImages[1].contentType, "after-success.png")).status,
       200,
       "the slot is available after successful decoding",
     );
+    directUploadCount++;
     assert.equal(
       (await postImage("/api/uploads/direct", Buffer.from("not an image"), "image/png", "invalid.png")).status,
       400,
@@ -3376,6 +3378,7 @@ test("production upload routes validate image content before all persistence and
       200,
       "the slot is available after invalid image content",
     );
+    directUploadCount++;
     sharpToBufferCalls = 0;
     failSharpToBufferCall = 1;
     assert.equal(
@@ -3389,6 +3392,8 @@ test("production upload routes validate image content before all persistence and
       200,
       "the slot is available after a decoder error",
     );
+    directUploadCount++;
+    assert.equal(intents.length, directUploadCount, "successful slot-recovery uploads each create one intent");
 
     objects.set("previous-avatar.jpg", Buffer.from("old avatar"));
     objects.set("previous-logo.png", Buffer.from("old logo"));
@@ -3594,6 +3599,95 @@ test("production upload routes validate image content before all persistence and
     mutableObjectStorage.bucket = originals.bucket;
     await context.cleanup();
   }
+});
+
+test("cross-account folder mutations — production HTTP and PostgreSQL", { timeout: 30000 }, async (t) => {
+  const context = await buildProductionPatchRouteContext();
+  t.after(async () => {
+    t.mock.restoreAll();
+    await context.cleanup();
+  });
+  const foreignUserId = `folder-victim-${randomUUID()}`;
+  const [ownedParent, ownedFolder, foreignActive, foreignTrashed] = await db
+    .insert(databaseSchema.folders)
+    .values([
+      { userId: context.userId, name: "Owned parent" },
+      { userId: context.userId, name: "Owned folder" },
+      { userId: foreignUserId, name: "Foreign active", sortOrder: 7 },
+      { userId: foreignUserId, name: "Foreign trash", deletedAt: new Date("2026-01-01") },
+    ])
+    .returning();
+  await db.update(databaseSchema.folders)
+    .set({ parentFolderId: ownedParent.id })
+    .where(eq(databaseSchema.folders.id, ownedFolder.id));
+  await db.insert(databaseSchema.folders).values([
+    { userId: foreignUserId, name: "Foreign nested child", parentFolderId: foreignActive.id },
+    { userId: foreignUserId, name: "Foreign promoted child", trashedFromParentFolderId: foreignTrashed.id },
+  ]);
+  await db.insert(databaseSchema.countingSessions).values([
+    { userId: context.userId, name: "Owned folder session", folderId: ownedFolder.id },
+    { userId: foreignUserId, name: "Foreign folder session", folderId: foreignActive.id },
+    { userId: foreignUserId, name: "Foreign relink session", trashedFromFolderId: foreignTrashed.id },
+  ]);
+
+  // Call through to real storage: a missing route guard would both increment
+  // these spies and change the isolated database controls.
+  const update = t.mock.method(storage, "updateFolder");
+  const trash = t.mock.method(storage, "softDeleteFolder");
+  const restore = t.mock.method(storage, "restoreFolder");
+  const permanentDelete = t.mock.method(storage, "permanentDeleteFolder");
+  const mutationCounts = () => [
+    update.mock.callCount(), trash.mock.callCount(),
+    restore.mock.callCount(), permanentDelete.mock.callCount(),
+  ];
+  const readControls = async () => ({
+    folders: await db.select().from(databaseSchema.folders).orderBy(databaseSchema.folders.id),
+    sessions: await db.select().from(databaseSchema.countingSessions).orderBy(databaseSchema.countingSessions.id),
+  });
+  const unchanged = await readControls();
+
+  for (const folder of [foreignActive, foreignTrashed]) {
+    for (const scenario of [
+      { label: "PATCH", method: "PATCH", suffix: "", body: { name: "Intrusion", sortOrder: 99, parentFolderId: ownedParent.id } },
+      { label: "trash", method: "DELETE", suffix: "" },
+      { label: "restore", method: "POST", suffix: "/restore" },
+      { label: "permanent-delete", method: "DELETE", suffix: "/permanent" },
+    ]) {
+      await t.test(`R1 ${scenario.label} denies foreign ${folder.deletedAt ? "trashed" : "active"} folder without writes`, async () => {
+        const response = await httpReq(context.baseUrl, scenario.method, `/api/folders/${folder.id}${scenario.suffix}`, {
+          body: scenario.body,
+        });
+        assert.equal(response.status, 404);
+        assert.deepEqual(response.body, { message: "Folder not found" });
+        assert.deepEqual(mutationCounts(), [0, 0, 0, 0], "denied requests must never reach a storage mutation");
+        assert.deepEqual(await readControls(), unchanged, "both accounts' folder and session controls must remain unchanged");
+      });
+    }
+  }
+
+  await t.test("R2 owned folder cannot move beneath a foreign parent", async () => {
+    const response = await httpReq(context.baseUrl, "PATCH", `/api/folders/${ownedFolder.id}`, {
+      body: { name: "Must not rename either", sortOrder: 99, parentFolderId: foreignActive.id },
+    });
+    assert.equal(response.status, 403);
+    assert.deepEqual(response.body, { message: "Parent folder not found or access denied" });
+    assert.deepEqual(mutationCounts(), [0, 0, 0, 0]);
+    assert.deepEqual(await readControls(), unchanged);
+  });
+
+  await t.test("R3 authorized owned-folder update reaches storage and persists without changing foreign inventory", async () => {
+    const patch = { name: "Authorized rename", sortOrder: 12, parentFolderId: null };
+    const response = await httpReq(context.baseUrl, "PATCH", `/api/folders/${ownedFolder.id}`, { body: patch });
+    assert.equal(response.status, 200);
+    assert.equal(response.body.id, ownedFolder.id);
+    assert.equal(response.body.userId, context.userId);
+    assert.deepEqual(mutationCounts(), [1, 0, 0, 0], "positive control must reach the real update");
+    assert.equal(update.mock.calls[0].arguments[0], ownedFolder.id);
+    assert.deepEqual(update.mock.calls[0].arguments[1], patch);
+    const expected = structuredClone(unchanged);
+    Object.assign(expected.folders.find(folder => folder.id === ownedFolder.id)!, patch);
+    assert.deepEqual(await readControls(), expected, "only the authorized folder may change");
+  });
 });
 
 describe("restore and invite authorization — production HTTP and PostgreSQL", () => {
