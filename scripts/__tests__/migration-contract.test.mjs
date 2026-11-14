@@ -4,7 +4,11 @@ import { mkdtemp, mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { resolve } from "node:path";
 import { tmpdir } from "node:os";
 import test from "node:test";
-import { validateMigrationSet } from "../validate-schema.mjs";
+import {
+  splitSqlStatements,
+  stripSqlComments,
+  validateMigrationSet,
+} from "../validate-schema.mjs";
 
 async function writeMigrationFixture(directory, fileName, sql) {
   await mkdir(resolve(directory, "meta"), { recursive: true });
@@ -76,6 +80,75 @@ test("migration parser accepts quoted identifiers, nested comments, and nested p
     SET LOCAL statement_timeout = '30s';
     COMMIT;
   `);
+});
+
+test("migration lexer preserves ordinary and E strings and exposes later statements", async () => {
+  const sql = String.raw`
+    CREATE TABLE migration_literals (
+      ordinary text DEFAULT 'semi; -- stays /* stays */ and '' quote',
+      ordinary_escaped text DEFAULT 'escaped quote: \' ; -- stays /* stays */',
+      escaped text DEFAULT E'escaped quote: \' ; -- stays /* stays */'
+    );
+    /* this real comment contains ; and a quote: ' */
+    ALTER TABLE migration_literals ADD COLUMN later integer;
+  `;
+  const fileName = "0001_quoted_literals.sql";
+  const statements = splitSqlStatements(sql, fileName);
+
+  assert.equal(statements.length, 2);
+  assert.match(statements[0], /DEFAULT 'semi; -- stays \/\* stays \*\/ and '' quote'/);
+  assert.match(statements[0], /DEFAULT 'escaped quote: \\' ; -- stays \/\* stays \*\//);
+  assert.match(statements[0], /DEFAULT E'escaped quote: \\' ; -- stays \/\* stays \*\/'/);
+  assert.match(statements[1], /ADD COLUMN later integer/);
+  assert.doesNotMatch(statements[1], /this real comment/);
+  assert.doesNotMatch(stripSqlComments(sql, fileName), /this real comment/);
+  assert.match(stripSqlComments(sql, fileName), /-- stays \/\* stays \*\//);
+  await assertMigrationAccepted(sql);
+});
+
+test("both migration lexer paths reject malformed quotes and comments with filenames", async (t) => {
+  const cases = [
+    [
+      "unterminated ordinary string",
+      "CREATE TABLE t (value text DEFAULT 'unfinished; ALTER TABLE t ADD COLUMN later integer;",
+      /unterminated quoted literal/,
+    ],
+    [
+      "unterminated E string",
+      String.raw`CREATE TABLE t (value text DEFAULT E'unfinished \'; ALTER TABLE t ADD COLUMN later integer;`,
+      /unterminated quoted literal/,
+    ],
+    [
+      "unterminated block comment",
+      "CREATE TABLE t (value text); /* unfinished",
+      /unterminated block comment/,
+    ],
+    [
+      "unterminated dollar quote",
+      "DO $body$ BEGIN; ALTER TABLE t ADD COLUMN later integer;",
+      /unterminated dollar-quoted body/,
+    ],
+  ];
+
+  for (const [name, sql, expectedError] of cases) {
+    await t.test(name, async () => {
+      for (const lex of [stripSqlComments, splitSqlStatements]) {
+        assert.throws(
+          () => lex(sql, "0001_malformed_lexical_input.sql"),
+          (error) => {
+            assert.match(error.message, /0001_malformed_lexical_input\.sql/);
+            assert.match(error.message, expectedError);
+            return true;
+          },
+        );
+      }
+      await assertMigrationRejected(
+        "0001_malformed_lexical_input.sql",
+        sql,
+        expectedError,
+      );
+    });
+  }
 });
 
 test("migration parser rejects unsupported or incomplete statement shapes with filenames", async (t) => {

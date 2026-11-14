@@ -40,12 +40,35 @@ const SQL_START_KEYWORDS = new Set([
 const SQL_IDENTIFIER = String.raw`(?:[A-Za-z_][A-Za-z0-9_$]*|"(?:[^"]|"")+")`;
 const SQL_QUALIFIED_IDENTIFIER = `${SQL_IDENTIFIER}(?:\\s*\\.\\s*${SQL_IDENTIFIER})*`;
 
-function stripSqlComments(sql) {
-  let result = "";
+function dollarQuoteAt(sql, index) {
+  if (sql[index] !== "$") return null;
+  const match = sql.slice(index).match(/^\$[A-Za-z_][A-Za-z0-9_]*\$|^\$\$/);
+  return match?.[0] ?? null;
+}
+
+/**
+ * Apply the migration checker's shared PostgreSQL lexical rules.
+ *
+ * Both comment removal and statement splitting recognize doubled quotes,
+ * backslash-escaped quotes in single-quoted strings (including E-prefixed
+ * strings), dollar-quoted bodies, line comments, and nested block comments.
+ * Comment text becomes whitespace (with newlines retained); quoted text is
+ * copied unchanged. A lexical error is always reported with the migration
+ * filename, regardless of which mode the caller uses.
+ */
+function scanSql(sql, fileName, { splitStatements = false } = {}) {
+  const output = [];
+  const statements = [];
+  let statementOutput = [];
   let index = 0;
+  let parenDepth = 0;
   let state = "normal";
   let blockCommentDepth = 0;
   let dollarTag = null;
+  const append = (text) => {
+    output.push(text);
+    if (splitStatements) statementOutput.push(text);
+  };
 
   while (index < sql.length) {
     const current = sql[index];
@@ -53,10 +76,10 @@ function stripSqlComments(sql) {
 
     if (state === "line-comment") {
       if (current === "\n") {
-        result += "\n";
+        append("\n");
         state = "normal";
       } else {
-        result += " ";
+        append(" ");
       }
       index += 1;
       continue;
@@ -64,39 +87,39 @@ function stripSqlComments(sql) {
     if (state === "block-comment") {
       if (current === "/" && next === "*") {
         blockCommentDepth += 1;
-        result += "  ";
+        append("  ");
         index += 2;
       } else if (current === "*" && next === "/") {
         blockCommentDepth -= 1;
-        result += "  ";
+        append("  ");
         index += 2;
         if (blockCommentDepth === 0) state = "normal";
       } else {
-        result += current === "\n" ? "\n" : " ";
+        append(current === "\n" ? "\n" : " ");
         index += 1;
       }
       continue;
     }
-    if (state === "single-quote") {
-      result += current;
+    if (state === "single-quote" || state === "escape-string") {
+      append(current);
       if (current === "'" && next === "'") {
-        result += next;
+        append(next);
         index += 2;
       } else if (current === "'") {
         state = "normal";
         index += 1;
       } else if (current === "\\") {
-        result += next ?? "";
-        index += next === undefined ? 1 : 2;
+        if (next !== undefined) append(next);
+        index += 2;
       } else {
         index += 1;
       }
       continue;
     }
     if (state === "double-quote") {
-      result += current;
+      append(current);
       if (current === '"' && next === '"') {
-        result += next;
+        append(next);
         index += 2;
       } else if (current === '"') {
         state = "normal";
@@ -108,12 +131,12 @@ function stripSqlComments(sql) {
     }
     if (state === "dollar-quote") {
       if (sql.startsWith(dollarTag, index)) {
-        result += dollarTag;
+        append(dollarTag);
         index += dollarTag.length;
         state = "normal";
         dollarTag = null;
       } else {
-        result += current;
+        append(current);
         index += 1;
       }
       continue;
@@ -121,127 +144,36 @@ function stripSqlComments(sql) {
 
     if (current === "-" && next === "-") {
       state = "line-comment";
-      result += "  ";
-      index += 2;
-    } else if (current === "/" && next === "*") {
-      state = "block-comment";
-      blockCommentDepth = 1;
-      result += "  ";
-      index += 2;
-    } else if (current === "'") {
-      state = "single-quote";
-      result += current;
-      index += 1;
-    } else if (current === '"') {
-      state = "double-quote";
-      result += current;
-      index += 1;
-    } else {
-      const tag = dollarQuoteAt(sql, index);
-      if (tag) {
-        state = "dollar-quote";
-        dollarTag = tag;
-        result += tag;
-        index += tag.length;
-      } else {
-        result += current;
-        index += 1;
-      }
-    }
-  }
-  return result;
-}
-
-function dollarQuoteAt(sql, index) {
-  if (sql[index] !== "$") return null;
-  const match = sql.slice(index).match(/^\$[A-Za-z_][A-Za-z0-9_]*\$|^\$\$/);
-  return match?.[0] ?? null;
-}
-
-function splitSqlStatements(sql, fileName) {
-  const statements = [];
-  let start = 0;
-  let index = 0;
-  let parenDepth = 0;
-  let state = "normal";
-  let blockCommentDepth = 0;
-  let dollarTag = null;
-
-  while (index < sql.length) {
-    const current = sql[index];
-    const next = sql[index + 1];
-
-    if (state === "line-comment") {
-      if (current === "\n") state = "normal";
-      index += 1;
-      continue;
-    }
-    if (state === "block-comment") {
-      if (current === "/" && next === "*") {
-        blockCommentDepth += 1;
-        index += 2;
-      } else if (current === "*" && next === "/") {
-        blockCommentDepth -= 1;
-        index += 2;
-        if (blockCommentDepth === 0) state = "normal";
-      } else {
-        index += 1;
-      }
-      continue;
-    }
-    if (state === "single-quote") {
-      if (current === "'" && next === "'") {
-        index += 2;
-      } else if (current === "'") {
-        state = "normal";
-        index += 1;
-      } else if (current === "\\") {
-        index += 2;
-      } else {
-        index += 1;
-      }
-      continue;
-    }
-    if (state === "double-quote") {
-      if (current === '"' && next === '"') {
-        index += 2;
-      } else if (current === '"') {
-        state = "normal";
-        index += 1;
-      } else {
-        index += 1;
-      }
-      continue;
-    }
-    if (state === "dollar-quote") {
-      if (sql.startsWith(dollarTag, index)) {
-        index += dollarTag.length;
-        state = "normal";
-        dollarTag = null;
-      } else {
-        index += 1;
-      }
-      continue;
-    }
-
-    if (current === "-" && next === "-") {
-      state = "line-comment";
+      append("  ");
       index += 2;
       continue;
     }
     if (current === "/" && next === "*") {
       state = "block-comment";
       blockCommentDepth = 1;
+      append("  ");
+      index += 2;
+      continue;
+    }
+    if (
+      (current === "E" || current === "e") &&
+      next === "'" &&
+      (index === 0 || !/[A-Za-z0-9_$\u0080-\uFFFF]/.test(sql[index - 1]))
+    ) {
+      state = "escape-string";
+      append(`${current}'`);
       index += 2;
       continue;
     }
     if (current === "'") {
       state = "single-quote";
+      append(current);
       index += 1;
       continue;
     }
     if (current === '"') {
       state = "double-quote";
+      append(current);
       index += 1;
       continue;
     }
@@ -249,43 +181,66 @@ function splitSqlStatements(sql, fileName) {
     if (tag) {
       state = "dollar-quote";
       dollarTag = tag;
+      append(tag);
       index += tag.length;
       continue;
     }
-    if (current === "(") {
+    if (splitStatements && current === "(") {
       parenDepth += 1;
+      append(current);
       index += 1;
       continue;
     }
-    if (current === ")") {
+    if (splitStatements && current === ")") {
       parenDepth -= 1;
       if (parenDepth < 0) {
         throw new Error(`migration '${fileName}' has an unmatched closing parenthesis`);
       }
+      append(current);
       index += 1;
       continue;
     }
-    if (current === ";" && parenDepth === 0) {
-      statements.push(sql.slice(start, index));
-      start = index + 1;
+    if (splitStatements && current === ";" && parenDepth === 0) {
+      statements.push(statementOutput.join(""));
+      statementOutput = [];
+      index += 1;
+      continue;
     }
+    append(current);
     index += 1;
   }
 
   if (state === "block-comment" || blockCommentDepth !== 0) {
     throw new Error(`migration '${fileName}' has an unterminated block comment`);
   }
-  if (state === "single-quote" || state === "double-quote") {
+  if (
+    state === "single-quote" ||
+    state === "escape-string" ||
+    state === "double-quote"
+  ) {
     throw new Error(`migration '${fileName}' has an unterminated quoted literal`);
   }
   if (state === "dollar-quote") {
     throw new Error(`migration '${fileName}' has an unterminated dollar-quoted body`);
   }
-  if (parenDepth !== 0) {
+  if (splitStatements && parenDepth !== 0) {
     throw new Error(`migration '${fileName}' has unbalanced parentheses`);
   }
-  statements.push(sql.slice(start));
-  return statements.map((statement) => stripSqlComments(statement).trim()).filter(Boolean);
+  const cleanedSql = output.join("");
+  if (!splitStatements) return { sql: cleanedSql, statements: [] };
+  statements.push(statementOutput.join(""));
+  return {
+    sql: cleanedSql,
+    statements: statements.map((statement) => statement.trim()).filter(Boolean),
+  };
+}
+
+export function stripSqlComments(sql, fileName = "<sql>") {
+  return scanSql(sql, fileName).sql;
+}
+
+export function splitSqlStatements(sql, fileName = "<sql>") {
+  return scanSql(sql, fileName, { splitStatements: true }).statements;
 }
 
 function firstKeyword(statement) {
