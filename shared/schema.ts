@@ -558,6 +558,18 @@ export const uploadIntents = pgTable("upload_intents", {
 
 export type UploadIntent = typeof uploadIntents.$inferSelect;
 
+export const storageCleanupRetries = pgTable("storage_cleanup_retries", {
+  objectPath: text("object_path").primaryKey(),
+  attemptCount: integer("attempt_count").notNull().default(0),
+  nextAttemptAt: timestamp("next_attempt_at").defaultNow().notNull(),
+  createdAt: timestamp("created_at").defaultNow().notNull(),
+  updatedAt: timestamp("updated_at").defaultNow().notNull(),
+}, (table) => [
+  index("storage_cleanup_retries_next_attempt_at_idx").on(table.nextAttemptAt),
+]);
+
+export type StorageCleanupRetry = typeof storageCleanupRetries.$inferSelect;
+
 export const conversations = pgTable("conversations", {
   id: serial("id").primaryKey(),
   userId: varchar("user_id").notNull(),

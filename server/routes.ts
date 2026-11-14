@@ -863,14 +863,16 @@ function typed<TBody = Record<string, unknown>>(
 export interface PhotoDeletionDeps {
   /** Step 1 — DB cascade. Throwing here aborts deletion; storage is NOT touched. */
   deletePhotoFromDb: (photoId: number) => Promise<void>;
-  /** Returns true if another photo row reuses the same storage key. */
+  /** Returns true if any retained database reference reuses the same storage key. */
   isObjectKeyShared: (key: string, excludePhotoId: number) => Promise<boolean>;
   /**
    * Step 2 — file removal (cloud + local). Throwing here is swallowed so the
    * caller still returns success — the DB row is gone so the UI has no broken
-   * reference. An orphaned blob is left in storage but causes no user impact.
+   * reference. Failures are persisted for the scheduled cleanup retry.
    */
   deleteStorageFile: (key: string) => Promise<void>;
+  /** Persist retry work if reference checking or storage deletion fails. */
+  recordStorageCleanupRetry: (key: string) => Promise<void>;
 }
 
 /**
@@ -901,6 +903,11 @@ export async function executePhotoDeletion(
       }
     } catch (err) {
       console.warn("Orphaned storage blob after DB delete (photo %d, key %s):", photo.id, photo.objectStorageKey, err);
+      try {
+        await deps.recordStorageCleanupRetry(canonicalPhysicalObjectKey(photo.objectStorageKey));
+      } catch (queueError) {
+        console.error("Could not record photo storage cleanup retry (photo %d, key %s):", photo.id, photo.objectStorageKey, queueError);
+      }
     }
   }
 }
@@ -908,6 +915,7 @@ export async function executePhotoDeletion(
 export interface SessionPhotoFileCleanupDeps {
   isObjectKeyShared: (key: string, excludePhotoIds: number[]) => Promise<boolean>;
   deleteStorageFile: (key: string) => Promise<void>;
+  recordStorageCleanupRetry: (key: string) => Promise<void>;
 }
 
 export async function executeSessionPhotoFileCleanup(
@@ -925,8 +933,50 @@ export async function executeSessionPhotoFileCleanup(
       if (!shared) await deps.deleteStorageFile(key);
     } catch (err) {
       console.warn("Could not delete session photo file:", err);
+      try {
+        await deps.recordStorageCleanupRetry(key);
+      } catch (queueError) {
+        console.error("Could not record session photo storage cleanup retry:", queueError);
+      }
     }
   }
+}
+
+export interface StorageCleanupRetryDeps {
+  isObjectKeyReferenced: (key: string) => Promise<boolean>;
+  deleteStorageFile: (key: string) => Promise<void>;
+  deferRetry: (key: string) => Promise<void>;
+  completeRetry: (key: string) => Promise<void>;
+}
+
+export async function executeStorageCleanupRetries(
+  retries: Array<{ objectPath: string }>,
+  deps: StorageCleanupRetryDeps,
+): Promise<{ removed: number; deferred: number }> {
+  let removed = 0;
+  let deferred = 0;
+  for (const retry of retries) {
+    const key = canonicalPhysicalObjectKey(retry.objectPath);
+    try {
+      if (await deps.isObjectKeyReferenced(key)) {
+        await deps.deferRetry(key);
+        deferred += 1;
+        continue;
+      }
+      await deps.deleteStorageFile(key);
+      await deps.completeRetry(key);
+      removed += 1;
+    } catch (error) {
+      console.warn("Photo storage cleanup retry failed for %s:", key, error);
+      try {
+        await deps.deferRetry(key);
+      } catch (queueError) {
+        console.error("Could not defer photo storage cleanup retry for %s:", key, queueError);
+      }
+      deferred += 1;
+    }
+  }
+  return { removed, deferred };
 }
 
 export interface SessionCreationDeps {
@@ -1147,8 +1197,12 @@ export async function registerRoutes(
   const deleteStorageFile = async (key: string): Promise<void> => {
     const physicalKey = canonicalPhysicalObjectKey(key);
     const filename = physicalKey.startsWith("/uploads/") ? physicalKey.slice("/uploads/".length) : physicalKey.replace(/^\/+/, "");
-    await objectStorageClient.bucket(BUCKET_NAME).file(toStorageObjectName(physicalKey)).delete({ ignoreNotFound: true }).catch(() => {});
-    await fs.unlink(path.join(UPLOADS_DIR, filename)).catch(() => {});
+    await objectStorageClient.bucket(BUCKET_NAME).file(toStorageObjectName(physicalKey)).delete({ ignoreNotFound: true });
+    try {
+      await fs.unlink(path.join(UPLOADS_DIR, filename));
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+    }
   };
   const deleteStorageFileIfUnreferenced = async (key: string): Promise<void> => {
     try {
@@ -1526,6 +1580,7 @@ export async function registerRoutes(
       await executeSessionPhotoFileCleanup(sessionPhotos, {
         isObjectKeyShared: (key, excludeIds) => storage.isObjectKeyShared(key, excludeIds),
         deleteStorageFile,
+        recordStorageCleanupRetry: (key) => storage.recordStorageCleanupRetry(key),
       });
       await storage.deleteSession(access.session.id);
       invalidatePdfJobs(access.session.id);
@@ -1602,6 +1657,7 @@ export async function registerRoutes(
           await executeSessionPhotoFileCleanup(sessionPhotos, {
             isObjectKeyShared: (key, excludeIds) => storage.isObjectKeyShared(key, excludeIds),
             deleteStorageFile,
+            recordStorageCleanupRetry: (key) => storage.recordStorageCleanupRetry(key),
           });
           await storage.deleteSession(id);
           evictAllSessionSockets(id, "Session deleted");
@@ -2120,12 +2176,17 @@ export async function registerRoutes(
       await executePhotoDeletion(photo, {
         deletePhotoFromDb: (id) => storage.deletePhoto(id, keepFile ? (req as AuthenticatedRequest).user.claims.sub : undefined),
         isObjectKeyShared: (key, excludeId) => storage.isObjectKeyShared(key, excludeId),
+        recordStorageCleanupRetry: (key) => storage.recordStorageCleanupRetry(key),
         deleteStorageFile: async (key) => {
           const physicalKey = canonicalPhysicalObjectKey(key);
           const filename = physicalKey.startsWith("/uploads/") ? physicalKey.slice("/uploads/".length) : physicalKey.replace(/^\/+/, "");
           const filePath = path.join(UPLOADS_DIR, filename);
-          await objectStorageClient.bucket(BUCKET_NAME).file(toStorageObjectName(physicalKey)).delete({ ignoreNotFound: true }).catch(() => {});
-          await fs.unlink(filePath).catch(() => {});
+          await objectStorageClient.bucket(BUCKET_NAME).file(toStorageObjectName(physicalKey)).delete({ ignoreNotFound: true });
+          try {
+            await fs.unlink(filePath);
+          } catch (error) {
+            if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+          }
         },
       }, keepFile);
 
@@ -7515,6 +7576,17 @@ Master Reel Counter helps users photograph pallet sections in warehouses, annota
 
   async function purgeExpiredTrash() {
     try {
+      const cleanupRetries = await storage.getDueStorageCleanupRetries();
+      await executeStorageCleanupRetries(cleanupRetries, {
+        isObjectKeyReferenced: (key) => storage.isStorageKeyReferenced(key),
+        deleteStorageFile,
+        deferRetry: (key) => storage.deferStorageCleanupRetry(key),
+        completeRetry: (key) => storage.completeStorageCleanupRetry(key),
+      });
+    } catch (err) {
+      console.error("Photo storage cleanup retry cycle failed:", err);
+    }
+    try {
       const expiredSessions = await storage.getExpiredTrashSessions(TRASH_MAX_AGE_DAYS);
       for (const session of expiredSessions) {
         try {
@@ -7522,6 +7594,7 @@ Master Reel Counter helps users photograph pallet sections in warehouses, annota
           await executeSessionPhotoFileCleanup(sessionPhotos, {
             isObjectKeyShared: (key, excludeIds) => storage.isObjectKeyShared(key, excludeIds),
             deleteStorageFile,
+            recordStorageCleanupRetry: (key) => storage.recordStorageCleanupRetry(key),
           });
           await storage.deleteSession(session.id);
           evictAllSessionSockets(session.id, "Session deleted");

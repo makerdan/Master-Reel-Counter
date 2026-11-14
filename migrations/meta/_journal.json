@@ -260,6 +260,13 @@
       "when": 1794216000000,
       "tag": "0032_add_shared_wire_catalogs",
       "breakpoints": true
+    },
+    {
+      "idx": 35,
+      "version": "7",
+      "when": 1794672000000,
+      "tag": "0033_add_storage_cleanup_retries",
+      "breakpoints": true
     }
   ]
 }

@@ -4,10 +4,15 @@ export function reviewedAdditivePublicationFixture(candidate) {
   const beforeShared = structuredClone(candidate);
   beforeShared.databaseName = "reviewed_additive_publication_fixture";
   beforeShared.schemaState.columns = beforeShared.schemaState.columns.filter(
-    (c) => c.table_name !== "shared_wire_catalogs",
+    (c) => c.table_name !== "shared_wire_catalogs" && c.table_name !== "storage_cleanup_retries",
   );
   beforeShared.schemaState.indexes = beforeShared.schemaState.indexes.filter(
-    (i) => !["shared_wire_catalogs_pkey", "shared_wire_catalogs_identity_unique"].includes(i.indexname),
+    (i) => ![
+      "shared_wire_catalogs_pkey",
+      "shared_wire_catalogs_identity_unique",
+      "storage_cleanup_retries_pkey",
+      "storage_cleanup_retries_next_attempt_at_idx",
+    ].includes(i.indexname),
   );
   return beforeShared;
 }

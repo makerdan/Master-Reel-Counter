@@ -30,22 +30,31 @@ const REVIEWED_MIGRATION_NAMES = [
 // Re-review BOTH sides before updating these values.
 // Review provenance and complete metadata delta:
 // docs/validation/publish-column-expansion.md
-// Additive shared catalog candidate proof:
+// Additive shared catalog and durable photo-cleanup candidate proofs:
 // docs/validation/shared-wire-catalogs-migration.md
+// docs/validation/photo-storage-cleanup-retry-schema.md
 export const REVIEWED_PUBLICATION_TRANSITION = Object.freeze({
   schemaName: "public",
   legacyFingerprint: "9b605fe3851fd0942a62a67403d963f16f2c67bcb76640f8b2bc70d4535c401f",
-  candidateFingerprint: "d8c0d7604b22e417c47d973c81bb3ec4d409d3029422ce1c1155cc51ef9e8046",
+  candidateFingerprint: "5dc0315385d92aa1e9deff52429446323f37af4b82b6bcdd592fc16bfa2f08c0",
 });
 
 // Current production was read metadata-only on 2026-11-09. It is the prior
-// typed-column candidate, without shared catalogs. This is a second exact
-// reviewed pair, not permission for arbitrary intermediate schemas.
+// typed-column schema, before shared catalogs and durable photo-cleanup retries.
+// This remains an exact reviewed pair, not permission for arbitrary schemas.
 // Provenance: docs/validation/catalog-publication-transition.md
 export const REVIEWED_ADDITIVE_PUBLICATION_TRANSITION = Object.freeze({
   schemaName: "public",
   legacyFingerprint: "cfae49acdc69e95753285f0b88e2b3f1cf84824acc3066f4bee025fe2b10b660",
-  candidateFingerprint: "d8c0d7604b22e417c47d973c81bb3ec4d409d3029422ce1c1155cc51ef9e8046",
+  candidateFingerprint: "5dc0315385d92aa1e9deff52429446323f37af4b82b6bcdd592fc16bfa2f08c0",
+});
+
+// The catalog-only candidate is also an exact supported source schema for
+// this additive retry-table update, in case it has already reached production.
+export const REVIEWED_CLEANUP_RETRY_PUBLICATION_TRANSITION = Object.freeze({
+  schemaName: "public",
+  legacyFingerprint: "d8c0d7604b22e417c47d973c81bb3ec4d409d3029422ce1c1155cc51ef9e8046",
+  candidateFingerprint: "5dc0315385d92aa1e9deff52429446323f37af4b82b6bcdd592fc16bfa2f08c0",
 });
 
 export class ReleaseSchemaPreflightError extends Error {
@@ -389,7 +398,11 @@ export async function assertPublicationSchema(
 ) {
   // An explicit override remains a single pair (used by isolated contracts).
   const transitions = transition === undefined
-    ? [REVIEWED_PUBLICATION_TRANSITION, REVIEWED_ADDITIVE_PUBLICATION_TRANSITION]
+    ? [
+        REVIEWED_PUBLICATION_TRANSITION,
+        REVIEWED_ADDITIVE_PUBLICATION_TRANSITION,
+        REVIEWED_CLEANUP_RETRY_PUBLICATION_TRANSITION,
+      ]
     : [transition];
   if (
     !expectedSchema || transitions.some((pair) =>
@@ -431,7 +444,8 @@ export async function assertPublicationSchema(
       releaseSchemaFingerprint(actual) === pair.legacyFingerprint
     ) {
       return {
-        mode: pair === REVIEWED_ADDITIVE_PUBLICATION_TRANSITION
+        mode: pair === REVIEWED_ADDITIVE_PUBLICATION_TRANSITION ||
+          pair === REVIEWED_CLEANUP_RETRY_PUBLICATION_TRANSITION
           ? "reviewed-additive" : "reviewed-legacy",
         schema: actual,
       };

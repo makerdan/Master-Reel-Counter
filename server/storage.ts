@@ -52,6 +52,8 @@ import {
   type InsertReviewResponse,
   uploadIntents,
   type UploadIntent,
+  storageCleanupRetries,
+  type StorageCleanupRetry,
 } from "@shared/schema";
 
 export function physicalObjectKeyAliases(objectPath: string): [string, string] {
@@ -187,6 +189,10 @@ export interface IStorage {
    */
   deletePhoto(id: number, restoreUserId?: string): Promise<void>;
   isObjectKeyShared(key: string, excludePhotoIds: number | number[]): Promise<boolean>;
+  recordStorageCleanupRetry(key: string): Promise<void>;
+  getDueStorageCleanupRetries(limit?: number): Promise<StorageCleanupRetry[]>;
+  deferStorageCleanupRetry(key: string): Promise<void>;
+  completeStorageCleanupRetry(key: string): Promise<void>;
   /**
    * Returns a paginated slice of ALL photo rows across all sessions, ordered by
    * ascending ID. Used by the admin orphaned-photo-rows scan to walk every row
@@ -698,12 +704,53 @@ export class DatabaseStorage implements IStorage {
 
   async isObjectKeyShared(key: string, excludePhotoIds: number | number[]): Promise<boolean> {
     const excludedIds = Array.isArray(excludePhotoIds) ? excludePhotoIds : [excludePhotoIds];
-    const rows = await db.select({ id: photos.id }).from(photos)
-      .where(and(
-        inArray(photos.objectStorageKey, physicalObjectKeyAliases(key)),
-        notInArray(photos.id, excludedIds),
-      ));
-    return rows.length > 0;
+    const aliases = physicalObjectKeyAliases(key);
+    const [photoRows, logoRows, avatarRows, intentRows] = await Promise.all([
+      db.select({ id: photos.id }).from(photos)
+        .where(and(
+          inArray(photos.objectStorageKey, aliases),
+          notInArray(photos.id, excludedIds),
+        ))
+        .limit(1),
+      db.select({ userId: userSettings.userId }).from(userSettings)
+        .where(inArray(userSettings.companyLogoKey, aliases))
+        .limit(1),
+      db.select({ id: users.id }).from(users)
+        .where(inArray(users.customAvatarKey, aliases))
+        .limit(1),
+      db.select({ id: uploadIntents.id }).from(uploadIntents)
+        .where(inArray(uploadIntents.objectPath, aliases))
+        .limit(1),
+    ]);
+    return photoRows.length > 0 || logoRows.length > 0 || avatarRows.length > 0 || intentRows.length > 0;
+  }
+
+  async recordStorageCleanupRetry(key: string): Promise<void> {
+    await db.insert(storageCleanupRetries)
+      .values({ objectPath: canonicalPhysicalObjectKey(key) })
+      .onConflictDoNothing({ target: storageCleanupRetries.objectPath });
+  }
+
+  async getDueStorageCleanupRetries(limit = 100): Promise<StorageCleanupRetry[]> {
+    return db.select().from(storageCleanupRetries)
+      .where(lt(storageCleanupRetries.nextAttemptAt, new Date(Date.now() + 1)))
+      .orderBy(asc(storageCleanupRetries.nextAttemptAt))
+      .limit(Math.max(1, Math.min(limit, 500)));
+  }
+
+  async deferStorageCleanupRetry(key: string): Promise<void> {
+    await db.update(storageCleanupRetries)
+      .set({
+        attemptCount: sql`${storageCleanupRetries.attemptCount} + 1`,
+        nextAttemptAt: sql`now() + LEAST(3600000, 30000 * POWER(2, LEAST(${storageCleanupRetries.attemptCount}, 7))) * interval '1 millisecond'`,
+        updatedAt: new Date(),
+      })
+      .where(eq(storageCleanupRetries.objectPath, canonicalPhysicalObjectKey(key)));
+  }
+
+  async completeStorageCleanupRetry(key: string): Promise<void> {
+    await db.delete(storageCleanupRetries)
+      .where(eq(storageCleanupRetries.objectPath, canonicalPhysicalObjectKey(key)));
   }
 
   async deletePhoto(id: number, restoreUserId?: string): Promise<void> {
@@ -3142,7 +3189,7 @@ export class DatabaseStorage implements IStorage {
 
   async isStorageKeyReferenced(key: string): Promise<boolean> {
     const aliases = physicalObjectKeyAliases(key);
-    const [photoRows, logoRows, avatarRows] = await Promise.all([
+    const [photoRows, logoRows, avatarRows, intentRows] = await Promise.all([
       db.select({ id: photos.id })
         .from(photos)
         .where(inArray(photos.objectStorageKey, aliases))
@@ -3155,8 +3202,12 @@ export class DatabaseStorage implements IStorage {
         .from(users)
         .where(inArray(users.customAvatarKey, aliases))
         .limit(1),
+      db.select({ id: uploadIntents.id })
+        .from(uploadIntents)
+        .where(inArray(uploadIntents.objectPath, aliases))
+        .limit(1),
     ]);
-    return photoRows.length > 0 || logoRows.length > 0 || avatarRows.length > 0;
+    return photoRows.length > 0 || logoRows.length > 0 || avatarRows.length > 0 || intentRows.length > 0;
   }
 
   async getExpiredUploadIntents(olderThanMs: number): Promise<UploadIntent[]> {

@@ -12,9 +12,9 @@
  *     so the UI shows no broken reference.
  *
  *   Scenario 2 — Storage file removal fails after a successful DB cascade
- *     The function must resolve (not re-throw), leaving an orphaned blob but
- *     no DB row — the UI has no broken reference. Verified by querying the
- *     real DB after the call.
+ *     The function must resolve (not re-throw), recording retry work after a
+ *     transient storage failure. The photo row is gone, so the UI has no
+ *     broken reference. Verified against the real DB after the call.
  */
 
 import { test, describe, after } from "node:test";
@@ -26,13 +26,14 @@ import http from "node:http";
 import {
   executePhotoDeletion,
   executeSessionPhotoFileCleanup,
+  executeStorageCleanupRetries,
   registerRoutes,
   resolveLocalUploadPath,
   type PhotoDeletionDeps,
 } from "../routes.js";
 import { physicalObjectKeyAliases, storage } from "../storage.js";
 import { db, pool } from "../db.js";
-import { countingSessions, photos, uploadIntents } from "@shared/schema";
+import { countingSessions, photos, uploadIntents, storageCleanupRetries, users } from "@shared/schema";
 import { eq } from "drizzle-orm";
 import { canonicalPhysicalObjectKey } from "../replit_integrations/object_storage/index.js";
 import { authStorage } from "../replit_integrations/auth/storage.js";
@@ -52,6 +53,7 @@ describe("executePhotoDeletion — DB cascade failure", () => {
       deleteStorageFile: async () => {
         throw new Error("deleteStorageFile must NOT have been called");
       },
+      recordStorageCleanupRetry: async () => {},
     };
 
     await assert.rejects(
@@ -77,6 +79,7 @@ describe("executePhotoDeletion — DB cascade failure", () => {
       deleteStorageFile: async () => {
         storageDeleteInvoked = true;
       },
+      recordStorageCleanupRetry: async () => {},
     };
 
     await assert.rejects(
@@ -222,6 +225,7 @@ describe("executePhotoDeletion — storage failure after successful DB delete", 
   }
 
   async function cleanupPhotoFixture(fixture: PhotoFixture): Promise<void> {
+    await storage.completeStorageCleanupRetry(fixture.photo.objectStorageKey).catch(() => {});
     await db
       .delete(uploadIntents)
       .where(eq(uploadIntents.userId, fixture.userId))
@@ -282,6 +286,7 @@ describe("executePhotoDeletion — storage failure after successful DB delete", 
           storageDeleteAttempted = true;
           throw new Error("Simulated GCS / object-storage outage");
         },
+        recordStorageCleanupRetry: (key) => storage.recordStorageCleanupRetry(key),
       };
 
       // Must NOT throw — the storage failure must be swallowed.
@@ -301,6 +306,7 @@ describe("executePhotoDeletion — storage failure after successful DB delete", 
         deletePhotoFromDb: (id) => storage.deletePhoto(id),
         isObjectKeyShared: (key, excludeId) => storage.isObjectKeyShared(key, excludeId),
         deleteStorageFile: async () => {},
+        recordStorageCleanupRetry: async () => {},
       });
 
       const row = await storage.getPhoto(photo.id);
@@ -343,6 +349,7 @@ describe("executePhotoDeletion — storage failure after successful DB delete", 
           deleteStorageFile: async () => {
             storageDeleteAttempted = true;
           },
+          recordStorageCleanupRetry: async () => {},
         });
 
         assert.equal(storageDeleteAttempted, false);
@@ -369,6 +376,7 @@ describe("executePhotoDeletion — storage failure after successful DB delete", 
       deleteStorageFile: async (key) => {
         deletedKeys.push(key);
       },
+      recordStorageCleanupRetry: async () => {},
     });
 
     assert.deepEqual(sharedChecks, [{
@@ -376,6 +384,130 @@ describe("executePhotoDeletion — storage failure after successful DB delete", 
       excludedIds: [901, 902],
     }]);
     assert.deepEqual(deletedKeys, ["/uploads/session-alias.jpg"]);
+  });
+
+  test("whole-session cleanup queues one retry when deletion fails for aliased candidates", async () => {
+    const physicalKey = `/uploads/${randomUUID()}-session-retry.jpg`;
+    const legacyAlias = `/objects${physicalKey}`;
+    try {
+      await executeSessionPhotoFileCleanup([
+        { id: 901, objectStorageKey: physicalKey },
+        { id: 902, objectStorageKey: legacyAlias },
+      ], {
+        isObjectKeyShared: async () => false,
+        deleteStorageFile: async () => {
+          throw new Error("temporary storage outage");
+        },
+        recordStorageCleanupRetry: (key) => storage.recordStorageCleanupRetry(key),
+      });
+
+      const [retry] = await db.select({ objectPath: storageCleanupRetries.objectPath })
+        .from(storageCleanupRetries)
+        .where(eq(storageCleanupRetries.objectPath, physicalKey));
+      assert.equal(retry?.objectPath, physicalKey, "aliased candidates record one canonical retry");
+    } finally {
+      await storage.completeStorageCleanupRetry(physicalKey).catch(() => {});
+    }
+  });
+
+  test("photo deletion retains an object referenced by a profile avatar through a legacy alias", async () => {
+    await withPhotoFixture("profile-avatar-alias", async ({ photo }) => {
+      const profileId = `photo-delete-avatar-${randomUUID()}`;
+      const avatarAlias = `/objects${photo.objectStorageKey}`;
+      await db.insert(users).values({ id: profileId, customAvatarKey: avatarAlias });
+      let storageDeleteAttempted = false;
+      try {
+        await executePhotoDeletion(photo, {
+          deletePhotoFromDb: (id) => storage.deletePhoto(id),
+          isObjectKeyShared: (key, excludeId) => storage.isObjectKeyShared(key, excludeId),
+          deleteStorageFile: async () => {
+            storageDeleteAttempted = true;
+          },
+          recordStorageCleanupRetry: (key) => storage.recordStorageCleanupRetry(key),
+        });
+
+        const [profile] = await db.select({ customAvatarKey: users.customAvatarKey })
+          .from(users)
+          .where(eq(users.id, profileId));
+        assert.equal(storageDeleteAttempted, false, "the shared physical object must not be deleted");
+        assert.equal(profile?.customAvatarKey, avatarAlias, "the remaining profile-image reference stays intact");
+        assert.equal(await storage.isStorageKeyReferenced(photo.objectStorageKey), true);
+      } finally {
+        await db.delete(users).where(eq(users.id, profileId)).catch(() => {});
+      }
+    });
+  });
+
+  test("failed cleanup is retried durably, preserves references, and tolerates an absent object", async () => {
+    await withPhotoFixture("durable-cleanup-retry", async ({ photo }) => {
+      const profileId = `photo-delete-retry-avatar-${randomUUID()}`;
+      const retainedKey = `/uploads/${randomUUID()}-retained.jpg`;
+      const retainedAlias = `/objects${retainedKey}`;
+      await db.insert(users).values({ id: profileId, customAvatarKey: retainedAlias });
+      const deletedObjectKeys = new Set([photo.objectStorageKey, retainedKey]);
+
+      try {
+        await executePhotoDeletion(photo, {
+          deletePhotoFromDb: (id) => storage.deletePhoto(id),
+          isObjectKeyShared: (key, excludeId) => storage.isObjectKeyShared(key, excludeId),
+          deleteStorageFile: async () => {
+            throw new Error("temporary storage outage");
+          },
+          recordStorageCleanupRetry: (key) => storage.recordStorageCleanupRetry(key),
+        });
+        await storage.recordStorageCleanupRetry(retainedKey);
+        assert.equal(await storage.getPhoto(photo.id), undefined);
+
+        const expectedRetryKeys = new Set([photo.objectStorageKey, retainedKey]);
+        const pending = (await storage.getDueStorageCleanupRetries(100))
+          .filter((retry) => expectedRetryKeys.has(retry.objectPath));
+        assert.deepEqual(
+          new Set(pending.map((retry) => retry.objectPath)),
+          new Set([photo.objectStorageKey, retainedKey]),
+          "retry work is persisted once per canonical object path",
+        );
+        const recovered = await executeStorageCleanupRetries(pending, {
+          isObjectKeyReferenced: (key) => storage.isStorageKeyReferenced(key),
+          deleteStorageFile: async (key) => { deletedObjectKeys.delete(key); },
+          deferRetry: (key) => storage.deferStorageCleanupRetry(key),
+          completeRetry: (key) => storage.completeStorageCleanupRetry(key),
+        });
+        assert.deepEqual(recovered, { removed: 1, deferred: 1 });
+        assert.equal(deletedObjectKeys.has(photo.objectStorageKey), false, "recovery removes the orphaned object");
+        assert.equal(deletedObjectKeys.has(retainedKey), true, "the profile image keeps its referenced object");
+        assert.deepEqual(
+          (await db.select({ objectPath: storageCleanupRetries.objectPath }).from(storageCleanupRetries))
+            .filter((retry) => expectedRetryKeys.has(retry.objectPath))
+            .map((retry) => retry.objectPath),
+          [retainedKey],
+          "referenced files remain queued for a later reference check",
+        );
+
+        // Re-enqueueing a previously completed object models a duplicate retry
+        // delivery after storage has already removed it. Deletion is idempotent.
+        await storage.completeStorageCleanupRetry(retainedKey);
+        await db.delete(users).where(eq(users.id, profileId));
+        await storage.recordStorageCleanupRetry(photo.objectStorageKey);
+        const absentRetry = (await storage.getDueStorageCleanupRetries(100))
+          .filter((retry) => retry.objectPath === photo.objectStorageKey);
+        const absentResult = await executeStorageCleanupRetries(absentRetry, {
+          isObjectKeyReferenced: (key) => storage.isStorageKeyReferenced(key),
+          deleteStorageFile: async (key) => { deletedObjectKeys.delete(key); },
+          deferRetry: (key) => storage.deferStorageCleanupRetry(key),
+          completeRetry: (key) => storage.completeStorageCleanupRetry(key),
+        });
+        assert.deepEqual(absentResult, { removed: 1, deferred: 0 });
+        assert.deepEqual(
+          (await db.select({ objectPath: storageCleanupRetries.objectPath }).from(storageCleanupRetries))
+            .filter((retry) => expectedRetryKeys.has(retry.objectPath)),
+          [],
+        );
+      } finally {
+        await db.delete(users).where(eq(users.id, profileId)).catch(() => {});
+        await storage.completeStorageCleanupRetry(photo.objectStorageKey).catch(() => {});
+        await storage.completeStorageCleanupRetry(retainedKey).catch(() => {});
+      }
+    });
   });
 
   test("orphan cleanup does not return a legacy intent whose direct key is referenced", async () => {

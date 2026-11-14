@@ -17,6 +17,7 @@ import {
   releaseSchemaFingerprint,
   REVIEWED_PUBLICATION_TRANSITION,
   REVIEWED_ADDITIVE_PUBLICATION_TRANSITION,
+  REVIEWED_CLEANUP_RETRY_PUBLICATION_TRANSITION,
 } from "../release-schema-preflight.mjs";
 import {
   validateMigrationSet,
@@ -678,12 +679,13 @@ test("release-critical migration SQL executes against an isolated PostgreSQL tar
           data_type: "integer", udt_name: "int4", is_nullable: "YES", column_default: null,
         }],
       );
-      // Prove the additive shared-catalog migration reconstructs this exact
-      // candidate from the previously reviewed physical schema.
+      // Prove both additive migrations reconstruct this exact candidate from
+      // the previously reviewed physical schema.
       let beforeShared;
       await client.query("BEGIN");
       try {
         await client.query("DROP TABLE shared_wire_catalogs");
+        await client.query("DROP TABLE storage_cleanup_retries");
         beforeShared = await readReleaseSchema(client);
         assert.deepEqual(
           compareReleaseSchema(beforeShared, reviewedAdditivePublicationFixture(schema)), [],
@@ -707,6 +709,7 @@ test("release-critical migration SQL executes against an isolated PostgreSQL tar
           "the old single-pair check reproduces the reported publishing failure",
         );
         await client.query(await readFile(resolve(root, "migrations/0032_add_shared_wire_catalogs.sql"), "utf8"));
+        await client.query(await readFile(resolve(root, "migrations/0033_add_storage_cleanup_retries.sql"), "utf8"));
         assert.deepEqual(compareReleaseSchema(schema, await readReleaseSchema(client)), []);
       } finally {
         await client.query("ROLLBACK");
@@ -739,6 +742,31 @@ test("release-critical migration SQL executes against an isolated PostgreSQL tar
         "a changed candidate schema needs a fresh review of the transition pair",
       );
       assert.equal(releaseSchemaFingerprint(schema), REVIEWED_ADDITIVE_PUBLICATION_TRANSITION.candidateFingerprint);
+      assert.equal(
+        REVIEWED_CLEANUP_RETRY_PUBLICATION_TRANSITION.legacyFingerprint,
+        "d8c0d7604b22e417c47d973c81bb3ec4d409d3029422ce1c1155cc51ef9e8046",
+      );
+      assert.equal(
+        REVIEWED_CLEANUP_RETRY_PUBLICATION_TRANSITION.candidateFingerprint,
+        releaseSchemaFingerprint(schema),
+      );
+      const catalogCandidate = structuredClone(schema);
+      catalogCandidate.schemaState.columns = catalogCandidate.schemaState.columns
+        .filter((c) => c.table_name !== "storage_cleanup_retries");
+      catalogCandidate.schemaState.indexes = catalogCandidate.schemaState.indexes
+        .filter((i) => ![
+          "storage_cleanup_retries_pkey",
+          "storage_cleanup_retries_next_attempt_at_idx",
+        ].includes(i.indexname));
+      assert.equal(
+        releaseSchemaFingerprint(catalogCandidate),
+        REVIEWED_CLEANUP_RETRY_PUBLICATION_TRANSITION.legacyFingerprint,
+      );
+      assert.equal(
+        (await assertPublicationSchema(readOnlySchemaClient(catalogCandidate), { expectedSchema: schema })).mode,
+        "reviewed-additive",
+        "the exact previously accepted catalog-only schema can add cleanup retries",
+      );
       await client.query("BEGIN");
       try {
         await client.query("ALTER TABLE pins ALTER COLUMN footage TYPE integer");
