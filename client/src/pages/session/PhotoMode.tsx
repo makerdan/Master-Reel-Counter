@@ -50,6 +50,7 @@ import { createDirectPhotoRegistrationKey, directPhotoFileKey } from "@/lib/dire
 import SingleEntryMode from "./SingleEntryMode";
 import LabelScannerTab from "./LabelScannerTab";
 import { scanPanelOpenKey, scannerBatchKey } from "@/lib/storageKeys";
+import { PhotoPinCache } from "@/lib/photoPinCache";
 
 const BLUE_SHADES_CSS = [
   "rgba(59,130,246,1)",
@@ -90,24 +91,25 @@ export default function PhotoMode({ sessionId, photos, navigateToPhotoId, naviga
   const initialRestoredRef = useRef(false);
   const saveEnabledRef = useRef(false);
   const [viewingNearbyIdx, setViewingNearbyIdx] = useState<number | null>(null);
-  const pinFetchCache = useRef<Map<number, Pin[]>>(new Map());
+  const [nearbyPinLoad, setNearbyPinLoad] = useState<{ photoId: number; status: "loading" | "success" | "error" } | null>(null);
+  const [nearbyPinLoadKey, setNearbyPinLoadKey] = useState(0);
+  const pinFetchCache = useRef(new PhotoPinCache());
   const pinFetchVersionRef = useRef<Map<number, number>>(new Map());
+  const pinFetchSequenceRef = useRef(0);
   const activePinPhotoIdRef = useRef<number | undefined>(undefined);
   const nextPinFetchVersion = useCallback((photoId: number) => {
-    const next = (pinFetchVersionRef.current.get(photoId) ?? 0) + 1;
+    const next = ++pinFetchSequenceRef.current;
     pinFetchVersionRef.current.set(photoId, next);
     return next;
   }, []);
   const invalidatePinFetch = useCallback((photoId: number) => {
-    nextPinFetchVersion(photoId);
+    pinFetchVersionRef.current.delete(photoId);
     pinFetchCache.current.delete(photoId);
-  }, [nextPinFetchVersion]);
+  }, []);
   const invalidateAllPinFetches = useCallback(() => {
-    for (const photoId of pinFetchVersionRef.current.keys()) {
-      nextPinFetchVersion(photoId);
-    }
+    pinFetchVersionRef.current.clear();
     pinFetchCache.current.clear();
-  }, [nextPinFetchVersion]);
+  }, []);
 
   const { data: incompletePinsData } = useQuery<{ photoId: number; incompleteCount: number }[]>({
     queryKey: ["/api/sessions", sessionId.toString(), "incomplete-pins"],
@@ -138,14 +140,18 @@ export default function PhotoMode({ sessionId, photos, navigateToPhotoId, naviga
   useEffect(() => {
     if (viewingNearbyIdx === null || viewingNearbyIdx === currentPhotoIdx) {
       setNearbyCommittedPins([]);
+      setNearbyPinLoad(null);
       return;
     }
     const nearbyPhoto = uploadedPhotos[viewingNearbyIdx];
     if (!nearbyPhoto?.dbId) {
       setNearbyCommittedPins([]);
+      setNearbyPinLoad(null);
       return;
     }
     let cancelled = false;
+    setNearbyCommittedPins([]);
+    setNearbyPinLoad({ photoId: nearbyPhoto.dbId, status: "loading" });
     (async () => {
       try {
         const res = await apiRequest("GET", `/api/photos/${nearbyPhoto.dbId}/pins`);
@@ -159,12 +165,16 @@ export default function PhotoMode({ sessionId, photos, navigateToPhotoId, naviga
           label: p.label || "001",
           reelCount: p.reelCount || 1,
         })));
+        setNearbyPinLoad({ photoId: nearbyPhoto.dbId!, status: "success" });
       } catch {
-        if (!cancelled) setNearbyCommittedPins([]);
+        if (!cancelled) {
+          setNearbyCommittedPins([]);
+          setNearbyPinLoad({ photoId: nearbyPhoto.dbId!, status: "error" });
+        }
       }
     })();
     return () => { cancelled = true; };
-  }, [viewingNearbyIdx, currentPhotoIdx, uploadedPhotos]);
+  }, [viewingNearbyIdx, currentPhotoIdx, uploadedPhotos, nearbyPinLoadKey, pinRefreshSignal]);
   const [localPins, _setLocalPins] = useState<LocalPin[]>([]);
   const localPinsRef = useRef<LocalPin[]>([]);
   // Tracks draftClientIds that the user has explicitly removed since the last
@@ -724,7 +734,7 @@ export default function PhotoMode({ sessionId, photos, navigateToPhotoId, naviga
     skipAutoSave.current = true;
     const cached = pinFetchCache.current.get(currentPhoto.dbId);
     if (cached) {
-      nextPinFetchVersion(currentPhoto.dbId);
+      pinFetchVersionRef.current.delete(currentPhoto.dbId);
       applyPins(cached);
       setPinsLoadedPhotoId(currentPhoto.dbId);
       setPinLoadErrorPhotoId(null);
@@ -756,10 +766,16 @@ export default function PhotoMode({ sessionId, photos, navigateToPhotoId, naviga
       setTimeout(() => {
         if (isActive) skipAutoSave.current = false;
       }, 500);
+      if (pinFetchVersionRef.current.get(currentPhoto.dbId!) === requestVersion) {
+        pinFetchVersionRef.current.delete(currentPhoto.dbId!);
+      }
     };
     loadPins();
     return () => {
       isActive = false;
+      if (pinFetchVersionRef.current.get(currentPhoto.dbId!) === requestVersion) {
+        pinFetchVersionRef.current.delete(currentPhoto.dbId!);
+      }
     };
   }, [currentPhoto?.dbId, applyPins, invalidatePinFetch, nextPinFetchVersion, pinLoadKey]);
 
@@ -788,6 +804,8 @@ export default function PhotoMode({ sessionId, photos, navigateToPhotoId, naviga
   // Preload images and prefetch pins for adjacent photos to eliminate navigation lag
   useEffect(() => {
     if (uploadedPhotos.length <= 1) return;
+    let cancelled = false;
+    const pending = new Map<number, number>();
     const offsets = [-1, 1, 2];
     for (const offset of offsets) {
       const idx = (currentPhotoIdx + offset + uploadedPhotos.length) % uploadedPhotos.length;
@@ -795,19 +813,34 @@ export default function PhotoMode({ sessionId, photos, navigateToPhotoId, naviga
       if (!photo) continue;
       const img = new window.Image();
       img.src = photo.url;
-      if (photo.dbId && !pinFetchCache.current.has(photo.dbId)) {
+      if (photo.dbId && idx !== currentPhotoIdx &&
+        !pending.has(photo.dbId) && !pinFetchCache.current.has(photo.dbId)) {
         const photoDbId = photo.dbId;
         const requestVersion = nextPinFetchVersion(photoDbId);
+        pending.set(photoDbId, requestVersion);
         apiRequest("GET", `/api/photos/${photoDbId}/pins`)
           .then(res => res.json())
           .then((dbPins: Pin[]) => {
-            if (pinFetchVersionRef.current.get(photoDbId) !== requestVersion ||
+            if (cancelled || pinFetchVersionRef.current.get(photoDbId) !== requestVersion ||
               pinFetchCache.current.has(photoDbId)) return;
             pinFetchCache.current.set(photoDbId, dbPins);
           })
-          .catch(() => {});
+          .catch(() => {})
+          .finally(() => {
+            if (pinFetchVersionRef.current.get(photoDbId) === requestVersion) {
+              pinFetchVersionRef.current.delete(photoDbId);
+            }
+          });
       }
     }
+    return () => {
+      cancelled = true;
+      for (const [photoId, version] of pending) {
+        if (pinFetchVersionRef.current.get(photoId) === version) {
+          pinFetchVersionRef.current.delete(photoId);
+        }
+      }
+    };
   }, [currentPhotoIdx, nextPinFetchVersion, uploadedPhotos]);
 
   useEffect(() => {
@@ -2246,7 +2279,36 @@ export default function PhotoMode({ sessionId, photos, navigateToPhotoId, naviga
                 onLoad={() => { setPhotoLoadedKey(displayedPhoto?.url || currentPhoto?.url || ""); setPhotoErrorKey(""); }}
                 onError={() => setPhotoErrorKey(displayedPhoto?.url || currentPhoto?.url || "")}
               />
-              {pinLoadError && !pinsLoaded && (
+              {viewingNearbyIdx !== null && viewingNearbyIdx !== currentPhotoIdx &&
+                nearbyPinLoad !== null && nearbyPinLoad.photoId === displayedPhoto?.dbId && nearbyPinLoad.status !== "success" && (
+                <div
+                  className="absolute top-3 left-3 right-3 z-20 flex flex-wrap items-center justify-center gap-2 rounded-md border bg-background/95 px-3 py-2 text-sm shadow"
+                  role={nearbyPinLoad.status === "error" ? "alert" : "status"}
+                  data-testid={nearbyPinLoad.status === "error" ? "alert-nearby-pin-load-error" : "status-nearby-pin-loading"}
+                >
+                  {nearbyPinLoad.status === "error" ? (
+                    <>
+                      <AlertCircle className="h-4 w-4 shrink-0 text-destructive" />
+                      <span>Could not load pins for this nearby photo.</span>
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant="outline"
+                        onClick={() => {
+                          setNearbyPinLoad({ photoId: nearbyPinLoad.photoId, status: "loading" });
+                          setNearbyPinLoadKey(key => key + 1);
+                        }}
+                        data-testid="button-retry-nearby-pin-load"
+                      >
+                        Retry
+                      </Button>
+                    </>
+                  ) : (
+                    <><Loader2 className="h-4 w-4 animate-spin" /><span>Loading nearby photo pins…</span></>
+                  )}
+                </div>
+              )}
+              {(viewingNearbyIdx === null || viewingNearbyIdx === currentPhotoIdx) && pinLoadError && !pinsLoaded && (
                 <div
                   className="absolute top-3 left-3 right-3 z-20 flex items-center justify-center gap-2 rounded-md border border-destructive/50 bg-background/95 px-3 py-2 text-sm text-destructive shadow"
                   role="alert"
@@ -2410,7 +2472,8 @@ export default function PhotoMode({ sessionId, photos, navigateToPhotoId, naviga
                 </>
               ) : (
                 <>
-                  {photoLoaded && pinsVisible && nearbyCommittedPins.map((pin) => (
+                  {photoLoaded && pinsVisible && nearbyPinLoad !== null && nearbyPinLoad.photoId === displayedPhoto?.dbId &&
+                    nearbyPinLoad.status === "success" && nearbyCommittedPins.map((pin) => (
                     <div
                       key={pin.id}
                       className={`pin-marker committed${pin.y < 15 ? " topbar-below" : ""}`}

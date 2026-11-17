@@ -27,3 +27,16 @@ endpoint outcome would misdiagnose application security.
 **How to apply:** Distinguish setup-only failures from executed requests, compare
 the supported default hostname on another owned isolated target before changing
 authentication, and retain an independent anonymous probe for public endpoints.
+
+Prefer passive browser request/response listeners when a test only needs request
+counts or completion evidence. Do not forward every authenticated GET through
+`route.fetch()` merely to observe it.
+
+**Why:** A photo-browsing cache test reached a repeatable 401 on a fresh read when
+all pin GETs were forwarded through `route.fetch()` and fulfilled back to the page.
+The same test passed with passive listeners and native browser requests. This
+isolates a fixture-transport difference, not a proven authentication product bug
+or a reason to weaken authentication.
+
+**How to apply:** Keep response substitution only where the scenario requires it;
+assert actual HTTP outcomes before diagnosing a failed UI assertion as stale data.

@@ -1,4 +1,5 @@
-import { test, expect, createSessionViaApi, uploadTestPhoto } from "./fixtures";
+import { test, expect, createSessionViaApi, createEntryViaApi, uploadTestPhoto } from "./fixtures";
+import { PHOTO_PIN_CACHE_LIMIT } from "../client/src/lib/photoPinCache";
 
 const transparentPixel = Buffer.from(
   "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==",
@@ -6,6 +7,173 @@ const transparentPixel = Buffer.from(
 );
 
 test.describe("photo pin load races", () => {
+  test("nearby pin failure and retry preserve the active photo draft", async ({
+    page, request, cleanupIds,
+  }) => {
+    const session = await createSessionViaApi(request, `Nearby Pin Retry ${Date.now()}`);
+    cleanupIds.push(session.id);
+    const activePhoto = await uploadTestPhoto(request, session.id);
+    const nearbyPhoto = await uploadTestPhoto(request, session.id);
+    const entry = await createEntryViaApi(request, session.id);
+    const draftClientId = `nearby-retry-draft-${Date.now()}`;
+    const draft = await request.post(`/api/photos/${activePhoto.id}/pins`, {
+      data: { photoId: activePhoto.id, draftClientId, label: "001", xPercent: 30, yPercent: 50, reelCount: 3 },
+    });
+    expect(draft.ok(), await draft.text()).toBe(true);
+    const committed = await request.post(`/api/photos/${nearbyPhoto.id}/pins`, {
+      data: { photoId: nearbyPhoto.id, entryId: entry.id, label: "002", xPercent: 70, yPercent: 50, reelCount: 7 },
+    });
+    expect(committed.ok(), await committed.text()).toBe(true);
+    const nearbyPin = await committed.json() as { id: number };
+    let failNearby = false;
+    let nearbyReads = 0;
+    const nearbyDraftWrites: unknown[] = [];
+    await page.route(`**/api/photos/${nearbyPhoto.id}/pins`, async route => {
+      nearbyReads++;
+      if (failNearby) return route.fulfill({ status: 503, body: "Temporary nearby pin outage" });
+      await route.continue();
+    });
+    await page.route(`**/api/photos/${nearbyPhoto.id}/draft-pins`, async route => {
+      nearbyDraftWrites.push(route.request().postDataJSON());
+      await route.continue();
+    });
+    await page.route("**/uploads/**", route =>
+      route.fulfill({ status: 200, contentType: "image/png", body: transparentPixel }));
+    await page.goto(`/session/${session.id}?tab=photo`);
+    await expect(page.getByTestId(`count-pin-${draftClientId}`)).toHaveText("3");
+    await expect.poll(() => nearbyReads).toBeGreaterThan(0);
+    await page.waitForTimeout(650);
+    await page.getByTestId(`button-plus-pin-${draftClientId}`).click();
+    const draftRow = page.getByTestId("pin-entry-row-0");
+    await expect(draftRow).toBeVisible();
+    await expect(page.getByTestId(`count-pin-${draftClientId}`)).toHaveText("4");
+
+    failNearby = true;
+    await page.getByTestId("nearby-photo-1").click();
+    await expect(page.getByTestId("alert-nearby-pin-load-error")).toContainText(
+      "Could not load pins for this nearby photo.",
+    );
+    await expect(page.getByTestId("nearby-viewing-banner")).toBeVisible();
+    await expect(draftRow).toBeVisible();
+    await expect(page.getByTestId("input-photo-number-top")).toHaveValue("01");
+    const readsBeforeRetry = nearbyReads;
+    failNearby = false;
+    await page.getByTestId("button-retry-nearby-pin-load").click();
+    await expect(page.getByTestId(`pin-nearby-committed-nearby-committed-${nearbyPin.id}`)).toContainText("002");
+    await expect(page.getByTestId("alert-nearby-pin-load-error")).toHaveCount(0);
+    expect(nearbyReads).toBeGreaterThan(readsBeforeRetry);
+    await expect(draftRow).toBeVisible();
+    await page.getByTestId("nearby-photo-0").click();
+    await expect(page.getByTestId(`count-pin-${draftClientId}`)).toHaveText("4");
+    expect(nearbyDraftWrites).toEqual([]);
+    await expect.poll(async () => {
+      const response = await request.get(`/api/photos/${activePhoto.id}/pins`);
+      const pins = await response.json() as Array<{ draftClientId: string; reelCount: number }>;
+      return pins.find(pin => pin.draftClientId === draftClientId)?.reelCount;
+    }).toBe(4);
+  });
+
+  test("the production pin cache stays bounded and evicts the least recently used snapshot", async ({ page }) => {
+    await page.goto("/");
+    const result = await page.evaluate(async () => {
+      const modulePath = "/src/lib/photoPinCache.ts";
+      const { PhotoPinCache, PHOTO_PIN_CACHE_LIMIT: limit } = await import(/* @vite-ignore */ modulePath);
+      const cache = new PhotoPinCache();
+      const sizes: number[] = [];
+      for (let id = 1; id <= limit; id++) cache.set(id, []);
+      const emptyHit = cache.get(1);
+      cache.set(limit + 1, []);
+      const recentlyUsedKept = cache.has(1);
+      const oldestEvicted = !cache.has(2);
+      for (let id = limit + 2; id <= limit * 4; id++) {
+        cache.set(id, []);
+        sizes.push(cache.size);
+      }
+      cache.set(limit * 4, []);
+      const sizeAfterReplacement = cache.size;
+      cache.delete(limit * 4);
+      const sizeAfterDelete = cache.size;
+      cache.clear();
+      return { limit, sizes, emptyHit, recentlyUsedKept, oldestEvicted, sizeAfterReplacement, sizeAfterDelete, clearedSize: cache.size };
+    });
+    expect(result.limit).toBe(PHOTO_PIN_CACHE_LIMIT);
+    expect(result.emptyHit).toEqual([]);
+    expect(result.recentlyUsedKept).toBe(true);
+    expect(result.oldestEvicted).toBe(true);
+    expect(result.sizes.every(size => size <= PHOTO_PIN_CACHE_LIMIT)).toBe(true);
+    expect(result.sizeAfterReplacement).toBe(PHOTO_PIN_CACHE_LIMIT);
+    expect(result.sizeAfterDelete).toBe(PHOTO_PIN_CACHE_LIMIT - 1);
+    expect(result.clearedSize).toBe(0);
+  });
+
+  test("revisiting an evicted prefetched photo loads changed server pins", async ({
+    page, request, cleanupIds,
+  }) => {
+    test.setTimeout(120_000);
+    const session = await createSessionViaApi(request, `Pin Cache Eviction ${Date.now()}`);
+    cleanupIds.push(session.id);
+    const photos: Array<{ id: number }> = [];
+    for (let index = 0; index < PHOTO_PIN_CACHE_LIMIT * 2; index++) {
+      photos.push(await uploadTestPhoto(request, session.id));
+    }
+    const oldPhoto = photos[1];
+    const draftClientId = `evicted-photo-${Date.now()}`;
+    const createPin = await request.post(`/api/photos/${oldPhoto.id}/pins`, {
+      data: { photoId: oldPhoto.id, draftClientId, label: "001", xPercent: 50, yPercent: 50, reelCount: 1 },
+    });
+    expect(createPin.ok(), await createPin.text()).toBe(true);
+    const pin = await createPin.json() as { id: number };
+    const reads = new Map<number, number>();
+    const completed = new Map<number, number>();
+    page.on("request", outgoing => {
+      const match = new URL(outgoing.url()).pathname.match(/^\/api\/photos\/(\d+)\/pins$/);
+      if (match && outgoing.method() === "GET") {
+        const photoId = Number(match[1]);
+        reads.set(photoId, (reads.get(photoId) ?? 0) + 1);
+      }
+    });
+    page.on("response", async response => {
+      const match = new URL(response.url()).pathname.match(/^\/api\/photos\/(\d+)\/pins$/);
+      if (match && response.request().method() === "GET" && response.ok()) {
+        await response.finished();
+        const photoId = Number(match[1]);
+        completed.set(photoId, (completed.get(photoId) ?? 0) + 1);
+      }
+    });
+    await page.route("**/uploads/**", route =>
+      route.fulfill({ status: 200, contentType: "image/png", body: transparentPixel }));
+    await page.goto(`/session/${session.id}?tab=photo`);
+    const counter = page.getByTestId("input-photo-number-top");
+    await expect(counter).toHaveValue("01");
+    await expect.poll(() => completed.get(oldPhoto.id) ?? 0).toBeGreaterThan(0);
+    // Jump over photos so unvisited prefetch snapshots accumulate beyond the bound.
+    // Visiting every photo would invalidate each old active photo even without an LRU.
+    for (let index = 4; index < photos.length; index += 4) {
+      // Let the controlled input's onFocus restore its value before replacing it.
+      await counter.click();
+      await counter.fill(String(index + 1));
+      await counter.blur();
+      await expect(counter).toHaveValue(String(index + 1).padStart(2, "0"));
+      for (const offset of [-1, 0, 1, 2]) {
+        await expect.poll(() => completed.get(photos[index + offset].id) ?? 0).toBeGreaterThan(0);
+      }
+    }
+    const update = await request.patch(`/api/pins/${pin.id}`, { data: { reelCount: 9 } });
+    expect(update.ok(), await update.text()).toBe(true);
+    const oldReads = reads.get(oldPhoto.id)!;
+    await counter.click();
+    const freshPinsResponse = page.waitForResponse(response =>
+      new URL(response.url()).pathname === `/api/photos/${oldPhoto.id}/pins` &&
+      response.request().method() === "GET");
+    await counter.fill("2");
+    await counter.blur();
+    await expect(counter).toHaveValue("02");
+    const freshPins = await freshPinsResponse;
+    expect(freshPins.ok(), await freshPins.text()).toBe(true);
+    await expect(page.getByTestId(`count-pin-${draftClientId}`)).toHaveText("9");
+    expect(reads.get(oldPhoto.id)).toBeGreaterThan(oldReads);
+  });
+
   test("a late pin response stays with its photo and is not saved to the active photo", async ({
     page,
     request,
