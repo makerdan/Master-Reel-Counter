@@ -55,6 +55,110 @@ interface UserSettingsResponse {
 }
 export interface SettingsTabProps { user: any; identityId: string | null | undefined; pendingCount: number; logout: () => void; setLogoutDialogOpen: (open: boolean) => void; setThemeMode: (mode: "light" | "dark" | "system") => void; }
 
+type TextPreferenceField = "defaultAislePrefix" | "companyName" | "exportFooterText";
+type TextPreferenceDrafts = Record<TextPreferenceField, string>;
+
+const TEXT_PREFERENCE_FIELDS: TextPreferenceField[] = [
+  "defaultAislePrefix",
+  "companyName",
+  "exportFooterText",
+];
+
+function detectDelimitedSeparator(text: string): "," | "\t" {
+  let inQuotes = false;
+  let commas = 0;
+  let tabs = 0;
+  for (let i = 0; i < text.length; i++) {
+    const char = text[i];
+    if (char === "\"") {
+      if (inQuotes && text[i + 1] === "\"") {
+        i++;
+      } else {
+        inQuotes = !inQuotes;
+      }
+    } else if (!inQuotes && (char === "\n" || char === "\r")) {
+      break;
+    } else if (!inQuotes && char === ",") {
+      commas++;
+    } else if (!inQuotes && char === "\t") {
+      tabs++;
+    }
+  }
+  return tabs > commas ? "\t" : ",";
+}
+
+function parseDelimitedRows(text: string, separator: "," | "\t"): Array<{ fields: string[]; line: number }> {
+  const rows: Array<{ fields: string[]; line: number }> = [];
+  let fields: string[] = [];
+  let field = "";
+  let inQuotes = false;
+  let afterQuote = false;
+  let line = 1;
+  let rowLine = 1;
+
+  const pushField = () => {
+    fields.push(field.trim());
+    field = "";
+    afterQuote = false;
+  };
+  const pushRow = () => {
+    pushField();
+    if (fields.some((value) => value.length > 0)) rows.push({ fields, line: rowLine });
+    fields = [];
+    rowLine = line + 1;
+  };
+
+  for (let i = 0; i < text.length; i++) {
+    const char = text[i];
+    if (inQuotes) {
+      if (char === "\"" && text[i + 1] === "\"") {
+        field += "\"";
+        i++;
+      } else if (char === "\"") {
+        inQuotes = false;
+        afterQuote = true;
+      } else {
+        field += char;
+        if (char === "\n") line++;
+      }
+      continue;
+    }
+
+    if (afterQuote) {
+      if (char === separator) {
+        pushField();
+      } else if (char === "\n" || char === "\r") {
+        pushRow();
+        if (char === "\r" && text[i + 1] === "\n") i++;
+        line++;
+        rowLine = line;
+      } else if (char.trim() !== "") {
+        throw new Error(`Unexpected character after a quoted value on row ${rowLine}.`);
+      }
+      continue;
+    }
+
+    if (char === "\"" && field.length === 0) {
+      inQuotes = true;
+    } else if (char === "\"") {
+      throw new Error(`Unexpected quote in an unquoted value on row ${rowLine}.`);
+    } else if (char === separator) {
+      pushField();
+    } else if (char === "\n" || char === "\r") {
+      pushRow();
+      if (char === "\r" && text[i + 1] === "\n") i++;
+      line++;
+      rowLine = line;
+    } else {
+      field += char;
+    }
+  }
+
+  if (inQuotes) throw new Error(`Unclosed quoted value starting on row ${rowLine}.`);
+  if (field.length > 0 || fields.length > 0 || afterQuote) pushRow();
+  return rows;
+}
+
 export default function SettingsTab(props: SettingsTabProps) {
   const { user, identityId, pendingCount, logout, setLogoutDialogOpen, setThemeMode } = props;
   const { toast } = useToast();
@@ -86,6 +190,27 @@ export default function SettingsTab(props: SettingsTabProps) {
   const [localOnFloorQuality, setLocalOnFloorQuality] = useState<number | null>(null);
 
   const logoInputRef = useRef<HTMLInputElement>(null);
+
+  const [textPreferenceDrafts, setTextPreferenceDrafts] = useState<TextPreferenceDrafts>({
+    defaultAislePrefix: "",
+    companyName: "",
+    exportFooterText: "",
+  });
+  const [textPreferenceDraftsReady, setTextPreferenceDraftsReady] = useState(false);
+  const textPreferenceDraftsRef = useRef<TextPreferenceDrafts>(textPreferenceDrafts);
+  const textPreferenceSavedRef = useRef<TextPreferenceDrafts>({
+    defaultAislePrefix: "",
+    companyName: "",
+    exportFooterText: "",
+  });
+  const textPreferenceVersionsRef = useRef<Record<TextPreferenceField, number>>({
+    defaultAislePrefix: 0,
+    companyName: 0,
+    exportFooterText: 0,
+  });
+  const textPreferenceDirtyRef = useRef(new Set<TextPreferenceField>());
+  const textPreferenceInFlightRef = useRef(new Set<TextPreferenceField>());
+  const textPreferenceTimersRef = useRef<Partial<Record<TextPreferenceField, ReturnType<typeof setTimeout>>>>({});
 
   const [encodingRetryPayload, setEncodingRetryPayload] = useState<{
     error: "verification_failed" | "mixed_key_state";
@@ -138,6 +263,7 @@ export default function SettingsTab(props: SettingsTabProps) {
     },
     onError: () => {
       toast({ title: "Failed to upload photo", variant: "destructive" });
+      if (avatarInputRef.current) avatarInputRef.current.value = "";
     },
   });
 
@@ -176,6 +302,7 @@ export default function SettingsTab(props: SettingsTabProps) {
     },
     onError: () => {
       toast({ title: "Failed to upload logo", variant: "destructive" });
+      if (logoInputRef.current) logoInputRef.current.value = "";
     },
   });
 
@@ -198,6 +325,32 @@ export default function SettingsTab(props: SettingsTabProps) {
   const { data: settings, isLoading, isError: settingsError } = useQuery<UserSettingsResponse>({
     queryKey: ["/api/settings"],
   });
+
+  useEffect(() => {
+    if (!settings) return;
+    setTextPreferenceDrafts((previous) => {
+      let changed = false;
+      const next = { ...previous };
+      for (const field of TEXT_PREFERENCE_FIELDS) {
+        if (textPreferenceDirtyRef.current.has(field) || textPreferenceInFlightRef.current.has(field)) continue;
+        const value = settings[field] ?? "";
+        textPreferenceSavedRef.current[field] = value;
+        if (next[field] !== value) {
+          next[field] = value;
+          changed = true;
+        }
+        textPreferenceDraftsRef.current[field] = value;
+      }
+      return changed ? next : previous;
+    });
+    setTextPreferenceDraftsReady(true);
+  }, [settings]);
+
+  useEffect(() => () => {
+    for (const timer of Object.values(textPreferenceTimersRef.current)) {
+      if (timer) clearTimeout(timer);
+    }
+  }, []);
 
 
   const { data: storageUsage, isLoading: storageLoading } = useQuery<{
@@ -292,6 +445,43 @@ export default function SettingsTab(props: SettingsTabProps) {
     updateSetting.mutate({ [field]: value } as any);
   };
 
+  const persistTextPreference = async (field: TextPreferenceField): Promise<void> => {
+    if (textPreferenceInFlightRef.current.has(field)) return;
+    const value = textPreferenceDraftsRef.current[field];
+    const version = textPreferenceVersionsRef.current[field];
+    textPreferenceInFlightRef.current.add(field);
+    try {
+      await updateSetting.mutateAsync({ [field]: value || null } as any);
+      textPreferenceSavedRef.current[field] = value;
+      if (textPreferenceVersionsRef.current[field] === version) {
+        textPreferenceDirtyRef.current.delete(field);
+      }
+    } catch {
+      // The mutation reports the failure. Keep the visible draft for recovery.
+    } finally {
+      textPreferenceInFlightRef.current.delete(field);
+      if (
+        textPreferenceVersionsRef.current[field] !== version &&
+        textPreferenceDraftsRef.current[field] !== textPreferenceSavedRef.current[field]
+      ) {
+        void persistTextPreference(field);
+      }
+    }
+  };
+
+  const updateTextPreferenceDraft = (field: TextPreferenceField, value: string) => {
+    textPreferenceDraftsRef.current[field] = value;
+    textPreferenceVersionsRef.current[field] += 1;
+    textPreferenceDirtyRef.current.add(field);
+    setTextPreferenceDrafts((previous) => ({ ...previous, [field]: value }));
+    const existingTimer = textPreferenceTimersRef.current[field];
+    if (existingTimer) clearTimeout(existingTimer);
+    textPreferenceTimersRef.current[field] = setTimeout(() => {
+      delete textPreferenceTimersRef.current[field];
+      void persistTextPreference(field);
+    }, 300);
+  };
+
 
   const submitFeedback = useMutation({
     mutationFn: async (data: { topic: string; message: string; page: string }) => {
@@ -370,15 +560,27 @@ export default function SettingsTab(props: SettingsTabProps) {
 
   const parseCsvForImport = (text: string) => {
     setBulkError(null);
-    const lines = text.trim().split("\n").filter(l => l.trim());
-    if (lines.length < 2) {
+    const normalizedText = text.trim();
+    if (!normalizedText) {
       setBulkError("CSV must have a header row and at least one data row.");
       setBulkPreview(null);
       return;
     }
-    const headerLine = lines[0];
-    const sep = headerLine.includes("\t") ? "\t" : ",";
-    const headers = headerLine.split(sep).map(h => h.trim().toLowerCase().replace(/[^a-z_\s]/g, ""));
+    const sep = detectDelimitedSeparator(normalizedText);
+    let parsedRows: Array<{ fields: string[]; line: number }>;
+    try {
+      parsedRows = parseDelimitedRows(normalizedText, sep);
+    } catch (error) {
+      setBulkError(error instanceof Error ? error.message : "Could not parse delimited catalog data.");
+      setBulkPreview(null);
+      return;
+    }
+    if (parsedRows.length < 2) {
+      setBulkError("CSV must have a header row and at least one data row.");
+      setBulkPreview(null);
+      return;
+    }
+    const headers = parsedRows[0].fields.map(h => h.toLowerCase().replace(/[^a-z_\s]/g, ""));
     const colMap: Record<string, number> = {};
     const aliases: Record<string, string[]> = {
       catalog: ["catalog", "category", "sku", "code", "catalog code", "category code"],
@@ -403,15 +605,15 @@ export default function SettingsTab(props: SettingsTabProps) {
     }
     const rows: Omit<UserWireCatalog, "id" | "userId">[] = [];
     const errors: string[] = [];
-    for (let i = 1; i < lines.length; i++) {
-      const cols = lines[i].split(sep).map(c => c.trim().replace(/^["']|["']$/g, ""));
+    for (let i = 1; i < parsedRows.length; i++) {
+      const { fields: cols, line } = parsedRows[i];
       const catalog = cols[colMap.catalog] || "";
       const vendor = cols[colMap.vendor] || "";
       const reelLengthStr = cols[colMap.reelLength] || "";
       const rawReelLength = parseInt(reelLengthStr);
-      if (!catalog) { errors.push(`Row ${i + 1}: missing catalog code`); continue; }
-      if (!vendor) { errors.push(`Row ${i + 1}: missing vendor`); continue; }
-      if (isNaN(rawReelLength) || rawReelLength <= 0) { errors.push(`Row ${i + 1}: invalid reel length "${reelLengthStr}"`); continue; }
+      if (!catalog) { errors.push(`Row ${line}: missing catalog code`); continue; }
+      if (!vendor) { errors.push(`Row ${line}: missing vendor`); continue; }
+      if (isNaN(rawReelLength) || rawReelLength <= 0) { errors.push(`Row ${line}: invalid reel length "${reelLengthStr}"`); continue; }
       const rowUnitStr = colMap.unit !== undefined ? (cols[colMap.unit] || "").toLowerCase().trim() : "";
       const rowUnit: UnitType = rowUnitStr === "meters" || rowUnitStr === "m" ? "meters" : rowUnitStr === "feet" || rowUnitStr === "ft" ? "feet" : currentUnit;
       const reelLength = toBaseFeet(rawReelLength, rowUnit);
@@ -571,6 +773,54 @@ export default function SettingsTab(props: SettingsTabProps) {
               </CardContent>
             </Card>
 
+            {!settings && isLoading && (
+              <Card data-testid="settings-loading">
+                <CardContent className="flex items-center gap-2 py-6 text-sm text-muted-foreground">
+                  <Loader2 className="h-4 w-4 animate-spin" />
+                  Loading settings...
+                </CardContent>
+              </Card>
+            )}
+
+            {!settings && settingsError && (
+              <Card data-testid="settings-error">
+                <CardContent className="flex flex-wrap items-center justify-between gap-3 py-4">
+                  <div className="flex items-center gap-3">
+                    <AlertTriangle className="h-5 w-5 text-destructive shrink-0" />
+                    <p className="text-sm">Settings could not be loaded. Your saved preferences are unavailable.</p>
+                  </div>
+                  <Button
+                    variant="outline"
+                    size="sm"
+                    onClick={() => { void queryClient.refetchQueries({ queryKey: ["/api/settings"], exact: true }); }}
+                    data-testid="button-retry-settings"
+                  >
+                    <RefreshCw className="h-3.5 w-3.5 mr-1.5" />
+                    Retry
+                  </Button>
+                </CardContent>
+              </Card>
+            )}
+
+            {settings && settingsError && (
+              <Card data-testid="settings-refresh-error">
+                <CardContent className="flex flex-wrap items-center justify-between gap-3 py-4">
+                  <p className="text-sm text-muted-foreground">Could not refresh settings. Showing the last successfully loaded preferences.</p>
+                  <Button
+                    variant="outline"
+                    size="sm"
+                    onClick={() => { void queryClient.refetchQueries({ queryKey: ["/api/settings"], exact: true }); }}
+                    data-testid="button-retry-settings"
+                  >
+                    <RefreshCw className="h-3.5 w-3.5 mr-1.5" />
+                    Retry
+                  </Button>
+                </CardContent>
+              </Card>
+            )}
+
+            {settings && textPreferenceDraftsReady && (
+              <>
             <Card>
               <CardHeader>
                 <div className="flex items-center gap-2">
@@ -713,8 +963,8 @@ export default function SettingsTab(props: SettingsTabProps) {
                   <Input
                     className="w-[140px]"
                     placeholder="e.g. Receiving"
-                    value={settings?.defaultAislePrefix || ""}
-                    onChange={(e) => saveSetting("defaultAislePrefix", e.target.value || null)}
+                    value={textPreferenceDrafts.defaultAislePrefix}
+                    onChange={(e) => updateTextPreferenceDraft("defaultAislePrefix", e.target.value)}
                     data-testid="input-default-aisle-prefix"
                   />
                 </div>
@@ -1279,8 +1529,8 @@ export default function SettingsTab(props: SettingsTabProps) {
                   <p className="text-xs text-muted-foreground">Appears in the header of exported PDF reports.</p>
                   <Input
                     placeholder="e.g. Acme Wire Co."
-                    value={settings?.companyName || ""}
-                    onChange={(e) => saveSetting("companyName", e.target.value || null)}
+                    value={textPreferenceDrafts.companyName}
+                    onChange={(e) => updateTextPreferenceDraft("companyName", e.target.value)}
                     data-testid="input-company-name"
                   />
                 </div>
@@ -1350,8 +1600,8 @@ export default function SettingsTab(props: SettingsTabProps) {
                   <p className="text-xs text-muted-foreground">Custom text displayed at the bottom of each exported PDF page.</p>
                   <Textarea
                     placeholder="e.g. Confidential — Internal Use Only"
-                    value={settings?.exportFooterText || ""}
-                    onChange={(e) => saveSetting("exportFooterText", e.target.value || null)}
+                    value={textPreferenceDrafts.exportFooterText}
+                    onChange={(e) => updateTextPreferenceDraft("exportFooterText", e.target.value)}
                     rows={2}
                     data-testid="input-export-footer"
                   />
@@ -1427,17 +1677,7 @@ export default function SettingsTab(props: SettingsTabProps) {
                   </div>
                 )}
 
-                {settingsError ? (
-                  <div className="flex items-center gap-3 p-3 rounded-md bg-destructive/10 border border-destructive/20">
-                    <AlertTriangle className="h-5 w-5 text-destructive shrink-0" />
-                    <p className="text-sm">Failed to load encoding settings. Please try refreshing the page.</p>
-                  </div>
-                ) : isLoading ? (
-                  <div className="flex items-center gap-2 text-sm text-muted-foreground">
-                    <Loader2 className="h-4 w-4 animate-spin" />
-                    Loading settings...
-                  </div>
-                ) : encodingEnabled ? (
+                {encodingEnabled ? (
                   <div className="space-y-4">
                     <div className="flex items-center gap-3 p-3 rounded-md bg-primary/10 border border-primary/20">
                       <Shield className="h-5 w-5 text-primary shrink-0" />
@@ -1590,6 +1830,8 @@ export default function SettingsTab(props: SettingsTabProps) {
                 </Collapsible>
               </CardContent>
             </Card>
+              </>
+            )}
 
             <Card>
               <CardHeader>
