@@ -50,6 +50,7 @@ import { generateSalt, generateDataKey, deriveKEK, wrapKey, unwrapKey, encryptEn
 import {
   createImageUpload,
   getImageUploadSignal,
+  IMAGE_UPLOAD_MAX_BYTES,
   IMAGE_DECODE_MAX_PIXELS,
   IMAGE_DECODE_TIMEOUT_SECONDS,
   IMAGE_STORAGE_WRITE_TIMEOUT_MS,
@@ -672,6 +673,7 @@ const resourceRateLimiter = rateLimit({
 const excelProtection = createResourceProtection(resolveUserId, 5, 2);
 const backfillProtection = createResourceProtection(resolveUserId, 2, 2);
 const samplePixelProtection = createResourceProtection(resolveUserId, 10, 2);
+const detectReceivedProtection = createResourceProtection(resolveUserId, 5, 1);
 
 const MAX_PINS_PER_CROP_REQUEST = 50;
 
@@ -3229,7 +3231,7 @@ export async function registerRoutes(
     }
   }));
 
-  app.post("/api/photos/:photoId/detect-received", isAuthenticated, async (req: any, res) => {
+  app.post("/api/photos/:photoId/detect-received", isAuthenticated, detectReceivedProtection.limiter, detectReceivedProtection.wrap(async (req: any, res) => {
     try {
       const photoId = parseInt(req.params.photoId);
       const photo = await storage.getPhoto(photoId);
@@ -3237,14 +3239,14 @@ export async function registerRoutes(
       const access = await verifySessionAccess(photo.sessionId, (req as AuthenticatedRequest).user.claims.sub, getTesterOwner(req as AuthenticatedRequest));
       if (!access) return res.status(404).json({ message: "Photo not found" });
 
-      const photoBuffer = await loadPhotoBuffer(photo.objectStorageKey);
+      const photoBuffer = await loadPhotoBuffer(photo.objectStorageKey, IMAGE_UPLOAD_MAX_BYTES);
 
-      let pipeline = sharp(photoBuffer).rotate();
+      let pipeline = sharp(photoBuffer, { limitInputPixels: IMAGE_DECODE_MAX_PIXELS }).rotate();
       const manualRotation = (photo.rotation ?? 0) % 360;
       if (manualRotation !== 0) pipeline = pipeline.rotate(manualRotation);
       pipeline = pipeline.resize(1200, 1200, { fit: "inside", withoutEnlargement: true });
 
-      const { data, info } = await pipeline.raw().toBuffer({ resolveWithObject: true });
+      const { data, info } = await pipeline.timeout({ seconds: IMAGE_DECODE_TIMEOUT_SECONDS }).raw().toBuffer({ resolveWithObject: true });
       const { width, height, channels } = info;
 
       // --- HSV green detection on raw pixels (hue ~90–160°, sat >40%, val >25%) ---
@@ -3366,10 +3368,17 @@ export async function registerRoutes(
 
       res.json({ detections });
     } catch (error) {
+      if (error instanceof LabelScanResourceError) {
+        if (error.statusCode === 429 || error.statusCode === 503) res.setHeader("Retry-After", "5");
+        return res.status(error.statusCode).json({ message: "Photo is too large or unavailable for label detection." });
+      }
+      if (error instanceof Error && /pixel limit/i.test(error.message)) {
+        return res.status(413).json({ message: "Photo exceeds the 20 million pixel label detection limit." });
+      }
       console.error("Error detecting received labels:", error);
       res.status(500).json({ message: "Failed to detect labels" });
     }
-  });
+  }));
 
   app.get("/api/photos/:photoId/label-cache", isAuthenticated, async (req: any, res) => {
     try {
