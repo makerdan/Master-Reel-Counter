@@ -4926,6 +4926,7 @@ describe("account capability route guard", () => {
     ai_scanning: false,
     photo_management: false,
     session_create: true,
+    session_delete: false,
   };
   let mutationCalls = 0;
   const userId = "capability-route-test-user";
@@ -4958,6 +4959,7 @@ describe("account capability route guard", () => {
     };
     app.post("/api/photos/:photoId/duplicate", mutationHandler);
     app.post("/api/sessions/:sessionId/duplicate", mutationHandler);
+    app.post("/api/sessions/:sessionId/reset-to-photos", mutationHandler);
     app.post("/api/sessions", mutationHandler);
 
     server = http.createServer(app);
@@ -4986,6 +4988,7 @@ describe("account capability route guard", () => {
         ai_scanning: combination.ai_scanning,
         photo_management: combination.photo_management,
         session_create: true,
+        session_delete: false,
       };
       for (const path of labelPaths) {
         const response = await httpReq(baseUrl, "POST", path);
@@ -5024,6 +5027,7 @@ describe("account capability route guard", () => {
           ai_scanning: false,
           session_create: sessionCreate,
           photo_management: photoManagement,
+          session_delete: false,
         };
         // Exercise Express's default case-insensitive and optional trailing-slash
         // routing too, so alternate spellings cannot bypass the session rule.
@@ -5048,6 +5052,37 @@ describe("account capability route guard", () => {
             : { message: "capability_denied", capability: operation.capability }, context);
         }
       }
+    }
+  });
+
+  test("resetting a session requires the session deletion capability", async () => {
+    const resetPaths = [
+      "/api/sessions/34/reset-to-photos",
+      "/api/sessions/34/reset-to-photos/?source=dashboard",
+      "/API/SESSIONS/34/RESET-TO-PHOTOS",
+    ];
+
+    for (const path of resetPaths) {
+      capabilities = {
+        ai_scanning: false,
+        photo_management: false,
+        session_create: true,
+        session_delete: false,
+      };
+      const callsBeforeDeniedRequest = mutationCalls;
+      const denied = await httpReq(baseUrl, "POST", path);
+      assert.equal(denied.status, 403, `${path} must be denied when session deletion is disabled`);
+      assert.deepEqual(denied.body, {
+        message: "capability_denied",
+        capability: "session_delete",
+      });
+      assert.equal(mutationCalls, callsBeforeDeniedRequest, "denied resets must not reach the route handler");
+
+      capabilities.session_delete = true;
+      const callsBeforeAllowedRequest = mutationCalls;
+      const allowed = await httpReq(baseUrl, "POST", path);
+      assert.equal(allowed.status, 200, `${path} must remain available when session deletion is enabled`);
+      assert.equal(mutationCalls, callsBeforeAllowedRequest + 1);
     }
   });
 });

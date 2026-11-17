@@ -611,7 +611,8 @@ export const accountCapabilityMiddleware: RequestHandler = async (req: any, res,
     (req.method === "DELETE" && /^\/api\/sessions\/[^/]+(?:\/(?:permanent))?$/.test(path)) ||
     (req.method === "POST" && (
       path === "/api/sessions/bulk/delete" ||
-      /^\/api\/sessions\/[^/]+\/restore$/.test(path)
+      /^\/api\/sessions\/[^/]+\/restore$/.test(path) ||
+      /^\/api\/sessions\/[^/]+\/reset-to-photos\/?$/i.test(path)
     ))
   ) capability = "session_delete";
   else if (path.includes("/export")) capability = "exports";
