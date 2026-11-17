@@ -1,0 +1,37 @@
+{
+  "claim": "native-1217-admin-analytics-read-errors",
+  "title": "Expose Admin Analytics Failures",
+  "scope": "Repair the existing Admin overview, AI usage, page views, and recent feedback reads so each distinguishes loading, a successful empty or populated response, and request failure. Add clear per-read retry controls that indicate in-progress retries and never present unavailable data as zero, blank, or an empty feedback list. Extend the existing owner Admin browser coverage for transient server/network failures, retry success, and valid empty responses. Preserve server-side administrator authorization and analytics telemetry unchanged; do not change collection, retention, aggregation, authorization policy, events, exports, user management, or storage operations.",
+  "tier": "test-heavy",
+  "why": "The required Admin failure, retry, and empty-versus-error behavior is browser-visible and the test-heavy tier is the only registered tier that runs the browser suite.",
+  "coverage": "docs/validation/manifest.json test-heavy includes browser-tests via scripts/run-browser-tests.mjs and typecheck within a bounded 1020000 ms workload; playwright.config.ts discovers tests/settings-admin-account-management.spec.ts.",
+  "approval": {
+    "reference": "Assigned native task 1217 in the active conversation; this is association metadata, not a Unified task ID.",
+    "direction": "Expose Admin analytics read failures and retries for the overview, AI usage, page views, and recent feedback, with browser regression coverage.",
+    "applicability": "The unchanged scope and test-heavy validation tier specified by the assigned task."
+  },
+  "ignoredBaselines": [],
+  "ownedBaselines": [],
+  "assertions": [
+    {
+      "requirement": "R1 each analytics read reports failure and retries",
+      "check": "Fail the first summary, AI usage, page views, and feedback requests; assert each surface shows its own readable error and enabled retry action, feedback does not show its successful-empty message, and each retry indicates pending work before rendering the successful response."
+    },
+    {
+      "requirement": "R2 success remains distinct from failure",
+      "check": "After retry, return valid zero/empty results for analytics and feedback and assert their successful empty states; also return populated analytics results and feedback and assert the data renders instead of the prior error state."
+    },
+    {
+      "requirement": "R3 protected boundary remains unchanged",
+      "check": "Keep the changes client-side and in the existing Admin browser spec; inspect the diff to confirm server authorization, analytics collection, and telemetry routes were not modified."
+    }
+  ],
+  "regression": {
+    "form": "normal",
+    "material": true,
+    "rationale": "Admin reporting and feedback currently conflate failed reads with missing or empty data, which can mislead operational decisions during outages.",
+    "covers": "A failed summary, AI usage, page-view, or feedback read being shown as blank, zero, or valid empty data, or remaining unrecoverable from the Admin surface.",
+    "testLocation": "tests/settings-admin-account-management.spec.ts — analytics read failures, retry, and empty states",
+    "assertion": "For each analytics endpoint, inject a transient failure and assert a visible per-surface error and retry; assert failed feedback never shows its empty copy. Retry to successful empty and populated responses, verify accurate empty/data rendering and pending feedback while retrying, and confirm errors clear."
+  }
+}

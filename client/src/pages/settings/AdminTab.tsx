@@ -14,7 +14,7 @@ import { apiRequest, queryClient } from "@/lib/queryClient";
 import { USER_CAPABILITIES, type UserCapability } from "@shared/models/auth";
 import { fetchAdminResource, isRetryableOwnerFailure } from "./admin-utils";
 import SharedWireCatalogs from "./SharedWireCatalogs";
-import { useState } from "react";
+import { useEffect, useState, type ReactNode } from "react";
 import { useQuery, useMutation } from "@tanstack/react-query";
 import { useToast } from "@/hooks/use-toast";
 import {
@@ -41,6 +41,70 @@ function formatAdminBytes(b: number) {
   if (b < 1024 * 1024) return `${(b / 1024).toFixed(1)} KB`;
   if (b < 1024 * 1024 * 1024) return `${(b / (1024 * 1024)).toFixed(2)} MB`;
   return `${(b / (1024 * 1024 * 1024)).toFixed(2)} GB`;
+}
+
+function AdminReadState({
+  testId,
+  label,
+  isLoading,
+  isError,
+  isFetching,
+  onRetry,
+  children,
+}: {
+  testId: string;
+  label: string;
+  isLoading: boolean;
+  isError: boolean;
+  isFetching: boolean;
+  onRetry: () => void;
+  children: ReactNode;
+}) {
+  const [retryRequested, setRetryRequested] = useState(false);
+  const isRetrying = retryRequested && isFetching;
+
+  useEffect(() => {
+    if (!isFetching) setRetryRequested(false);
+  }, [isFetching]);
+
+  if (isError || isRetrying) {
+    return (
+      <div
+        className="flex items-center justify-between gap-3 rounded-md border border-destructive/40 bg-destructive/5 p-3 text-sm"
+        role={isRetrying ? "status" : "alert"}
+        data-testid={`${testId}-${isRetrying ? "retrying" : "error"}`}
+      >
+        <span>
+          {isRetrying
+            ? `Retrying ${label}…`
+            : `We couldn’t load ${label}. Check your connection and try again.`}
+        </span>
+        <Button
+          size="sm"
+          variant="outline"
+          className="shrink-0"
+          onClick={() => {
+            setRetryRequested(true);
+            onRetry();
+          }}
+          disabled={isFetching}
+          data-testid={`button-retry-${testId}`}
+        >
+          {isRetrying ? <><Loader2 className="h-4 w-4 animate-spin" /> Retrying…</> : "Retry"}
+        </Button>
+      </div>
+    );
+  }
+
+  if (isLoading) {
+    return (
+      <div className="flex items-center gap-2 text-sm text-muted-foreground" role="status" data-testid={`${testId}-loading`}>
+        <Loader2 className="h-4 w-4 animate-spin" /> Loading {label}...
+      </div>
+    );
+  }
+
+  return <>{children}</>;
 }
 
 export default function AdminTab(props: AdminTabProps) {
@@ -156,7 +220,13 @@ export default function AdminTab(props: AdminTabProps) {
   });
 
 
-  const { data: adminSummary } = useQuery<{
+  const {
+    data: adminSummary,
+    isLoading: adminSummaryLoading,
+    isError: adminSummaryError,
+    isFetching: adminSummaryFetching,
+    refetch: refetchAdminSummary,
+  } = useQuery<{
     totalUsers: number;
     newUsersWeek: number;
     newUsersMonth: number;
@@ -176,7 +246,13 @@ export default function AdminTab(props: AdminTabProps) {
   });
 
 
-  const { data: aiUsageData } = useQuery<{
+  const {
+    data: aiUsageData,
+    isLoading: aiUsageLoading,
+    isError: aiUsageError,
+    isFetching: aiUsageFetching,
+    refetch: refetchAiUsage,
+  } = useQuery<{
     totalRequests: number;
     totalPromptTokens: number;
     totalCompletionTokens: number;
@@ -218,7 +294,13 @@ export default function AdminTab(props: AdminTabProps) {
   });
 
 
-  const { data: pageViewData } = useQuery<{
+  const {
+    data: pageViewData,
+    isLoading: pageViewLoading,
+    isError: pageViewError,
+    isFetching: pageViewFetching,
+    refetch: refetchPageViews,
+  } = useQuery<{
     totalViews: number;
     uniqueVisitorsToday: number;
     byPath: Array<{ path: string; views: number }>;
@@ -236,7 +318,13 @@ export default function AdminTab(props: AdminTabProps) {
   });
 
 
-  const { data: adminFeedback } = useQuery<Array<{
+  const {
+    data: adminFeedback,
+    isLoading: adminFeedbackLoading,
+    isError: adminFeedbackError,
+    isFetching: adminFeedbackFetching,
+    refetch: refetchAdminFeedback,
+  } = useQuery<Array<{
     id: number;
     topic: string;
     message: string;
@@ -537,22 +625,31 @@ export default function AdminTab(props: AdminTabProps) {
                   <CardTitle className="text-base">Recent Feedback</CardTitle>
                 </CardHeader>
                 <CardContent>
-                      {!adminFeedback?.length ? (
-                    <p className="text-sm text-muted-foreground">No feedback received in the retained window.</p>
-                  ) : (
-                    <div className="space-y-2" role="table" aria-label="Recent feedback">
-                      {adminFeedback.slice(0, 20).map((item: any) => (
-                        <div key={item.id} className="rounded-md border p-2 text-sm" role="row">
-                          <div className="flex items-center justify-between gap-2">
-                            <span className="font-medium">{item.topic.replaceAll("_", " ")}</span>
-                            <Badge variant="outline">{item.status}</Badge>
+                  <AdminReadState
+                    testId="admin-feedback"
+                    label="recent feedback"
+                    isLoading={adminFeedbackLoading}
+                    isError={adminFeedbackError}
+                    isFetching={adminFeedbackFetching}
+                    onRetry={() => void refetchAdminFeedback()}
+                  >
+                    {!adminFeedback?.length ? (
+                      <p className="text-sm text-muted-foreground" data-testid="admin-feedback-empty">No feedback received in the retained window.</p>
+                    ) : (
+                      <div className="space-y-2" role="table" aria-label="Recent feedback">
+                        {adminFeedback.slice(0, 20).map((item: any) => (
+                          <div key={item.id} className="rounded-md border p-2 text-sm" role="row">
+                            <div className="flex items-center justify-between gap-2">
+                              <span className="font-medium">{item.topic.replaceAll("_", " ")}</span>
+                              <Badge variant="outline">{item.status}</Badge>
+                            </div>
+                            <p className="mt-1 text-muted-foreground break-words">{item.message}</p>
+                            {item.page && <p className="mt-1 text-xs text-muted-foreground">{item.page}</p>}
                           </div>
-                          <p className="mt-1 text-muted-foreground break-words">{item.message}</p>
-                          {item.page && <p className="mt-1 text-xs text-muted-foreground">{item.page}</p>}
-                        </div>
-                      ))}
-                    </div>
-                  )}
+                        ))}
+                      </div>
+                    )}
+                  </AdminReadState>
                 </CardContent>
               </Card>
 
@@ -1242,6 +1339,14 @@ export default function AdminTab(props: AdminTabProps) {
                   </CardTitle>
                 </CardHeader>
                 <CardContent className="px-4 pb-4">
+                  <AdminReadState
+                    testId="admin-summary"
+                    label="the Admin overview"
+                    isLoading={adminSummaryLoading}
+                    isError={adminSummaryError}
+                    isFetching={adminSummaryFetching}
+                    onRetry={() => void refetchAdminSummary()}
+                  >
                   <div className="grid grid-cols-2 sm:grid-cols-3 gap-3">
                     {[
                       { label: "Total Users", value: adminSummary?.totalUsers, sub: `+${adminSummary?.newUsersWeek ?? 0} this week` },
@@ -1259,6 +1364,12 @@ export default function AdminTab(props: AdminTabProps) {
                       </div>
                     ))}
                   </div>
+                  {adminSummary && Object.values(adminSummary).every((value) => value === 0) && (
+                    <p className="mt-3 text-xs text-muted-foreground text-center" data-testid="admin-summary-empty">
+                      No overview activity recorded yet.
+                    </p>
+                  )}
+                  </AdminReadState>
                 </CardContent>
               </Card>
 
@@ -1271,6 +1382,14 @@ export default function AdminTab(props: AdminTabProps) {
                   </CardTitle>
                 </CardHeader>
                 <CardContent className="px-4 pb-4 space-y-4">
+                  <AdminReadState
+                    testId="admin-ai-usage"
+                    label="AI usage"
+                    isLoading={aiUsageLoading}
+                    isError={aiUsageError}
+                    isFetching={aiUsageFetching}
+                    onRetry={() => void refetchAiUsage()}
+                  >
                   <div className="grid grid-cols-3 gap-3">
                     {[
                       { label: "Total Calls", value: aiUsageData?.totalRequests },
@@ -1342,8 +1461,9 @@ export default function AdminTab(props: AdminTabProps) {
                   )}
 
                   {aiUsageData && aiUsageData.totalRequests === 0 && (
-                    <p className="text-xs text-muted-foreground text-center py-2">No AI calls recorded yet. Usage will appear here after label scans or chat sessions.</p>
+                    <p className="text-xs text-muted-foreground text-center py-2" data-testid="admin-ai-usage-empty">No AI calls recorded yet. Usage will appear here after label scans or chat sessions.</p>
                   )}
+                  </AdminReadState>
                 </CardContent>
               </Card>
 
@@ -1356,6 +1476,14 @@ export default function AdminTab(props: AdminTabProps) {
                   </CardTitle>
                 </CardHeader>
                 <CardContent className="px-4 pb-4 space-y-4">
+                  <AdminReadState
+                    testId="admin-page-views"
+                    label="page views"
+                    isLoading={pageViewLoading}
+                    isError={pageViewError}
+                    isFetching={pageViewFetching}
+                    onRetry={() => void refetchPageViews()}
+                  >
                   <div className="grid grid-cols-2 gap-3">
                     {[
                       { label: "Views (30d)", value: pageViewData?.totalViews },
@@ -1402,8 +1530,9 @@ export default function AdminTab(props: AdminTabProps) {
                   )}
 
                   {pageViewData && pageViewData.totalViews === 0 && (
-                    <p className="text-xs text-muted-foreground text-center py-2">No page views recorded yet. Views will appear here as users navigate the app.</p>
+                    <p className="text-xs text-muted-foreground text-center py-2" data-testid="admin-page-views-empty">No page views recorded yet. Views will appear here as users navigate the app.</p>
                   )}
+                  </AdminReadState>
                 </CardContent>
               </Card>
 

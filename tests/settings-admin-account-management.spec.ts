@@ -70,6 +70,167 @@ test.describe("owner account-management loading", () => {
   });
 });
 
+test("shows analytics read failures and recovers each surface on retry", async ({ page }) => {
+  await mockOwnerAuth(page);
+  await page.route("**/api/admin/users", async (route) => {
+    await fulfillJson(route, [ownerUser]);
+  });
+  await page.route("**/api/admin/rejected-users/count", async (route) => {
+    await fulfillJson(route, { count: 0 });
+  });
+  await page.route("**/api/admin/ai-health", async (route) => {
+    await fulfillJson(route, { configured: false, availability: "unknown", models: [] });
+  });
+
+  const responses: Record<string, unknown> = {
+    "/api/admin/summary": {
+      totalUsers: 4,
+      newUsersWeek: 1,
+      newUsersMonth: 2,
+      totalSessions: 3,
+      totalEntries: 8,
+      totalPhotos: 5,
+    },
+    "/api/admin/ai-usage": {
+      totalRequests: 2,
+      totalPromptTokens: 11,
+      totalCompletionTokens: 7,
+      byFeature: [{ feature: "chat", requests: 2, promptTokens: 11, completionTokens: 7 }],
+      byUser: [{ userId: "admin-user", displayName: "Admin User", requests: 2, tokens: 18 }],
+      dailyTrend: [],
+    },
+    "/api/admin/page-views": {
+      totalViews: 6,
+      uniqueVisitorsToday: 3,
+      byPath: [{ path: "/settings", views: 6 }],
+      dailyTrend: [],
+    },
+    "/api/admin/feedback": [{
+      id: 1,
+      topic: "bug_report",
+      message: "Feedback loaded after retry",
+      page: "/settings",
+      status: "new",
+      createdAt: "2026-01-01T00:00:00.000Z",
+    }],
+  };
+  const surfaces = [
+    { path: "/api/admin/summary", testId: "admin-summary", buttonId: "button-retry-admin-summary" },
+    { path: "/api/admin/ai-usage", testId: "admin-ai-usage", buttonId: "button-retry-admin-ai-usage" },
+    { path: "/api/admin/page-views", testId: "admin-page-views", buttonId: "button-retry-admin-page-views" },
+    { path: "/api/admin/feedback", testId: "admin-feedback", buttonId: "button-retry-admin-feedback" },
+  ];
+  let releaseInitialFailures!: () => void;
+  const initialFailureGate = new Promise<void>((resolve) => {
+    releaseInitialFailures = resolve;
+  });
+  const requestCounts = new Map<string, number>();
+  for (const surface of surfaces) {
+    await page.route(`**${surface.path}`, async (route) => {
+      const requestCount = (requestCounts.get(surface.path) ?? 0) + 1;
+      requestCounts.set(surface.path, requestCount);
+      if (requestCount === 1) {
+        await initialFailureGate;
+        if (surface.path === "/api/admin/page-views") {
+          await route.abort("failed");
+        } else {
+          await fulfillJson(route, { message: "temporary failure" }, 503);
+        }
+        return;
+      }
+      await new Promise((resolve) => setTimeout(resolve, 400));
+      await fulfillJson(route, responses[surface.path]);
+    });
+  }
+
+  await page.goto("/settings#admin");
+  await Promise.all(surfaces.map((surface) =>
+    expect(page.getByTestId(`${surface.testId}-loading`)).toBeVisible(),
+  ));
+  releaseInitialFailures();
+  await Promise.all(surfaces.map((surface) =>
+    expect(page.getByTestId(`${surface.testId}-error`)).toBeVisible(),
+  ));
+  await expect(page.getByTestId("admin-feedback-empty")).toHaveCount(0);
+
+  for (const surface of surfaces) {
+    const retryButton = page.getByTestId(surface.buttonId);
+    await retryButton.click();
+    await expect(retryButton).toHaveText("Retrying…");
+    await expect(page.getByTestId(`${surface.testId}-retrying`)).toBeVisible();
+  }
+
+  for (const surface of surfaces) {
+    await expect(page.getByTestId(`${surface.testId}-error`)).toHaveCount(0);
+    await expect(page.getByTestId(`${surface.testId}-retrying`)).toHaveCount(0);
+  }
+  await expect(page.getByTestId("admin-stat-total-users")).toHaveText("4");
+  await expect(page.getByTestId("ai-stat-total-calls")).toHaveText("2");
+  await expect(page.getByTestId("pv-stat-views-(30d)")).toHaveText("6");
+  await expect(page.getByText("Feedback loaded after retry")).toBeVisible();
+  await expect(page.getByTestId("admin-feedback-empty")).toHaveCount(0);
+});
+
+test("shows successful empty states for analytics and feedback reads", async ({ page }) => {
+  await mockOwnerAuth(page);
+  await page.route("**/api/admin/users", async (route) => {
+    await fulfillJson(route, [ownerUser]);
+  });
+  await page.route("**/api/admin/rejected-users/count", async (route) => {
+    await fulfillJson(route, { count: 0 });
+  });
+  await page.route("**/api/admin/ai-health", async (route) => {
+    await fulfillJson(route, { configured: false, availability: "unknown", models: [] });
+  });
+  await page.route("**/api/admin/summary", async (route) => {
+    await fulfillJson(route, {
+      totalUsers: 0,
+      newUsersWeek: 0,
+      newUsersMonth: 0,
+      totalSessions: 0,
+      totalEntries: 0,
+      totalPhotos: 0,
+    });
+  });
+  await page.route("**/api/admin/ai-usage", async (route) => {
+    await fulfillJson(route, {
+      totalRequests: 0,
+      totalPromptTokens: 0,
+      totalCompletionTokens: 0,
+      byFeature: [],
+      byUser: [],
+      dailyTrend: [],
+    });
+  });
+  await page.route("**/api/admin/page-views", async (route) => {
+    await fulfillJson(route, {
+      totalViews: 0,
+      uniqueVisitorsToday: 0,
+      byPath: [],
+      dailyTrend: [],
+    });
+  });
+  await page.route("**/api/admin/feedback", async (route) => {
+    await fulfillJson(route, []);
+  });
+
+  await page.goto("/settings#admin");
+  for (const testId of [
+    "admin-summary-empty",
+    "admin-ai-usage-empty",
+    "admin-page-views-empty",
+    "admin-feedback-empty",
+  ]) {
+    await expect(page.getByTestId(testId)).toBeVisible();
+  }
+  for (const testId of ["admin-summary", "admin-ai-usage", "admin-page-views", "admin-feedback"]) {
+    await expect(page.getByTestId(`${testId}-error`)).toHaveCount(0);
+  }
+  await expect(page.getByTestId("admin-stat-total-users")).toHaveText("0");
+  await expect(page.getByTestId("ai-stat-total-calls")).toHaveText("0");
+  await expect(page.getByTestId("pv-stat-views-(30d)")).toHaveText("0");
+});
+
 test("keeps block-list confirmation accurate when its count request fails", async ({ page }) => {
   await mockOwnerAuth(page);
   let countRequestCount = 0;
