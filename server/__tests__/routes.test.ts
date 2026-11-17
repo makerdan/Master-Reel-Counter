@@ -830,13 +830,20 @@ test("approval transitions — persisted state and mounted HTTP boundaries", { t
   // Hold an uncommitted competing write while the HTTP handler reads the old
   // committed row. Observe its database lock wait before committing the writer.
   // This reproduces the stale-read window deterministically, not by a sleep.
-  const withInterveningWrite = async (update: string) => {
+  const withInterveningWrite = async (
+    update: string,
+    requestOptions: { path?: string; method?: string; body?: unknown } = {},
+  ) => {
     const writer = await isolatedPool!.connect();
     let pending: ReturnType<typeof request> | undefined;
     try {
       await writer.query("BEGIN");
       await writer.query(update);
-      pending = request(approvalPath);
+      pending = request(
+        requestOptions.path ?? approvalPath,
+        requestOptions.method ?? "PATCH",
+        requestOptions.body ?? { approved: true },
+      );
       let waiting = false;
       const deadline = Date.now() + 5000;
       while (Date.now() < deadline) {
@@ -875,6 +882,41 @@ test("approval transitions — persisted state and mounted HTTP boundaries", { t
     const after = await readTarget();
     assert.deepEqual(after, { ...before, approved: false, rejected: true });
     assert.deepEqual(events.slice(), []);
+  });
+  await t.test("R2 approval removal after a capability grant clears stale grants", async () => {
+    await isolatedPool!.query(
+      "UPDATE users SET approved = true, rejected = false, capabilities = $1::jsonb WHERE id = 'target'",
+      [JSON.stringify({ ...RESTRICTED_USER_CAPABILITIES, exports: false })],
+    );
+    events.length = 0;
+    const response = await withInterveningWrite(
+      `UPDATE users SET capabilities = capabilities || '{"exports":true}'::jsonb WHERE id = 'target'`,
+      { body: { approved: false } },
+    );
+    assert.equal(response.status, 200);
+    const after = await readTarget();
+    assert.equal(after.approved, false);
+    assert.equal(after.rejected, false);
+    assert.deepEqual(after.capabilities, RESTRICTED_USER_CAPABILITIES);
+    assert.deepEqual(events.slice(), [["target", "approval_removed"]]);
+  });
+  await t.test("R2 rejection preserves a concurrent capability reduction", async () => {
+    await isolatedPool!.query(
+      "UPDATE users SET approved = true, rejected = false, capabilities = $1::jsonb WHERE id = 'target'",
+      [JSON.stringify({ ...RESTRICTED_USER_CAPABILITIES, exports: true })],
+    );
+    events.length = 0;
+    const response = await withInterveningWrite(
+      `UPDATE users SET capabilities = capabilities || '{"exports":false}'::jsonb WHERE id = 'target'`,
+      { path: "/api/admin/users/target", method: "DELETE", body: {} },
+    );
+    assert.equal(response.status, 200);
+    const after = await readTarget();
+    assert.equal(after.approved, false);
+    assert.equal(after.rejected, true);
+    assert.deepEqual(after.capabilities, RESTRICTED_USER_CAPABILITIES);
+    assert.deepEqual(events.slice(), [["target", "account_rejected"]]);
+    await isolatedPool!.query("UPDATE users SET approved = true, rejected = false WHERE id = 'target'");
   });
 
   const capabilityPath = "/api/admin/users/target/capabilities";
@@ -929,6 +971,70 @@ test("approval transitions — persisted state and mounted HTTP boundaries", { t
         release();
         authStorage.getUser = getUser;
       }
+    }
+  });
+
+  await t.test("capability R1 same-key concurrent updates finish in serialized response order", async () => {
+    await isolated.setUserCapabilities("target", {
+      ...RESTRICTED_USER_CAPABILITIES, exports: false,
+    });
+    const originalGetUser = authStorage.getUser;
+    const originalSetCapabilities = authStorage.setUserCapabilities;
+    const snapshots: unknown[] = [];
+    let firstAtStorage!: () => void;
+    let secondAtStorage!: () => void;
+    let releaseFirst!: () => void;
+    let releaseSecond!: () => void;
+    const firstReached = new Promise<void>((resolve) => { firstAtStorage = resolve; });
+    const secondReached = new Promise<void>((resolve) => { secondAtStorage = resolve; });
+    const firstGate = new Promise<void>((resolve) => { releaseFirst = resolve; });
+    const secondGate = new Promise<void>((resolve) => { releaseSecond = resolve; });
+    authStorage.getUser = async (id) => {
+      const user = await originalGetUser.call(authStorage, id);
+      if (id === "target") snapshots.push(user?.capabilities);
+      return user;
+    };
+    authStorage.setUserCapabilities = async (id, patch) => {
+      if (patch.exports === true) {
+        firstAtStorage();
+        await firstGate;
+      } else {
+        secondAtStorage();
+        await secondGate;
+      }
+      return originalSetCapabilities.call(authStorage, id, patch);
+    };
+    let first: ReturnType<typeof request> | undefined;
+    let second: ReturnType<typeof request> | undefined;
+    try {
+      first = request(capabilityPath, "PATCH", { exports: true });
+      await firstReached;
+      second = request(capabilityPath, "PATCH", { exports: false }, "second-admin");
+      await secondReached;
+      assert.deepEqual(snapshots, [
+        { ...RESTRICTED_USER_CAPABILITIES, exports: false },
+        { ...RESTRICTED_USER_CAPABILITIES, exports: false },
+      ], "both HTTP requests must have read the same stale capability state");
+      releaseFirst();
+      const firstResponse = await first;
+      assert.equal(firstResponse.status, 200);
+      assert.equal(firstResponse.body.capabilities.exports, true);
+      releaseSecond();
+      const secondResponse = await second;
+      assert.equal(secondResponse.status, 200);
+      assert.equal(secondResponse.body.capabilities.exports, false);
+      assert.equal((await readTarget()).capabilities.exports, false,
+        "the second serialized same-key write must win without applying its stale route snapshot");
+      assert.deepEqual(events.slice(-2), [
+        ["target", "capabilities_changed"], ["target", "capabilities_changed"],
+      ]);
+    } finally {
+      releaseFirst();
+      releaseSecond();
+      authStorage.getUser = originalGetUser;
+      authStorage.setUserCapabilities = originalSetCapabilities;
+      if (first) await first;
+      if (second) await second;
     }
   });
 
@@ -996,6 +1102,79 @@ test("approval transitions — persisted state and mounted HTTP boundaries", { t
       }
     }
   });
+
+  await isolated.createUserForClerkIdentity({ id: "target", approved: true }, "target");
+  await t.test("capability R3 lock timeout rolls back and a later update succeeds", async () => {
+    const timeoutPool = new pg.Pool({
+      connectionString: process.env.DATABASE_URL,
+      options: `-c search_path=${schema} -c statement_timeout=10000 -c lock_timeout=250`,
+      application_name: `${schema}_timeout`,
+      connectionTimeoutMillis: 5000,
+    });
+    const timeoutStorage = new AuthStorage(drizzle(timeoutPool, { schema: databaseSchema }));
+    const originalSetCapabilities = authStorage.setUserCapabilities;
+    const writer = await isolatedPool!.connect();
+    let inTransaction = false;
+    try {
+      authStorage.setUserCapabilities = timeoutStorage.setUserCapabilities.bind(timeoutStorage);
+      const before = await readTarget();
+      events.length = 0;
+      await writer.query("BEGIN");
+      inTransaction = true;
+      await writer.query("UPDATE users SET first_name = 'lock-holder' WHERE id = 'target'");
+      const timedOut = await request(capabilityPath, "PATCH", { exports: true });
+      assert.equal(timedOut.status, 500);
+      assert.deepEqual(await readTarget(), before, "the timed-out update must leave the row unchanged");
+      assert.deepEqual(events.slice(), [], "a timed-out update must emit no authorization event");
+
+      await writer.query("ROLLBACK");
+      inTransaction = false;
+      const recovered = await request(capabilityPath, "PATCH", { exports: true });
+      assert.equal(recovered.status, 200, "a valid update must succeed after the lock is released");
+      assert.equal((await readTarget()).capabilities.exports, true);
+      assert.deepEqual(events.slice(), [["target", "capabilities_changed"]]);
+    } finally {
+      if (inTransaction) await writer.query("ROLLBACK");
+      writer.release();
+      authStorage.setUserCapabilities = originalSetCapabilities;
+      await timeoutPool.end();
+    }
+  });
+
+  await t.test("capability R3 database update failure rolls back and releases the row lock", async () => {
+    await isolated.setUserCapabilities("target", {
+      ...RESTRICTED_USER_CAPABILITIES, exports: false,
+    });
+    await setup.query(`
+      CREATE FUNCTION "${schema}".reject_user_update()
+      RETURNS trigger LANGUAGE plpgsql AS $$
+      BEGIN
+        RAISE EXCEPTION 'injected auth user update failure';
+      END
+      $$
+    `);
+    await setup.query(`
+      CREATE TRIGGER reject_user_update
+      BEFORE UPDATE ON "${schema}".users
+      FOR EACH ROW EXECUTE FUNCTION "${schema}".reject_user_update()
+    `);
+    const before = await readTarget();
+    events.length = 0;
+    try {
+      const failed = await request(capabilityPath, "PATCH", { exports: true });
+      assert.equal(failed.status, 500);
+      assert.deepEqual(await readTarget(), before, "a failed update must roll back all row changes");
+      assert.deepEqual(events.slice(), [], "a failed update must emit no authorization event");
+    } finally {
+      await setup.query(`DROP TRIGGER reject_user_update ON "${schema}".users`);
+      await setup.query(`DROP FUNCTION "${schema}".reject_user_update()`);
+    }
+    const recovered = await request(capabilityPath, "PATCH", { exports: true });
+    assert.equal(recovered.status, 200, "a later update must succeed after transaction rollback");
+    assert.equal((await readTarget()).capabilities.exports, true);
+    assert.deepEqual(events.slice(), [["target", "capabilities_changed"]]);
+  });
+
   const resetAdmins = async () => {
     // Every write in these cases is restricted to the disposable schema.
     await isolatedPool!.query("DELETE FROM users");
@@ -3569,6 +3748,8 @@ test("production upload routes validate image content before all persistence and
     objects.set("previous-logo.png", Buffer.from("old logo"));
     assert.equal(directUploadCount, 4, "four setup uploads succeeded");
     assert.equal(intents.length, directUploadCount, "four successful setup uploads each create an intent");
+    const directUploadCountBeforeLoop = directUploadCount;
+    const intentCountBeforeDirectUploadLoop = intents.length;
     for (const image of validImages) {
       const direct = await postImage("/api/uploads/direct", image.bytes, image.contentType, "not-the-real-type.svg");
       assert.equal(direct.status, 200);
@@ -3580,8 +3761,8 @@ test("production upload routes validate image content before all persistence and
       assert.deepEqual(writes.at(-1)?.bytes, image.bytes, "direct uploads keep original bytes");
       assert.equal(writes.at(-1)?.contentType, image.contentType);
       assert.equal(
-        intents.length,
-        directUploadCount,
+        intents.length - intentCountBeforeDirectUploadLoop,
+        directUploadCount - directUploadCountBeforeLoop,
         "each stored direct photo gets an intent",
       );
 
