@@ -14,8 +14,11 @@ import {
   expect,
   createSessionViaApi,
   createEntryViaApi,
+  uploadTestPhoto,
 } from "./fixtures";
+import type { APIRequestContext } from "@playwright/test";
 import { createLinkedFootageEntry, readFootagePair, dismissWelcome } from "./footage-helpers";
+import { inflateSync } from "node:zlib";
 
 function readPdfInternalLinks(buffer: Buffer) {
   const source = buffer.toString("latin1");
@@ -26,15 +29,32 @@ function readPdfInternalLinks(buffer: Buffer) {
 
   const destinations = new Map<string, number>();
   for (const object of objects.values()) {
-    for (const match of object.matchAll(/\((location-(?:entry|section)-[^()]*)\)\s*\[\s*(\d+)\s+0\s+R/g)) {
+    for (const match of object.matchAll(/\((location-(?:entry|section)-[^()]*|flagged-reels)\)\s*\[\s*(\d+)\s+0\s+R/g)) {
       destinations.set(match[1], Number(match[2]));
     }
   }
 
   const linkTargetsByPage = new Map<number, string[]>();
   const linkAnnotationsByPage = new Map<number, { destination: string; rect: number[] }[]>();
+  const pageTextById = new Map<number, string>();
   for (const [pageId, page] of objects) {
     if (!/\/Type\s*\/Page\b/.test(page)) continue;
+    const contentId = Number(page.match(/\/Contents\s+(\d+)\s+0\s+R/)?.[1]);
+    const contentObject = objects.get(contentId) || "";
+    const streamStart = contentObject.match(/stream\r?\n/);
+    const streamLength = Number(contentObject.match(/\/Length\s+(\d+)/)?.[1]);
+    if (streamStart?.index !== undefined && Number.isInteger(streamLength) && streamLength >= 0) {
+      const bytesStart = streamStart.index + streamStart[0].length;
+      let content = Buffer.from(contentObject.slice(bytesStart, bytesStart + streamLength), "latin1");
+      if (/\/Filter\s*\/FlateDecode\b/.test(contentObject.slice(0, streamStart.index))) {
+        content = inflateSync(content);
+      }
+      const textRuns = [...content.toString("latin1").matchAll(/\[([^\]]*)\]\s*TJ/g)]
+        .map(([, run]) => [...run.matchAll(/<([0-9a-f]+)>/gi)]
+          .map(([, hex]) => Buffer.from(hex, "hex").toString("latin1"))
+          .join(""));
+      pageTextById.set(pageId, textRuns.join("\n"));
+    }
     const annots = page.match(/\/Annots\s*\[([\s\S]*?)\]/)?.[1] || "";
     for (const annotMatch of annots.matchAll(/(\d+)\s+0\s+R/g)) {
       const annotation = objects.get(Number(annotMatch[1])) || "";
@@ -55,7 +75,27 @@ function readPdfInternalLinks(buffer: Buffer) {
       linkAnnotationsByPage.set(pageId, pageAnnotations);
     }
   }
-  return { objects, destinations, linkTargetsByPage, linkAnnotationsByPage };
+  return { objects, destinations, linkTargetsByPage, linkAnnotationsByPage, pageTextById };
+}
+
+async function exportPdf(request: APIRequestContext, sessionId: number) {
+  const startResponse = await request.post(`/api/sessions/${sessionId}/export/pdf/start`);
+  expect(startResponse.ok(), await startResponse.text()).toBe(true);
+  const { jobId } = await startResponse.json() as { jobId: string };
+  const generateResponse = await request.get(
+    `/api/sessions/${sessionId}/export/pdf?jobId=${encodeURIComponent(jobId)}&quality=standard`,
+  );
+  expect(generateResponse.ok(), await generateResponse.text()).toBe(true);
+
+  await expect.poll(async () => {
+    const response = await request.get(`/api/sessions/${sessionId}/export/pdf/progress/${jobId}`);
+    if (!response.ok()) return false;
+    return (await response.json()).complete;
+  }, { timeout: 90_000 }).toBe(true);
+
+  const pdfResponse = await request.get(`/api/sessions/${sessionId}/export/pdf/download/${jobId}`);
+  expect(pdfResponse.ok(), await pdfResponse.text()).toBe(true);
+  return readPdfInternalLinks(await pdfResponse.body());
 }
 
 test("multi-reel workbook total agrees with persisted entries and Final Results after partial edits", async ({ page, request }) => {
@@ -259,6 +299,95 @@ test.describe("export checks @export", () => {
     const { statSync } = await import("fs");
     const { size } = statSync(path!);
     expect(size, "Downloaded PDF file must be non-empty").toBeGreaterThan(0);
+  });
+
+  test("PDF table of contents links to the first rendered page for photo and photo-less sections", async ({
+    request,
+    cleanupIds,
+  }) => {
+    test.setTimeout(120_000);
+    const session = await createSessionViaApi(request, `PDF table of contents links ${Date.now()}`);
+    cleanupIds.push(session.id);
+    await createLinkedFootageEntry(request, session.id);
+    await createEntryViaApi(request, session.id, {
+      aisle: "A",
+      section: "2",
+      reelTag: "PDF-TOC-PHOTOLESS",
+    });
+
+    const pdf = await exportPdf(request, session.id);
+    const sectionDestination = (aisle: string, section: string) =>
+      `location-section-${encodeURIComponent(JSON.stringify([aisle, section]))}`;
+    const expectedTargets = [
+      sectionDestination("A", "1"),
+      sectionDestination("A", "2"),
+    ];
+    expect(
+      [...pdf.linkTargetsByPage.values()].some((targets) =>
+        expectedTargets.every((target) => targets.includes(target)),
+      ),
+      "A table-of-contents page should link to both section destinations",
+    ).toBe(true);
+    for (const [section, destination] of [["1", expectedTargets[0]], ["2", expectedTargets[1]]] as const) {
+      const destinationPage = pdf.destinations.get(destination);
+      expect(destinationPage, `Section ${section} destination must exist`).toBeDefined();
+      const pageText = pdf.pageTextById.get(destinationPage!);
+      expect(pageText, `Section ${section} destination must point to a rendered page`).toBeDefined();
+      expect(pageText).toContain("Aisle A");
+      expect(pageText).toContain(`Section ${section}`);
+    }
+  });
+
+  test("PDF flagged-reels note links to the first flagged page in a multi-page section", async ({
+    request,
+    cleanupIds,
+  }) => {
+    test.setTimeout(180_000);
+    const session = await createSessionViaApi(request, `PDF flagged destinations ${Date.now()}`);
+    cleanupIds.push(session.id);
+
+    for (let index = 1; index <= 5; index++) {
+      const photo = await uploadTestPhoto(request, session.id);
+      const pinResponse = await request.post(`/api/photos/${photo.id}/pins`, {
+        data: {
+          label: String(index),
+          xPercent: 50,
+          yPercent: 50,
+          reelCount: 1,
+          wireDetails: `PDF-FLAGGED-${index}`,
+        },
+      });
+      expect(pinResponse.ok(), await pinResponse.text()).toBe(true);
+      const pin = await pinResponse.json() as { id: number };
+      const flagResponse = await request.patch(`/api/pins/${pin.id}/flag`, {
+        data: { flagged: true, flagReason: `PDF flagged page ${index}` },
+      });
+      expect(flagResponse.ok(), await flagResponse.text()).toBe(true);
+    }
+    const flaggedPinsResponse = await request.get(`/api/sessions/${session.id}/flagged-pins`);
+    expect(flaggedPinsResponse.ok()).toBe(true);
+    expect(await flaggedPinsResponse.json()).toHaveLength(5);
+
+    const pdf = await exportPdf(request, session.id);
+    const flaggedDestination = "flagged-reels";
+    const flaggedNotePages = [...pdf.linkTargetsByPage.entries()]
+      .filter(([, targets]) => targets.includes(flaggedDestination))
+      .map(([pageId]) => pageId);
+    expect(flaggedNotePages.length).toBeGreaterThan(0);
+    expect(flaggedNotePages.some((pageId) =>
+      pdf.pageTextById.get(pageId)?.includes("Summary Totals"),
+    )).toBe(true);
+
+    const flaggedContentPages = [...pdf.pageTextById.entries()]
+      .filter(([, text]) => text.includes("[FLAGGED]"))
+      .map(([pageId]) => pageId)
+      .sort((a, b) => a - b);
+    expect(flaggedContentPages.length, "Flagged content should span multiple pages").toBeGreaterThan(1);
+
+    const destinationPage = pdf.destinations.get(flaggedDestination);
+    expect(destinationPage, "Flagged-reels named destination must exist").toBeDefined();
+    expect(destinationPage).toBe(flaggedContentPages[0]);
+    expect(pdf.pageTextById.get(destinationPage!)?.includes("Flagged Reels")).toBe(true);
   });
 
   test("PDF summary location links resolve to reels or their section pages across summary pages", async ({

@@ -3888,6 +3888,14 @@ export async function registerRoutes(
           return { pin: p, photo, entry: syntheticEntry };
         })
         .filter((item: any) => item.photo);
+      const flaggedPdfReelCount = flaggedPdfItems.reduce(
+        (sum, item) => sum + (Number(item.entry.reelCount) || 1),
+        0,
+      );
+      const flaggedPdfFootage = flaggedPdfItems.reduce(
+        (sum, item) => sum + (Number(item.entry.footage) || 0),
+        0,
+      );
 
       const userSettingsData = await storage.getUserSettings(userId);
       const userTz = userSettingsData?.timezone || "America/Chicago";
@@ -4115,6 +4123,7 @@ export async function registerRoutes(
         JSON.stringify([aisle || "", section || ""]);
       const pdfLocationSectionDestination = (aisle: string, section: string) =>
         `location-section-${encodeURIComponent(pdfLocationSectionKey(aisle, section))}`;
+      const flaggedReelsPdfDestination = "flagged-reels";
       const sectionDestinations = new Map(
         sortedSections.map((sec) => [
           pdfLocationSectionKey(sec.aisle, sec.section),
@@ -4164,8 +4173,6 @@ export async function registerRoutes(
         const tocLineH = fitsOnOnePage ? tocLargeLineH : tocSmallLineH;
         const tocFontSize = fitsOnOnePage ? tocLargeFontSize : tocSmallFontSize;
 
-        const tocItems: { label: string; destName: string; y: number }[] = [];
-
         for (let si = 0; si < tocSections.length; si++) {
           const sec = tocSections[si];
           if (currentY + tocLineH > maxY) {
@@ -4175,13 +4182,15 @@ export async function registerRoutes(
           const secFootage = sec.entries.reduce((s: number, e: any) => s + (e.footage || 0), 0);
           const secReels = sec.entries.reduce((s: number, e: any) => s + (e.reelCount || 1), 0);
           const tocLabel = `Aisle ${sec.aisle || "—"} / Section ${sec.section || "—"} — ${sec.entries.length} entries, ${secReels} reels, ${fmtFootage(secFootage)} ${pdfULabel}`;
-          const destName = `sec-${si}`;
+          const destination = sectionDestinations.get(pdfLocationSectionKey(sec.aisle, sec.section));
+          if (!destination) {
+            throw new Error(`Missing PDF section destination for aisle ${sec.aisle} section ${sec.section}`);
+          }
 
           doc.font('Helvetica').fontSize(tocFontSize).fillColor("#1a6bc4")
             .text(tocLabel, 44, currentY + 2, { width: pageWidth - 20, lineBreak: false });
           const textW = Math.min(doc.widthOfString(tocLabel), pageWidth - 20);
-          tocItems.push({ label: tocLabel, destName, y: currentY + 2 });
-          doc.goTo(44, currentY + 2, textW, tocLineH, destName);
+          doc.goTo(44, currentY + 2, textW, tocLineH, destination);
 
           currentY += tocLineH;
         }
@@ -4748,7 +4757,6 @@ export async function registerRoutes(
       const pdfSecsTotal = sortedSections.length;
       if (job) job.total = pdfSecsTotal;
 
-      let tocSecIdx = 0;
       for (const sec of sortedSections) {
         const allPhotos = sec.photos || [];
         const secFootage = sec.entries.reduce((s: number, e: any) => s + (e.footage || 0), 0);
@@ -4839,8 +4847,6 @@ export async function registerRoutes(
           currentY = 36;
         }
         addSectionPdfDestination(sec.aisle, sec.section, currentY);
-        doc.addNamedDestination(`sec-${tocSecIdx}`);
-        tocSecIdx++;
         const photoLabel = allPhotos.length > 0 ? `${allPhotos.length} photo${allPhotos.length !== 1 ? "s" : ""}` : undefined;
         drawSectionHeader(sec.aisle, sec.section, sec.entries.length, secReels, secFootage, photoLabel);
 
@@ -5246,6 +5252,7 @@ export async function registerRoutes(
 
         doc.addPage({ size: "LETTER", layout: "landscape", margin: 36 });
         currentY = 36;
+        doc.addNamedDestination(flaggedReelsPdfDestination, "XYZ", null, currentY, null);
 
         doc.fontSize(16).fillColor(accentHex).text("Flagged Reels", 36, currentY);
         currentY += 22;
@@ -5367,8 +5374,10 @@ export async function registerRoutes(
       currentY += 24;
       doc.fontSize(9).fillColor("#666666").text(`${session.name}  |  ${session.location || "N/A"}  |  ${activeEntries.length} entries  |  ${fmtFootage(activeTotalFootage)} ${pdfULabel} total`, 36, currentY);
       currentY += 14;
-      if (flaggedEntryIds.size > 0) {
-        doc.fontSize(8).fillColor("#cc4400").text(`Note: ${flaggedEntryIds.size} flagged reel(s) with ${fmtFootage(flaggedFootage)} ${pdfULabel} excluded from this summary — see Flagged Reels section.`, 36, currentY);
+      if (flaggedPdfItems.length > 0) {
+        const flaggedSummaryNote = `Note: ${flaggedPdfReelCount} flagged reel(s) with ${fmtFootage(flaggedPdfFootage)} ${pdfULabel} excluded from this summary — see Flagged Reels section.`;
+        doc.fontSize(8).fillColor("#cc4400").text(flaggedSummaryNote, 36, currentY);
+        doc.goTo(36, currentY, doc.widthOfString(flaggedSummaryNote), 14, flaggedReelsPdfDestination);
         currentY += 14;
       }
       currentY += 6;
