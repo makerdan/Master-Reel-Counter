@@ -44,6 +44,14 @@ interface FlaggedPin {
   entryNotes?: string | null;
 }
 
+export interface FlaggedPinDetailContext {
+  pinId: number;
+  flagReason: string | null;
+  entryId: number | null;
+  existingNotes: string | null;
+  resolve: () => Promise<unknown>;
+}
+
 interface EditingState {
   wireDetails: string;
   vendorCode: string;
@@ -56,7 +64,7 @@ interface EditingState {
 interface FlaggedReelsProps {
   sessionId: number;
   onBack: () => void;
-  onReshoot?: (aisle: string, section: string, parentPhotoId: number) => void;
+  onReshoot?: (aisle: string, section: string, parentPhotoId: number, pinContext: FlaggedPinDetailContext) => void;
   onViewInPhoto?: (photoId: number, pinId?: number) => void;
   pushUndo?: (action: UndoAction) => void;
 }
@@ -1200,7 +1208,18 @@ export default function FlaggedReels({ sessionId, onBack: _onBack, onReshoot, on
                               variant="outline"
                               size="sm"
                               className="w-full"
-                              onClick={() => onReshoot(group.photoAisle || "", group.photoSection || "", group.photoId)}
+                              onClick={() => onReshoot(group.photoAisle || "", group.photoSection || "", group.photoId, {
+                                pinId: pin.id,
+                                flagReason: pin.flagReason,
+                                entryId: pin.entryId,
+                                existingNotes: pin.entryNotes || null,
+                                resolve: () => unflagMutation.mutateAsync({
+                                  pinId: pin.id,
+                                  flagReason: pin.flagReason,
+                                  entryId: pin.entryId,
+                                  existingNotes: pin.entryNotes || null,
+                                }),
+                              })}
                               data-testid={`button-detail-photo-desktop-${pin.id}`}
                             >
                               <Camera className="h-4 w-4 mr-1" />
@@ -1477,7 +1496,18 @@ export default function FlaggedReels({ sessionId, onBack: _onBack, onReshoot, on
                               variant="outline"
                               size="sm"
                               className="w-full"
-                              onClick={() => onReshoot(group.photoAisle || "", group.photoSection || "", group.photoId)}
+                              onClick={() => onReshoot(group.photoAisle || "", group.photoSection || "", group.photoId, {
+                                pinId: pin.id,
+                                flagReason: pin.flagReason,
+                                entryId: pin.entryId,
+                                existingNotes: pin.entryNotes || null,
+                                resolve: () => unflagMutation.mutateAsync({
+                                  pinId: pin.id,
+                                  flagReason: pin.flagReason,
+                                  entryId: pin.entryId,
+                                  existingNotes: pin.entryNotes || null,
+                                }),
+                              })}
                               data-testid={`button-reshoot-mobile-${pin.id}`}
                             >
                               <Camera className="h-4 w-4 mr-1" />

@@ -46,7 +46,7 @@ import EntryTable from "./session/EntryTable";
 import SingleEntryMode from "./session/SingleEntryMode";
 import MobileCaptureView from "./session/MobileCaptureView";
 import ActivityLog from "./session/ActivityLog";
-import FlaggedReels from "./session/FlaggedReels";
+import FlaggedReels, { type FlaggedPinDetailContext } from "./session/FlaggedReels";
 import PhotoStrip from "./session/PhotoStrip";
 import ReviewTab from "./session/ReviewTab";
 import FinalResultsTab from "./session/FinalResultsTab";
@@ -323,6 +323,7 @@ function SessionWorkspace({
   const [mobileFlowInitialAisle, setMobileFlowInitialAisle] = useState("");
   const [mobileFlowInitialSection, setMobileFlowInitialSection] = useState("");
   const [mobileFlowDetailParentPhotoId, setMobileFlowDetailParentPhotoId] = useState<number | null>(null);
+  const [mobileFlowDetailPinContext, setMobileFlowDetailPinContext] = useState<FlaggedPinDetailContext | null>(null);
 
   const [showActivity, setShowActivity] = useState(() => {
     try { return new URLSearchParams(window.location.search).get("activity") === "1"; } catch { return false; }
@@ -1066,15 +1067,18 @@ function SessionWorkspace({
             initialAisle={mobileFlowInitialAisle}
             initialSection={mobileFlowInitialSection}
             detailParentPhotoId={mobileFlowDetailParentPhotoId}
+            detailFlagContext={mobileFlowDetailPinContext}
             onDetailCaptured={() => {
               setMobileFlowInitialAisle("");
               setMobileFlowInitialSection("");
               setMobileFlowDetailParentPhotoId(null);
+              setMobileFlowDetailPinContext(null);
             }}
             onBackToFlagged={() => {
               setMobileFlowInitialAisle("");
               setMobileFlowInitialSection("");
               setMobileFlowDetailParentPhotoId(null);
+              setMobileFlowDetailPinContext(null);
               setCaptureMode(false);
               setMode("flagged");
             }}
@@ -1166,10 +1170,11 @@ function SessionWorkspace({
                   sessionId={sessionId}
                   onBack={() => setMode("photo")}
                   pushUndo={pushUndo}
-                  onReshoot={(aisleVal, sectionVal, parentPhotoId) => {
+                  onReshoot={(aisleVal, sectionVal, parentPhotoId, pinContext) => {
                     setMobileFlowInitialAisle(aisleVal);
                     setMobileFlowInitialSection(sectionVal);
                     setMobileFlowDetailParentPhotoId(parentPhotoId);
+                    setMobileFlowDetailPinContext(pinContext);
                     setCaptureMode(true);
                     setMobileFlowKey(k => k + 1);
                   }}

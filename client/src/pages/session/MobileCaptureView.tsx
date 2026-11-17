@@ -27,6 +27,7 @@ import { useAuth } from "@/hooks/use-auth";
 import { saveToQueue, removeFromQueue, getQueuedPhotos, clearAllQueuedPhotos, claimPhotoInFlight, clearPhotoInFlight, ensurePhotoRegistrationKey, persistPhotoUploadedObjectPath, onQueueChange, initializeOfflineQueueIdentity } from "@/lib/offlineQueue";
 import { MobileImageFormatError, prepareMobileImage } from "@/lib/prepareMobileImage";
 import SingleEntryMode from "./SingleEntryMode";
+import type { FlaggedPinDetailContext } from "./FlaggedReels";
 import type { Photo } from "@shared/schema";
 
 const MAX_AUTO_RETRIES = 3;
@@ -64,7 +65,7 @@ type UploadQueueItem = {
   uploadedObjectPath?: string;
 };
 
-function MobileCaptureView({ sessionId, photos, initialAisle, initialSection, detailParentPhotoId, onDetailCaptured, onBackToFlagged, onClearUndoHistory }: { sessionId: number; photos: Photo[]; initialAisle?: string; initialSection?: string; detailParentPhotoId?: number | null; onDetailCaptured?: () => void; onBackToFlagged?: () => void; onClearUndoHistory?: () => void }) {
+function MobileCaptureView({ sessionId, photos, initialAisle, initialSection, detailParentPhotoId, detailFlagContext, onDetailCaptured, onBackToFlagged, onClearUndoHistory }: { sessionId: number; photos: Photo[]; initialAisle?: string; initialSection?: string; detailParentPhotoId?: number | null; detailFlagContext?: FlaggedPinDetailContext | null; onDetailCaptured?: () => void; onBackToFlagged?: () => void; onClearUndoHistory?: () => void }) {
   const { identityId, identityAliases } = useAuth();
   const { toast } = useToast();
 
@@ -100,6 +101,7 @@ function MobileCaptureView({ sessionId, photos, initialAisle, initialSection, de
   const [detailNotes, setDetailNotes] = useState("");
   const [detailReviewPhoto, setDetailReviewPhoto] = useState<{ id: number; objectPath: string; blobUrl?: string } | null>(null);
   const [detailSaving, setDetailSaving] = useState(false);
+  const [detailReviewError, setDetailReviewError] = useState<string | null>(null);
   const [recentPhotos, setRecentPhotos] = useState<Array<{ id: number; objectPath: string; notes: string; aisle: string; section: string; isDetailShot: boolean }>>([]);
   const [captureNotes, setCaptureNotes] = useState("");
   const [onFloorChecked, setOnFloorChecked] = useState(false);
@@ -116,6 +118,73 @@ function MobileCaptureView({ sessionId, photos, initialAisle, initialSection, de
   const [isOnline, setIsOnline] = useState(navigator.onLine);
 
   const isReceiving = aisle.trim().toLowerCase() === "receiving";
+
+  const closeDetailReview = useCallback(() => {
+    if (detailReviewPhoto?.blobUrl) {
+      URL.revokeObjectURL(detailReviewPhoto.blobUrl);
+      blobUrlsRef.current.delete(detailReviewPhoto.blobUrl);
+    }
+    setDetailReviewPhoto(null);
+    setDetailNotes("");
+    setDetailReviewError(null);
+    setActiveDetailParentId(null);
+    onDetailCaptured?.();
+    onBackToFlagged?.();
+  }, [detailReviewPhoto, onBackToFlagged, onDetailCaptured]);
+
+  const completeDetailReview = useCallback(async (unflagSelectedPin: boolean) => {
+    if (!detailReviewPhoto || detailSaving) return;
+    setDetailSaving(true);
+    setDetailReviewError(null);
+    let stage: "save" | "unflag" = "save";
+    try {
+      await apiRequest("PATCH", `/api/photos/${detailReviewPhoto.id}`, { notes: detailNotes.trim() });
+      if (unflagSelectedPin) {
+        if (!detailFlagContext) throw new Error("The selected flagged reel is unavailable.");
+        stage = "unflag";
+        await detailFlagContext.resolve();
+      }
+      await Promise.all([
+        queryClient.invalidateQueries({ queryKey: ["/api/sessions", sessionId.toString(), "photos"] }),
+        queryClient.invalidateQueries({ queryKey: ["/api/sessions", sessionId.toString(), "flagged-pins"] }),
+      ]);
+      toast({ title: unflagSelectedPin ? "Detail shot saved and reel un-flagged" : "Detail shot saved" });
+      closeDetailReview();
+    } catch {
+      const message = stage === "unflag"
+        ? "Could not un-flag the selected reel. Your review is still open."
+        : "Could not save the detail photo notes. Your review is still open.";
+      setDetailReviewError(message);
+      toast({ title: message, variant: "destructive" });
+    } finally {
+      setDetailSaving(false);
+    }
+  }, [closeDetailReview, detailFlagContext, detailNotes, detailReviewPhoto, detailSaving, sessionId, toast]);
+
+  const cancelDetailReview = useCallback(async () => {
+    if (!detailReviewPhoto || detailSaving) return;
+    setDetailSaving(true);
+    setDetailReviewError(null);
+    try {
+      await apiRequest("DELETE", `/api/photos/${detailReviewPhoto.id}`);
+      await Promise.all([
+        queryClient.invalidateQueries({ queryKey: ["/api/sessions", sessionId.toString(), "photos"] }),
+        queryClient.invalidateQueries({ queryKey: ["/api/sessions", sessionId.toString(), "entries"] }),
+        queryClient.invalidateQueries({ queryKey: ["/api/sessions", sessionId.toString(), "pins"] }),
+        queryClient.invalidateQueries({ queryKey: ["/api/sessions", sessionId.toString(), "incomplete-pins"] }),
+        queryClient.invalidateQueries({ queryKey: ["/api/sessions", sessionId.toString(), "flagged-pins"] }),
+      ]);
+      onClearUndoHistory?.();
+      toast({ title: "Detail photo canceled" });
+      closeDetailReview();
+    } catch {
+      const message = "Could not delete the captured detail photo. Your review is still open.";
+      setDetailReviewError(message);
+      toast({ title: message, variant: "destructive" });
+    } finally {
+      setDetailSaving(false);
+    }
+  }, [closeDetailReview, detailReviewPhoto, detailSaving, onClearUndoHistory, sessionId, toast]);
 
   useEffect(() => {
     if (activeIdentityRef.current !== identityId) {
@@ -661,70 +730,56 @@ function MobileCaptureView({ sessionId, photos, initialAisle, initialSection, de
               <Label className="text-xs">Notes:</Label>
               <Textarea
                 value={detailNotes}
-                onChange={(e) => setDetailNotes(e.target.value)}
-
+                onChange={(e) => {
+                  setDetailNotes(e.target.value);
+                  setDetailReviewError(null);
+                }}
                 rows={3}
                 className="text-sm"
                 data-testid="input-detail-review-notes"
               />
             </div>
-            <div className="flex gap-2">
+            {detailReviewError && (
+              <div
+                role="alert"
+                className="rounded-md border border-destructive/50 bg-destructive/10 px-3 py-2 text-sm text-destructive"
+                data-testid="text-detail-review-error"
+              >
+                {detailReviewError}
+              </div>
+            )}
+            <div className="flex flex-col gap-2 sm:flex-row">
               <Button
-                className="flex-1"
+                className="h-auto min-h-12 w-full min-w-0 whitespace-normal px-3 text-center leading-tight sm:flex-1"
                 size="lg"
                 disabled={detailSaving}
-                onClick={async () => {
-                  setDetailSaving(true);
-                  try {
-                    if (detailNotes.trim()) {
-                      await apiRequest("PATCH", `/api/photos/${detailReviewPhoto.id}`, { notes: detailNotes.trim() });
-                    }
-                    queryClient.invalidateQueries({ queryKey: ["/api/sessions", sessionId.toString(), "photos"] });
-                    toast({ title: "Detail shot saved" });
-                    if (detailReviewPhoto.blobUrl) {
-                      URL.revokeObjectURL(detailReviewPhoto.blobUrl);
-                      blobUrlsRef.current.delete(detailReviewPhoto.blobUrl);
-                    }
-                    setDetailReviewPhoto(null);
-                    setDetailNotes("");
-                    setActiveDetailParentId(null);
-                    onDetailCaptured?.();
-                    onBackToFlagged?.();
-                  } catch {
-                    toast({ title: "Failed to save notes", variant: "destructive" });
-                  } finally {
-                    setDetailSaving(false);
-                  }
-                }}
-                data-testid="button-detail-save-done"
+                onClick={() => completeDetailReview(false)}
+                data-testid="button-detail-save-all"
               >
-                {detailSaving ? <Loader2 className="h-5 w-5 mr-2 animate-spin" /> : <Check className="h-5 w-5 mr-2" />}
-                Save & Done
+                {detailSaving ? <Loader2 className="h-5 w-5 mr-2 shrink-0 animate-spin" /> : <Check className="h-5 w-5 mr-2 shrink-0" />}
+                <span>Save All</span>
               </Button>
               <Button
                 variant="outline"
                 size="lg"
+                className="h-auto min-h-12 w-full min-w-0 whitespace-normal px-3 text-center leading-tight sm:flex-1"
                 disabled={detailSaving}
-                onClick={async () => {
-                  try {
-                    await apiRequest("DELETE", `/api/photos/${detailReviewPhoto.id}`);
-                    queryClient.invalidateQueries({ queryKey: ["/api/sessions", sessionId.toString(), "photos"] });
-                    queryClient.invalidateQueries({ queryKey: ["/api/sessions", sessionId.toString(), "entries"] });
-                    queryClient.invalidateQueries({ queryKey: ["/api/sessions", sessionId.toString(), "pins"] });
-                    queryClient.invalidateQueries({ queryKey: ["/api/sessions", sessionId.toString(), "incomplete-pins"] });
-                    onClearUndoHistory?.();
-                  } catch {}
-                  if (detailReviewPhoto.blobUrl) {
-                    URL.revokeObjectURL(detailReviewPhoto.blobUrl);
-                    blobUrlsRef.current.delete(detailReviewPhoto.blobUrl);
-                  }
-                  setDetailReviewPhoto(null);
-                  setDetailNotes("");
-                }}
-                data-testid="button-detail-retake"
+                onClick={() => completeDetailReview(true)}
+                data-testid="button-detail-save-unflag"
               >
-                <RotateCw className="h-5 w-5 mr-2" />
-                Retake
+                {detailSaving ? <Loader2 className="h-5 w-5 mr-2 shrink-0 animate-spin" /> : <Check className="h-5 w-5 mr-2 shrink-0" />}
+                <span>Save &amp; Un-Flag</span>
+              </Button>
+              <Button
+                variant="outline"
+                size="lg"
+                className="h-auto min-h-12 w-full min-w-0 whitespace-normal px-3 text-center leading-tight sm:flex-1"
+                disabled={detailSaving}
+                onClick={cancelDetailReview}
+                data-testid="button-detail-cancel"
+              >
+                {detailSaving ? <Loader2 className="h-5 w-5 mr-2 shrink-0 animate-spin" /> : <X className="h-5 w-5 mr-2 shrink-0" />}
+                <span>Cancel</span>
               </Button>
             </div>
           </CardContent>
