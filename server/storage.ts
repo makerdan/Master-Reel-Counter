@@ -104,17 +104,20 @@ export type InviteJoinResult =
 
 export type CommentUpdateResult =
   | { kind: "updated"; comment: Comment }
+  | { kind: "locked" }
   | { kind: "comment_not_found" }
   | { kind: "session_not_found" }
   | { kind: "forbidden"; reason: "view_only" | "not_author" };
 
 export type CommentCreateResult =
   | { kind: "created"; comment: Comment }
+  | { kind: "locked" }
   | { kind: "session_not_found" }
   | { kind: "forbidden"; reason: "view_only" };
 
 export type CommentDeleteResult =
   | { kind: "deleted" }
+  | { kind: "locked" }
   | { kind: "comment_not_found" }
   | { kind: "session_not_found" }
   | { kind: "forbidden"; reason: "not_author" };
@@ -2158,6 +2161,7 @@ export class DatabaseStorage implements IStorage {
         id: countingSessions.id,
         userId: countingSessions.userId,
         deletedAt: countingSessions.deletedAt,
+        isLocked: countingSessions.isLocked,
       }).from(countingSessions)
         .where(eq(countingSessions.id, comment.sessionId)).for("update");
       if (!session || session.deletedAt) return { kind: "session_not_found" };
@@ -2175,6 +2179,7 @@ export class DatabaseStorage implements IStorage {
         role = collaborator?.role ?? null;
       }
       if (!role) return { kind: "session_not_found" };
+      if (session.isLocked && role !== "owner") return { kind: "locked" };
       if (role !== "owner" && role !== "editor") {
         return { kind: "forbidden", reason: "view_only" };
       }
@@ -2214,6 +2219,7 @@ export class DatabaseStorage implements IStorage {
         id: countingSessions.id,
         userId: countingSessions.userId,
         deletedAt: countingSessions.deletedAt,
+        isLocked: countingSessions.isLocked,
       }).from(countingSessions)
         .where(eq(countingSessions.id, initial.sessionId)).for("update");
       if (!session || session.deletedAt) return { kind: "session_not_found" };
@@ -2234,6 +2240,7 @@ export class DatabaseStorage implements IStorage {
         role = collaborator?.role ?? null;
       }
       if (!role) return { kind: "session_not_found" };
+      if (session.isLocked && role !== "owner") return { kind: "locked" };
       if (role !== "owner" && role !== "editor") {
         return { kind: "forbidden", reason: "view_only" };
       }
@@ -2268,6 +2275,7 @@ export class DatabaseStorage implements IStorage {
         id: countingSessions.id,
         userId: countingSessions.userId,
         deletedAt: countingSessions.deletedAt,
+        isLocked: countingSessions.isLocked,
       }).from(countingSessions)
         .where(eq(countingSessions.id, initial.sessionId)).for("update");
       if (!session || session.deletedAt) return { kind: "session_not_found" };
@@ -2288,6 +2296,7 @@ export class DatabaseStorage implements IStorage {
         role = collaborator?.role ?? null;
       }
       if (!role) return { kind: "session_not_found" };
+      if (session.isLocked && role !== "owner") return { kind: "locked" };
       if (comment.userId !== userId && role !== "owner") {
         return { kind: "forbidden", reason: "not_author" };
       }

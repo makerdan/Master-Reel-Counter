@@ -3417,6 +3417,7 @@ export async function registerRoutes(
       const access = await verifySessionAccess(sessionId, (req as AuthenticatedRequest).user.claims.sub, getTesterOwner(req as AuthenticatedRequest));
       if (!access) return res.status(404).json({ message: "Session not found" });
       if (!canEdit(access.role)) return res.status(403).json({ message: "No permission" });
+      { const lockMsg = checkLocked(access.session, access.role); if (lockMsg) return res.status(403).json({ message: lockMsg }); }
       await storage.deleteSessionScanResults(sessionId);
       broadcastToSession(sessionId, { type: "sync", entity: "scan_results", sessionId });
       res.json({ success: true });
@@ -3434,6 +3435,7 @@ export async function registerRoutes(
       const access = await verifySessionAccess(sessionId, (req as AuthenticatedRequest).user.claims.sub, getTesterOwner(req as AuthenticatedRequest));
       if (!access) return res.status(404).json({ message: "Session not found" });
       if (!canEdit(access.role)) return res.status(403).json({ message: "You don't have permission to anchor the review cohort" });
+      { const lockMsg = checkLocked(access.session, access.role); if (lockMsg) return res.status(403).json({ message: lockMsg }); }
 
       // If already anchored, return the existing cohort.
       if (access.session.reviewCohort) {
@@ -3482,6 +3484,7 @@ export async function registerRoutes(
       const access = await verifySessionAccess(sessionId, (req as AuthenticatedRequest).user.claims.sub, getTesterOwner(req as AuthenticatedRequest));
       if (!access) return res.status(404).json({ message: "Session not found" });
       if (!canEdit(access.role)) return res.status(403).json({ message: "You don't have permission to submit review responses" });
+      { const lockMsg = checkLocked(access.session, access.role); if (lockMsg) return res.status(403).json({ message: lockMsg }); }
       const { entryId, verdict, flagReason } = (req.body ?? {}) as any;
       if (!entryId || !verdict || !["approved", "flagged"].includes(verdict)) {
         return res.status(400).json({ message: "entryId and verdict (approved|flagged) are required" });
@@ -3533,6 +3536,7 @@ export async function registerRoutes(
       const entryId = parseInt(req.params.entryId);
       const access = await verifySessionAccess(sessionId, (req as AuthenticatedRequest).user.claims.sub, getTesterOwner(req as AuthenticatedRequest));
       if (!access) return res.status(404).json({ message: "Session not found" });
+      { const lockMsg = checkLocked(access.session, access.role); if (lockMsg) return res.status(403).json({ message: lockMsg }); }
       const userId = (req as AuthenticatedRequest).user.claims.sub;
       await storage.deleteReviewResponse(sessionId, entryId, userId);
       res.json({ success: true });
@@ -3547,6 +3551,7 @@ export async function registerRoutes(
       const access = await verifySessionAccess(sessionId, (req as AuthenticatedRequest).user.claims.sub, getTesterOwner(req as AuthenticatedRequest));
       if (!access) return res.status(404).json({ message: "Session not found" });
       if (!canEdit(access.role)) return res.status(403).json({ message: "You don't have permission to resolve review flags" });
+      { const lockMsg = checkLocked(access.session, access.role); if (lockMsg) return res.status(403).json({ message: lockMsg }); }
       const { entryId } = (req.body ?? {}) as any;
       if (!entryId) return res.status(400).json({ message: "entryId is required" });
       const entry = await storage.getEntry(entryId);
@@ -7052,6 +7057,7 @@ export async function registerRoutes(
       const access = await verifySessionAccess(sessionId, userId, getTesterOwner(req as AuthenticatedRequest));
       if (!access) return res.status(404).json({ message: "Session not found" });
       if (!canEdit(access.role)) return res.status(403).json({ message: "View-only access" });
+      { const lockMsg = checkLocked(access.session, access.role); if (lockMsg) return res.status(403).json({ message: lockMsg }); }
       const commentParse = createCommentBody.safeParse(req.body ?? {});
       if (!commentParse.success) return res.status(400).json({ message: "Invalid request body", errors: commentParse.error.flatten().fieldErrors });
       const { text, entryId, photoId, parentCommentId } = commentParse.data;
@@ -7064,6 +7070,7 @@ export async function registerRoutes(
         parentCommentId: parentCommentId || null,
       }, (comment) => broadcastToSession(sessionId, { type: "comment", action: "created", comment }));
       if (result.kind === "session_not_found") return res.status(404).json({ message: "Session not found" });
+      if (result.kind === "locked") return res.status(403).json({ message: "This session is locked" });
       if (result.kind === "forbidden") return res.status(403).json({ message: "View-only access" });
       const comment = result.comment;
       await logActivity(sessionId, userId, username, "comment_added", "comment", comment.id, text.trim().substring(0, 100));
@@ -7087,6 +7094,7 @@ export async function registerRoutes(
       );
       if (result.kind === "comment_not_found") return res.status(404).json({ message: "Comment not found" });
       if (result.kind === "session_not_found") return res.status(404).json({ message: "Session not found" });
+      if (result.kind === "locked") return res.status(403).json({ message: "This session is locked" });
       if (result.kind === "forbidden") {
         return res.status(403).json({
           message: result.reason === "view_only" ? "View-only access" : "Not authorized",
@@ -7113,6 +7121,7 @@ export async function registerRoutes(
       );
       if (result.kind === "comment_not_found") return res.status(404).json({ message: "Comment not found" });
       if (result.kind === "session_not_found") return res.status(404).json({ message: "Session not found" });
+      if (result.kind === "locked") return res.status(403).json({ message: "This session is locked" });
       if (result.kind === "forbidden") return res.status(403).json({ message: "Not authorized" });
       res.json({ success: true });
     } catch (error) {

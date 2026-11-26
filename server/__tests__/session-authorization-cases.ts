@@ -4,7 +4,7 @@ import { after, before, describe, test } from "node:test";
 import { eq } from "drizzle-orm";
 import { db } from "../db";
 import { storage } from "../storage";
-import { countingSessions, entries, photos, reviewResponses, sessionCollaborators } from "@shared/schema";
+import { activityLogs, comments, countingSessions, entries, photos, pins, reviewResponses, scanResults, sessionCollaborators } from "@shared/schema";
 
 type RouteContext = {
   baseUrl: string;
@@ -45,13 +45,138 @@ export function registerSessionAuthorizationTests(buildContext: () => Promise<Ro
 
     async function resetActor(role: "owner" | "editor" | "viewer" | "nonmember") {
       await db.update(countingSessions).set({
-        userId: role === "owner" ? userId : ownerId, reviewCohort: null, deletedAt: null,
+        userId: role === "owner" ? userId : ownerId, reviewCohort: null, deletedAt: null, isLocked: false,
       }).where(eq(countingSessions.id, sessionId));
       await db.delete(sessionCollaborators).where(eq(sessionCollaborators.sessionId, sessionId));
       if (role === "editor" || role === "viewer") {
         await db.insert(sessionCollaborators).values({ sessionId, userId, role });
       }
       await db.delete(reviewResponses).where(eq(reviewResponses.sessionId, sessionId));
+    }
+
+    const request = (path: string, method: string, body?: unknown) => fetch(
+      `${context.baseUrl}/api${path}`,
+      {
+        method, headers: { "Content-Type": "application/json" },
+        ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+        signal: AbortSignal.timeout(10_000),
+      },
+    );
+
+    async function seedLockedState() {
+      await db.delete(comments).where(eq(comments.sessionId, sessionId));
+      await db.delete(scanResults).where(eq(scanResults.sessionId, sessionId));
+      const [comment] = await db.insert(comments).values({
+        sessionId, userId, username: "Author", text: "Original comment",
+      }).returning();
+      await db.insert(comments).values({
+        sessionId, userId: ownerId, text: "Reply must survive rejected deletion", parentCommentId: comment.id,
+      });
+      const [photo] = await db.insert(photos).values({
+        sessionId, userId, objectStorageKey: `/uploads/lock-test-${randomUUID()}.jpg`,
+      }).returning();
+      const [pin] = await db.insert(pins).values({
+        photoId: photo.id, xPercent: 10, yPercent: 20,
+      }).returning();
+      await db.insert(scanResults).values({
+        sessionId, photoId: photo.id, pinId: pin.id, readable: true, rawText: "Saved scan",
+      });
+      await storage.upsertReviewResponse({
+        sessionId, entryId: context.entryId, userId, username: "Author", verdict: "flagged", flagReason: "Original flag",
+      });
+      return comment;
+    }
+
+    async function snapshot() {
+      return {
+        comments: await storage.getSessionComments(sessionId),
+        reviews: await storage.getSessionReviewResponses(sessionId),
+        scans: await storage.getSessionScanResults(sessionId),
+        cohort: (await storage.getSession(sessionId))!.reviewCohort,
+        activity: await db.select().from(activityLogs).where(eq(activityLogs.sessionId, sessionId)),
+      };
+    }
+
+    for (const role of ["editor", "viewer"] as const) {
+      test(`locked ${role}s cannot mutate comments, review decisions/cohort, or saved scans`, async () => {
+        await resetActor(role);
+        const comment = await seedLockedState();
+        await db.update(countingSessions).set({ isLocked: true }).where(eq(countingSessions.id, sessionId));
+        const before = await snapshot();
+        const mutations: Array<[string, string, unknown?]> = [
+          [`/sessions/${sessionId}/comments`, "POST", { text: "New unauthorized comment" }],
+          [`/comments/${comment.id}`, "PATCH", { text: "Unauthorized edit" }],
+          [`/comments/${comment.id}`, "DELETE"],
+          [`/sessions/${sessionId}/review-cohort`, "POST", {}],
+          [`/sessions/${sessionId}/review-responses`, "POST", { entryId: context.entryId, verdict: "approved" }],
+          [`/sessions/${sessionId}/review-responses/${context.entryId}`, "DELETE"],
+          [`/sessions/${sessionId}/review-responses/resolve`, "POST", { entryId: context.entryId }],
+          [`/sessions/${sessionId}/scan-results`, "DELETE"],
+        ];
+        for (const [path, method, body] of mutations) {
+          const response = await request(path, method, body);
+          assert.equal(response.status, 403, `${role}: ${method} ${path}`);
+          if (role === "editor") {
+            assert.deepEqual(await response.json(), { message: "This session is locked" });
+          }
+          assert.deepEqual(await snapshot(), before, `${method} ${path} preserves all persisted state`);
+        }
+        // The cohort fast-return branch must not bypass the lock either.
+        await storage.setSessionReviewCohort(sessionId, [{ userId: ownerId, username: "Owner" }]);
+        const anchored = await snapshot();
+        assert.equal((await post("review-cohort")).status, 403);
+        assert.deepEqual(await snapshot(), anchored);
+        for (const path of ["comments", "review-responses", "scan-results"]) {
+          assert.equal((await request(`/sessions/${sessionId}/${path}`, "GET")).status, 200,
+            "locking does not revoke read access");
+        }
+      });
+    }
+
+    test("comment storage rejects a lock applied after the caller's access snapshot without emitting events", async () => {
+      await resetActor("editor");
+      const comment = await seedLockedState();
+      const accessSnapshot = await storage.getSession(sessionId);
+      assert.equal(accessSnapshot!.isLocked, false);
+      await db.update(countingSessions).set({ isLocked: true }).where(eq(countingSessions.id, sessionId));
+      const before = await snapshot();
+      let events = 0;
+      assert.deepEqual(await storage.createCommentWithCurrentAccess({
+        sessionId, userId, text: "Stale authorization",
+      }, () => { events++; }), { kind: "locked" });
+      assert.deepEqual(await storage.updateCommentWithCurrentAccess(
+        comment.id, userId, "Stale edit", () => { events++; },
+      ), { kind: "locked" });
+      assert.deepEqual(await storage.deleteCommentWithCurrentAccess(
+        comment.id, userId, () => { events++; },
+      ), { kind: "locked" });
+      assert.equal(events, 0);
+      assert.deepEqual(await snapshot(), before);
+    });
+
+    for (const role of ["editor", "owner"] as const) {
+      test(`${role === "owner" ? "locked owners" : "unlocked editors"} retain all affected writes`, async () => {
+        await resetActor(role);
+        const comment = await seedLockedState();
+        await db.update(countingSessions).set({ isLocked: role === "owner" }).where(eq(countingSessions.id, sessionId));
+        const created = await request(`/sessions/${sessionId}/comments`, "POST", { text: "Allowed comment" });
+        assert.equal(created.status, 201);
+        const createdComment = await created.json();
+        assert.equal((await request(`/comments/${createdComment.id}`, "PATCH", { text: "Allowed edit" })).status, 200);
+        assert.equal((await storage.getComment(createdComment.id))!.text, "Allowed edit");
+        assert.equal((await request(`/comments/${comment.id}`, "DELETE")).status, 200);
+        assert.equal(await storage.getComment(comment.id), undefined);
+        assert.equal((await storage.getSessionComments(sessionId)).length, 1, "reply was removed with parent");
+        assert.equal((await post("review-cohort")).status, 200);
+        assert.ok((await storage.getSession(sessionId))!.reviewCohort);
+        assert.equal((await post("review-responses", { entryId: context.entryId, verdict: "approved" })).status, 200);
+        assert.equal((await storage.getSessionReviewResponses(sessionId))[0].verdict, "approved");
+        assert.equal((await post("review-responses/resolve", { entryId: context.entryId })).status, 200);
+        assert.equal((await request(`/sessions/${sessionId}/review-responses/${context.entryId}`, "DELETE")).status, 200);
+        assert.deepEqual(await storage.getSessionReviewResponses(sessionId), []);
+        assert.equal((await request(`/sessions/${sessionId}/scan-results`, "DELETE")).status, 200);
+        assert.deepEqual(await storage.getSessionScanResults(sessionId), []);
+      });
     }
 
     test("viewers cannot create or overwrite verdicts or anchor a cohort", async () => {
