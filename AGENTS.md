@@ -24,16 +24,18 @@ See `docs/validation/app-support-ops-migration.md` for actual evidence and gaps.
 
 Port Authority's complete capability-scoped package is staged at
 `.agents/skills/port-authority/`, pinned in
-`docs/validation/port-authority-adoption.json`. Current production denial and
-legacy caller/lease compatibility block live cutover; see
-`docs/validation/port-authority-migration.md`. Do not strip production indicators,
+`docs/validation/port-authority-adoption.json`. The standing-recovery package is
+installed; legacy callers remain unchanged and live cutover is not authorized.
+See `docs/validation/standing-recovery-maintenance.md` for current evidence and
+`docs/validation/port-authority-migration.md` for historical results. Do not strip production indicators,
 automatically enable advanced controls, signal pre-existing processes, restart
 services or delete uncertain leases to finish installation. Existing active
 cleanup and serial-lock callers remain unchanged until coordinated authorization.
 Package fixture passes are not two positive host activation runs.
 
 The current Failure Gate authority is `.agents/skills/failure-gate-unified/SKILL.md`
-and both normative references in that package. Read the applicable references;
+and all normative references in that package (four governed files in total).
+Read the applicable references;
 verify the full-contract pin, not only the core hash, before gate operations.
 
 Publish complete `UNADMITTED_NATIVE_DRAFT` proposals without ledger writes.

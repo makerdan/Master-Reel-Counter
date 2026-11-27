@@ -18,7 +18,7 @@ import { emptyRegistry, readRegistry, taskState, pins, hash, TIERS, compareRegis
 import { V2_DIRECTORY, validateV2Store } from "../lib/unified-gate/registry-v2.mjs";
 import { provision, amend, guard, restorePlan, cancel, classifyFailure, prepareDraft,
   baselineWarnings } from "../lib/unified-gate/plans.mjs";
-import { run, classificationLog } from "../lib/unified-gate/execution.mjs";
+import { run, classificationLog, proveDead } from "../lib/unified-gate/execution.mjs";
 import { summaryHistory, eligibility } from "../lib/unified-gate/summaries.mjs";
 import { SCALE, populateScale, taskDirectory, identityFile } from "./fixtures/registry-scale.mjs";
 
@@ -127,6 +127,26 @@ test("selected maintenance package pins every normative file and preserves prior
     "Deferral does not waive a",
     "Do not disable unrelated, already accepted capabilities",
   ]) assert.ok(maintenance.includes(boundary), boundary);
+});
+test("standing-recovery pin rejects changes to every normative file without trusting its manifest", (t) => {
+  const root = fixture(t);
+  modular(root);
+  const pin = pins(root);
+  for (const name of ["SKILL.md", "references/gate-maintenance.md",
+    "references/planning-and-publication.md", "references/resumable-validation.md"]) {
+    const path = join(root, ".agents/skills/failure-gate-unified", name);
+    const bytes = readFileSync(path);
+    writeFileSync(path, Buffer.concat([bytes, Buffer.from("\nfixture drift\n")]));
+    assert.throws(() => pins(root), /normative contract mismatch/, name);
+    writeFileSync(path, bytes);
+  }
+  const manifest = join(root, ".agents/skills/failure-gate-unified/PACKAGE-MANIFEST.json");
+  const declared = JSON.parse(readFileSync(manifest));
+  declared.normativeFiles = declared.normativeFiles.filter((name) => !name.includes("resumable"));
+  writeFileSync(manifest, JSON.stringify(declared));
+  writeFileSync(join(root, ".agents/skills/failure-gate-unified/references/resumable-validation.md"), "drift");
+  assert.throws(() => pins(root), /normative contract mismatch/);
+  assert.equal(pin.current, JSON.parse(readFileSync(join(root, "docs/validation/unified-pin.json"))).current);
 });
 function installRegression(root) {
   for (const directory of [".agents/skills/regression-guard", "docs/validation/regression-guard-revisions"]) {
@@ -276,8 +296,9 @@ test("claimed acceptance cannot hide missing runner/policy or consume a reservat
 test("new modular admissions preserve old bindings and task-specific restart obligations", async (t) => {
   const root = fixture(t);
   modular(root, false);
-  const previous = JSON.parse(readFileSync(join(project,
-    ".agents/skills/failure-gate-unified/PACKAGE-MANIFEST.json"))).previousNormativeContractSha256;
+  // Use the project's preserved predecessor, not the package author's upstream
+  // predecessor, which need not have been installed by this project.
+  const previous = "5ea3dd706f5b8ab94ab7d9a2ce95365ed678d8acccb7f64cc7b78e178bd0323b";
   const projectPin = JSON.parse(readFileSync(join(project, "docs/validation/unified-pin.json")));
   const previousDirectory = projectPin.revisions[previous].directory;
   cpSync(join(project, previousDirectory), join(root, previousDirectory), { recursive: true });
@@ -295,13 +316,11 @@ test("new modular admissions preserve old bindings and task-specific restart obl
   const referencePath = join(root,
     ".agents/skills/failure-gate-unified/references/gate-maintenance.md");
   const oldReference = readFileSync(referencePath);
-  // The core is byte-identical: checking only its hash would accept this
-  // unsupported reference replacement under the old policy.
+  // Change only a reference: checking just the core would miss this drift.
   assert.deepEqual(readFileSync(join(root, ".agents/skills/failure-gate-unified/SKILL.md")),
-    readFileSync(join(project, ".agents/skills/failure-gate-unified/SKILL.md")));
+    readFileSync(join(project, previousDirectory, "SKILL.md")));
   try {
-    writeFileSync(referencePath, readFileSync(join(project,
-      ".agents/skills/failure-gate-unified/references/gate-maintenance.md")));
+    writeFileSync(referencePath, Buffer.concat([oldReference, Buffer.from("\nfixture reference drift\n")]));
     assert.throws(() => guard(root, ctx(old)), /normative contract mismatch/);
     assert.equal(existsSync(join(root, ".local/executed")), false);
     assert.equal(JSON.stringify(readRegistry(root).tasks[old.id]), before);
@@ -891,7 +910,8 @@ test("same-boot live Gate run owner blocks recovery", async (t) => {
   const { id } = await addInterruptedRun(root, state, {
     owner: currentIdentity, supervisor: currentIdentity,
   });
-  await assert.rejects(run(root, ctx(state), { recoverOnly: true }), /gate run owner may still be active/);
+  assert.equal(proveDead(currentIdentity), false);
+  await assert.rejects(run(root, ctx(state), { recoverOnly: true }), /cleanup is uncertain/);
   assert.equal(current(root, state.id).runs.at(-1).id, id);
   assert.equal(current(root, state.id).runs.at(-1).state, "RUNNING");
 });
@@ -903,7 +923,8 @@ test("legacy Gate owner records without bootId keep PID/start-time recovery beha
     owner: undefined,
     supervisor: { pid: currentIdentity.pid, startTime: currentIdentity.startTime },
   });
-  await assert.rejects(run(root, ctx(state), { recoverOnly: true }), /step supervisor may still be active/);
+  assert.equal(proveDead({ pid: currentIdentity.pid, startTime: currentIdentity.startTime }), false);
+  await assert.rejects(run(root, ctx(state), { recoverOnly: true }), /cleanup is uncertain/);
   assert.equal(current(root, state.id).runs.at(-1).state, "RUNNING");
 
   const staleRoot = fixture(t), staleState = await provision(staleRoot, spec());

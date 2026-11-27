@@ -86,7 +86,7 @@ in `docs/validation/regression-guard-migration.md`. Its canonical package includ
 both references; current structural checks do not replace Agent coverage assessment.
 
 The current Failure Gate source is `.agents/skills/failure-gate-unified/SKILL.md`
-plus both required references, pinned as one normative contract.
+plus all three normative references, pinned as one four-file contract.
 Reviewable proposals are `UNADMITTED_NATIVE_DRAFT` with no ledger writes
 (`npm run gate:draft -- --spec <spec.json>`). Execution admission uses the
 provisioner (`npm run gate:new -- --spec <spec.json>`), a stable local retry claim, exactly

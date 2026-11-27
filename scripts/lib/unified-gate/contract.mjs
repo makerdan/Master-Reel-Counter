@@ -2,15 +2,22 @@ import { readFileSync } from "node:fs";
 import { createHash } from "node:crypto";
 import { join } from "node:path";
 
-export const normativeFiles = [
+const legacyNormativeFiles = [
   "SKILL.md", "references/gate-maintenance.md", "references/planning-and-publication.md",
 ].sort();
+export const normativeFiles = [
+  ...legacyNormativeFiles, "references/resumable-validation.md",
+].sort();
+const standingRecoveryContract = "93b7acdb815b3a486751ee9999db60e0b50204982ba2ebcee0af24f793b9f525";
 const sha = (bytes) => createHash("sha256").update(bytes).digest("hex");
 
 // The expected digest comes from the external project pin, never the package's
 // own editable manifest. safePath is injected to preserve the common boundary.
 export function verifyContract(root, directory, expected, safePath) {
-  const rows = normativeFiles.map((name) => {
+  // Contract closure is selected by the external pin, not an editable manifest.
+  // Historical tasks retain the exact three-file closure they were sealed under.
+  const files = expected === standingRecoveryContract ? normativeFiles : legacyNormativeFiles;
+  const rows = files.map((name) => {
     const bytes = readFileSync(safePath(root, join(directory, name)));
     return { name, hash: sha(bytes) };
   });
