@@ -13,6 +13,10 @@
     [
       "0023_photo_quality_default_95",
       "0023_remove_tester_auth_add_account_roles"
+    ],
+    [
+      "0033_add_storage_cleanup_retries",
+      "0033_reliable_profile_image_cleanup"
     ]
   ],
   "entries": [

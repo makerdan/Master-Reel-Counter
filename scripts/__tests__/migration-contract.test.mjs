@@ -58,6 +58,71 @@ async function assertMigrationRejected(fileName, sql, expectedError) {
   }
 }
 
+test("tracked migrations validate with the 0033 migrations in journal order", async () => {
+  const migrationsPath = resolve(import.meta.dirname, "../../migrations");
+  const journal = JSON.parse(await readFile(resolve(migrationsPath, "meta/_journal.json"), "utf8"));
+  const expected = [
+    "0033_add_storage_cleanup_retries",
+    "0033_reliable_profile_image_cleanup",
+  ];
+  const result = validateMigrationSet({ migrationsPath });
+  assert.deepEqual(
+    result.migrations.filter((name) => name.startsWith("0033_")),
+    expected.map((tag) => `${tag}.sql`),
+  );
+  assert.deepEqual(journal.samePrefixOrder.find((group) => group.includes(expected[0])), expected);
+
+  // Negative control: only the declaration is removed, never the tracked journal.
+  const directory = await mkdtemp(resolve(tmpdir(), "migration-contract-real-order-"));
+  try {
+    journal.samePrefixOrder = journal.samePrefixOrder.filter((group) => !group.includes(expected[0]));
+    const journalPath = resolve(directory, "_journal.json");
+    await writeFile(journalPath, JSON.stringify(journal));
+    assert.throws(
+      () => validateMigrationSet({ migrationsPath, journalPath }),
+      /duplicate migration prefix 0033 requires an explicit samePrefixOrder matching journal order/,
+    );
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+test("duplicate migration prefixes require a declaration matching journal order", async (t) => {
+  const tags = ["0033_first", "0033_second"];
+  for (const [name, declaration, accepted] of [
+    ["matching declaration passes", [tags], true],
+    ["missing declaration fails", undefined, false],
+    ["reversed declaration fails", [[...tags].reverse()], false],
+  ]) {
+    await t.test(name, async () => {
+      const directory = await mkdtemp(resolve(tmpdir(), "migration-contract-prefix-order-"));
+      try {
+        await mkdir(resolve(directory, "meta"));
+        await Promise.all(tags.map((tag) => writeFile(
+          resolve(directory, `${tag}.sql`),
+          `CREATE TABLE "${tag}" ("id" integer);`,
+        )));
+        await writeFile(resolve(directory, "meta/_journal.json"), JSON.stringify({
+          version: "7",
+          dialect: "postgresql",
+          ...(declaration === undefined ? {} : { samePrefixOrder: declaration }),
+          entries: tags.map((tag, idx) => ({
+            idx, version: "7", when: idx + 1, tag, breakpoints: true,
+          })),
+        }));
+        const validate = () => validateMigrationSet({ migrationsPath: directory });
+        if (accepted) {
+          assert.deepEqual(validate().migrations, tags.map((tag) => `${tag}.sql`));
+        } else {
+          assert.throws(validate, /duplicate migration prefix 0033 requires an explicit samePrefixOrder matching journal order/);
+        }
+      } finally {
+        await rm(directory, { recursive: true, force: true });
+      }
+    });
+  }
+});
+
 test("migration parser accepts quoted identifiers, nested comments, and nested parentheses", async () => {
   await assertMigrationAccepted(`
     /* Header comment with nesting: /* inner */ still outer. */
