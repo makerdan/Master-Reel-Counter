@@ -19,7 +19,7 @@ environment variables are authorization.
 | C06 | Explicit finite safe queue/execution/termination limits and actual independent outer supervision cover authorized owned work. |
 | C07 | Exact owned incarnations, startup registration and descendant cleanup prevent false release/success; uncertain lifecycle retains exclusion. |
 | C08 | Raw exit/signal and deadline/cleanup outcomes remain distinct; late zero and missing evidence never fabricate success. |
-| C09 | Recovery requires compatible finalized healthy state and verified quiescence or a genuinely authorized recovery route; no age-only unlink. |
+| C09 | Recovery requires compatible finalized healthy state and verified quiescence or a genuinely authorized recovery route; no age-only unlink. `recover-lock.mjs` is the pre-authorized route for proven-quiescent leases. |
 | C10 | Existing validation authority/coverage/failure/completion policy remains unchanged; Port Authority creates none of those permissions. |
 | C11 | Actual app wiring, applicable positive/negative proofs and two consecutive authorized host runs establish activation; fixture proof alone does not. |
 | C12 | Stage, independent acceptance, current runtime readiness and administrative/native task state are reported separately. |
@@ -42,9 +42,10 @@ only with positive disabled-capability evidence. Unknown holder mappings fail cl
 | 3 / PROTECTED_BUSY or SKIPPED | Listener protected, or disabled/recursive invocation; no free-port claim. |
 | 4 / UNKNOWN | Ownership/discovery unavailable; no free-port claim. |
 
-Hard `NODE_ENV=production`, `REPLIT_DEPLOYMENT=1` and
-`REPLIT_ENVIRONMENT=production` deny core template admission, even with a domain or
-development record. Unmarked admission does not independently attest development.
+Hard `NODE_ENV=production` or `REPLIT_DEPLOYMENT=1` denies admission in every profile,
+even with a development domain. `REPLIT_ENVIRONMENT` describes the Replit platform and
+is `production` in ordinary development workspaces; it is never a production indicator,
+so it neither denies nor needs an exception. Unmarked admission does not attest development.
 Never remove real flags to make execution pass.
 
 ## Single outer lease CLI and configuration
@@ -97,6 +98,28 @@ Dead-owner ordinary recovery permits only a compatible finalized
 Missing fields, legacy/corrupt leases, launch gaps, surviving work and abandoned
 transition sidecars require actual separately authorized recovery. Reconcile competing
 writers and unknown outcomes; do not blindly unlink or replay.
+
+`scripts/recover-lock.mjs` is the standing, owner-authorized route for retained
+leases whose quiescence is provable:
+
+| Lease state | Outcome |
+|---|---|
+| Written in a previous boot (any phase, `recoveryRequired` true or false) | Recover |
+| This boot; owner, watchdog, process group and observed incarnations all gone | Recover |
+| This boot; interrupted launch with no recorded group | Block |
+| Live owner, watchdog or workload | Block |
+| Live `validation-lock.mjs` contender for this lock, or one whose target is unreadable | Block |
+| Live transition-mutex owner in this boot | Block |
+| Corrupt or unrecognized lease, or nested reentry lease present | Block |
+
+A boot change proves quiescence because no process survives a boot. Recovery
+holds the transition mutex while moving state so cooperating callers wait; it never
+signals, never deletes and never edits a lease. It moves the lease, any stale mutex
+and temporary writes into `lock-recovery/<timestamp>-<name>/` with a durable
+`recovery.json` (reason, proof, lease summary, boot IDs). It does not certify the
+interrupted command, release other resources or replace Failure Gate recovery of
+gate-owned state. Exit 0 means recovered or nothing to recover, 2 invalid input or
+production marker, 4 blocked.
 
 These identities protect process incarnations and resource exclusion, not task
 authorization. Do not make boot/device/inode or lease-token identity an admission
@@ -159,17 +182,18 @@ engine's own watchdog covers its admitted scope; a shell-client timeout alone do
 prove transitive termination. Preserve retained fixture state when lifecycle is uncertain.
 
 Required applicable cases: free/busy/unknown inventory; invalid/production/disabled
-rejections; no default signals or advanced admission; same-file exclusion and independent
-work; 0/nonzero/signal propagation; missing/invalid limits; queue-versus-execution expiry;
-late zero, synchronous hang, hook/child hang, owner/watchdog failure; surviving/late
-descendants; corrupted/legacy/retained leases, blocked reads and uncertain recovery.
-Keep the hardened runtime cases for shared mechanisms; feature-specific advanced cases
-are package regressions, not prerequisites to enable optional authority on an app.
+rejections; `REPLIT_ENVIRONMENT=production` admission; no default signals or advanced
+admission; same-file exclusion and independent work; 0/nonzero/signal propagation;
+missing/invalid limits; queue-versus-execution expiry; late zero, synchronous hang,
+hook/child hang, owner/watchdog failure; surviving/late descendants;
+corrupted/legacy/retained leases, blocked reads and uncertain recovery. Keep the
+hardened runtime cases for shared mechanisms; feature-specific advanced cases are
+package regressions, not prerequisites to enable optional authority on an app.
 Clock-reversal cases must separately establish pre-dispatch expiry, confirmed
 post-dispatch execution expiry and queue expiry. Assert the exact stage-specific
-outcome, actual clock reversal, no unauthorized dispatch, owned-work cleanup and
-correct retained/released lease state. Do not assume startup finishes in 200 ms
-or make a queue assertion dependent on an earlier execution assertion passing.
+outcome, actual clock reversal, no unauthorized dispatch, owned-work cleanup and correct
+retained/released lease state. Do not assume startup finishes in 200 ms or make a queue
+assertion dependent on an earlier execution assertion passing.
 
 For serialized replacement fixtures, give the waiting successor a finite queue
 window that covers the predecessor's remaining execution plus bounded termination

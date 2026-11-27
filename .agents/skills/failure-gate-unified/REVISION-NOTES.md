@@ -1,21 +1,22 @@
-# Bounded recovery and maintenance acceptance revision
+# Standing lock recovery revision
 
-This revision builds on the host-portable execution package with normative fingerprint
-1c473ac807c45b104d7ca36fd94163ae3d0d4d4e97dbb5dd71bc8a81b98a6736.
-The core and planning/publication reference are unchanged.
+This revision builds on the resumable validation package with normative fingerprint
+245b83ec2337539cf64a702f29c79886f70c60431910172090e7be94007f995f.
 
-The maintenance reference now makes environment comparison the first diagnostic
-step, distinguishes task-executor idleness from unrelated running services, and
-provides a bounded decision path when complete authoritative state is inaccessible.
-It permits owner-directed maintenance closure with acceptance explicitly deferred,
-without relabeling failed checks or enabling unsupported capabilities.
+Adds two Bounded execution rules to the core:
 
-No particular database, ID format, central allocator or transfer architecture is
-required. Future operation after acknowledged loss is not restoration and needs
-separate authorization. Existing identity, preservation, admission and workload
-guarantees remain binding, as do historical contracts and explicit owner requirements.
+- **Standing lock recovery.** The owner pre-authorizes the project's supported
+  recovery commands for stranded gate locks, active tokens and interrupted attempts
+  when the command itself proves the owner and its processes are gone. Agents no
+  longer stop to ask in that case. Unprovable owners still block, nothing is deleted
+  by age, no process is killed, and the recovered attempt stays INCOMPLETE.
+- **Owner identity.** Owner records carry start time and, where available, the boot
+  ID, so a restart can be proven instead of blocking on a reused PID or a shared
+  container hostname. This is recovery identity, not an admission requirement.
 
-No task-specific waiver is shipped. No per-test retry filter is added.
+Locks owned by other tools keep their own routes; the matching Port Authority
+revision adds one for its validation lease. References are unchanged.
+
 No project, runner, ledger, policy or library was modified by this delivery.
-Package checks establish text structure, preservation, links and archive integrity,
-not runtime enforcement or successful adoption.
+Package checks establish text structure, links and archive integrity, not runtime
+enforcement or successful adoption.

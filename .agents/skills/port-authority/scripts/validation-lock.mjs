@@ -172,11 +172,8 @@ const fail = (message, code = 4, details = {}) => {
 };
 if (process.platform !== "linux") fail("Linux process-incarnation discovery required", 2);
 const advanced = process.argv[2] === "--advanced";
-const admission = await classifyRuntimeEnvironment(process.env, { advanced });
+const admission = await classifyRuntimeEnvironment(process.env);
 if (!admission.allowed) fail(admission.reason, 2);
-if (admission.classification === "verified-development") {
-  console.error(JSON.stringify({ tool: "validation-lock", incident: "verified-development-context-admission" }));
-}
 function ms(name, fallback) {
   const n = Number(process.env[`VALIDATION_LOCK_${name}`] ?? fallback);
   if (!Number.isSafeInteger(n) || n <= 0 || n > 2147483647) fail(`invalid ${name}: explicit finite timer-safe milliseconds required`, 2);
@@ -475,14 +472,14 @@ try {
   const legacyKey = `VALIDATION_LOCK_HELD_PID_${resource.toUpperCase().replaceAll("-", "_")}`;
   delete env[legacyKey];
   if (resource === "global") delete env.VALIDATION_LOCK_HELD_PID;
-  const dispatchAdmission = await classifyRuntimeEnvironment(process.env, { advanced });
+  const dispatchAdmission = await classifyRuntimeEnvironment(process.env);
   if (!dispatchAdmission.allowed) throw new Error(`runtime guard blocked before dispatch: ${dispatchAdmission.reason}`);
   lease.phase = "launching"; await mutate(); // crash in launch gap must remain blocked
   console.log(JSON.stringify({ tool: "validation-lock", state: "ACQUIRED", resource,
     nested: Boolean(context), token: lease.token, queueWaitMs: Math.round(performance.now() - enqueuedMono),
     queueLimitMs: queueMs, executionLimitMs: maxHoldMs, stopGraceMs: graceMs,
     stopVerificationMs: killMs, clock: "monotonic", authority: "local-supervision-not-checked-approval" }));
-  const launchAdmission = await classifyRuntimeEnvironment(process.env, { advanced });
+  const launchAdmission = await classifyRuntimeEnvironment(process.env);
   if (!launchAdmission.allowed) throw new Error(`runtime guard blocked before launch: ${launchAdmission.reason}`);
   if (cancelled || performance.now() - acquiredMono >= maxHoldMs) {
     throw new Error(cancelled ? "cancelled before launch" : "execution-budget expired before launch");

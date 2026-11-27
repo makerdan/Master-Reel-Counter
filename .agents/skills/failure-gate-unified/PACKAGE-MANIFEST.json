@@ -1,33 +1,34 @@
 {
   "schemaVersion": 1,
   "skill": "failure-gate-unified",
-  "revision": "bounded-recovery-and-maintenance-acceptance",
-  "canonicalSkillSha256": "5a6f9d37b404108c19768969f7607e188a9b17c9cc80a595020f2b4eed2c6681",
+  "revision": "standing-lock-recovery",
+  "canonicalSkillSha256": "783c8b6bbb6ebaac019fd194d4f98da0f0ade72a6995c4288862491f22a5d3f4",
   "normativeFiles": [
     "SKILL.md",
     "references/gate-maintenance.md",
-    "references/planning-and-publication.md"
+    "references/planning-and-publication.md",
+    "references/resumable-validation.md"
   ],
-  "normativeContractSha256": "5ea3dd706f5b8ab94ab7d9a2ce95365ed678d8acccb7f64cc7b78e178bd0323b",
+  "normativeContractSha256": "93b7acdb815b3a486751ee9999db60e0b50204982ba2ebcee0af24f793b9f525",
   "normativeContractEncoding": "UTF-8; sorted relative path + NUL + lowercase file SHA-256 + LF per normative file",
   "files": [
     {
       "path": "README.md",
       "role": "explanatory",
-      "bytes": 2934,
-      "sha256": "f63d9da4b4a57b0b2af84f60b31aa6c8bbcc249419d5b3d381ceccfe9eb6e5b3"
+      "bytes": 3073,
+      "sha256": "8cb6b10169e09121cf8abe595e5d698c593d387415bef5a07c65bff164e30428"
     },
     {
       "path": "REVISION-NOTES.md",
       "role": "explanatory",
-      "bytes": 1277,
-      "sha256": "0fd231ceb7c12b5a0534778b33f2175edfdde43d6c717e5d176b479b0076c023"
+      "bytes": 1227,
+      "sha256": "0d79c8aea5635634a65bc81d7e5523ec3df99b5efd3ccb473452aa93e7397fd4"
     },
     {
       "path": "SKILL.md",
       "role": "normative",
-      "bytes": 26440,
-      "sha256": "5a6f9d37b404108c19768969f7607e188a9b17c9cc80a595020f2b4eed2c6681"
+      "bytes": 28048,
+      "sha256": "783c8b6bbb6ebaac019fd194d4f98da0f0ade72a6995c4288862491f22a5d3f4"
     },
     {
       "path": "references/gate-maintenance.md",
@@ -40,7 +41,13 @@
       "role": "normative",
       "bytes": 6296,
       "sha256": "4fcc07ee9d8ace731bd0ef095fde5475fe24c52093c684a43c014cbbc5fa43e5"
+    },
+    {
+      "path": "references/resumable-validation.md",
+      "role": "normative",
+      "bytes": 4479,
+      "sha256": "9df7ece9ee93dffd3b0ed03e69ce4e32ba6c410ad86462424a5e985bb3c268ff"
     }
   ],
-  "previousNormativeContractSha256": "1c473ac807c45b104d7ca36fd94163ae3d0d4d4e97dbb5dd71bc8a81b98a6736"
+  "previousNormativeContractSha256": "245b83ec2337539cf64a702f29c79886f70c60431910172090e7be94007f995f"
 }

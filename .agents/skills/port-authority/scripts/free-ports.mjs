@@ -25,11 +25,8 @@ const output = (state, code, details = {}) => {
 };
 if (process.platform !== "linux") output("UNKNOWN", 4, { reason: "Linux /proc required" });
 const advanced = process.argv[2] === "--advanced";
-const admission = await classifyRuntimeEnvironment(process.env, { advanced });
+const admission = await classifyRuntimeEnvironment(process.env);
 if (!admission.allowed) output("PROHIBITED", 2, { reason: admission.reason });
-if (admission.classification === "verified-development") {
-  console.error(JSON.stringify({ tool: "free-ports", incident: "verified-development-context-admission" }));
-}
 if (process.env.FREE_PORTS_DISABLE === "1" || process.env.FREE_PORTS_RUNNING === "1") {
   output("SKIPPED", 3, { reason: "disabled/recursive; no free-port claim" });
 }
@@ -199,9 +196,9 @@ let authorization, outcomeAttempted = false, signalsAttempted = false;
 const signalOutcomes = [];
 const verificationObservations = [];
 async function signalTargets(signal) {
-  const guard = await classifyRuntimeEnvironment(process.env, { advanced });
+  const guard = await classifyRuntimeEnvironment(process.env);
   if (!guard.allowed) throw new Error(`runtime guard blocked before signal: ${guard.reason}`);
-  const attestation = guard.attestation ?? await verifiedHostAttestation();
+  const attestation = await verifiedHostAttestation();
   if (attestation.attestationId !== authorization.attestationId) throw new Error("operation attestation changed; renewed authorization required");
   const permit = await boundedHostCall(authorization.checkBeforeSignal.bind(authorization), {
     operationId, binding, requestedScope, scopeDigest, attestation, signal,
@@ -270,7 +267,7 @@ async function finish(state, code, details) {
   output(state, code, { ...details, verificationObservations, operationId, evidenceRecorded: Boolean(authorization) });
 }
 try {
-  const attestation = admission.attestation ?? await verifiedHostAttestation();
+  const attestation = await verifiedHostAttestation();
   authorization = await boundedHostCall(beginReclaim, {
     operationId, operation: "runtime.process-reclaim", manifest, binding,
     requestedScope, scopeDigest, attestation,

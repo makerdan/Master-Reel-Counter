@@ -3,7 +3,7 @@
  * A host application must adapt this module against verified authoritative
  * sources, under applicable approval, and test the real checked route.
  *
- * Host owns attestRuntime({binding, developmentRecord?, deadlineAt, abortSignal}).
+ * Host owns attestRuntime({binding, deadlineAt, abortSignal}) for advanced reclaim only.
  * The project's authorized reclaim provider owns beginReclaim({operationId, operation, manifest, binding,
  *   requestedScope, scopeDigest, attestation, deadlineAt, abortSignal}).
  * beginReclaim must atomically verify and claim a one-operation grant and return:

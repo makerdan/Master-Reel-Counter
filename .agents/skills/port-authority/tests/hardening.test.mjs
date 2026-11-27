@@ -59,13 +59,12 @@ function fixtureHostModule(statePath) {
     const digest=o=>createHash('sha256').update(JSON.stringify(o)).digest('hex');
     const equal=(a,b)=>JSON.stringify(a)===JSON.stringify(b);
     const journal=o=>appendFileSync(path+'.journal',JSON.stringify(o)+'\\n');
-    export async function attestRuntime({binding,developmentRecord}){
+    export async function attestRuntime({binding}){
       const s=load();if(!s.attestationAvailable)throw new Error('fixture attestation source unavailable');
       if(s.attestationDelayMs)await new Promise(r=>setTimeout(r,s.attestationDelayMs));
       if(binding.projectRoot!==s.projectRoot||binding.bootId!==s.bootId)throw new Error('fixture binding mismatch');
-      const record=developmentRecord?s.attestations[developmentRecord.attestationReference]:s.defaultAttestation;
-      if(!record||record.revoked||(developmentRecord&&record.digest!==digest(developmentRecord)))
-        throw new Error('fixture attestation unknown, revoked, or forged');
+      const record=s.defaultAttestation;
+      if(!record||record.revoked)throw new Error('fixture attestation unknown or revoked');
       if(record.expiresAt<=Date.now())throw new Error('fixture attestation expired');
       return {protocolVersion:1,attestationId:record.id,environment:'development',
         projectRoot:s.projectRoot,bootId:s.bootId,expiresAt:record.expiresAt};
@@ -134,7 +133,7 @@ function setup(t, { host = true } = {}) {
   }
   const hostState = join(dir, "fixture-host-state");
   writeFileSync(hostState, JSON.stringify({
-    projectRoot: realpathSync(process.cwd()), bootId, attestations: {}, approvals: {},
+    projectRoot: realpathSync(process.cwd()), bootId, approvals: {},
     attestationAvailable: true, authorizationAvailable: true, evidenceAvailable: true,
     defaultAttestation: { id: "fixture-independent-development-attestation", expiresAt: Date.now() + 120000 },
   }));
@@ -142,7 +141,6 @@ function setup(t, { host = true } = {}) {
   const env = { ...process.env };
   for (const k of Object.keys(env)) if (k.startsWith("VALIDATION_LOCK_") || k.startsWith("FREE_PORTS_")) delete env[k];
   delete env.REPLIT_DEV_DOMAIN; delete env.REPLIT_DEPLOYMENT; delete env.REPLIT_ENVIRONMENT;
-  delete env.PORT_AUTHORITY_DEV_CONTEXT_FILE;
   Object.assign(env, {
     NODE_ENV: "test", VALIDATION_LOCK_FILE: join(dir, "lease"),
     VALIDATION_LOCK_WAITERS_DIR: join(dir, "waiters"),
@@ -218,28 +216,8 @@ function manifest(s, fixtures, edits = {}) {
   return path;
 }
 const actionArgs = (m, port) => ["--ownership-manifest", m, "--include-own-tree", "--authorized-cleanup", String(port)];
-function developmentContext(s, edits = {}) {
-  const path = join(s.dir, `development-context-${randomUUID()}.json`);
-  const now = Date.now();
-  const record = {
-    version: 1, kind: "replit-development-workspace", bootId,
-    projectRoot: realpathSync(process.cwd()), devDomain: "isolated-development.example",
-    supervisor: identity(process.pid), issuedAt: now, expiresAt: now + 60000,
-    attestationReference: `fixture-attestation-${randomUUID()}`,
-    verificationReference: "isolated-fixture-audit-and-approval", ...edits,
-  };
-  writeFileSync(path, JSON.stringify(record), { mode: 0o600 });
-  updateHostState(s, state => {
-    state.attestations[record.attestationReference] = {
-      id: record.attestationReference, expiresAt: record.expiresAt,
-      digest: createHash("sha256").update(JSON.stringify(record)).digest("hex"),
-    };
-  });
-  return { path, record, env: {
-    REPLIT_ENVIRONMENT: "production", REPLIT_DEV_DOMAIN: record.devDomain,
-    PORT_AUTHORITY_DEV_CONTEXT_FILE: path,
-  } };
-}
+// Ordinary Replit development workspaces carry this platform descriptor.
+const replitWorkspace = { REPLIT_ENVIRONMENT: "production", REPLIT_DEV_DOMAIN: "isolated-development.example" };
 function seedLease(s, owner, edits = {}) {
   const record = {
     version: 2, bootId, token: randomUUID(), owner, baseFile: s.env.VALIDATION_LOCK_FILE,
@@ -415,15 +393,15 @@ test("contract: health remains actual-route proof; unrelated symptoms are condit
   assert(symptoms.includes("not universal installation"));
 });
 
-test("invalid inputs and production flags win over development/disable markers", async t => {
+test("invalid inputs and hard production flags win over workspace/disable markers", async t => {
   const s = setup(t);
   for (const args of [[], ["0"], ["65536"], ["--bad"], ["abc"]]) assert.equal((await s.run(cleanup, args)).code, 2);
   for (const args of [[], ["--priority", "10", "--", "node"], ["--resource", "UPPER", "--", "node"],
     ["--resource", "../bad", "--", "node"]]) assert.equal((await s.run(lock, args)).code, 2);
   assert.equal((await s.wrapped("process.exit(0)", { VALIDATION_LOCK_POLL_MS: "0" }).done).code, 2);
-  for (const marker of ["NODE_ENV", "REPLIT_DEPLOYMENT", "REPLIT_ENVIRONMENT"]) {
+  for (const marker of ["NODE_ENV", "REPLIT_DEPLOYMENT"]) {
     const env = { [marker]: marker === "REPLIT_DEPLOYMENT" ? "1" : "production",
-      REPLIT_DEV_DOMAIN: "leftover-dev", FREE_PORTS_DISABLE: "1" };
+      ...replitWorkspace, FREE_PORTS_DISABLE: "1" };
     assert.equal((await s.run(cleanup, [], env)).code, 2);
     const result = await s.wrapped("console.log('SHOULD_NOT_EXECUTE')", env).done;
     assert.equal(result.code, 2); assert(!result.text.includes("SHOULD_NOT_EXECUTE"));
@@ -434,23 +412,26 @@ test("invalid inputs and production flags win over development/disable markers",
   }
 });
 
-test("valid audited-fixture development context admits both scripts without changing flags", async t => {
-  const s = setup(t), f = await listener(s), context = developmentContext(s);
-  const cleaned = await s.run(cleanup, actionArgs(manifest(s, [f]), f.port), context.env);
+test("REPLIT_ENVIRONMENT=production admits both scripts without an exception or changed flags", async t => {
+  const s = setup(t), f = await listener(s);
+  for (const env of [replitWorkspace, { REPLIT_ENVIRONMENT: "production" }]) {
+    const result = await s.wrapped(`if(process.env.REPLIT_ENVIRONMENT!=='production')
+      throw new Error('marker changed');console.log('AUTHORIZED_FIXTURE_CHILD')`, env).done;
+    assert.equal(result.code, 0, result.text);
+    assert.match(result.text, /AUTHORIZED_FIXTURE_CHILD/);
+    assert(!result.text.includes("PROHIBITED")); assert(!result.text.includes("verified-development"));
+    assert(!existsSync(s.env.VALIDATION_LOCK_FILE));
+  }
+  // Advanced reclaim is still governed only by host attestation plus checked grant.
+  const cleaned = await s.run(cleanup, actionArgs(manifest(s, [f]), f.port), replitWorkspace);
   assert.equal(cleaned.code, 0, cleaned.text); assert(!isAlive(f.identity));
-  assert.match(cleaned.text, /verified-development-context-admission/);
-  const result = await s.wrapped(`if(process.env.REPLIT_ENVIRONMENT!=='production')
-    throw new Error('marker changed');console.log('AUTHORIZED_FIXTURE_CHILD')`, context.env).done;
-  assert.equal(result.code, 0, result.text);
-  assert.match(result.text, /AUTHORIZED_FIXTURE_CHILD/);
-  assert.match(result.text, /verified-development-context-admission/);
-  assert(!existsSync(s.env.VALIDATION_LOCK_FILE));
+  assert(!cleaned.text.includes("verified-development"));
 });
 
-test("hard production and deployment markers reject even valid development evidence", async t => {
-  const s = setup(t), f = await listener(s), context = developmentContext(s);
+test("hard production and deployment markers reject inside a Replit development workspace", async t => {
+  const s = setup(t), f = await listener(s);
   for (const marker of [{ NODE_ENV: "production" }, { REPLIT_DEPLOYMENT: "1" }]) {
-    const env = { ...context.env, ...marker };
+    const env = { ...replitWorkspace, ...marker };
     const cleaned = await s.run(cleanup, actionArgs(manifest(s, [f]), f.port), env);
     assert.equal(cleaned.code, 2, cleaned.text); assert(isAlive(f.identity));
     assert(!cleaned.text.includes("authorized-process-signal"));
@@ -460,26 +441,50 @@ test("hard production and deployment markers reject even valid development evide
   }
 });
 
-test("unconfigured bundled host adapters reject plausible attestation and reclaim records", async t => {
-  const s = setup(t, { host: false }), f = await listener(s), context = developmentContext(s);
-  const blockedContext = await s.wrapped("console.log('ILLEGAL_START')", context.env).done;
-  assert.equal(blockedContext.code, 2, blockedContext.text);
-  assert.match(blockedContext.text, /HOST_ATTESTATION_UNAVAILABLE/);
-  assert(!blockedContext.text.includes("ILLEGAL_START"));
-  const blockedAction = await s.run(cleanup, actionArgs(manifest(s, [f]), f.port));
+test("unconfigured bundled host adapters block reclaim but not ordinary workspace leases", async t => {
+  const s = setup(t, { host: false }), f = await listener(s);
+  const lease = await s.wrapped("console.log('ORDINARY_LEASE')", replitWorkspace).done;
+  assert.equal(lease.code, 0, lease.text); assert.match(lease.text, /ORDINARY_LEASE/);
+  assert(!lease.text.includes("HOST_ATTESTATION_UNAVAILABLE"));
+  const blockedAction = await s.run(cleanup, actionArgs(manifest(s, [f]), f.port), replitWorkspace);
   assert.equal(blockedAction.code, 4, blockedAction.text); assert(isAlive(f.identity));
   assert.match(blockedAction.text, /HOST_ATTESTATION_UNAVAILABLE/);
   assert(!blockedAction.text.includes("authorized-process-signal"));
 });
 
-test("local development records without independent provider backing do not admit either script", async t => {
-  const s = setup(t), f = await listener(s), context = developmentContext(s);
-  updateHostState(s, state => { delete state.attestations[context.record.attestationReference]; });
-  const a = await s.run(cleanup, actionArgs(manifest(s, [f]), f.port), context.env);
-  const b = await s.wrapped("console.log('ILLEGAL_START')", context.env).done;
-  assert.equal(a.code, 2, a.text); assert.equal(b.code, 2, b.text);
-  assert(isAlive(f.identity)); assert(!a.text.includes("authorized-process-signal"));
-  assert(!b.text.includes("ILLEGAL_START"));
+test("unavailable, revoked, expired, or mismatched host attestation cannot authorize reclaim", async t => {
+  const s = setup(t), f = await listener(s);
+  const original = JSON.parse(readFileSync(s.hostState, "utf8"));
+  const cases = [
+    state => { state.attestationAvailable = false; },
+    state => { state.defaultAttestation.revoked = true; },
+    state => { state.defaultAttestation.expiresAt = Date.now() - 1; },
+    state => { delete state.defaultAttestation; },
+    state => { state.projectRoot = s.dir; },
+    state => { state.bootId = "foreign-boot"; },
+  ];
+  for (const change of cases) {
+    writeFileSync(s.hostState, JSON.stringify(original)); updateHostState(s, change);
+    const cleaned = await s.run(cleanup, actionArgs(manifest(s, [f]), f.port), replitWorkspace);
+    assert.equal(cleaned.code, 4, cleaned.text); assert(isAlive(f.identity));
+    assert(!cleaned.text.includes("authorized-process-signal"));
+    // Ordinary leases never consult attestation, so the same state cannot block them.
+    const lease = await s.wrapped("console.log('ORDINARY_LEASE')", replitWorkspace).done;
+    assert.equal(lease.code, 0, lease.text); assert.match(lease.text, /ORDINARY_LEASE/);
+  }
+});
+
+test("leftover development-context variables grant nothing and are never read", async t => {
+  const s = setup(t), f = await listener(s);
+  updateHostState(s, state => { state.defaultAttestation.revoked = true; });
+  const env = { ...replitWorkspace, PORT_AUTHORITY_DEV_CONTEXT_FILE: "/must-not-be-read" };
+  const cleaned = await s.run(cleanup, actionArgs(manifest(s, [f]), f.port), env);
+  assert.equal(cleaned.code, 4, cleaned.text); assert(isAlive(f.identity));
+  assert(!cleaned.text.includes("authorized-process-signal"));
+  for (const marker of [{ NODE_ENV: "production" }, { REPLIT_DEPLOYMENT: "1" }]) {
+    const result = await s.wrapped("console.log('ILLEGAL_START')", { ...env, ...marker }).done;
+    assert.equal(result.code, 2, result.text); assert(!result.text.includes("ILLEGAL_START"));
+  }
 });
 
 test("attestation alone cannot replace an unavailable Failure Gate authorization source", async t => {
@@ -606,76 +611,11 @@ test("timed-out claims and malformed handles cannot signal or be retried automat
   assert(!invalid.text.includes("authorized-process-signal"));
 });
 
-test("missing, stale, unsafe, or unverified development evidence cannot authorize signals or dispatch", async t => {
-  const s = setup(t), f = await listener(s);
-  const now = Date.now();
-  const cases = [
-    developmentContext(s, { version: 2 }),
-    developmentContext(s, { kind: "deployment" }),
-    developmentContext(s, { expiresAt: now - 1 }),
-    developmentContext(s, { issuedAt: now + 60000, expiresAt: now + 90000 }),
-    developmentContext(s, { expiresAt: now + 3600000 }),
-    developmentContext(s, { bootId: "foreign-boot" }),
-    developmentContext(s, { projectRoot: s.dir }),
-    developmentContext(s, { verificationReference: "" }),
-    developmentContext(s, { attestationReference: "" }),
-    developmentContext(s, { supervisor: { pid: process.pid, startTime: "1" } }),
-    developmentContext(s, { supervisor: f.identity }),
-    developmentContext(s, { supervisor: { pid: process.pid, startTime: Number(identity(process.pid).startTime) } }),
-  ];
-  const noDomain = developmentContext(s); noDomain.env.REPLIT_DEV_DOMAIN = ""; cases.push(noDomain);
-  const wrongDomain = developmentContext(s); wrongDomain.env.REPLIT_DEV_DOMAIN = "other.example"; cases.push(wrongDomain);
-  const missing = developmentContext(s); rmSync(missing.path); cases.push(missing);
-  const malformed = developmentContext(s); writeFileSync(malformed.path, "{bad"); cases.push(malformed);
-  const writable = developmentContext(s); chmodSync(writable.path, 0o666); cases.push(writable);
-  const linked = developmentContext(s); symlinkSync(linked.path, `${linked.path}.link`);
-  linked.env.PORT_AUTHORITY_DEV_CONTEXT_FILE = `${linked.path}.link`; cases.push(linked);
-  const hardLinked = developmentContext(s); linkSync(hardLinked.path, `${hardLinked.path}.link`);
-  cases.push(hardLinked);
-  const relative = developmentContext(s); relative.env.PORT_AUTHORITY_DEV_CONTEXT_FILE = "relative.json"; cases.push(relative);
-  const directory = developmentContext(s); directory.env.PORT_AUTHORITY_DEV_CONTEXT_FILE = s.dir; cases.push(directory);
-  cases.push({ env: { REPLIT_ENVIRONMENT: "production", REPLIT_DEV_DOMAIN: "domain-alone.example" } });
-  for (const context of cases) {
-    const cleaned = await s.run(cleanup, actionArgs(manifest(s, [f]), f.port), context.env);
-    assert.equal(cleaned.code, 2, cleaned.text); assert(isAlive(f.identity));
-    assert(!cleaned.text.includes("authorized-process-signal"));
-    const result = await s.wrapped("console.log('ILLEGAL_START')", context.env).done;
-    assert.equal(result.code, 2, result.text); assert(!result.text.includes("ILLEGAL_START"));
-    assert(!existsSync(s.env.VALIDATION_LOCK_FILE));
-  }
-});
-
-test("development evidence expiring during queue wait blocks child dispatch", async t => {
-  const s = setup(t), context = developmentContext(s, { expiresAt: Date.now() + 2000 });
-  seedLease(s, identity(process.pid));
-  const job = s.wrapped("console.log('ILLEGAL_START')", context.env);
-  await until(() => job.text.includes("verified-development-context-admission"));
-  await until(() => Date.now() > context.record.expiresAt);
-  rmSync(s.env.VALIDATION_LOCK_FILE);
-  const result = await job.done;
-  assert.equal(result.code, 4, result.text); assert(!result.text.includes("ILLEGAL_START"));
-  assert.match(result.text, /runtime guard blocked before dispatch/);
-});
-
-test("expired admission evidence does not disable supervision of an already dispatched child", async t => {
-  const s = setup(t), context = developmentContext(s, { expiresAt: Date.now() + 1200 });
-  const pidFile = join(s.dir, "admitted-child");
-  const job = s.wrapped(`process.on('SIGTERM',()=>{});setInterval(()=>{},1000);
-    require('node:fs').writeFileSync(${JSON.stringify(pidFile)},String(process.pid));`,
-    { ...context.env, VALIDATION_LOCK_MAX_HOLD_MS: "1800" });
-  const p = await until(() => existsSync(pidFile) && identity(Number(readFileSync(pidFile, "utf8"))));
-  s.extras.push(p);
-  const result = await job.done;
-  assert.equal(result.code, 1, result.text); assert.match(result.text, /execution-budget/);
-  assert(Date.now() > context.record.expiresAt); assert(!isAlive(p));
-  assert(!existsSync(s.env.VALIDATION_LOCK_FILE));
-});
-
-test("expired development context prevents cleanup escalation and requires recovery", async t => {
+test("host attestation expiring before escalation prevents SIGKILL and requires recovery", async t => {
   const s = setup(t);
   const f = await listener(s, "process.on('SIGTERM',()=>server.close());setInterval(()=>{},1000);");
-  const context = developmentContext(s, { expiresAt: Date.now() + 2500 });
-  const result = await s.run(cleanup, actionArgs(manifest(s, [f]), f.port), context.env);
+  updateHostState(s, state => { state.defaultAttestation.expiresAt = Date.now() + 2500; });
+  const result = await s.run(cleanup, actionArgs(manifest(s, [f]), f.port), replitWorkspace);
   assert.equal(result.code, 4, result.text); assert.match(result.text, /requiresRecovery/);
   assert.match(result.text, /"signal":"SIGTERM"/); assert(!result.text.includes('"signal":"SIGKILL"'));
   assert(isAlive(f.identity));
@@ -1125,15 +1065,22 @@ test("late raw zero cannot win the execution deadline race", async t => {
   assert.match(result.text, /execution-budget/); assert(!existsSync(s.env.VALIDATION_LOCK_FILE));
 });
 
-test("admission rechecks cannot dispatch after the execution budget has expired", async t => {
-  const s = setup(t), context = developmentContext(s);
-  updateHostState(s, state => { state.attestationDelayMs = 75; });
-  const result = await s.wrapped("console.log('ILLEGAL_START')", {
-    ...context.env, VALIDATION_LOCK_MAX_HOLD_MS: "40",
-  }).done;
+test("launch recheck cannot dispatch after the execution budget has expired", async t => {
+  const s = setup(t), marker = join(s.dir, "budget-dispatch");
+  // Deterministically stall the durable "launching" transition past the budget.
+  const injected = `const fs=require('node:fs'),original=fs.writeFileSync;let delayed=false;
+    fs.writeFileSync=function(target,data,...args){
+      if(!delayed&&typeof data==='string'&&data.includes('"phase":"launching"')){
+        delayed=true;Atomics.wait(new Int32Array(new SharedArrayBuffer(4)),0,0,150);}
+      return original.call(this,target,data,...args);};
+    require('node:module').syncBuiltinESMExports();
+    process.argv=[process.execPath,${JSON.stringify(join(s.scripts, "validation-lock.mjs"))},'--',
+      process.execPath,'-e',${JSON.stringify(`require('node:fs').writeFileSync(${JSON.stringify(marker)},'ILLEGAL_START')`)}];
+    import(${JSON.stringify(join(s.scripts, "validation-lock.mjs"))});`;
+  const result = await s.run("-e", [injected], { ...replitWorkspace, VALIDATION_LOCK_MAX_HOLD_MS: "40" });
   assert.equal(result.code, 4, result.text);
   assert.match(result.text, /execution-budget expired before launch/);
-  assert(!result.text.includes("ILLEGAL_START"));
+  assert(!existsSync(marker));
 });
 
 test("post-spawn journal failure cleans owned work but retains lease and blocks replacement", async t => {

@@ -336,6 +336,25 @@ silently move historical seals to the current policy.
   serializing independent checks or requiring another skill by default.
 - **Honest reporting:** A command that was skipped, interrupted, timed out, or
   could not be observed to completion is not a passing check.
+- **Resumable runs (optional):** Before adopting, maintaining or using resumable
+  validation, or resuming or reattaching to an interrupted run, read
+  [Resumable validation](references/resumable-validation.md) in full. Without that
+  capability, an interrupted run is INCOMPLETE and its tier reruns in full.
+- **Standing lock recovery:** The owner pre-authorizes recovery of a stranded
+  gate lock, active token or interrupted attempt through the project's supported
+  recovery command when that command proves the recorded owner and its owned
+  processes are gone. No further approval is needed. Use only the supported command
+  for the exact item named in the block, and pass a reason naming this standing
+  authorization. A lock owned by another tool, such as a Port Authority lease, uses
+  that tool's own recovery route. A live, remote, unknown or unprovable owner still
+  blocks: report it and stop. Never delete by age, kill processes, or edit the ledger
+  or lock files by hand. The recovered attempt stays INCOMPLETE; rerun the bound
+  tier afterwards.
+- **Owner identity:** Lock and attempt owner records include the process start
+  time and, where the host provides one, the boot ID alongside the PID. A recorded
+  boot ID that differs from the current one proves the owner is gone; a PID alone
+  can be reused after a restart, and the hostname of a container may be the same
+  everywhere. This is process identity for recovery, not an admission requirement.
 
 Retries, filtered checks and diagnostics must preserve task context and use a
 supported route that enforces the binding and permits the requested operation.
@@ -395,7 +414,9 @@ Conclude every task in exactly one of these states:
 - **INCOMPLETE:** Work is unfinished or the results are untrustworthy.
 
 Report the state with the validation command and its observed result. Do not
-report `PASS` when required checks were skipped, unverified, or failed. Distinguish
+report `PASS` when required checks were skipped, unverified, or failed. A resumed
+run counts toward `PASS` only under the complete-file-list rule in
+[Resumable validation](references/resumable-validation.md). Distinguish
 plan-guard validity, observed workload results, task acceptance and external
 activation. A merged native task or passing package test alone proves none of
 the other outcomes.

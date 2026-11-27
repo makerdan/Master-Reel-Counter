@@ -1,6 +1,6 @@
 ---
 name: port-authority
-description: Runtime hygiene for Replit apps and other supported hosts. Use for EADDRINUSE, stale or orphaned processes, blank previews, conflicting or hung validation, workflow-capacity problems, and prevention during setup. Default to read-only port discovery, managed service lifecycles and a single local lease only for actual conflicts. Advanced reclaim, attested development exceptions, named resources, priorities and reentry require explicit scope and their real capabilities. No Failure Gate, new validation tiers or separate Heavy skill is required.
+description: Runtime hygiene for Replit apps and other supported hosts. Use for EADDRINUSE, stale or orphaned processes, blank previews, conflicting or hung validation, workflow-capacity problems, and prevention during setup. Default to read-only port discovery, managed service lifecycles and a single local lease only for actual conflicts. Advanced reclaim, named resources, priorities and reentry require explicit scope and their real capabilities. No Failure Gate, new validation tiers or separate Heavy skill is required.
 ---
 
 # Port Authority — Core Runtime Hygiene
@@ -113,7 +113,9 @@ intended service becomes healthy before saying the conflict is repaired.
 Default `scripts/free-ports.mjs [--dry-run] PORT...` is **read-only inventory**.
 It cannot reclaim an existing listener. Busy targets remain protected; missing
 attestation/reclaim adapters do not block this ordinary unmarked inventory.
-Production-marked template execution is denied; no default development exception.
+Only `NODE_ENV=production` or `REPLIT_DEPLOYMENT=1` marks production; both deny.
+`REPLIT_ENVIRONMENT=production` is set in ordinary Replit development workspaces and
+names the platform, not a deployment. It never denies and needs no exception.
 
 Unmanaged/orphaned targets needing signals require the advanced reclaim contract,
 or a separate genuine host recovery route under its own scope. Core never makes a
@@ -155,7 +157,33 @@ Queue, execution and bounded termination are distinct limits. Stale heartbeat,
 elapsed hold time, parent exit, a delivered signal or a closed socket never proves
 owned work stopped. Retain exclusion on uncertain discovery, journal failure,
 surviving work, an interrupted transition or incompatible legacy state. Use the
-real authorized recovery route; never age-delete leases or insert healthy flags.
+real authorized recovery route, including the standing recovery below; never
+age-delete leases or insert healthy flags.
+
+### Standing recovery of a proven-quiescent lease
+
+The owner pre-authorizes this recovery; it needs no further approval. When a
+caller is blocked by a retained lease of the bundled lock, run:
+
+```sh
+node scripts/recover-lock.mjs --lock <canonical lock file> \
+  --reason "Port Authority standing recovery: <observed block>"
+```
+
+It recovers only when quiescence is proven, never by age: the lease is from a
+previous boot, or in this boot its owner, watchdog, process group and observed
+workload are all gone. It also requires no live `validation-lock.mjs` contender for
+that lock, no live transition-mutex owner and no nested lease. It never signals a
+process or deletes anything; it moves the lease, stale mutex and temporary writes to
+`<lock dir>/lock-recovery/<timestamp>-<name>/` with `recovery.json`.
+
+- Use `--dry-run` first when the block is unclear. Recover only the lock named in
+  the block. Never touch waiters, other locks or a project's own ledgers.
+- If it reports BLOCKED, stop and report its reason. A live, unknown or corrupt
+  state still needs the owner; do not retry with other means or edit the lease.
+- Recovery restores the lock, not the interrupted work: that run's result stays
+  failed or incomplete. Rerun the blocked check normally afterwards.
+- Report the command, its result and the quarantine path.
 
 Boot, PID/start-time, socket inode and lease identity checks protect exact process
 ownership and exclusion; they do not authorize task planning or execution. Do not
@@ -269,8 +297,9 @@ advanced flag. Cut over only quiescent approved callers; do not reset leases,
 stop services or delete uncertain state as an installation step.
 
 
-This wording revision leaves bundled runtime and test bytes unchanged. It does not
-resolve ConduitCount's recorded production-denial or outer-containment blockers.
+Denials caused only by `REPLIT_ENVIRONMENT=production` were false positives that this
+revision removes; re-run the affected acceptance. Other recorded production-denial or
+outer-containment blockers are unaffected.
 Where no supported equivalent exists, retain the affected staged/blocked status and
 name the actual capability needed; no separate approval service or independent
 reviewer is a default remedy.

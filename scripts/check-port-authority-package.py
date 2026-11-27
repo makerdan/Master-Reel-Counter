@@ -5,7 +5,7 @@ import json
 import stat
 import sys
 
-EXPECTED = "eed2f79de206ef073f333ad26d541d1096919d3bd445a8fd7b672723f245bc2e"
+EXPECTED = "7d1a118513773befa92239e1d88cbcda14c967e2b86aeff110d403e4cc313722"
 ROLES = {
     "SKILL.md": "normative",
     "reference/runtime-contract.md": "normative",
@@ -15,8 +15,10 @@ ROLES = {
     "scripts/validation-lock.mjs": "runtime",
     "scripts/runtime-environment.mjs": "runtime",
     "scripts/host-capabilities.mjs": "runtime",
+    "scripts/recover-lock.mjs": "runtime",
     "tests/core.test.mjs": "test",
     "tests/hardening.test.mjs": "test",
+    "tests/recovery.test.mjs": "test",
     "README.md": "explanatory",
     "REVISION-NOTES.md": "explanatory",
     "usage-prompt.txt": "explanatory",

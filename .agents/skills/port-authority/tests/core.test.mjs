@@ -25,8 +25,7 @@ function fixture(t) {
   // fixtures; caller flags/adapters and real application runtime remain unchanged.
   const env = Object.fromEntries(Object.entries(process.env).filter(([k]) =>
     !k.startsWith("VALIDATION_LOCK_") && !k.startsWith("FREE_PORTS_") &&
-    !["NODE_ENV", "REPLIT_ENVIRONMENT", "REPLIT_DEPLOYMENT", "REPLIT_DEV_DOMAIN",
-      "PORT_AUTHORITY_DEV_CONTEXT_FILE"].includes(k)));
+    !["NODE_ENV", "REPLIT_ENVIRONMENT", "REPLIT_DEPLOYMENT", "REPLIT_DEV_DOMAIN"].includes(k)));
   Object.assign(env, { NODE_ENV: "test", VALIDATION_LOCK_FILE: join(dir, "lease"),
     VALIDATION_LOCK_WAITERS_DIR: join(dir, "waiters"),
     VALIDATION_LOCK_TIMEOUT_MS: "3000", VALIDATION_LOCK_MAX_HOLD_MS: "5000",
@@ -75,7 +74,7 @@ test("core: busy inventory is read-only with unconfigured authority adapters", {
   assert.equal(result.code, 3, result.text); assert.match(result.text, /PROTECTED_BUSY/);
   assert(!result.text.includes("AUTHORIZATION_UNAVAILABLE"));
 });
-test("core: default denies every reclaim/development option without reading manifests", { timeout }, async t => {
+test("core: default denies every reclaim option without reading manifests", { timeout }, async t => {
   const s = fixture(t), port = await listener(t);
   for (const args of [
     ["--authorized-cleanup", String(port)],
@@ -99,14 +98,25 @@ test("core: free fixture port observes FREE; malformed inputs and disable do not
   const skipped = await s.run("free-ports.mjs", [String(port)], { FREE_PORTS_DISABLE: "1" });
   assert.equal(skipped.code, 3); assert.match(skipped.text, /SKIPPED/);
 });
-test("core: all production indicators deny; plausible development records cannot override", { timeout }, async t => {
+test("core: hard production/deployment indicators deny even inside a Replit workspace", { timeout }, async t => {
   const s = fixture(t);
-  for (const marker of ["NODE_ENV", "REPLIT_DEPLOYMENT", "REPLIT_ENVIRONMENT"]) {
-    const overrides = { [marker]: marker === "REPLIT_DEPLOYMENT" ? "1" : "production",
-      REPLIT_DEV_DOMAIN: "fixture.example", PORT_AUTHORITY_DEV_CONTEXT_FILE: "/not-authority" };
+  for (const marker of [{ NODE_ENV: "production" }, { REPLIT_DEPLOYMENT: "1" }]) {
+    const overrides = { REPLIT_ENVIRONMENT: "production", REPLIT_DEV_DOMAIN: "fixture.example", ...marker };
     assert.equal((await s.run("free-ports.mjs", ["12345"], overrides)).code, 2);
     const result = await s.wrap("console.log('DISPATCHED')", overrides).done;
     assert.equal(result.code, 2); assert(!result.text.includes("DISPATCHED"));
+  }
+});
+test("core: REPLIT_ENVIRONMENT=production alone is a platform descriptor, not a production marker", { timeout }, async t => {
+  const s = fixture(t), port = await listener(t);
+  for (const overrides of [{ REPLIT_ENVIRONMENT: "production", REPLIT_DEV_DOMAIN: "fixture.example" },
+    { REPLIT_ENVIRONMENT: "production" }]) {
+    const busy = await s.run("free-ports.mjs", [String(port)], overrides);
+    assert.equal(busy.code, 3, busy.text); assert.match(busy.text, /PROTECTED_BUSY/);
+    assert(!busy.text.includes("PROHIBITED"));
+    const result = await s.wrap(`if(process.env.REPLIT_ENVIRONMENT!=='production')
+      throw new Error('marker changed');console.log('DISPATCHED')`, overrides).done;
+    assert.equal(result.code, 0, result.text); assert.match(result.text, /DISPATCHED/);
   }
 });
 test("core: ordinary local lease needs no reclaim adapter and preserves raw child exits", { timeout }, async t => {

@@ -10,9 +10,10 @@ import childProcess from "node:child_process";
 import { syncBuiltinESMExports } from "node:module";
 import { once } from "node:events";
 import { setTimeout as delay } from "node:timers/promises";
+import { randomUUID } from "node:crypto";
 import { emptyRegistry, readRegistry, taskState, pins, hash, TIERS, compareRegistry,
   mergeGuard, withWriter, validateRegistry, git, environmentAvailability, migrateRegistryStorage, digest,
-  importLegacyRegistry }
+  importLegacyRegistry, append, saveRegistry }
   from "../lib/unified-gate/store.mjs";
 import { V2_DIRECTORY, validateV2Store } from "../lib/unified-gate/registry-v2.mjs";
 import { provision, amend, guard, restorePlan, cancel, classifyFailure, prepareDraft,
@@ -93,16 +94,18 @@ function modularSpec() {
   return { ...spec(), claim: "stable-fixture-local-claim",
     regressionGuard: "Normal: changed reference must block admission; contract tamper fixture asserts rejection before workload." };
 }
-test("selected maintenance package verifies all six files and preserves recovery decision boundaries", () => {
+test("selected maintenance package pins every normative file and preserves prior task revisions", () => {
   const directory = join(project, ".agents/skills/failure-gate-unified");
   const manifest = JSON.parse(readFileSync(join(directory, "PACKAGE-MANIFEST.json")));
   const selected = pins(project);
   assert.equal(manifest.normativeContractSha256, selected.current);
   assert.deepEqual(manifest.files.map(({ path }) => path).sort(),
     ["README.md", "REVISION-NOTES.md", "SKILL.md",
-      "references/gate-maintenance.md", "references/planning-and-publication.md"].sort());
+      "references/gate-maintenance.md", "references/planning-and-publication.md",
+      "references/resumable-validation.md"].sort());
   assert.deepEqual(manifest.normativeFiles.slice().sort(),
     manifest.files.filter(({ role }) => role === "normative").map(({ path }) => path).sort());
+  assert.match(manifest.previousNormativeContractSha256, /^[a-f0-9]{64}$/);
   for (const file of manifest.files) {
     const bytes = readFileSync(join(directory, file.path));
     assert.equal(bytes.length, file.bytes, file.path);
@@ -110,9 +113,9 @@ test("selected maintenance package verifies all six files and preserves recovery
     assert.deepEqual(bytes, readFileSync(join(project,
       selected.revisions[selected.current].directory, file.path)), file.path);
   }
-  const previous = selected.revisions[manifest.previousNormativeContractSha256].directory;
-  assert.deepEqual(readFileSync(join(directory, "SKILL.md")),
-    readFileSync(join(project, previous, "SKILL.md")));
+  const priorProjectRevision = "5ea3dd706f5b8ab94ab7d9a2ce95365ed678d8acccb7f64cc7b78e178bd0323b";
+  assert.ok(selected.revisions[priorProjectRevision], "prior sealed task revision remains mapped");
+  assert.doesNotThrow(() => pins(project, priorProjectRevision));
   const maintenance = readFileSync(join(directory, "references/gate-maintenance.md"), "utf8");
   for (const boundary of [
     "Establish where the failure occurs first",
@@ -394,6 +397,44 @@ test("modular interrupted and concurrent claim retries preserve exactly one iden
 });
 const ctx = (s) => ({ id: s.id, tier: s.tier, planFile: s.planPath });
 function current(root, id) { return taskState(readRegistry(root).tasks[id]); }
+function hostProcessIdentity(pid = process.pid) {
+  let startTime = null, bootId = null;
+  try {
+    const raw = readFileSync(`/proc/${pid}/stat`, "utf8");
+    const end = raw.lastIndexOf(")");
+    startTime = raw.slice(end + 1).trim().split(/\s+/)[19] ?? null;
+  } catch {}
+  try { bootId = readFileSync("/proc/sys/kernel/random/boot_id", "utf8").trim() || null; } catch {}
+  return { pid, startTime, ...(bootId ? { bootId } : {}) };
+}
+async function addInterruptedRun(root, state, { owner, supervisor }) {
+  const successful = await run(root, ctx(state));
+  const id = randomUUID();
+  const supervisionPath = `.local/failure-gate-unified/supervision/${id}.jsonl`;
+  const active = { ...structuredClone(successful), id, state: "RUNNING",
+    startedAt: new Date(Date.now() - 5_000).toISOString(),
+    cleanupDeadline: new Date(Date.now() - 1_000).toISOString(),
+    evidencePath: `.local/failure-gate-unified/runs/${id}.jsonl`,
+    supervisionPath, observations: [] };
+  for (const key of ["finishedAt", "targetAfter", "cleanupConfirmed", "notReached",
+    "reason", "recovery", "resume"]) delete active[key];
+  if (owner === undefined) delete active.owner;
+  else active.owner = owner;
+  const stepName = "fixture-probe";
+  const supervisorFields = { ...supervisor };
+  const rows = [
+    { type: "dispatch-intent", stepName },
+    { type: "step-supervisor", stepName, ...supervisorFields },
+    { type: "step-cleanup", stepName, cleanupComplete: true },
+  ];
+  write(root, supervisionPath, rows.map((row) => JSON.stringify(row)).join("\n") + "\n");
+  await withWriter(root, (registry) => {
+    const prior = taskState(registry.tasks[state.id]);
+    append(registry, { ...prior, runs: [...prior.runs, active] }, "run");
+    saveRegistry(root, registry);
+  }, { taskId: state.id });
+  return { id, active };
+}
 function cli(root, args, state) {
   return spawnSync(process.execPath, ["scripts/unified-gate.mjs", ...args], {
     cwd: root, encoding: "utf8", timeout: 6000,
@@ -585,6 +626,16 @@ test("full bound workload PASS has plan/pin/workload/target evidence; diagnostic
   const result = await run(root, ctx(state));
   assert.equal(result.state, "PASS"); assert.equal(result.planHash, state.planHash);
   assert.equal(result.workloadHash, state.workloadHash); assert.ok(result.target.head);
+  assert.equal(result.owner.pid, process.pid);
+  assert.ok(Object.hasOwn(result.owner, "startTime"));
+  const currentIdentity = hostProcessIdentity();
+  assert.equal(result.owner.bootId ?? null, currentIdentity.bootId ?? null);
+  const rows = readFileSync(join(root, result.supervisionPath), "utf8")
+    .trimEnd().split("\n").map((line) => JSON.parse(line));
+  const supervisor = rows.find((row) => row.type === "step-supervisor");
+  assert.ok(supervisor);
+  assert.ok(Object.hasOwn(supervisor, "startTime"));
+  assert.equal(supervisor.bootId ?? null, currentIdentity.bootId ?? null);
   const diagnostic = await run(root, ctx(state), { stepName: "fixture-probe" });
   assert.equal(diagnostic.state, "INCOMPLETE"); assert.equal(diagnostic.purpose, "diagnostic");
 });
@@ -817,6 +868,53 @@ test("abrupt runner loss leaves bounded supervision; recovery waits, records INC
   assert.equal(resumed.state, "INCOMPLETE");
   assert.deepEqual(resumed.resume.reusedSteps, []);
   assert.match(resumed.resume.decisionReason, /source target differs/);
+});
+
+test("previous-boot Gate run and supervisor owners recover only to INCOMPLETE", async (t) => {
+  const currentIdentity = hostProcessIdentity();
+  if (!currentIdentity.bootId) return t.skip("host does not expose a boot ID");
+  const root = fixture(t), state = await provision(root, spec());
+  const previousBootOwner = { ...currentIdentity, bootId: "00000000-0000-0000-0000-000000000000" };
+  const { id } = await addInterruptedRun(root, state, {
+    owner: previousBootOwner, supervisor: previousBootOwner,
+  });
+  const recovered = await run(root, ctx(state), { recoverOnly: true });
+  assert.equal(recovered.id, id);
+  assert.equal(recovered.state, "INCOMPLETE");
+  assert.equal(recovered.recovery.cleanupConfirmed, true);
+  assert.equal(current(root, state.id).runs.at(-1).state, "INCOMPLETE");
+});
+
+test("same-boot live Gate run owner blocks recovery", async (t) => {
+  const currentIdentity = hostProcessIdentity();
+  const root = fixture(t), state = await provision(root, spec());
+  const { id } = await addInterruptedRun(root, state, {
+    owner: currentIdentity, supervisor: currentIdentity,
+  });
+  await assert.rejects(run(root, ctx(state), { recoverOnly: true }), /gate run owner may still be active/);
+  assert.equal(current(root, state.id).runs.at(-1).id, id);
+  assert.equal(current(root, state.id).runs.at(-1).state, "RUNNING");
+});
+
+test("legacy Gate owner records without bootId keep PID/start-time recovery behavior", async (t) => {
+  const currentIdentity = hostProcessIdentity();
+  const root = fixture(t), state = await provision(root, spec());
+  await addInterruptedRun(root, state, {
+    owner: undefined,
+    supervisor: { pid: currentIdentity.pid, startTime: currentIdentity.startTime },
+  });
+  await assert.rejects(run(root, ctx(state), { recoverOnly: true }), /step supervisor may still be active/);
+  assert.equal(current(root, state.id).runs.at(-1).state, "RUNNING");
+
+  const staleRoot = fixture(t), staleState = await provision(staleRoot, spec());
+  const staleStartTime = currentIdentity.startTime === "0" ? "1" : "0";
+  await addInterruptedRun(staleRoot, staleState, {
+    owner: undefined,
+    supervisor: { pid: currentIdentity.pid, startTime: staleStartTime },
+  });
+  const recovered = await run(staleRoot, ctx(staleState), { recoverOnly: true });
+  assert.equal(recovered.state, "INCOMPLETE");
+  assert.equal(recovered.recovery.cleanupConfirmed, true);
 });
 
 test("explicit resume reuses only verified passing checkpoints and reruns the interrupted suffix", async (t) => {

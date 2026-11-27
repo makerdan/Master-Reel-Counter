@@ -2,7 +2,7 @@
   "schemaVersion": 2,
   "regressionGuard": "1e19c766f4eb453d7a123df93a10ea43925dc520a10f6fa078b9143d1d2bf4a3",
   "source": ".agents/skills/failure-gate-unified/SKILL.md",
-  "current": "5ea3dd706f5b8ab94ab7d9a2ce95365ed678d8acccb7f64cc7b78e178bd0323b",
+  "current": "93b7acdb815b3a486751ee9999db60e0b50204982ba2ebcee0af24f793b9f525",
   "acceptance": {
     "state": "NOT_OBSERVED",
     "reason": "Task-worker, workspace-restart and host-restore observations remain unverified. Current-checkout operational checks and bounded lifecycle fixtures are reported separately in docs/validation/unified-host-portable-update.md. No universal restart prerequisite or host acceptance is inferred; explicit owner-selected obligations and historical contracts remain binding."
@@ -21,6 +21,10 @@
     "5ea3dd706f5b8ab94ab7d9a2ce95365ed678d8acccb7f64cc7b78e178bd0323b": {
       "kind": "normative-package",
       "directory": "docs/validation/unified-revisions/5ea3dd706f5b8ab94ab7d9a2ce95365ed678d8acccb7f64cc7b78e178bd0323b"
+    },
+    "93b7acdb815b3a486751ee9999db60e0b50204982ba2ebcee0af24f793b9f525": {
+      "kind": "normative-package",
+      "directory": "docs/validation/unified-revisions/93b7acdb815b3a486751ee9999db60e0b50204982ba2ebcee0af24f793b9f525"
     }
   }
 }

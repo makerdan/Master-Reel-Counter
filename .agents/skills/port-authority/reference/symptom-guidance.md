@@ -31,3 +31,8 @@ Real ownership, finite execution and applicable regression/approval rules still 
 Use actual finite request/execution bounds and safe isolated negative fixtures.
 Do not disrupt production or invent fields/endpoints to make a health check appear
 green. Fixture rejection proves that rejection, not real application readiness.
+
+**"retained/error or unfinalized lease", "foreign-boot lease" or "invalid, foreign-boot,
+or incompatible lease":** run `scripts/recover-lock.mjs --dry-run` on the named lock,
+then the standing recovery described in SKILL.md. Rerun the blocked check after it
+reports RECOVERED. If it reports BLOCKED, report the reason to the owner.

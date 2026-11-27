@@ -44,6 +44,13 @@ function processStartTime(pid) {
     return fields[19] || null;
   } catch { return null; }
 }
+function currentBootId() {
+  if (platform() !== "linux") return null;
+  try {
+    const id = readFileSync("/proc/sys/kernel/random/boot_id", "utf8").trim();
+    return /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(id) ? id : null;
+  } catch { return null; }
+}
 function processInstanceGone(pid, startTime) {
   if (!Number.isInteger(pid) || pid <= 0) return false;
   if (platform() === "linux") {
@@ -62,8 +69,23 @@ function processInstanceGone(pid, startTime) {
   try { process.kill(pid, 0); return false; }
   catch (error) { return error.code === "ESRCH" ? true : null; }
 }
+export function proveDead(owner) {
+  if (!owner || typeof owner !== "object") return false;
+  const bootId = currentBootId();
+  if (typeof owner.bootId === "string" && owner.bootId && bootId &&
+      owner.bootId !== bootId) return true;
+  return processInstanceGone(owner.pid, owner.startTime);
+}
+function processOwner(pid) {
+  const bootId = currentBootId();
+  return { pid, startTime: processStartTime(pid), ...(bootId ? { bootId } : {}) };
+}
 function recoveredCleanupConfirmed(root, entry) {
   try {
+    if (entry.owner !== undefined) {
+      invariant(proveDead(entry.owner) === true,
+        "gate run owner may still be active or its identity is uncertain");
+    }
     const expectedPath = `.local/failure-gate-unified/supervision/${entry.id}.jsonl`;
     invariant(entry.supervisionPath === expectedPath, "supervision path mismatch");
     const path = safePath(root, expectedPath);
@@ -87,7 +109,7 @@ function recoveredCleanupConfirmed(root, entry) {
         cleanups[0].cleanupComplete === true, "step cleanup is unverified");
       invariant(Number.isInteger(supervisors[0].pid) &&
         typeof supervisors[0].startTime === "string", "supervisor identity unavailable");
-      invariant(processInstanceGone(supervisors[0].pid, supervisors[0].startTime) === true,
+      invariant(proveDead(supervisors[0]) === true,
         "step supervisor may still be active or its identity is uncertain");
     }
     invariant(rows.every((row) => intents.some((intent) => intent.stepName === row.stepName)),
@@ -218,7 +240,7 @@ async function boundedStep(root, step, timeoutMs, outerSignal, logPath, context,
       onSpawn: (child) => {
         try {
           appendSupervision(root, supervisionPath, { type: "step-supervisor",
-            stepName: step.name, pid: child.pid, startTime: processStartTime(child.pid) });
+            stepName: step.name, ...processOwner(child.pid) });
         } catch (error) {
           supervisionError = error;
           controller.abort();
@@ -310,6 +332,7 @@ export async function run(root, context, options = {}) {
       nativeAuthorizationObservation: "NOT_OBSERVED",
       state: "RUNNING", revision: state.revision, pin: state.pin, tier: state.tier,
       planHash: state.planHash, workloadHash: state.workloadHash, target: before,
+      owner: processOwner(process.pid),
       startedAt: new Date().toISOString(),
       cleanupDeadline: new Date(Date.now() + definition.timeoutMs + 3000).toISOString(),
       evidencePath, supervisionPath, observations: [] };

@@ -12,10 +12,12 @@ to separate the core from supporting references. ConduitCount was not changed.
   includes maintenance boundaries and full-contract revision pinning.
 - `references/planning-and-publication.md`: required for drafting, publication,
   admission and follow-ups; includes the exact plan declaration formats.
+- `references/resumable-validation.md`: required when adopting, maintaining or
+  using resumable validation; the capability itself is optional.
 - `REVISION-NOTES.md`: changes, provenance and validation scope.
 - `PACKAGE-MANIFEST.json`: payload hashes and the normative-contract fingerprint.
 
-The two references are binding instructions, not optional background material.
+The references are binding instructions, not optional background material.
 Keep them with the core; distributing `SKILL.md` alone is incomplete.
 
 ## Applying this package later
@@ -42,7 +44,7 @@ dependencies or native-reference format into another project by default.
 ## Manifest interpretation
 
 `canonicalSkillSha256` identifies the core file for inspection; it is not the
-complete contract identity. `normativeContractSha256` covers the core and both
+complete contract identity. `normativeContractSha256` covers the core and all
 normative references.
 
 For each normative path in lexicographic order, concatenate:

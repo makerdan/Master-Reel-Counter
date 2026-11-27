@@ -20,7 +20,7 @@ It is configuration, never attestation or authorization. A command argument name
 not authentication against an editor who can change scripts.
 
 Select each actual required feature independently: named locks, priorities, verified
-reentry, an attested development exception, or live reclaim. Only the selected feature
+reentry, or live reclaim. Only the selected feature
 and its real transitive dependencies require acceptance. A blocked reclaim provider
 does not block unrelated permitted ordinary local leases or inert staging.
 
@@ -51,31 +51,13 @@ Core's finite supervision, exact startup registration, retained exclusion and re
 conditions still apply. Reentry never resets a parent budget or supplies task authority.
 Prefer unwrapped inner commands where possible.
 
-## Development-workspace exception
+## Production indicators
 
-Hard `NODE_ENV=production` and `REPLIT_DEPLOYMENT=1` always block.
-Only `REPLIT_ENVIRONMENT=production` may admit the explicit advanced exception.
-Do not infer development from a domain, local record or remembered environment.
-
-The real host must independently attest the current development workspace/root,
-boot, domain and managed launcher, verify this is not deployment, and resolve fresh
-unrevoked provider evidence through the code-owned adapter. Never spoof real flags.
-
-`PORT_AUTHORITY_DEV_CONTEXT_FILE` must be an absolute, regular same-UID private file:
-no symlink/hardlink or group/world write permission. Its version-1 fields are:
-kind `replit-development-workspace`, current bootId, canonical cwd projectRoot, exact
-devDomain, live same-UID ancestor supervisor `{pid,startTime}`, issuedAt, expiresAt,
-verificationReference and attestationReference. Issue time is not future, expiry is
-future and total lifetime at most 15 minutes. These fields locate evidence, not create it.
-
-The helper validates binding before calling `attestRuntime`. Real attestation has
-protocolVersion 1, attestationId, environment `development`, matching projectRoot/bootId
-and fresh expiresAt. Verify identity/revocation/applicability at the actual provider.
-Missing/unavailable or forged evidence blocks. Log admitted exceptions.
-
-Recheck before queued dispatch and each cleanup signal batch. Expiry before escalation
-prevents new signals; report partial outcomes and recovery need. Expiry after admitted
-owned work starts does not disable its existing finite supervision and safe cleanup.
+Hard `NODE_ENV=production` and `REPLIT_DEPLOYMENT=1` always block, in every profile.
+`REPLIT_ENVIRONMENT` names the Replit platform and is `production` in development
+workspaces, so it is not a production indicator. No development exception, context file
+or flag change exists or is needed; `PORT_AUTHORITY_DEV_CONTEXT_FILE` is never read.
+Admission never attests development: live reclaim still requires the host attestation below.
 
 ## Live reclaim and Failure Gate Unified compatibility
 
@@ -126,8 +108,9 @@ Own-tree mode requires both manifest permission and `--include-own-tree`, only a
 audited boundary between serialized steps where legitimate services are not targets.
 Action still verifies approved targets if the socket closed before invocation.
 
-`attestRuntime({binding,developmentRecord,deadlineAt,abortSignal})` resolves actual
-host evidence. `beginReclaim({operationId,operation,manifest,binding,requestedScope,
+`attestRuntime({binding,deadlineAt,abortSignal})` resolves actual host evidence:
+protocolVersion 1, attestationId, environment `development`, matching projectRoot/bootId
+and fresh expiresAt. Missing, revoked, forged or expired evidence blocks reclaim. `beginReclaim({operationId,operation,manifest,binding,requestedScope,
 scopeDigest,attestation,deadlineAt,abortSignal})` resolves the genuine exact approval
 and atomically claims one operation. Operation is `runtime.process-reclaim`.
 Bind project/workspace, current boot, actual task/approved-plan/run, expiry/revocation,
