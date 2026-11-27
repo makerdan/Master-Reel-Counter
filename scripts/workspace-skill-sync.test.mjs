@@ -246,19 +246,29 @@ test("active repository callers and instructions do not invoke retired operation
 });
 test("all unrelated scripts, validation order/budgets and private-state ignore bytes are preserved", () => {
   // Exact authorized deltas: four retired aliases, the retained gate:migrate-storage
-  // alias and the approved test-heavy timeout increase. The stale prior digest
-  // was reconciled at owner direction without changing scripts, tiers or budgets.
+  // alias, approved test-heavy timeout increase, and merged migration-validation
+  // aliases/steps. The latter delta is exactly f0676891's package/manifest diff;
+  // its parent matches the prior digests. Reconciled at owner direction without
+  // changing scripts, tiers, budgets or ignore rules.
   // Future policy amendments must update these assertions.
   assert.equal(sha(JSON.stringify(JSON.parse(readFileSync("package.json")).scripts)),
-    "e6e6ae4d60296699603b21931824012c4984a9c737cb9730ee1c0cc78d66eecb");
+    "ed4c4c4f4be51b6f61426cdb0615e342eec02aee51f57daf40ca333a7dd53ce5");
+  const scripts = JSON.parse(readFileSync("package.json")).scripts;
+  assert.equal(scripts["test:migration-contract"], "node --test scripts/__tests__/migration-contract.test.mjs");
+  assert.equal(scripts["test:release-schema-contract"], "node --test scripts/__tests__/release-schema-preflight.test.mjs");
   for (const [path, hash] of [
-    ["docs/validation/manifest.json", "dd9f0837858a9ebb0a22067309a07f1ac4fad8293d6789a334a9555059a27b15"],
+    ["docs/validation/manifest.json", "2bc39fe0e2773d88a49a25b0df3c5a1e1ef77a07df1e125b006ae561b0aa55d0"],
     [".gitignore", "bf0957e64dddaab8c18caeac8b9da5e975059598f3b1c4159fee2050b9ff869f"],
     [".replitignore", "201ae5654f40fb151fe08baf32dda4d323d8514cdc9e91d8f3fc82a6750b566d"],
   ]) assert.equal(sha(readFileSync(path)), hash, path);
   const steps = JSON.parse(readFileSync("docs/validation/manifest.json")).tiers["test-heavy"];
   assert.equal(steps.priority, 3);
   assert.equal(steps.timeoutMs, 1020000);
+  assert.deepEqual(steps.steps.filter(({ name }) =>
+    name === "migration-contract" || name === "release-schema-contract"), [
+    { name: "migration-contract", kind: "test", command: ["npm", "run", "test:migration-contract"] },
+    { name: "release-schema-contract", kind: "test", command: ["npm", "run", "test:release-schema-contract"] },
+  ]);
   assert.deepEqual(steps.steps.filter(({ name }) => name === "workspace-skill-contract"), [
     { name: "workspace-skill-contract", kind: "test", command: ["npm", "run", "test:workspace-skill"] },
   ]);

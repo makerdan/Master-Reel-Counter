@@ -84,5 +84,74 @@ All journal entries and prior same-prefix groups compare equal to pre-task HEAD;
 no migration SQL or validator code changed. R1 and R2 guards are delivered and
 passed in the full tier, but overall validation remains FAIL. Repairing the
 workspace preservation contract is outside the approved migration-only scope.
-Task completion is not claimed pending direction on that separate failure.
+Task completion was not claimed pending direction on that separate failure.
 Separate review remains not selected; nothing was deployed.
+
+## Owner-authorized preservation repair
+
+The owner authorized “Repair and rerun validation.” Supported amendment retained
+the same task identity and tier, sealing revision 2 with plan hash
+`ddf8e0c2e65547f4c10335ce4eb708a543e88a462fc71f60d45afed835b75293`.
+The revision-2 guard returned ADMITTED before this additional repair.
+Earlier migration work is retained; prior failed/incomplete records are unchanged.
+
+R3 covers the separate stale preservation expectation. Inspection of merged
+commit `f0676891` establishes its exact delta: two package test aliases plus the
+migration-contract step and corrected release-schema-contract command. Hashing
+its parent's scripts and manifest reproduces both old expected digests exactly.
+No unrelated delta is accepted. The test now reconciles those two digests and
+explicitly asserts both aliases and steps; original ignore hashes, heavy
+priority, timeout and workspace step assertions remain intact.
+Package scripts, manifest, ignore files and workloads themselves are unchanged.
+This is test-only repair within the mixed material task, not a validator change.
+Focused workspace diagnostic `c398b3ae-4c9f-493e-84d3-10bde569c7cf` passed
+all 18 tests with zero failures/skips/cancellations. As a filtered diagnostic it
+correctly ended INCOMPLETE, not tier PASS. Full heavy validation is pending.
+
+## Revision-2 full rerun: preservation repaired, dependency fetch blocked
+
+Full bound run `f2f534dd-a5bc-454c-a7fd-bd64d463fbf5` finished **FAIL**,
+exit 1, with cleanup confirmed. Revision 2, unchanged workload hash
+`d9b654774ecfcc51e5478756da4a6687b7b7be684718a3b8b77f006fcec8642a`.
+Tested HEAD `4fb99eff203239dedcf4cb329e26e56850090e30`, identical before/after
+files hash `2d3d3ac50e94c4c2882d9bdeaa362f7a685db8a4401b32cd0d435209d16d041f`.
+The prior migration-only work had been checkpointed before this continuation;
+revision-1 records remain attached to their original tested HEAD and revision.
+
+Passed steps: startup-smoke, startup-smoke-boundaries, security-audit,
+schema-check (37 migrations; four explicit duplicate-prefix groups),
+migration-contract (27 tests), release-schema-contract (20 tests),
+workspace-skill-contract (18 tests), typecheck, storage-lint,
+port-reference-scan and storage-lint-contract.
+R1, R2 and R3 have passed execution evidence under revision 2.
+
+Unit-tests stopped the tier: 422 tests, 419 passed, two failed, one skipped.
+The existing skip was not introduced or changed by this repair.
+Not reached: both Vite HMR steps, serial-lock-tests, port-authority-tests,
+manifest-parity, nested-tier-regression, collision-smoke and browser-tests.
+The unit-only diagnostic `6b59682c-0113-4cca-92b3-4b4993a800ee` reproduced
+the same aggregate counts. Its retained excerpt omitted earlier failure details;
+narrower supported selectors established the following actual failures:
+
+- `06d0cbd5-2828-4422-85df-e742568b6e6c`, tooling file: 26 passed, one failed,
+  no skips. Failed case: `portable locked installs retain fixed Zod and compatible adapters`.
+- `4b5dba38-6022-4e8b-a633-a823ea43ea55`, exact media case:
+  `portable locked install resolves only patched Multer copies`; one failed,
+  19 deliberately filtered in this diagnostic (not full-tier skips).
+
+Both clean-install attempts produced npm **E403** fetching `vite-7.3.7.tgz`,
+with `Blocked by Security Policy`. The npm logs identify the respective private
+`zod-locked-install` and `multer-locked-install` fixture directories as cwd:
+`2026-11-27T23_29_21_872Z-debug-0.log` and
+`2026-11-27T23_31_38_040Z-debug-0.log`. These logs are diagnostic environment
+evidence, not a claim about an advisory or pre-task provenance.
+No registry bypass, dependency update, baseline ignore or skip was applied.
+Installed-tree security-audit passed; that does not establish clean-install
+availability.
+
+The requested preservation repair is delivered. Overall required validation
+remains FAIL; completion is blocked on clean-install dependency availability.
+The active **Repair Dependency Audit Findings** task already covers Vite and
+disposable clean installs. Do not overlap its dependency edits here.
+After its repair is merged or package access is restored, rerun the full bound
+tier against the resulting target. Nothing was published or deployed.
