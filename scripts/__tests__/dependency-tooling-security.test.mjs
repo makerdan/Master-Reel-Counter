@@ -71,6 +71,7 @@ const tailwind = from(from(require, "@tailwindcss/vite"), "@tailwindcss/node");
 const selectorConsumers = ["tailwindcss", "@tailwindcss/typography", "postcss-nested"]
   .map(name => from(require, name));
 const consumers = [
+  ["fast-xml-parser", "5.12.0", from(require, "@google-cloud/storage")],
   ["glob", "14.0.2", from(from(require, "gaxios"), "rimraf")],
   ["minimatch", "11.0.1", readdir],
   ["vite", "7.3.7", require],
@@ -89,6 +90,7 @@ const sandboxOptions = {
   skip: sandboxInstalled ? false : "sandbox not installed; both lockfile guards still run",
 };
 const floors = new Map([
+  ["fast-xml-parser", "5.12.0"],
   ["zod", "4.6.6"],
   ["vite", "7.3.7"],
   ["postcss", "8.5.28"],
@@ -167,6 +169,8 @@ test("portable locked installs retain fixed Zod and compatible adapters", { time
       }
       patched(metadata(installed.resolve("zod"), "zod").version, "4.6.6");
       if (!base) {
+        const storage = from(installed, "@google-cloud/storage");
+        patched(metadata(storage.resolve("fast-xml-parser"), "fast-xml-parser").version, "5.12.0");
         const rimraf = from(from(installed, "gaxios"), "rimraf");
         patched(metadata(rimraf.resolve("glob"), "glob").version, "14.0.2");
         const installedReaddir = from(from(from(installed, "exceljs"), "archiver"), "readdir-glob");
@@ -242,6 +246,25 @@ function boundedFixture(source) {
   assert.equal(result.stdout.trim(), "fixture passed", "prove fixture executed");
 }
 
+test("storage XML parser bounds unterminated stop-node tags and preserves valid XML", () => {
+  boundedFixture(`
+    const assert = require('node:assert/strict');
+    const { createRequire } = require('node:module');
+    const storage = createRequire(require.resolve('@google-cloud/storage'));
+    const { XMLParser } = storage('fast-xml-parser');
+    const parser = new XMLParser({ stopNodes: ['stop'] });
+    assert.deepEqual(parser.parse('<stop><a>ordinary</a></stop>'),
+      { stop: '<a>ordinary</a>' });
+    assert.deepEqual(new XMLParser().parse(
+      '<ListBucketResult><Contents><Key>photos/example.png</Key><Size>123</Size></Contents></ListBucketResult>'
+    ), { ListBucketResult: { Contents: { Key: 'photos/example.png', Size: 123 } } });
+    // GHSA-474x-hrwr-fgx4: repeated failed lookahead used to rescan
+    // the remaining input quadratically. The child has a hard deadline.
+    assert.throws(() => parser.parse('<stop>' + '<a '.repeat(1_000_000)));
+    process.stdout.write('fixture passed');
+  `);
+});
+
 test("tooling consumers and every installed lockfile copy exclude affected versions", () => {
   for (const [name, minimum, consumer] of consumers) {
     patched(metadata(consumer.resolve(name), name).version, minimum);
@@ -272,6 +295,7 @@ test("version guards reject the previously installed vulnerable versions", () =>
 
 test("assigned advisory guards reject every original active package/version finding", () => {
   for (const [name, versions] of [
+    ["fast-xml-parser", ["5.7.3", "5.11.2"]],
     ["picomatch", ["2.3.1", "4.0.3"]],
     ["browserslist", ["4.28.1"]],
     ["vite", ["7.3.1", "7.3.6"]],

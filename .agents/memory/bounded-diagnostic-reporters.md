@@ -24,3 +24,13 @@ combination looks like a cancelled test rather than the original startup denial.
 
 **How to apply:** Preserve the real child error and raw outcome in the owning
 fixture; do not infer a supervisor hang or change gate policy to obtain details.
+
+Associate results with the exact run identity returned by the command, never
+the newest-looking file in the run directory.
+
+**Why:** Historical run files can appear newer by filesystem timestamp and show
+passing checks while the actual current run is still executing or has failed.
+
+**How to apply:** Read the current command's final run identity and evidence path
+before publishing validation outcomes. A list ordered by modification time is
+not reliable attribution.
