@@ -84,3 +84,17 @@ mtime_ms = 1792444557504
 storage_uri = "gcs://replit-rams-assets-janeway/rams/assets/repl:49cb79aa-e0b4-43e3-9725-318db9cca44f/eaa89df3-7841-496c-9b49-4e3c0c42093d/6dea928b-a303-4acf-abad-75fe6d97c436"
 storage_version_token = "1792450963365023"
 content_type = "text/csv"
+
+[[outputs]]
+id = "1t3cxI2SaVmH4fqKiPA5X"
+uri = "file://generated-artifacts/mobile-rotation/evidence.html"
+type = "html"
+title = "Mobile Flow clipping evidence"
+description = "Before/after screenshots, reversible padding probe, all layout measurements, and explicit Safari limitations."
+logical_id = "9358f862-8092-45ef-b8f4-6ac4566d6435"
+content_hash = "sha256:7b125d9f5a2d00ab7c50c256fc11868d1bd4fbaad83127cde0c6eb46f9972a35"
+size = 688652
+mtime_ms = 1795809843447
+storage_uri = "gcs://replit-rams-assets-janeway/rams/assets/repl:49cb79aa-e0b4-43e3-9725-318db9cca44f/9358f862-8092-45ef-b8f4-6ac4566d6435/d5683d08-a659-470d-9f0d-0e3258247066"
+storage_version_token = "1795809931242271"
+content_type = "text/html"
