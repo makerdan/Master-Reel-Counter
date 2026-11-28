@@ -110,7 +110,22 @@ requires coverage reassessment and amendment, even if the tier alias is unchange
 | `test-fast` | ~25 seconds; measured ~23s | 3 minutes | TypeScript and storage-lint contracts |
 | `test-standard` | ~2m40s; measured ~157s | 5 minutes | Fast + API/unit, ports, Clerk release contracts, live HMR, manifest parity |
 | `test-standard-plus` | ~3½–4 minutes; updated workload estimate | 7 minutes | Standard + serial-lock lifecycle and port authority |
-| `test-heavy` | 5–10 minutes target, not a successful full-run measurement | 15 minutes | Plus + startup/empty-DB contract, audit/schema, workspace skills, HMR recovery, reentrancy/collision and browser checks |
+| `test-heavy` | Variable; no full-browser PASS claimed by budget maintenance | 34 minutes | Plus + startup/empty-DB contract, schema, workspace skills, HMR recovery, reentrancy/collision and browser checks |
+
+The canonical heavy budget is 2,040,000 ms for the entire workload after resource
+acquisition, not 34 minutes per browser test. Both independent CI and task-bound
+runners derive it from the manifest. The enclosing GitHub `validate` job permits
+45 minutes for setup, validation and reporting. Other tier budgets, browser
+projects, retries and individual test timeouts are unchanged. Dependency auditing
+is separate in `.github/workflows/dependency-audit.yml`.
+
+A timeout-policy change alters a heavy task's workload fingerprint. Preserve
+existing records and sealed plans. If its guard reports `tier workload changed`,
+reassess coverage and use `gate:amend -- --id <existing-id> --spec <candidate.json>
+--reason <reason>` with the same task identity and authorized scope, then guard
+the resulting revision before execution. Never edit seals or mass-rebind tasks.
+See `docs/validation/heavy-budget-maintenance.md` for scaled maintenance evidence;
+these checks do not establish a full browser-suite PASS or remote CI activation.
 
 ### Exact registered commands
 

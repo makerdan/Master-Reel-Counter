@@ -248,8 +248,8 @@ test("all unrelated scripts, validation order/budgets and private-state ignore b
   // Exact authorized deltas: four retired aliases, the retained gate:migrate-storage
   // alias, approved test-heavy timeout increase, and merged migration-validation
   // aliases/steps, plus moving npm audit out of test-heavy into its dedicated
-  // workflow. Reconciled at owner direction without changing scripts, tiers,
-  // budgets or ignore rules.
+   // workflow, and the owner-approved 34-minute heavy budget. Other scripts,
+   // workloads, budgets and ignore rules remain protected.
   // Future policy amendments must update these assertions.
   assert.equal(sha(JSON.stringify(JSON.parse(readFileSync("package.json")).scripts)),
     "ed4c4c4f4be51b6f61426cdb0615e342eec02aee51f57daf40ca333a7dd53ce5");
@@ -257,13 +257,18 @@ test("all unrelated scripts, validation order/budgets and private-state ignore b
   assert.equal(scripts["test:migration-contract"], "node --test scripts/__tests__/migration-contract.test.mjs");
   assert.equal(scripts["test:release-schema-contract"], "node --test scripts/__tests__/release-schema-preflight.test.mjs");
   for (const [path, hash] of [
-    ["docs/validation/manifest.json", "6015f81f8347f1e0558d82783672f51d79b933c5f896065ad2dc8020aaa2d698"],
+    ["docs/validation/manifest.json", "4dc1ebecf9262b12003889a486073eb82a7dc4ceba0ed27c2a60b73a7411951f"],
     [".gitignore", "bf0957e64dddaab8c18caeac8b9da5e975059598f3b1c4159fee2050b9ff869f"],
     [".replitignore", "201ae5654f40fb151fe08baf32dda4d323d8514cdc9e91d8f3fc82a6750b566d"],
   ]) assert.equal(sha(readFileSync(path)), hash, path);
   const steps = JSON.parse(readFileSync("docs/validation/manifest.json")).tiers["test-heavy"];
   assert.equal(steps.priority, 3);
-  assert.equal(steps.timeoutMs, 1020000);
+   assert.equal(steps.timeoutMs, 2040000);
+   const validationJob = readFileSync(".github/workflows/validation.yml", "utf8")
+     .split("  validate:")[1].split("  validation-result:")[0];
+   const jobMinutes = Number(validationJob.match(/^\s+timeout-minutes:\s+(\d+)\s*$/m)?.[1]);
+   assert.equal(jobMinutes, 45);
+   assert.ok(jobMinutes * 60_000 > steps.timeoutMs, "CI must allow setup/reporting beyond the heavy budget");
   assert.deepEqual(steps.steps.filter(({ name }) =>
     name === "migration-contract" || name === "release-schema-contract"), [
     { name: "migration-contract", kind: "test", command: ["npm", "run", "test:migration-contract"] },

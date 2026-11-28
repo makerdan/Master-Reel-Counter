@@ -611,6 +611,13 @@ test("supported amendments re-seal changed bindings/workloads, record rationale 
   manifest.tiers["test-heavy"].timeoutMs++;
   write(root, "docs/validation/manifest.json", manifest);
   assert.throws(() => guard(root, ctx(updated)), /workload changed/);
+  const priorHistory = structuredClone(readRegistry(root).tasks[state.id].history);
+  const reconciled = await amend(root, state.id, spec("test-heavy"), "Accept the fixture manifest deadline change");
+  assert.equal(reconciled.id, state.id);
+  assert.equal(reconciled.revision, 3);
+  assert.notEqual(reconciled.workloadHash, updated.workloadHash);
+  assert.deepEqual(readRegistry(root).tasks[state.id].history.slice(0, priorHistory.length), priorHistory);
+  assert.equal(guard(root, ctx(reconciled)).workloadHash, reconciled.workloadHash);
 });
 
 test("current-pin mismatch stops all operations; old sealed revisions survive legitimate pin updates", async (t) => {
@@ -690,6 +697,85 @@ test("timeout cleans stubborn children, reports INCOMPLETE and releases single-f
   assert.equal(guard(root, ctx(state)).id, state.id);
   await withWriter(root, () => {});
 });
+
+test("task-bound heavy deadline follows doubled manifest budget and still stops over-budget owned work",
+  { timeout: 20000 }, async (t) => {
+    const code = `const fs=require('fs'); fs.writeFileSync('.local/budget.pid',String(process.pid));
+      process.on('SIGTERM',()=>{});
+      if(fs.existsSync('.local/hang')) setInterval(()=>{},100);
+      else setTimeout(()=>process.exit(0),1500);`;
+    const root = fixture(t, { timeoutMs: 1200, command: [process.execPath, "-e", code] });
+    const state = await provision(root, spec("test-heavy"));
+    const short = await run(root, ctx(state));
+    assert.equal(short.state, "INCOMPLETE");
+    assert.equal(short.observations[0].timedOut, true);
+    assert.equal(short.cleanupConfirmed, true);
+    assert.throws(() => process.kill(Number(readFileSync(join(root, ".local/budget.pid"))), 0), /ESRCH/);
+    const manifest = JSON.parse(readFileSync(join(root, "docs/validation/manifest.json")));
+    manifest.tiers["test-heavy"].timeoutMs = 2400;
+    write(root, "docs/validation/manifest.json", manifest);
+    await assert.rejects(run(root, ctx(state)), /workload changed/);
+    const revised = await amend(root, state.id, spec("test-heavy"), "Double only the fixture heavy deadline");
+    const pass = await run(root, ctx(revised));
+    assert.equal(pass.state, "PASS", JSON.stringify(pass.observations));
+    assert.equal(pass.cleanupConfirmed, true);
+    assert.ok(pass.observations[0].durationMs > 1200, "work must outlast the former budget");
+    assert.ok(Math.abs(Date.parse(pass.cleanupDeadline) - Date.parse(pass.startedAt) - 5400) < 100);
+    write(root, ".local/hang", "");
+    const stopped = await run(root, ctx(revised));
+    assert.equal(stopped.state, "INCOMPLETE");
+    assert.equal(stopped.observations[0].timedOut, true);
+    assert.equal(stopped.cleanupConfirmed, true);
+    assert.throws(() => process.kill(Number(readFileSync(join(root, ".local/budget.pid"))), 0), /ESRCH/);
+  });
+
+test("independent heavy runner propagates manifest deadlines and cancels over-budget work with incomplete reporting",
+  { timeout: 20000 }, (t) => {
+    const code = `const fs=require('fs'); fs.writeFileSync('.local/budget.pid',String(process.pid));
+      if(fs.existsSync('.local/hang')) setInterval(()=>{},100);
+      else setTimeout(()=>process.exit(0),1500);`;
+    const root = fixture(t, { timeoutMs: 1200, command: [process.execPath, "-e", code],
+      extra: [{ name: "later", kind: "test", command: [process.execPath, "-e", "process.exit(0)"] }] });
+    mkdirSync(join(root, ".local"), { recursive: true });
+    copyFileSync(join(project, "scripts/serial-lock.mjs"), join(root, "scripts/serial-lock.mjs"));
+    const manifestPath = join(root, "docs/validation/manifest.json");
+    const manifest = JSON.parse(readFileSync(manifestPath));
+    manifest.version = 1;
+    const launch = (budget) => {
+      manifest.tiers["test-heavy"].timeoutMs = budget;
+      write(root, "docs/validation/manifest.json", manifest);
+      return spawnSync(process.execPath, ["scripts/run-tier.mjs", "test-heavy"], {
+        cwd: root, encoding: "utf8", timeout: 8000,
+        env: { PATH: process.env.PATH,
+          VALIDATION_LOCK_FILE: join(root, ".local/budget.lock"),
+          VALIDATION_LOCK_WAITERS_DIR: join(root, ".local/budget-waiters"),
+          SERIAL_LOCK_PRIORITY_GRACE_MS: "0", SERIAL_LOCK_CLEANUP_GRACE_MS: "150" },
+      });
+    };
+    const assertStopped = (result, budget) => {
+      assert.ifError(result.error);
+      assert.equal(result.status, 124, result.stdout + result.stderr);
+      assert.match(result.stdout, new RegExp(`budget ${budget}ms starts after lock acquisition`));
+      assert.match(result.stderr, /INCOMPLETE: fixture-probe/);
+      assert.match(result.stderr, /NOT REACHED: later/);
+      assert.equal(existsSync(join(root, ".local/budget.lock")), false, "owned lock must be released");
+      const pid = Number(readFileSync(join(root, ".local/budget.pid")));
+      try {
+        const status = readFileSync(`/proc/${pid}/status`, "utf8");
+        assert.match(status, /^State:\s+[ZX]/m, "owned workload must no longer be running");
+      } catch (error) {
+        if (error.code !== "ENOENT") throw error;
+      }
+    };
+    assertStopped(launch(1200), 1200);
+    const pass = launch(2400);
+    assert.ifError(pass.error);
+    assert.equal(pass.status, 0, pass.stdout + pass.stderr);
+    assert.match(pass.stdout, /budget 2400ms starts after lock acquisition/);
+    assert.match(pass.stdout, /PASS: test-heavy completed/);
+    write(root, ".local/hang", "");
+    assertStopped(launch(2400), 2400);
+  });
 
 test("single flight rejects another run and amendment while the first is supervised", async (t) => {
   const root = fixture(t, { command: [process.execPath, "-e",

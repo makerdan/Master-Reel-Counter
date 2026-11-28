@@ -357,7 +357,10 @@ test("workflow routes validation through the canonical command", () => {
     packageJson.scripts["test:e2e"],
     "node scripts/serial-lock.mjs --resource e2e-port --priority 3 --timeout-ms 900000 -- node scripts/run-typechecked-playwright.mjs",
   );
-  assert.match(workflow, /timeout-minutes:\s+30/);
+  const validationJob = sectionBetween("  validate:", "  validation-result:");
+  const jobMinutes = Number(validationJob.match(/^\s+timeout-minutes:\s+(\d+)\s*$/m)?.[1]);
+  assert.equal(jobMinutes, 45);
+  assert.ok(jobMinutes * 60_000 > validationManifest.tiers["test-heavy"].timeoutMs);
 });
 
 test("stable aggregate fails closed for failure, cancellation, or skips", () => {
