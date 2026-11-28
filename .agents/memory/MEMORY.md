@@ -83,3 +83,6 @@
 - [UI refresh browser-test settling](ui-refresh-playwright-settled-state.md) — wait for a refresh to settle before starting the next browser action; request counts show dispatch, not completion.
 - [Flagged parent-photo cache isolation](flagged-parent-photo-cache.md) — keep protected parent-image blobs in a dedicated identity-scoped cache, separate from offline upload queues.
 - [Native input glyph visibility](native-input-glyph-visibility.md) — unchanged font size and zero scrollLeft can coexist with clipped digits; measure content width and actual glyph visibility.
+- [Shared route-test quotas](shared-route-test-quotas.md) — fresh fixture apps can share an IP quota; content-only tests must not exhaust later limiter-sensitive cases.
+- [Cloud stream cancellation](cloud-stream-cancellation.md) — output-stream destruction does not prove authentication or pre-header requests stopped; observe real transport cancellation.
+- [Nested package installer scope](nested-package-installer.md) — managed Node installation has no documented directory option and rejects prefix flags as package tokens.

@@ -62,6 +62,8 @@ import {
   withImageUploadAdmission,
 } from "./lib/imageUpload";
 import PDFDocument from "pdfkit";
+import { loadPdfPhoto, PdfPhotoError } from "./lib/pdfPhoto";
+import { pdfCloudPhotos } from "./lib/pdfCloudPhoto";
 import { toDisplayUnit, unitLabel, type UnitType } from "./unit-conversion";
 import sharp from "sharp";
 import { randomUUID, randomBytes, createHash } from "crypto";
@@ -3846,6 +3848,8 @@ export async function registerRoutes(
     // Hoist jobId/job outside try so the catch block can safely mark the job failed
     const jobId = typeof req.query.jobId === "string" ? req.query.jobId : null;
     const job = jobId ? pdfJobs.get(jobId) : null;
+    let pdfDoc: InstanceType<typeof PDFDocument> | undefined;
+    let pdfOutput: PassThrough | undefined;
     try {
       const userId = resolveUserId(req as AuthenticatedRequest);
       const access = await verifySessionAccess(parseInt(req.params.id), userId, getTesterOwner(req as AuthenticatedRequest));
@@ -3946,8 +3950,14 @@ export async function registerRoutes(
       };
 
       const doc = new PDFDocument({ size: "LETTER", layout: "landscape", margin: 36 });
+      pdfDoc = doc;
       const filename = buildExportFilename("pdf");
       const bufferStream = new PassThrough();
+      pdfOutput = bufferStream;
+      // Install error handling before asynchronous photo work can fail.
+      let streamError: Error | undefined;
+      doc.on("error", error => { streamError = error; bufferStream.destroy(error); });
+      bufferStream.on("error", error => { streamError = error; });
       const pdfChunks: Buffer[] = [];
       bufferStream.on("data", (chunk: Buffer) => pdfChunks.push(chunk));
       doc.pipe(bufferStream);
@@ -4432,58 +4442,17 @@ export async function registerRoutes(
         doc.restore();
       };
 
-      // Probe GCS availability once before loading any photos (1.5s timeout)
-      let gcsReachable = false;
-      try {
-        const gcsProbe = objectStorageClient.bucket(BUCKET_NAME).getMetadata().then(() => true as const);
-        const gcsTimeout = new Promise<false>((resolve) => setTimeout(() => resolve(false), 1500));
-        gcsReachable = await Promise.race([gcsProbe, gcsTimeout]);
-      } catch {
-        // GCS unavailable — all photos will load from local disk
-      }
-      console.log(`[pdf] GCS reachable: ${gcsReachable}`);
-
       type PhotoLayout = { photo: any; buffer: Buffer; imgW: number; imgH: number; origW: number; origH: number };
-      const loadPhoto = async (photo: any): Promise<PhotoLayout | null> => {
-        const photoKey = photo.objectStorageKey;
-        const photoFilename = photoKey.replace("/uploads/", "");
-        const photoPath = path.join(UPLOADS_DIR, photoFilename);
-        try {
-          let rawBuffer: Buffer;
-          let loadedFromGcs = false;
-          if (gcsReachable) {
-            try {
-              const gcsFile = objectStorageClient.bucket(BUCKET_NAME).file(toStorageObjectName(photoKey));
-              const [existsInGcs] = await gcsFile.exists();
-              if (existsInGcs) {
-                const [downloaded] = await gcsFile.download();
-                rawBuffer = downloaded;
-                loadedFromGcs = true;
-              }
-            } catch {
-              // GCS error for this specific file — fall through to local disk
-            }
-          }
-          if (!loadedFromGcs) {
-            rawBuffer = await fs.readFile(photoPath);
-          }
-          let sharpPipeline = sharp(rawBuffer!).rotate();
-          if (exportQuality === "standard") {
-            sharpPipeline = sharpPipeline
-              .resize(1600, 1200, { fit: "inside", withoutEnlargement: true })
-              .jpeg({ quality: 82 });
-          }
-          const manualRotation = (photo.rotation ?? 0) % 360;
-          if (manualRotation !== 0) {
-            sharpPipeline = sharpPipeline.rotate(manualRotation);
-          }
-          const { data: orientedBuffer, info } = await sharpPipeline
-            .toBuffer({ resolveWithObject: true });
-          return { photo, buffer: orientedBuffer, imgW: info.width, imgH: info.height, origW: info.width, origH: info.height };
-        } catch {
-          return null;
-        }
-      };
+      const loadPhoto = (photo: any): Promise<PhotoLayout> => loadPdfPhoto(
+        photo,
+        exportQuality,
+        signal => pdfCloudPhotos.open(BUCKET_NAME, toStorageObjectName(photo.objectStorageKey), signal),
+        () => {
+          const localPath = resolveLocalUploadPath(UPLOADS_DIR, photo.objectStorageKey);
+          if (!localPath) throw new Error("No legitimate local photo path");
+          return createReadStream(localPath.path);
+        },
+      );
 
       const renderPhoto = (pl: PhotoLayout, x: number, y: number, maxW: number, maxH: number, photoEntries?: any[]) => {
         const captionH = 12;
@@ -4881,10 +4850,8 @@ export async function registerRoutes(
         // in slices of PDF_PHOTO_BATCH_SIZE.  After the caller renders using the
         // returned map, the map goes out of scope and GC can reclaim the buffers.
         //
-        // deferFailedEntries: called when a photo fails to load so its matched
-        // entries still appear in "Entries Without Photos" (same as the original
-        // loadedPhotos-based matching behaviour).  Tracks deferred IDs to prevent
-        // duplicates if somehow the same entry is referenced by two failed photos.
+        // Retain metadata-only orphan handling. Retrieval failures now reject
+        // the report; they must never silently move entries to a photo-free list.
         const deferredEntryIdsForSection = new Set<number>();
         const deferFailedEntries = (entries: any[]) => {
           const fresh = entries.filter((e: any) => !deferredEntryIdsForSection.has(e.id));
@@ -4897,7 +4864,11 @@ export async function registerRoutes(
           const layoutMap = new Map<number, PhotoLayout>();
           for (let i = 0; i < metas.length; i += PDF_PHOTO_BATCH_SIZE) {
             const batch = metas.slice(i, i + PDF_PHOTO_BATCH_SIZE);
-            const results = await Promise.all(batch.map((p: any) => loadPhoto(p)));
+            // Settle the entire bounded batch before unwinding generation.
+            const settled = await Promise.allSettled(batch.map((p: any) => loadPhoto(p)));
+            const failed = settled.find(result => result.status === "rejected");
+            if (failed?.status === "rejected") throw failed.reason;
+            const results = settled.map(result => (result as PromiseFulfilledResult<PhotoLayout>).value);
             batch.forEach((p: any, j: number) => {
               const pl = results[j];
               if (pl) layoutMap.set(p.id, pl);
@@ -5009,9 +4980,7 @@ export async function registerRoutes(
           }
         };
 
-        // Tracks IDs of parent photos that were successfully loaded and rendered.
-        // Populated incrementally so that a failed parent load still allows its
-        // detail shots to surface in the orphan pass below.
+        // Track rendered parents so metadata-only orphans surface once below.
         const renderedParentIds = new Set<number>();
 
         // Compact photos (receiving section, with entries): load → render → release.
@@ -5180,10 +5149,8 @@ export async function registerRoutes(
           }
         }
 
-        // Orphan detail shots: detail shots whose parent photo was not successfully
-        // loaded and rendered above (renderedParentIds is built incrementally).
-        // A parent whose image failed to load is NOT in renderedParentIds, so its
-        // detail shots still surface here (preserving graceful failure behaviour).
+        // Orphan detail shots whose parent metadata was not rendered above.
+        // A failed image read rejects the export rather than reaching this pass.
         for (const [parentId, items] of detailMetaByParent) {
           if (renderedParentIds.has(parentId)) continue;
           for (const { photoMeta, entries: photoEntries } of items) {
@@ -5714,6 +5681,7 @@ export async function registerRoutes(
       }
 
       console.log(`[pdf] layout+render done in ${Date.now() - t0}ms`);
+      if (streamError) throw streamError;
       doc.end();
 
       await new Promise<void>((resolve, reject) => {
@@ -5735,13 +5703,16 @@ export async function registerRoutes(
         res.send(pdfBuffer);
       }
     } catch (error) {
+      pdfDoc?.unpipe();
+      pdfDoc?.destroy();
+      pdfOutput?.destroy();
       console.error("Error generating PDF:", error);
       if (job) {
         job.error = error instanceof Error ? error.message : "Failed to generate PDF";
         job.complete = true;
         job.completedAt = Date.now();
       } else if (!res.headersSent) {
-        res.status(500).json({ message: "Failed to generate report" });
+        res.status(500).json({ message: error instanceof PdfPhotoError ? error.message : "Failed to generate report" });
       }
     } finally {
       taskTracker.decrement();

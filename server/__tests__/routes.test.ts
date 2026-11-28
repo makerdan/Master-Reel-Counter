@@ -49,6 +49,7 @@ import { registerSamplePixelTests } from "./sample-pixel-cases";
 import { registerDetectReceivedTests } from "./detect-received-cases";
 import { registerSharedWireCatalogTests } from "./shared-wire-catalog-cases";
 import { registerRealtimeAuthAdapterTests } from "./realtime-auth-adapter-cases";
+import { registerPdfPhotoTests } from "./pdf-photo-cases";
 import { authorizeLabelScanPins } from "../lib/labelScanAuthorization";
 
 test("label scan identifiers reject malformed and duplicate inputs before lookups", async () => {
@@ -3091,6 +3092,7 @@ registerSamplePixelTests(buildProductionPatchRouteContext);
 registerDetectReceivedTests(buildProductionPatchRouteContext);
 registerSharedWireCatalogTests(createIsolatedPatchTestSchema);
 registerRealtimeAuthAdapterTests(createIsolatedPatchTestSchema);
+registerPdfPhotoTests(buildProductionPatchRouteContext);
 
 type ConfigurablePoolOptions = {
   max?: number;

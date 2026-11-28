@@ -248,16 +248,18 @@ function parseObjectPath(path: string): {
   };
 }
 
-async function signObjectURL({
+export async function signObjectURL({
   bucketName,
   objectName,
   method,
   ttlSec,
+  signal,
 }: {
   bucketName: string;
   objectName: string;
   method: "GET" | "PUT" | "DELETE" | "HEAD";
   ttlSec: number;
+  signal?: AbortSignal;
 }): Promise<string> {
   const request = {
     bucket_name: bucketName,
@@ -273,6 +275,7 @@ async function signObjectURL({
         "Content-Type": "application/json",
       },
       body: JSON.stringify(request),
+      signal,
     }
   );
   if (!response.ok) {
