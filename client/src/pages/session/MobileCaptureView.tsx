@@ -1,4 +1,4 @@
-import { useState, useRef, useCallback, useEffect } from "react";
+import { useState, useRef, useCallback, useEffect, useReducer } from "react";
 import { useQuery } from "@tanstack/react-query";
 import {
   Camera, X, Loader2, AlertTriangle, Check,
@@ -65,6 +65,139 @@ type UploadQueueItem = {
   uploadedObjectPath?: string;
 };
 
+type MobileCaptureLocation = {
+  aisle: string;
+  section: string;
+  defaultAisle: string | null;
+  prefixApplied: boolean;
+  userEditVersion: number;
+  preReceivingSnapshot: { aisle: string; section: string } | null;
+};
+
+type MobileCaptureLocationAction =
+  | { type: "aisle-changed"; value: string; userEditVersion: number }
+  | { type: "section-changed"; value: string; userEditVersion: number }
+  | { type: "step-aisle"; direction: -1 | 1; userEditVersion: number }
+  | { type: "step-section"; direction: -1 | 1; userEditVersion: number }
+  | { type: "set-receiving"; enabled: boolean; defaultAisle: string | null; userEditVersion: number }
+  | {
+      type: "settings-loaded";
+      defaultAisle: string;
+      hasInitialAisle: boolean;
+      userEditVersion: number;
+    }
+  | { type: "clear"; userEditVersion: number };
+
+function isReceivingAisle(aisle: string): boolean {
+  return aisle.trim().toLowerCase() === "receiving";
+}
+
+function mobileCaptureLocationReducer(
+  state: MobileCaptureLocation,
+  action: MobileCaptureLocationAction,
+): MobileCaptureLocation {
+  switch (action.type) {
+    case "aisle-changed":
+      return { ...state, aisle: action.value, userEditVersion: action.userEditVersion };
+    case "section-changed":
+      return { ...state, section: action.value, userEditVersion: action.userEditVersion };
+    case "step-aisle": {
+      const current = parseInt(state.aisle, 10);
+      const value = action.direction < 0
+        ? (Number.isNaN(current) ? 0 : Math.max(0, current - 1))
+        : (Number.isNaN(current) ? 1 : current + 1);
+      return {
+        ...state,
+        aisle: String(value).padStart(Math.max(state.aisle.length, 1), "0"),
+        userEditVersion: action.userEditVersion,
+      };
+    }
+    case "step-section": {
+      const current = parseInt(state.section, 10);
+      const value = action.direction < 0
+        ? (Number.isNaN(current) ? 0 : Math.max(0, current - 1))
+        : (Number.isNaN(current) ? 1 : current + 1);
+      return {
+        ...state,
+        section: String(value).padStart(Math.max(state.section.length, 1), "0"),
+        userEditVersion: action.userEditVersion,
+      };
+    }
+    case "set-receiving":
+      if (action.enabled) {
+        return {
+          ...state,
+          aisle: "Receiving",
+          section: "",
+          userEditVersion: action.userEditVersion,
+          preReceivingSnapshot: { aisle: state.aisle, section: state.section },
+        };
+      } else {
+        const snapshot = state.preReceivingSnapshot;
+        return {
+          ...state,
+          aisle: snapshot?.aisle || state.defaultAisle || action.defaultAisle || "",
+          section: snapshot?.section ?? "",
+          userEditVersion: action.userEditVersion,
+          preReceivingSnapshot: null,
+        };
+      }
+    case "settings-loaded":
+      if (action.userEditVersion < state.userEditVersion) {
+        const snapshot = state.preReceivingSnapshot;
+        const receivingActive = isReceivingAisle(state.aisle);
+        return {
+          ...state,
+          defaultAisle: action.defaultAisle,
+          prefixApplied: state.prefixApplied || receivingActive,
+          preReceivingSnapshot: receivingActive && snapshot && !snapshot.aisle
+            ? { ...snapshot, aisle: action.defaultAisle }
+            : snapshot,
+        };
+      }
+      if (action.hasInitialAisle) {
+        return state.defaultAisle === action.defaultAisle
+          ? state
+          : { ...state, defaultAisle: action.defaultAisle };
+      }
+      if (state.prefixApplied) {
+        return state.defaultAisle === action.defaultAisle
+          ? state
+          : { ...state, defaultAisle: action.defaultAisle };
+      }
+      if (isReceivingAisle(state.aisle)) {
+        const snapshot = state.preReceivingSnapshot;
+        return {
+          ...state,
+          defaultAisle: action.defaultAisle,
+          prefixApplied: true,
+          preReceivingSnapshot: snapshot && !snapshot.aisle
+            ? { ...snapshot, aisle: action.defaultAisle }
+            : snapshot,
+        };
+      }
+      if (!state.aisle) {
+        return {
+          ...state,
+          aisle: action.defaultAisle,
+          defaultAisle: action.defaultAisle,
+          prefixApplied: true,
+        };
+      }
+      return state.defaultAisle === action.defaultAisle
+        ? state
+        : { ...state, defaultAisle: action.defaultAisle };
+    case "clear":
+      return {
+        ...state,
+        aisle: "",
+        section: "",
+        userEditVersion: action.userEditVersion,
+        preReceivingSnapshot: null,
+      };
+  }
+}
+
 function MobileCaptureView({ sessionId, photos, initialAisle, initialSection, detailParentPhotoId, detailFlagContext, onDetailCaptured, onBackToFlagged, onClearUndoHistory }: { sessionId: number; photos: Photo[]; initialAisle?: string; initialSection?: string; detailParentPhotoId?: number | null; detailFlagContext?: FlaggedPinDetailContext | null; onDetailCaptured?: () => void; onBackToFlagged?: () => void; onClearUndoHistory?: () => void }) {
   const { identityId, identityAliases } = useAuth();
   const { toast } = useToast();
@@ -87,14 +220,22 @@ function MobileCaptureView({ sessionId, photos, initialAisle, initialSection, de
       photoQuality: data?.photoQuality ?? 95,
     }),
   });
-
   const fileInputRef = useRef<HTMLInputElement>(null);
   const cameraInputRef = useRef<HTMLInputElement>(null);
   const aisleInputRef = useRef<HTMLInputElement>(null);
   const sectionInputRef = useRef<HTMLInputElement>(null);
-  const [aisle, setAisle] = useState(initialAisle || "");
-  const [section, setSection] = useState(initialSection || "");
-  const [prefixApplied, setPrefixApplied] = useState(false);
+  const [location, dispatchLocation] = useReducer(mobileCaptureLocationReducer, {
+    aisle: initialAisle || "",
+    section: initialSection || "",
+    defaultAisle: null,
+    prefixApplied: false,
+    userEditVersion: 0,
+    preReceivingSnapshot: null,
+  });
+  const locationEditVersionRef = useRef(0);
+  const nextLocationEditVersion = () => ++locationEditVersionRef.current;
+  const { aisle, section, prefixApplied } = location;
+  const isReceiving = isReceivingAisle(aisle);
   const [activeDetailParentId, setActiveDetailParentId] = useState<number | null>(detailParentPhotoId ?? null);
   const activeDetailRef = useRef(activeDetailParentId);
   activeDetailRef.current = activeDetailParentId;
@@ -117,7 +258,8 @@ function MobileCaptureView({ sessionId, photos, initialAisle, initialSection, de
   const discardedIdsRef = useRef<Set<string>>(new Set());
   const [isOnline, setIsOnline] = useState(navigator.onLine);
 
-  const isReceiving = aisle.trim().toLowerCase() === "receiving";
+  const prevOnFloorTextRef = useRef("");
+  const floorNoteManuallyEditedRef = useRef(false);
 
   const closeDetailReview = useCallback(() => {
     if (detailReviewPhoto?.blobUrl) {
@@ -203,17 +345,18 @@ function MobileCaptureView({ sessionId, photos, initialAisle, initialSection, de
   }, []);
 
   useEffect(() => {
-    if (!prefixApplied && captureSettings?.defaultAislePrefix && !initialAisle && !aisle) {
-      setAisle(captureSettings.defaultAislePrefix);
-      setPrefixApplied(true);
-    }
-  }, [captureSettings, prefixApplied, initialAisle, aisle]);
+    const defaultAisle = captureSettings?.defaultAislePrefix;
+    if (!defaultAisle) return;
+    dispatchLocation({
+      type: "settings-loaded",
+      defaultAisle,
+      hasInitialAisle: Boolean(initialAisle),
+      userEditVersion: locationEditVersionRef.current,
+    });
+  }, [captureSettings?.defaultAislePrefix, initialAisle, aisle, prefixApplied]);
 
-  const preReceivingSnapshot = useRef<{ aisle: string; section: string } | null>(null);
-
-  const prevOnFloorTextRef = useRef("");
   useEffect(() => {
-    if (!onFloorChecked || !prevOnFloorTextRef.current) return;
+    if (!onFloorChecked || floorNoteManuallyEditedRef.current || !prevOnFloorTextRef.current) return;
     const oldText = prevOnFloorTextRef.current;
     const newText = aisle.trim() || section.trim()
       ? `This reel is on the floor in front of aisle ${aisle.trim() || "##"}, section ${section.trim() || "##"}.`
@@ -687,6 +830,7 @@ function MobileCaptureView({ sessionId, photos, initialAisle, initialSection, de
     setOnFloorChecked(checked);
     if (checked) {
       if (prevOnFloorTextRef.current) return;
+      floorNoteManuallyEditedRef.current = false;
       const text = aisle.trim() || section.trim()
         ? `This reel is on the floor in front of aisle ${aisle.trim() || "##"}, section ${section.trim() || "##"}.`
         : "This reel is on the floor in front of the recorded aisle and section.";
@@ -694,8 +838,11 @@ function MobileCaptureView({ sessionId, photos, initialAisle, initialSection, de
       prevOnFloorTextRef.current = text;
     } else {
       const old = prevOnFloorTextRef.current;
-      if (old) setCaptureNotes(prev => removeLastOccurrenceWithSeparator(prev, old));
+      if (old && !floorNoteManuallyEditedRef.current) {
+        setCaptureNotes(prev => removeLastOccurrenceWithSeparator(prev, old));
+      }
       prevOnFloorTextRef.current = "";
+      floorNoteManuallyEditedRef.current = false;
     }
   }, [aisle, section]);
 
@@ -822,7 +969,14 @@ function MobileCaptureView({ sessionId, photos, initialAisle, initialSection, de
               <Input
                 ref={aisleInputRef}
                 value={aisle}
-                onChange={(e) => setAisle(e.target.value)}
+                onChange={(e) => {
+                  const value = e.target.value;
+                  dispatchLocation({
+                    type: "aisle-changed",
+                    value,
+                    userEditVersion: nextLocationEditVersion(),
+                  });
+                }}
                 className="mobile-flow-large-input border-red-500 text-center text-[55px] font-bold w-full h-[4.5rem] !py-0"
                 disabled={isReceiving}
                 enterKeyHint="next"
@@ -837,9 +991,7 @@ function MobileCaptureView({ sessionId, photos, initialAisle, initialSection, de
                   disabled={isReceiving}
                   onPointerDown={(e) => {
                     e.preventDefault();
-                    const cur = parseInt(aisle, 10);
-                    const val = isNaN(cur) ? 0 : Math.max(0, cur - 1);
-                    setAisle(String(val).padStart(Math.max(aisle.length, 1), "0"));
+                    dispatchLocation({ type: "step-aisle", direction: -1, userEditVersion: nextLocationEditVersion() });
                   }}
                 >
                   <Minus className="h-20 w-20" strokeWidth={3} />
@@ -851,9 +1003,7 @@ function MobileCaptureView({ sessionId, photos, initialAisle, initialSection, de
                   disabled={isReceiving}
                   onPointerDown={(e) => {
                     e.preventDefault();
-                    const cur = parseInt(aisle, 10);
-                    const val = isNaN(cur) ? 1 : cur + 1;
-                    setAisle(String(val).padStart(Math.max(aisle.length, 1), "0"));
+                    dispatchLocation({ type: "step-aisle", direction: 1, userEditVersion: nextLocationEditVersion() });
                   }}
                 >
                   <Plus className="h-20 w-20" strokeWidth={3} />
@@ -864,16 +1014,13 @@ function MobileCaptureView({ sessionId, photos, initialAisle, initialSection, de
                   <Checkbox
                     checked={isReceiving}
                     onCheckedChange={(checked) => {
-                      if (checked) {
-                        preReceivingSnapshot.current = { aisle, section };
-                        setAisle("Receiving");
-                        setSection("");
-                      } else {
-                        const snap = preReceivingSnapshot.current;
-                        preReceivingSnapshot.current = null;
-                        setAisle(snap ? snap.aisle : "");
-                        setSection(snap ? snap.section : "");
-                      }
+                      const enabled = checked === true;
+                      dispatchLocation({
+                        type: "set-receiving",
+                        enabled,
+                        defaultAisle: captureSettings?.defaultAislePrefix ?? null,
+                        userEditVersion: nextLocationEditVersion(),
+                      });
                     }}
                     className="h-8 w-8 [&_svg]:h-5 [&_svg]:w-5"
                   />
@@ -927,7 +1074,11 @@ function MobileCaptureView({ sessionId, photos, initialAisle, initialSection, de
               <Input
                 ref={sectionInputRef}
                 value={section}
-                onChange={(e) => setSection(e.target.value)}
+                onChange={(e) => dispatchLocation({
+                  type: "section-changed",
+                  value: e.target.value,
+                  userEditVersion: nextLocationEditVersion(),
+                })}
                 className={`mobile-flow-large-input text-center text-[55px] font-bold w-full h-[4.5rem] !py-0${isReceiving ? "" : " border-red-500"}`}
                 enterKeyHint="done"
                 data-testid="input-mobile-section"
@@ -940,9 +1091,7 @@ function MobileCaptureView({ sessionId, photos, initialAisle, initialSection, de
                   data-testid="button-section-decrement"
                   onPointerDown={(e) => {
                     e.preventDefault();
-                    const cur = parseInt(section, 10);
-                    const val = isNaN(cur) ? 0 : Math.max(0, cur - 1);
-                    setSection(String(val).padStart(Math.max(section.length, 1), "0"));
+                    dispatchLocation({ type: "step-section", direction: -1, userEditVersion: nextLocationEditVersion() });
                   }}
                 >
                   <Minus className="h-20 w-20" strokeWidth={3} />
@@ -953,9 +1102,7 @@ function MobileCaptureView({ sessionId, photos, initialAisle, initialSection, de
                   data-testid="button-section-increment"
                   onPointerDown={(e) => {
                     e.preventDefault();
-                    const cur = parseInt(section, 10);
-                    const val = isNaN(cur) ? 1 : cur + 1;
-                    setSection(String(val).padStart(Math.max(section.length, 1), "0"));
+                    dispatchLocation({ type: "step-section", direction: 1, userEditVersion: nextLocationEditVersion() });
                   }}
                 >
                   <Plus className="h-20 w-20" strokeWidth={3} />
@@ -1003,7 +1150,10 @@ function MobileCaptureView({ sessionId, photos, initialAisle, initialSection, de
             <div className="flex items-stretch gap-2">
               <Textarea
                 value={captureNotes}
-                onChange={(e) => setCaptureNotes(e.target.value)}
+                onChange={(e) => {
+                  if (onFloorChecked) floorNoteManuallyEditedRef.current = true;
+                  setCaptureNotes(e.target.value);
+                }}
                 rows={2}
                 className="w-1/2"
                 data-testid="input-mobile-capture-notes"
@@ -1013,10 +1163,11 @@ function MobileCaptureView({ sessionId, photos, initialAisle, initialSection, de
                 size="lg"
                 className="!border !border-black dark:!border-white self-stretch h-auto text-base"
                 onClick={() => {
-                  setAisle("");
-                  setSection("");
+                  dispatchLocation({ type: "clear", userEditVersion: nextLocationEditVersion() });
                   setCaptureNotes("");
                   setOnFloorChecked(false);
+                  prevOnFloorTextRef.current = "";
+                  floorNoteManuallyEditedRef.current = false;
                 }}
                 data-testid="button-mobile-clear"
               >

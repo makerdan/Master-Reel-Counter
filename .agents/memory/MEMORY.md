@@ -19,6 +19,7 @@
 - [Vite development CSP allowances](csp-vite-development-allowances.md) — dev HTML injects inline bootstrap scripts and Clerk may load from a bounded accounts.dev instance origin.
 - [Service-worker validation](service-worker-validation.md) — rebuild generated public worker output before focused browser checks, then run the locked heavy tier.
 - [React state updater queue race](react-state-updater-queue-race.md) — queue drainers must not synchronously read values assigned inside a React state updater.
+- [Mobile settings race](mobile-settings-race.md) — stale async settings must not overwrite a newer user edit; fence hydration against the reducer's edit revision.
 - [Clerk key resync sessions](clerk-key-resync-sessions.md) — after managed-key synchronization, old browser sessions can report key mismatch; verify in a fresh context.
 - [Managed Clerk release key boundary](managed-clerk-release-key-boundary.md) — exact production-host auth needs publish-time live keys; dev keys cannot validate that candidate locally.
 - [Playwright WebKit on NixOS](playwright-webkit-nixos.md) — run Ubuntu WebKit in canonical CI; the downloaded Ubuntu browser has incompatible shared-library ABIs in this Nix workspace.
@@ -68,6 +69,7 @@
 - [Auth adapter test boundaries](auth-adapter-test-boundaries.md) — pair deterministic SDK-backed server guards with real-provider browser admission; neither substitutes for the other.
 - [Vite browser hook harnesses](vite-browser-hook-harness.md) — disposable documents need Vite module-ID routes and compatible dependency exports, not root-relative node_modules URLs.
 - [Managed port exposure fingerprints](managed-port-exposure-fingerprints.md) — leave transient exposure flags settled before validation; host cleanup can otherwise change the tested target.
+- [Port inventory versus cleanup](port-inventory-cleanup.md) — inspect executable behavior; the port helper terminates listeners despite stale read-only guidance.
 - [Browser validation concurrency](browser-validation-concurrency.md) — separate ports/databases do not isolate saved browser logins; let existing managed validation finish before task-bound runs.
 - [Playwright rejection formatting](playwright-rejection-formatting.md) — assertion messages can contain internal ANSI styling; match stable method text or strip controls.
 - [Mobile browser approval fixtures](playwright-mobile-approval.md) — a `pending_approval` API failure before mobile UI loads is a browser-fixture admission issue, not evidence of a product-flow defect.

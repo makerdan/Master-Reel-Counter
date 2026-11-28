@@ -96,6 +96,19 @@ async function queuedPhotoCount(page: import("@playwright/test").Page): Promise<
   }));
 }
 
+async function queuedPhotoNotes(page: import("@playwright/test").Page): Promise<string[]> {
+  return page.evaluate(() => new Promise<string[]>((resolve, reject) => {
+    const request = indexedDB.open("reel-counter-offline", 2);
+    request.onsuccess = () => {
+      const transaction = request.result.transaction("photo-queue", "readonly");
+      const getAll = transaction.objectStore("photo-queue").getAll();
+      getAll.onsuccess = () => resolve(getAll.result.map(item => item.notes));
+      getAll.onerror = () => reject(getAll.error);
+    };
+    request.onerror = () => reject(request.error);
+  }));
+}
+
 async function queuedUploadFilenames(page: import("@playwright/test").Page): Promise<string[]> {
   return page.evaluate(() => new Promise<string[]>((resolve, reject) => {
     const request = indexedDB.open("reel-counter-offline", 2);
@@ -241,6 +254,49 @@ async function enterMobileFlow(page: import("@playwright/test").Page): Promise<v
 }
 
 test.describe("Mobile Flow photo queue @mobile-photo-upload", () => {
+  test("keeps edited floor notes through aisle changes and saves them with the photo", async ({
+    page,
+    request,
+    context,
+    cleanupIds,
+  }) => {
+    const session = await createSessionViaApi(request, `Edited floor note ${Date.now()}`);
+    cleanupIds.push(session.id);
+    await page.goto(`/session/${session.id}`);
+    await enterMobileFlow(page);
+
+    const aisle = page.getByTestId("input-mobile-aisle");
+    const section = page.getByTestId("input-mobile-section");
+    const notes = page.getByTestId("input-mobile-capture-notes");
+    await aisle.fill("12");
+    await section.fill("7");
+    await page.getByTestId("checkbox-on-floor").click();
+    const editedNote = "Manual floor note: confirm this location at the dock.";
+    await notes.fill(editedNote);
+    await aisle.fill("13");
+    await section.fill("8");
+    await expect(notes).toHaveValue(editedNote);
+    await page.getByTestId("checkbox-on-floor").click();
+    await expect(notes).toHaveValue(editedNote);
+
+    await context.setOffline(true);
+    const image = await sharp({
+      create: {
+        width: 37,
+        height: 23,
+        channels: 3,
+        background: { r: 32, g: 128, b: 224 },
+      },
+    }).png().toBuffer();
+    await page.getByTestId("input-mobile-file").setInputFiles({
+      name: "edited-floor-note.png",
+      mimeType: "image/png",
+      buffer: image,
+    });
+    await expect.poll(() => queuedPhotoCount(page)).toBe(1);
+    expect(await queuedPhotoNotes(page)).toEqual([editedNote]);
+  });
+
   test("rejects failed session readiness without toggling and recovers through Retry @mobile-image-orientation", async ({
     page,
     request,

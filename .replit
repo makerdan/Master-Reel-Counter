@@ -12,10 +12,12 @@ externalPort = 80
 [[ports]]
 localPort = 5001
 externalPort = 3003
+exposeLocalhost = true
 
 [[ports]]
 localPort = 5123
 externalPort = 4200
+exposeLocalhost = true
 
 [[ports]]
 localPort = 23636

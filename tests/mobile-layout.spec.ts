@@ -91,6 +91,125 @@ async function floorLabelMetrics(page: Page) {
 
 for (const browserMode of ["desktop", "touch @mobile-image-orientation"]) {
 test.describe(`floor label regression ${browserMode}`, () => {
+  test("Receiving restores the configured aisle when settings arrive late", async ({
+    page, request, cleanupIds, hasTouch,
+  }) => {
+    const session = await createSessionViaApi(request, `Late Receiving settings ${Date.now()}`);
+    cleanupIds.push(session.id);
+    const identityResponse = await request.get("/api/auth/user");
+    expect(identityResponse.ok()).toBe(true);
+    const identity = await identityResponse.json() as { id?: unknown };
+    expect(typeof identity.id).toBe("string");
+    const initialSessionResponse = await request.get(`/api/sessions/${session.id}`);
+    expect(initialSessionResponse.ok()).toBe(true);
+    const initialSession = await initialSessionResponse.json() as { role: string };
+    expect(initialSession.role).toBe("owner");
+
+    let joinedSession = false;
+    const authorizationChanges: string[] = [];
+    page.on("websocket", socket => {
+      socket.on("framereceived", ({ payload }) => {
+        const text = typeof payload === "string" ? payload : payload.toString("utf8");
+        try {
+          const message = JSON.parse(text) as {
+            type?: string;
+            sessionId?: number;
+            outcome?: string;
+          };
+          if (message.type === "joined" && message.sessionId === session.id) {
+            joinedSession = true;
+          }
+          if (message.type === "authorization_changed" && message.outcome) {
+            authorizationChanges.push(message.outcome);
+          }
+        } catch {
+          // Ignore non-JSON websocket frames such as heartbeat payloads.
+        }
+      });
+    });
+
+    let releaseSettings!: () => void;
+    let signalSettingsHeld!: () => void;
+    const settingsHeld = new Promise<void>(resolve => { signalSettingsHeld = resolve; });
+    const settingsRelease = new Promise<void>(resolve => { releaseSettings = resolve; });
+    const configuredAisle = "A-77";
+    await page.route("**/api/settings", async route => {
+      if (route.request().method() !== "GET") return route.continue();
+      signalSettingsHeld();
+      await settingsRelease;
+      await route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify({
+          defaultAislePrefix: configuredAisle,
+          sectionAdvanceStep: 1,
+          largerTouchTargets: false,
+          photoQuality: 95,
+          defaultExportFormat: "csv",
+          companyName: null,
+          exportFooterText: null,
+          defaultUnit: "feet",
+        }),
+      });
+    });
+
+    try {
+      await page.goto(`/session/${session.id}`);
+      await expect(page.getByTestId("button-export")).toBeVisible();
+      await expect.poll(() => joinedSession).toBe(true);
+      const welcome = page.getByTestId("dialog-help-onboarding");
+      if (await welcome.isVisible()) {
+        await welcome.getByRole("button", { name: "Not now", exact: true }).click();
+      }
+      const toggle = page.getByTestId("button-toggle-mobile");
+      await expect(toggle).toBeEnabled();
+      await expect(toggle).toHaveText(/^(Mobile Flow|Reel IDs)$/);
+      if ((await toggle.textContent())?.trim() === "Mobile Flow") await toggle.click();
+      await settingsHeld;
+
+      const aisle = page.getByTestId("input-mobile-aisle");
+      const section = page.getByTestId("input-mobile-section");
+      const receivingLabel = page.getByTestId("checkbox-receiving");
+      const receiving = receivingLabel.getByRole("checkbox");
+      const toggleReceiving = async () => {
+        if (hasTouch) await receiving.tap();
+        else await receiving.click();
+      };
+      await expect(aisle).toHaveValue("");
+      await toggleReceiving();
+      await expect(aisle).toHaveValue("Receiving");
+      const settingsResponse = page.waitForResponse(response =>
+        new URL(response.url()).pathname === "/api/settings" &&
+        response.request().method() === "GET");
+      releaseSettings();
+      const response = await settingsResponse;
+      expect(await response.json()).toMatchObject({ defaultAislePrefix: configuredAisle });
+      await page.evaluate(() => new Promise<void>(resolve =>
+        requestAnimationFrame(() => requestAnimationFrame(() => resolve()))));
+      expect(authorizationChanges).toEqual([]);
+      const currentSessionResponse = await request.get(`/api/sessions/${session.id}`);
+      expect(currentSessionResponse.ok()).toBe(true);
+      const currentSession = await currentSessionResponse.json() as { role: string };
+      expect(currentSession.role).toBe(initialSession.role);
+      await expect(aisle).toHaveValue("Receiving");
+      await expect(receiving).toBeChecked();
+
+      for (let cycle = 0; cycle < 2; cycle++) {
+        await expect(aisle).toHaveValue("Receiving");
+        await expect(receiving).toBeChecked();
+        await toggleReceiving();
+        await expect(receiving).not.toBeChecked();
+        await expect(aisle).toHaveValue(configuredAisle);
+        await expect(section).toHaveValue("");
+        await toggleReceiving();
+        await expect(aisle).toHaveValue("Receiving");
+      }
+    } finally {
+      releaseSettings();
+      await page.unroute("**/api/settings");
+    }
+  });
+
   for (const width of [320, 390, 1280]) {
     test(`floor label remains horizontal and toggles notes at ${width}px`, async ({
       page, request, cleanupIds, hasTouch,
