@@ -188,3 +188,15 @@ R1–R3 tests and Vite 7.3.8. The guard returned ADMITTED for revision 2.
 Overall state: **INCOMPLETE**. No bound tier PASS was established, and completion
 is not claimed. No baseline, skip, budget or tier change was made. Nothing was
 published or deployed.
+
+## Owner-directed administrative closure
+
+The owner selected option 3: “I choose option 3, because I am changing the
+upload rates in a different task”.
+
+Completion mode: `owner_direction`. This is **administrative closure**, not a
+successful test run. The migration-ordering and preservation repairs were
+delivered and their checks passed; the required full tier remains **INCOMPLETE**
+for the reasons recorded above. Upload-rate changes remain in the separate task.
+No further validation, upload changes, baseline changes or deployment are
+included in this closure.
