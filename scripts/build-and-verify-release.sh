@@ -19,10 +19,13 @@ server_log="${RELEASE_SERVER_LOG:-$(mktemp /tmp/managed-clerk-release-server.XXX
 proxy_log="${RELEASE_PROXY_LOG:-$(mktemp /tmp/managed-clerk-release-proxy.XXXXXX.log)}"
 tls_dir="${RELEASE_TLS_DIR:-$(mktemp -d /tmp/managed-clerk-release-tls.XXXXXX)}"
 browser_diagnostic="${RELEASE_BROWSER_DIAGNOSTIC:-test-results/release-diagnostics/browser.json}"
-server_pid="${RELEASE_SERVER_PID:-}"
-proxy_pid="${RELEASE_PROXY_PID:-}"
+# Only PIDs obtained from children launched by this shell are teardown targets.
+server_pid=""
+proxy_pid=""
 release_status=0
 cleanup_timeout_seconds="${RELEASE_CLEANUP_TIMEOUT_SECONDS:-10}"
+# Two database attempts can each use 5s connect + two 10s queries + 2s close.
+database_cleanup_timeout_seconds="${RELEASE_CLEANUP_TIMEOUT_SECONDS:-60}"
 selection_timeout_seconds="${RELEASE_DATABASE_SELECTION_TIMEOUT_SECONDS:-30}"
 diagnostics_dir="${RELEASE_DIAGNOSTICS_DIR:-test-results/release-diagnostics}"
 google_admin_diagnostic="$diagnostics_dir/google-admin.json"
@@ -40,10 +43,10 @@ release_database_lifecycle() {
 
 cleanup_release_database() {
   if [[ -n "${RELEASE_DATABASE_LIFECYCLE_COMMAND:-}" ]]; then
-    timeout --kill-after=1s "${cleanup_timeout_seconds}s" \
+    timeout --kill-after=1s "${database_cleanup_timeout_seconds}s" \
       "$RELEASE_DATABASE_LIFECYCLE_COMMAND" cleanup "$database_state"
   else
-    timeout --kill-after=1s "${cleanup_timeout_seconds}s" \
+    timeout --kill-after=1s "${database_cleanup_timeout_seconds}s" \
       node scripts/release-smoke-database.mjs cleanup "$database_state"
   fi
 }
@@ -106,47 +109,71 @@ stop_release_process() {
   kill "$pid" 2>/dev/null || true
   for _ in {1..50}; do
     if ! kill -0 "$pid" 2>/dev/null; then
+      wait "$pid" 2>/dev/null || true
       return 0
     fi
     sleep 0.1
   done
   kill -KILL "$pid" 2>/dev/null || true
+  for _ in {1..20}; do
+    if ! kill -0 "$pid" 2>/dev/null; then
+      wait "$pid" 2>/dev/null || true
+      return 0
+    fi
+    sleep 0.1
+  done
+  echo "Managed Clerk release owned process did not stop; database cleanup is blocked." >&2
+  return 1
 }
 
-cleanup() (
+cleanup() {
   set +e
   local cleanup_status=0
+  local processes_stopped=1
   if [[ "$release_status" -ne 0 ]]; then
     retain_failure_diagnostics || \
       echo "Managed Clerk release diagnostic artifact retention failed." >&2
     print_failure_diagnostics || \
       echo "Managed Clerk release diagnostic printing failed." >&2
   fi
-  stop_release_process "$server_pid"
-  stop_release_process "$proxy_pid"
-  if [[ "$database_selected" == "1" ]]; then
+  stop_release_process "$server_pid" || processes_stopped=0
+  stop_release_process "$proxy_pid" || processes_stopped=0
+  if [[ "$processes_stopped" != "1" ]]; then
+    cleanup_status=1
+  elif [[ "$database_selected" == "1" ]]; then
     cleanup_release_database || {
       echo "Managed Clerk release temporary database cleanup failed; release is blocked." >&2
       cleanup_status=1
     }
   fi
-  rm -f "$server_log" "$proxy_log" || \
+  rm -f "$server_log" "$proxy_log" || {
     echo "Managed Clerk release temporary log cleanup failed." >&2
-  rm -rf "$tls_dir" || \
-    echo "Managed Clerk release temporary TLS cleanup failed." >&2
-  rm -f "$database_state" "$database_state".*.tmp || {
-    echo "Managed Clerk release database-state cleanup failed; release is blocked." >&2
     cleanup_status=1
   }
-  exit "$cleanup_status"
-)
+  rm -rf "$tls_dir" || {
+    echo "Managed Clerk release temporary TLS cleanup failed." >&2
+    cleanup_status=1
+  }
+  # Retain ownership evidence if teardown failed so cleanup can be retried.
+  if [[ "$cleanup_status" == "0" ]]; then
+    rm -f "$database_state" "$database_state".*.tmp || {
+      echo "Managed Clerk release database-state cleanup failed; release is blocked." >&2
+      cleanup_status=1
+    }
+  else
+    echo "Managed Clerk release retained its database ownership state for cleanup retry." >&2
+  fi
+  return "$cleanup_status"
+}
 
 on_exit() {
   release_status=$?
   trap - EXIT
   if ! cleanup; then
-    echo "Managed Clerk release cleanup failed." >&2
-    release_status=1
+    echo "Managed Clerk release cleanup failed (primary release status: $release_status)." >&2
+    if [[ "$release_status" == "0" ]]; then
+      release_status=1
+    fi
   fi
   exit "$release_status"
 }
@@ -169,6 +196,17 @@ selected_smoke_database_url="$(
 unset RELEASE_SMOKE_DATABASE_URL
 
 if [[ -n "${RELEASE_DATABASE_HARNESS_EXIT_STATUS:-}" ]]; then
+  if [[ -n "${RELEASE_PROCESS_HARNESS_COMMAND:-}" ]]; then
+    "$RELEASE_PROCESS_HARNESS_COMMAND" candidate >"$server_log" 2>&1 &
+    server_pid="$!"
+    "$RELEASE_PROCESS_HARNESS_COMMAND" proxy >"$proxy_log" 2>&1 &
+    proxy_pid="$!"
+    # Let fixture applications signal readiness without substituting external PIDs.
+    for _ in {1..100}; do
+      if [[ -f "$server_log.ready" && -f "$proxy_log.ready" ]]; then break; fi
+      sleep 0.02
+    done
+  fi
   exit "$RELEASE_DATABASE_HARNESS_EXIT_STATUS"
 fi
 if [[ "${RELEASE_DATABASE_HARNESS_WAIT:-0}" == "1" ]]; then

@@ -33,9 +33,12 @@ function safeFailure(action, error, cleanupErrors = []) {
       return `Temporary database cleanup failed${cleanupCode}.`;
     }).join("; ")}`
     : "";
-  return new Error(
+  const failure = new Error(
     `Managed Clerk release could not ${action}${code}.${cleanup} Verify that DATABASE_URL is a PostgreSQL credential with permission to create and drop temporary databases. No publishing data was used.`,
   );
+  // Preserve machine-readable classification, never raw driver details or URLs.
+  if (typeof error?.code === "string") failure.code = error.code;
+  return failure;
 }
 
 function timeoutError(action) {
@@ -162,11 +165,33 @@ export async function dropOwnedDatabase(
     timeouts: timeoutOverrides,
   } = {},
 ) {
-  if (!state.owned) return;
+  if (state?.owned === false) return;
+  if (state?.owned !== true ||
+      typeof state.databaseName !== "string" ||
+      !/^release_smoke_[1-9]\d*_[0-9a-f]{32}$/.test(state.databaseName)) {
+    throw new Error("Refusing release database cleanup without valid run-owned database state");
+  }
   if (!publicationDatabaseUrl) {
     throw new Error("DATABASE_URL is required to remove an owned release smoke database");
   }
   const timeouts = clientTimeouts(timeoutOverrides);
+  assertIsolatedReleaseDatabase({
+    releaseDatabaseUrl: databaseUrlWithName(publicationDatabaseUrl, state.databaseName),
+    publicationDatabaseUrl,
+  });
+  // Two fresh-client attempts bound recovery to this exact state-owned target.
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    try {
+      await dropOwnedDatabaseOnce(state, ClientClass, publicationDatabaseUrl, timeouts);
+      return;
+    } catch (error) {
+      const transient = /^(ETIMEDOUT|ECONNRESET|ECONNREFUSED|080[0-9A-Z]{2}|57P0[123]|57014|55P03|55006)$/.test(error.code ?? "");
+      if (attempt === 1 || !transient) throw error;
+    }
+  }
+}
+
+async function dropOwnedDatabaseOnce(state, ClientClass, publicationDatabaseUrl, timeouts) {
   const adminUrl = databaseUrlWithName(publicationDatabaseUrl, "postgres");
   const admin = new ClientClass(clientOptions(adminUrl, timeouts));
   let operationError;

@@ -389,7 +389,8 @@ test("release database creation bounds accepted PostgreSQL connections that neve
         return true;
       },
     );
-    assert.equal(acceptedConnections, 2, "creation and rollback must reach the unresponsive server");
+    assert.ok(acceptedConnections >= 2 && acceptedConnections <= 3,
+      "creation and bounded rollback retries must reach the unresponsive server");
     assert.ok(Date.now() - startedAt < 2_000, "stalled connection and rollback must remain bounded");
   } finally {
     for (const socket of sockets) socket.destroy();
@@ -415,7 +416,7 @@ test("release database removal bounds stalled queries and reports client shutdow
   const startedAt = Date.now();
   await assert.rejects(
     dropOwnedDatabase(
-      { owned: true, databaseName: "release_smoke_stalled" },
+      { owned: true, databaseName: `release_smoke_1_${"0".repeat(32)}` },
       {
         ClientClass: StalledClient,
         publicationDatabaseUrl: "postgresql://publisher:secret@db.example/publication",

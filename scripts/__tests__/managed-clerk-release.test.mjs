@@ -732,6 +732,7 @@ async function runReleaseDatabaseHarness({ directory, lifecycleBody, exitStatus 
     [resolve(root, "scripts/build-and-verify-release.sh")],
     {
       cwd: root,
+      timeout: 30_000,
       env: {
         ...process.env,
         DATABASE_URL: "postgresql://publisher:secret@db.example/publication",
@@ -993,6 +994,177 @@ test("real release lifecycle CLI creates and removes a PostgreSQL database", asy
   } finally {
     const state = await readFile(statePath, "utf8").then(JSON.parse, () => null);
     if (state?.owned) await dropOwnedDatabase(state).catch(() => undefined);
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+test("owned live release apps stop before failed database cleanup without masking the primary exit", { timeout: 25_000 }, async () => {
+  const directory = await mkdtemp(resolve(tmpdir(), "release-owned-apps-"));
+  const application = resolve(directory, "application.mjs");
+  const serverLog = resolve(directory, "candidate.log");
+  const proxyLog = resolve(directory, "proxy.log");
+  const statePath = resolve(directory, "database.json");
+  const unrelated = spawn(process.execPath, ["-e", "setInterval(() => {}, 60000)"], { stdio: "ignore" });
+  const pids = [];
+  try {
+    await writeFile(application, `#!/usr/bin/env node
+import http from "node:http";
+import { writeFileSync } from "node:fs";
+const role = process.argv[2];
+const server = http.createServer((req, res) => res.end("ready"));
+// The proxy deliberately requires escalation; the candidate drains normally.
+process.on("SIGTERM", () => {
+  if (role === "candidate") setTimeout(() => server.close(() => process.exit(0)), 100);
+});
+server.listen(0, "127.0.0.1", () => {
+  writeFileSync(process.env[role === "candidate" ? "RELEASE_SERVER_LOG" : "RELEASE_PROXY_LOG"] + ".ready", String(process.pid));
+});
+`);
+    await chmod(application, 0o755);
+    const result = await runReleaseDatabaseHarness({
+      directory,
+      exitStatus: "23",
+      extraEnv: {
+        RELEASE_PROCESS_HARNESS_COMMAND: application,
+        RELEASE_SERVER_LOG: serverLog,
+        RELEASE_PROXY_LOG: proxyLog,
+        RELEASE_SERVER_PID: String(unrelated.pid),
+        RELEASE_DATABASE_STATE: statePath,
+        RELEASE_DIAGNOSTICS_DIR: resolve(directory, "diagnostics"),
+      },
+      lifecycleBody: `
+case "$1" in
+  select) printf '{"owned":true}' > "$2" ;;
+  url) printf 'postgresql://smoke:secret@db.example/owned' ;;
+  cleanup)
+    for log in "$RELEASE_SERVER_LOG" "$RELEASE_PROXY_LOG"; do
+      pid="$(cat "$log.ready")"
+      if kill -0 "$pid" 2>/dev/null; then
+        printf 'application-still-alive\\n' >> "$RELEASE_DATABASE_MARKER"
+        exit 99
+      fi
+    done
+    printf 'applications-stopped-before-database\\n' >> "$RELEASE_DATABASE_MARKER"
+    exit 73
+    ;;
+esac`,
+    });
+    for (const log of [serverLog, proxyLog]) pids.push(Number(await readFile(`${log}.ready`, "utf8")));
+    assert.equal(result.code, 23);
+    assert.match(result.stderr, /temporary database cleanup failed/);
+    assert.match(result.stderr, /cleanup failed \(primary release status: 23\)/);
+    assert.equal(await readFile(result.markerPath, "utf8"), "applications-stopped-before-database\n");
+    for (const pid of pids) assert.throws(() => process.kill(pid, 0), /ESRCH/);
+    assert.doesNotThrow(() => process.kill(unrelated.pid, 0));
+    assert.deepEqual(JSON.parse(await readFile(statePath, "utf8")), { owned: true });
+    assert.doesNotMatch(result.stderr, /publisher:secret|smoke:secret/);
+  } finally {
+    unrelated.kill("SIGKILL");
+    for (const log of [serverLog, proxyLog]) {
+      const pid = await readFile(`${log}.ready`, "utf8").then(Number, () => null);
+      if (pid) { try { process.kill(pid, "SIGKILL"); } catch {} }
+    }
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+test("release cleanup rejects unowned or malformed targets before connecting and never retries permission failures", async () => {
+  let connections = 0;
+  class PermissionDeniedClient {
+    async connect() { connections += 1; }
+    async query() { throw Object.assign(new Error("private driver details"), { code: "42501" }); }
+    async end() {}
+  }
+  const publicationDatabaseUrl = "postgresql://publisher:secret@db.example/publication";
+  const dependencies = { ClientClass: PermissionDeniedClient, publicationDatabaseUrl };
+  await dropOwnedDatabase({ owned: false, databaseName: "publication" }, dependencies);
+  for (const state of [
+    null, {}, { owned: "true", databaseName: "publication" },
+    { owned: true, databaseName: "publication" },
+    { owned: true, databaseName: 'release_smoke_1_"; DROP DATABASE publication;--' },
+  ]) {
+    await assert.rejects(dropOwnedDatabase(state, dependencies), /valid run-owned database state/);
+  }
+  const validState = { owned: true, databaseName: `release_smoke_1_${"a".repeat(32)}` };
+  await assert.rejects(dropOwnedDatabase(validState, {
+    ...dependencies,
+    publicationDatabaseUrl: publicationDatabaseUrl.replace("/publication", `/${validState.databaseName}`),
+  }), /dedicated target distinct/i);
+  assert.equal(connections, 0);
+  await assert.rejects(dropOwnedDatabase(validState, dependencies), (error) =>
+    error.code === "42501" && !error.message.includes("private driver details"));
+  assert.equal(connections, 1);
+});
+
+test("real PostgreSQL stalls are bounded and cleanup retries only its owned database", { timeout: 45_000 }, async (context) => {
+  if (!process.env.DATABASE_URL) {
+    context.skip("DATABASE_URL is unavailable");
+    return;
+  }
+  const directory = await mkdtemp(resolve(tmpdir(), "release-database-stalls-"));
+  const states = [];
+  const adminUrl = new URL(process.env.DATABASE_URL);
+  adminUrl.pathname = "/postgres";
+  const observer = new pg.Client({
+    connectionString: adminUrl.toString(),
+    connectionTimeoutMillis: 2000, query_timeout: 2000, statement_timeout: 2000,
+  });
+  const applicationName = `release-stall-${process.pid}`;
+  const timeouts = { connection: 2000, query: 2000, shutdown: 500 };
+  let attempts = 0;
+  let stallEveryAttempt = true;
+  class StalledClient extends pg.Client {
+    constructor(options) {
+      // Exercise the lifecycle's own deadline, not node-postgres's query timer.
+      super({ ...options, query_timeout: 0, statement_timeout: 4000, application_name: applicationName });
+      this.on("error", () => {});
+    }
+    async connect() { attempts += 1; return super.connect(); }
+    async query(...args) {
+      if ((stallEveryAttempt || attempts === 1) && args[0].startsWith("SELECT pg_terminate_backend")) {
+        return super.query("SELECT pg_sleep(10)");
+      }
+      return super.query(...args);
+    }
+  }
+  try {
+    await observer.connect();
+    for (let index = 0; index < 2; index += 1) {
+      states.push(await createOwnedDatabase(process.env.DATABASE_URL, resolve(directory, `${index}.json`)));
+    }
+    const [owned, separate] = states;
+    const before = Date.now();
+    const pending = dropOwnedDatabase(owned, { ClientClass: StalledClient, timeouts });
+    // Attach immediately, while independently proving a real PostgreSQL query ran.
+    const rejected = assert.rejects(pending, (error) => error.code === "ETIMEDOUT");
+    let observedSleep = false;
+    for (let count = 0; count < 15; count += 1) {
+      const activity = await observer.query(
+        "SELECT 1 FROM pg_stat_activity WHERE application_name = $1 AND query = 'SELECT pg_sleep(10)' AND state = 'active'",
+        [applicationName],
+      );
+      if (activity.rowCount) { observedSleep = true; break; }
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    }
+    await rejected;
+    assert.equal(observedSleep, true, "must exercise a real stalled PostgreSQL query");
+    assert.equal(attempts, 2, "permanent stalls exhaust exactly two bounded attempts");
+    assert.ok(Date.now() - before < 12_000, "stalled cleanup must return within its total bound");
+    let remaining = await observer.query("SELECT datname FROM pg_database WHERE datname = ANY($1)", [[owned.databaseName, separate.databaseName]]);
+    assert.equal(remaining.rowCount, 2, "failed cleanup must not delete either database");
+    attempts = 0;
+    stallEveryAttempt = false;
+    await dropOwnedDatabase(owned, { ClientClass: StalledClient, timeouts });
+    assert.equal(attempts, 2, "a fresh client must recover a transient stall");
+    remaining = await observer.query("SELECT datname FROM pg_database WHERE datname = ANY($1)", [[owned.databaseName, separate.databaseName]]);
+    assert.deepEqual(remaining.rows.map((row) => row.datname), [separate.databaseName]);
+    await dropOwnedDatabase({ owned: false, databaseName: separate.databaseName }, { ClientClass: StalledClient, timeouts });
+    assert.equal(attempts, 2, "an explicitly unowned target must not connect or retry");
+    assert.equal((await observer.query("SELECT 1 FROM pg_database WHERE datname = $1", [separate.databaseName])).rowCount, 1);
+  } finally {
+    // Only this test's exact recorded fixtures may be dropped, even after failure.
+    for (const state of states) await dropOwnedDatabase(state);
+    await observer.end();
     await rm(directory, { recursive: true, force: true });
   }
 });
@@ -1547,7 +1719,7 @@ test("focused release selection is explicit and cannot certify the full release 
   assert.doesNotMatch(invalid, /release-database/);
 });
 
-test("failed EXIT cleanup keeps the release status and removes its fixtures", async () => {
+test("failed EXIT diagnostics keep the release status and leave external PIDs untouched", async () => {
   const directory = await mkdtemp(resolve(tmpdir(), "release-cleanup-harness-"));
   const browserPath = resolve(directory, "browser.json");
   const candidateLogPath = resolve(directory, "candidate.log");
@@ -1619,8 +1791,8 @@ test("failed EXIT cleanup keeps the release status and removes its fixtures", as
     assert.match(failure.stderr, /diagnostic artifact retention failed/);
     assert.match(failure.stderr, /diagnostic printing failed/);
     assert.equal(await readFile(markerPath, "utf8"), "redactor\nredactor\ndiagnostics\n");
-    assert.throws(() => process.kill(candidateProcess.pid, 0), /ESRCH/);
-    assert.throws(() => process.kill(proxyProcess.pid, 0), /ESRCH/);
+    assert.doesNotThrow(() => process.kill(candidateProcess.pid, 0));
+    assert.doesNotThrow(() => process.kill(proxyProcess.pid, 0));
     await assert.rejects(readFile(candidateLogPath, "utf8"));
     await assert.rejects(readFile(proxyLogPath, "utf8"));
     await assert.rejects(readFile(tlsDirectory, "utf8"));

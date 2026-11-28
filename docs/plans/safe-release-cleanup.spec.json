@@ -1,0 +1,28 @@
+{
+  "claim": "safe-release-validation-under-failures",
+  "title": "Safe release validation under failures",
+  "scope": "Implement assigned task 1200 without deployment: stop and confirm exit of run-owned release candidate and proxy before database teardown, preserve the primary release exit status separately from cleanup failures, bound real PostgreSQL operations, and retry transient cleanup failures only for verified run-owned temporary databases. Preserve explicitly supplied databases and unrelated processes. Extend scripts/__tests__/managed-clerk-release.test.mjs with live app teardown ordering, combined failures, real bounded PostgreSQL pg_sleep and transient cleanup stall with a separate untouched database. Retain existing process and database lifecycle helpers, tier workloads, schema and authentication contracts. Use a small fixed retry budget and fail closed on unverified ownership or failed process teardown. No new framework or independent review is selected.",
+  "tier": "test-standard",
+  "why": "The standard tier executes the existing clerk-release-contract suite containing the release shell and PostgreSQL lifecycle cases, plus compiler, unit, storage, port and HMR checks.",
+  "coverage": "docs/validation/manifest.json tiers.test-standard clerk-release-contract invokes npm run test:managed-clerk-release-contract including scripts/__tests__/managed-clerk-release.test.mjs. Run TASK_ID and TASK_PLAN_FILE with npm run gate:run -- --tier test-standard; supported step/file diagnostics preserve the same binding.",
+  "approval": {
+    "reference": "Assigned task 1200, full .local/tasks/task-1200.md and owner's continue instruction in the active conversation",
+    "direction": "Execute the three assigned implementation steps and both regression scenarios in full.",
+    "applicability": "Covers the scoped lifecycle repair and detecting tests, using the existing standard tier; no production deployment, gate maintenance, schema or authentication change."
+  },
+  "ignoredBaselines": [],
+  "ownedBaselines": [],
+  "regression": {
+    "form": "normal",
+    "material": true,
+    "rationale": "Changes existing release process lifecycle, failure reporting, resource ownership and database retry behavior.",
+    "covers": "Candidate and proxy alive at teardown plus cleanup failure; PostgreSQL query or cleanup stalls; cleanup must never touch an unrelated database or process.",
+    "testLocation": "scripts/__tests__/managed-clerk-release.test.mjs — owned live application teardown, combined failure reporting, bounded real PostgreSQL and transient owned cleanup cases",
+    "assertion": "Assert both owned applications exit before database cleanup starts, preserve the original nonzero release status and cleanup error, bound pg_sleep completion, recover owned database cleanup after a transient stall, reject non-owned targets and verify a separately created database remains present."
+  },
+  "assertions": [
+    {"requirement": "R1 owned process teardown", "check": "Live candidate and proxy are stopped and reaped before cleanup; unrelated process survives; incomplete stopping blocks database teardown."},
+    {"requirement": "R2 primary failure preservation", "check": "A nonzero primary exit code survives injected cleanup failure and both statuses are reported; cleanup alone still blocks release."},
+    {"requirement": "R3 bounded owned database recovery", "check": "A real pg_sleep call returns within its deadline; transient owned cleanup stall retries with fresh clients and succeeds; a separately owned database stays untouched and explicit targets never receive cleanup SQL."}
+  ]
+}
