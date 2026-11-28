@@ -10,6 +10,11 @@ import {
 const root = resolve(import.meta.dirname, "../..");
 const workflowPath = resolve(root, ".github/workflows/validation.yml");
 const workflow = readFileSync(workflowPath, "utf8");
+const dependencyAuditWorkflowPath = resolve(root, ".github/workflows/dependency-audit.yml");
+const dependencyAuditWorkflow = readFileSync(dependencyAuditWorkflowPath, "utf8");
+const validationManifest = JSON.parse(
+  readFileSync(resolve(root, "docs/validation/manifest.json"), "utf8"),
+);
 const packageJson = JSON.parse(readFileSync(resolve(root, "package.json"), "utf8"));
 const dependabotPath = resolve(root, ".github/dependabot.yml");
 const dependabot = readFileSync(dependabotPath, "utf8");
@@ -43,16 +48,16 @@ function assertPortableTarballs(packages) {
   }
 }
 
-function sectionBetween(start, end) {
-  const startIndex = workflow.indexOf(start);
+function sectionBetween(start, end, source = workflow) {
+  const startIndex = source.indexOf(start);
   assert.notEqual(startIndex, -1, `workflow is missing ${start}`);
-  const endIndex = end ? workflow.indexOf(end, startIndex + start.length) : workflow.length;
+  const endIndex = end ? source.indexOf(end, startIndex + start.length) : source.length;
   assert.notEqual(endIndex, -1, `workflow is missing section boundary ${end}`);
-  return workflow.slice(startIndex, endIndex);
+  return source.slice(startIndex, endIndex);
 }
 
-function permissionBlocks() {
-  const lines = workflow.split("\n");
+function permissionBlocks(source = workflow) {
+  const lines = source.split("\n");
   const blocks = [];
   for (let index = 0; index < lines.length; index += 1) {
     const match = lines[index].match(/^(\s*)permissions:\s*$/);
@@ -72,6 +77,64 @@ function permissionBlocks() {
   }
   return blocks;
 }
+
+test("dependency audit has PR, merge-queue, weekly, and manual triggers", () => {
+  const auditTriggers = sectionBetween(
+    "on:\n",
+    "\n\npermissions:",
+    dependencyAuditWorkflow,
+  );
+  assert.match(auditTriggers, /pull_request:/);
+  assert.match(auditTriggers, /merge_group:/);
+  assert.match(auditTriggers, /schedule:\s+- cron:\s+"17 8 \* \* 1"/);
+  assert.match(auditTriggers, /workflow_dispatch:/);
+  assert.doesNotMatch(auditTriggers, /push:/, "scheduled and PR runs must not be duplicated by push-to-main");
+});
+
+test("dependency audit is read-only, bounded, and uses pinned Node 20 actions", () => {
+  const blocks = permissionBlocks(dependencyAuditWorkflow);
+  assert.equal(blocks.length, 2, "expected workflow and audit job to declare permissions");
+  for (const entries of blocks) {
+    assert.deepEqual(entries, [["contents", "read"]]);
+  }
+  assert.match(dependencyAuditWorkflow, /timeout-minutes:\s+10/);
+  assert.match(dependencyAuditWorkflow, /node-version:\s+"20"/);
+  const actionUses = [...dependencyAuditWorkflow.matchAll(/^\s+uses:\s+([^\s#]+)@([^\s#]+)/gm)];
+  assert.equal(actionUses.length, 2, "expected checkout and setup-node only");
+  for (const [, action, ref] of actionUses) {
+    assert.match(ref, /^[0-9a-f]{40}$/, `${action} must use a 40-character commit SHA`);
+  }
+  assert.doesNotMatch(dependencyAuditWorkflow, /\bsecrets\b/i);
+  assert.doesNotMatch(dependencyAuditWorkflow, /\bnpm\s+(?:ci|install|i)\b/i);
+  assert.doesNotMatch(dependencyAuditWorkflow, /\b(?:preinstall|postinstall|prepare)\b/i);
+});
+
+test("dependency audit runs the exact high-severity npm audit command", () => {
+  assert.match(
+    dependencyAuditWorkflow,
+    /^\s+run:\s+npm audit --audit-level=high\s*$/m,
+  );
+  assert.equal(
+    [...dependencyAuditWorkflow.matchAll(/\bnpm\s+audit\b/g)].length,
+    1,
+    "the standalone workflow must run exactly one npm audit command",
+  );
+});
+
+test("validation manifest does not duplicate dependency auditing", () => {
+  for (const [tierName, tier] of Object.entries(validationManifest.tiers)) {
+    assert.ok(
+      !tier.steps.some((step) =>
+        step.kind === "audit" || /\bnpm\s+audit\b/i.test(step.command.join(" ")),
+      ),
+      `${tierName} must not run dependency auditing from the validation manifest`,
+    );
+  }
+  assert.ok(
+    !validationManifest.tiers["test-heavy"].steps.some((step) => step.name === "security-audit"),
+    "test-heavy must not contain a security-audit step",
+  );
+});
 
 test("workflow covers every required GitHub event", () => {
   const triggers = sectionBetween("on:\n", "\n\n# This workflow");

@@ -247,9 +247,9 @@ test("active repository callers and instructions do not invoke retired operation
 test("all unrelated scripts, validation order/budgets and private-state ignore bytes are preserved", () => {
   // Exact authorized deltas: four retired aliases, the retained gate:migrate-storage
   // alias, approved test-heavy timeout increase, and merged migration-validation
-  // aliases/steps. The latter delta is exactly f0676891's package/manifest diff;
-  // its parent matches the prior digests. Reconciled at owner direction without
-  // changing scripts, tiers, budgets or ignore rules.
+  // aliases/steps, plus moving npm audit out of test-heavy into its dedicated
+  // workflow. Reconciled at owner direction without changing scripts, tiers,
+  // budgets or ignore rules.
   // Future policy amendments must update these assertions.
   assert.equal(sha(JSON.stringify(JSON.parse(readFileSync("package.json")).scripts)),
     "ed4c4c4f4be51b6f61426cdb0615e342eec02aee51f57daf40ca333a7dd53ce5");
@@ -257,7 +257,7 @@ test("all unrelated scripts, validation order/budgets and private-state ignore b
   assert.equal(scripts["test:migration-contract"], "node --test scripts/__tests__/migration-contract.test.mjs");
   assert.equal(scripts["test:release-schema-contract"], "node --test scripts/__tests__/release-schema-preflight.test.mjs");
   for (const [path, hash] of [
-    ["docs/validation/manifest.json", "2bc39fe0e2773d88a49a25b0df3c5a1e1ef77a07df1e125b006ae561b0aa55d0"],
+    ["docs/validation/manifest.json", "6015f81f8347f1e0558d82783672f51d79b933c5f896065ad2dc8020aaa2d698"],
     [".gitignore", "bf0957e64dddaab8c18caeac8b9da5e975059598f3b1c4159fee2050b9ff869f"],
     [".replitignore", "201ae5654f40fb151fe08baf32dda4d323d8514cdc9e91d8f3fc82a6750b566d"],
   ]) assert.equal(sha(readFileSync(path)), hash, path);

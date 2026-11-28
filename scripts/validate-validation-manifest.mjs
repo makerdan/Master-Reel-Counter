@@ -12,7 +12,7 @@ const root = resolve(import.meta.dirname, "..");
 const manifestPath = resolve(root, "docs/validation/manifest.json");
 const packagePath = resolve(root, "package.json");
 const registryPath = resolve(root, ".agents/skills/validation-tiers/tiers.json");
-const stepKinds = new Set(["typecheck", "test", "lint", "audit", "smoke", "harness"]);
+const stepKinds = new Set(["typecheck", "test", "lint", "smoke", "harness"]);
 
 function fail(message) {
   console.error(`[validation-manifest] FAIL: ${message}`);
@@ -80,20 +80,12 @@ for (const tier of expectedTiers) {
     ) {
       fail(`${tier} contains an invalid step`);
     }
+    for (const step of entry.steps) {
+      if (/\bnpm\s+audit\b/i.test(step.command.join(" "))) {
+        fail(`${tier} must not run npm audit; dependency auditing belongs to .github/workflows/dependency-audit.yml`);
+      }
+    }
   }
-}
-
-const securityAudits = manifest.tiers["test-heavy"].steps.filter((step) => step.name === "security-audit");
-if (securityAudits.length !== 1) {
-  fail("test-heavy must contain exactly one security-audit step");
-}
-
-const [securityAudit] = securityAudits;
-if (
-  securityAudit.kind !== "audit" ||
-  JSON.stringify(securityAudit.command) !== JSON.stringify(["npm", "audit", "--audit-level=high"])
-) {
-  fail("test-heavy security-audit must retain kind audit and the high-severity threshold");
 }
 
 console.log(`[validation-manifest] PASS: ${expectedTiers.length} tiers and package-script parity verified.`);
