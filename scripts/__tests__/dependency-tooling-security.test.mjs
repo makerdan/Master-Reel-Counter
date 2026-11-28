@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { existsSync, readFileSync, mkdtempSync, copyFileSync, rmSync } from "node:fs";
+import { existsSync, readFileSync, mkdtempSync, copyFileSync, rmSync, readdirSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { createRequire } from "node:module";
 import { dirname, join } from "node:path";
@@ -68,6 +68,11 @@ const readdir = from(archiver, "readdir-glob");
 const minimatch = from(readdir, "minimatch");
 const postcss = from(require, "postcss");
 const tailwind = from(from(require, "@tailwindcss/vite"), "@tailwindcss/node");
+const vite = from(require, "vite");
+const tinyglobby = from(vite, "tinyglobby");
+const hpmMicromatch = from(from(require, "http-proxy-middleware"), "micromatch");
+const tailwindMicromatch = from(from(require, "tailwindcss"), "micromatch");
+const picomatchConsumers = [hpmMicromatch, tailwindMicromatch, vite, tinyglobby];
 const selectorConsumers = ["tailwindcss", "@tailwindcss/typography", "postcss-nested"]
   .map(name => from(require, name));
 const consumers = [
@@ -80,6 +85,7 @@ const consumers = [
   ["brace-expansion", "5.0.12", minimatch],
   ["source-map-js", "1.2.2", postcss],
   ["source-map-js", "1.2.2", tailwind],
+  ["fast-xml-parser", "5.12.0", from(require, "@google-cloud/storage")],
   ...selectorConsumers.map(consumer => ["postcss-selector-parser", "7.1.7", consumer]),
 ];
 const sandbox = createRequire(new URL("artifacts/mockup-sandbox/package.json", root));
@@ -177,6 +183,8 @@ test("portable locked installs retain fixed Zod and compatible adapters", { time
         patched(metadata(installedReaddir.resolve("minimatch"), "minimatch").version, "11.0.1");
         const proxy = from(from(installed, "http-proxy-middleware"), "http-proxy");
         patched(metadata(proxy.resolve("follow-redirects"), "follow-redirects").version, "1.16.2");
+        patched(metadata(from(installed, "@google-cloud/storage").resolve("fast-xml-parser"),
+          "fast-xml-parser").version, "5.12.0");
       }
     }
   } finally {
@@ -280,13 +288,18 @@ test("tooling consumers and every installed lockfile copy exclude affected versi
       check(JSON.parse(readFileSync(new URL(`${path}/package.json`, root), "utf8")).version);
     }
   }
+
+  for (const consumer of picomatchConsumers) {
+    assignedPatched("picomatch", metadata(consumer.resolve("picomatch"), "picomatch").version);
+  }
 });
 
 test("version guards reject the previously installed vulnerable versions", () => {
   for (const [old, minimum] of [
-    ["7.3.1", "7.3.7"], ["7.3.6", "7.3.7"], ["5.0.9", "5.0.12"],
+    ["7.3.1", "7.3.8"], ["7.3.6", "7.3.8"], ["7.3.7", "7.3.8"], ["5.0.9", "5.0.12"],
     ["1.2.1", "1.2.2"], ["8.5.8", "8.5.28"], ["4.28.1", "4.28.9"],
     ["1.16.0", "1.16.2"], ["1.16.1", "1.16.2"],
+    ["5.7.3", "5.12.0"], ["5.11.2", "5.12.0"],
   ]) {
     assert.throws(() => patched(old, minimum), /require .*found/);
     assert.doesNotThrow(() => patched(minimum, minimum));
@@ -574,6 +587,41 @@ test("ExcelJS consumer preserves workbook values and styles on serialization", {
   `);
 });
 
+test("Tailwind 3 retains theme, dark mode, typography, and animation output", { timeout: 20_000 }, () => {
+  const source = `
+    const assert = require("node:assert/strict");
+    const postcss = require("postcss");
+    const tailwind = require("tailwindcss");
+    const config = require("./tailwind.config.ts").default;
+    const fixture = {
+      ...config,
+      content: [{ raw: '<article class="bg-background dark:bg-stone-900 prose dark:prose-invert animate-in fade-in-0 animate-accordion-down"></article>' }],
+    };
+    postcss([tailwind(fixture)])
+      .process("@tailwind base; @tailwind components; @tailwind utilities;", { from: undefined })
+      .then(({ css }) => {
+        for (const output of [
+          ".bg-background", "dark\\\\:bg-stone-900", "--tw-prose-body",
+          "animate-in", "animate-accordion-down", "@keyframes accordion-down",
+        ]) assert.ok(css.includes(output), "missing generated CSS: " + output);
+        console.log("fixture passed");
+      })
+      .catch(error => { console.error(error); process.exitCode = 1; });
+  `;
+  const env = { ...process.env };
+  delete env.NODE_TEST_CONTEXT;
+  const result = spawnSync(process.execPath, [
+    "--max-old-space-size=128", "--require", "tsx/cjs", "-e", source,
+  ], {
+    cwd: root, env, encoding: "utf8", timeout: 15_000,
+    killSignal: "SIGKILL", maxBuffer: 64 * 1024,
+  });
+  assert.ifError(result.error);
+  assert.equal(result.signal, null, result.stderr);
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.stdout.trim(), "fixture passed", "prove CSS fixture executed");
+});
+
 test("patched Vite produces the application's production client and server", { timeout: 125_000 }, async () => {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), 120_000);
@@ -591,6 +639,14 @@ test("patched Vite produces the application's production client and server", { t
     assert.equal(result.groupGone, true, "build must not leave processes behind");
     assert.match(readFileSync(new URL("dist/public/index.html", root), "utf8"), /\/assets\//);
     assert.ok(readFileSync(new URL("dist/index.cjs", root)).length > 0);
+    const css = readdirSync(new URL("dist/public/assets/", root))
+      .filter(name => name.endsWith(".css"))
+      .map(name => readFileSync(new URL(`dist/public/assets/${name}`, root), "utf8"))
+      .join("\n");
+    assert.ok(css.length > 0, "production CSS output must exist");
+    for (const output of [".bg-background", ".dark", "--background:", ".animate-spin"]) {
+      assert.ok(css.includes(output), `missing production CSS output: ${output}`);
+    }
   } finally {
     clearTimeout(timer);
   }

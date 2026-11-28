@@ -43,3 +43,20 @@ unchanged direct consumer successfully applied the compatible leaf override.
 
 **How to apply:** Keep the direct dependency's existing range, resolve the leaf
 from that actual consumer, and check the lock diff and portable URLs afterward.
+
+## Local replacement resolution failures
+
+Test local-file replacements in a bounded disposable dependency tree before
+repeatedly retrying the full managed installer.
+
+**Why:** With npm 10.8.2, the picomatch local-file replacements caused repeated
+dependency placement and eventual heap exhaustion with an existing lockfile.
+A fresh lockfile resolution instead crashed during tinyglobby/fdir peer
+placement. Changing the local package versions to satisfy peer major ranges
+did not resolve that crash. These observations do not prove a universal npm
+limitation, but they do rule out stale lockfile state as the sole cause here.
+
+**How to apply:** Preserve the working lockfile, inspect the resolver's final
+dependency placement, and prove any replacement strategy in isolation before
+adopting its lockfile. Do not raise memory limits or delete the working lockfile
+as a substitute for resolving an observed dependency-placement loop.

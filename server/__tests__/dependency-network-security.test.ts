@@ -14,6 +14,8 @@ const expressRequire = createRequire(require.resolve("express"));
 const proxyRequire = createRequire(
   createRequire(require.resolve("http-proxy-middleware")).resolve("http-proxy"),
 );
+const hpmRequire = createRequire(require.resolve("http-proxy-middleware"));
+const hpmMicromatchRequire = createRequire(hpmRequire.resolve("micromatch"));
 const limiterRequire = createRequire(require.resolve("express-rate-limit"));
 const consumers = [
   { name: "body-parser", minimum: "2.4.0", consumer: expressRequire },
@@ -151,6 +153,9 @@ describe("consumer-resolved network dependency security", { timeout: 20_000 }, (
         assertPatched(JSON.parse(readFileSync(new URL(`../../${path}/package.json`, import.meta.url), "utf8")).version, minimum);
       }
     }
+    const picomatchEntry = hpmMicromatchRequire.resolve("picomatch");
+    // The Clerk proxy's micromatch consumer stays on the patched 2.x release line.
+    assertPatched(packageVersion(picomatchEntry, "picomatch"), "2.3.2");
   });
 
   test("Express keeps forwarded addresses untrusted by default", async () => {

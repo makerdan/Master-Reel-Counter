@@ -86,3 +86,5 @@
 - [Shared route-test quotas](shared-route-test-quotas.md) — fresh fixture apps can share an IP quota; content-only tests must not exhaust later limiter-sensitive cases.
 - [Cloud stream cancellation](cloud-stream-cancellation.md) — output-stream destruction does not prove authentication or pre-header requests stopped; observe real transport cancellation.
 - [Nested package installer scope](nested-package-installer.md) — managed Node installation has no documented directory option and rejects prefix flags as package tokens.
+- [npm local-folder overrides stall installs](npm-local-file-overrides.md) — file:vendor overrides hang npm planning; bisect overrides in a disposable copy before raising memory.
+- [Package firewall blocks audit-clean versions](package-firewall-blocks.md) — clean installs can 403 on a version npm audit accepts; bump same-major patch in every lockfile.
