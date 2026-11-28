@@ -454,6 +454,91 @@ describe("patched Express parser HTTP compatibility", () => {
   });
 });
 
+test("incomplete multipart bodies are classified and release admission without reaching upload work", { timeout: 15_000 }, async () => {
+  const app = express();
+  const errors: Array<{ message: string; name: string }> = [];
+  let completedUploads = 0;
+  let admittedRequest: http.IncomingMessage | undefined;
+  let observeBody: (() => void) | undefined;
+  let observeAbort: (() => void) | undefined;
+  const parser = createImageUpload(1_024).single("file");
+  app.post("/upload", withImageUploadAdmission((req, res, next) => {
+    admittedRequest = req;
+    req.once("data", () => observeBody?.());
+    req.once("aborted", () => observeAbort?.());
+    parser(req, res, next);
+  }), (req: any, res) => {
+    try {
+      completedUploads++;
+      res.json({ accepted: req.file?.originalname });
+    } finally {
+      releaseImageUploadAdmission(req);
+    }
+  });
+  app.use(createApiErrorHandler(error => {
+    const value = error as Error;
+    errors.push({ message: value.message, name: value.name });
+  }));
+  const server = http.createServer(app);
+  await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
+  const { port } = server.address() as { port: number };
+  const url = `http://127.0.0.1:${port}/upload`;
+  const headers = { "content-type": "multipart/form-data; boundary=upload-route-fixture" };
+  const png = await sharp({ create: { width: 4, height: 3, channels: 3, background: "red" } }).png().toBuffer();
+  const complete = uploadMultipart(png, "image/png", "valid.png");
+  const fileStart = complete.indexOf(Buffer.from("\r\n\r\n")) + 4;
+  const post = (body: Buffer) => fetch(url, {
+    method: "POST", headers, body, signal: AbortSignal.timeout(2_000),
+  });
+  try {
+    // HTTP framing is complete, but the multipart closing boundary is absent.
+    // Characterize today's 500, not the separately proposed corrected status.
+    for (const [label, body] of [
+      ["inside file", complete.subarray(0, fileStart + 5)],
+      ["after intact file", complete.subarray(0, fileStart + png.length)],
+    ] as const) {
+      const before = completedUploads;
+      const response = await post(body);
+      assert.equal(response.status, 500, label);
+      assert.deepEqual(await response.json(), { message: "Internal Server Error" });
+      assert.equal(errors.at(-1)?.message, "Unexpected end of form");
+      assert.equal(errors.at(-1)?.name, "Error");
+      assert.equal(completedUploads, before, "incomplete parsing never reaches object/intent work");
+      assert.equal((admittedRequest as any).file, undefined, "no completed file remains attached");
+      const valid = await post(complete);
+      assert.equal(valid.status, 200, "next complete upload is admitted");
+      await valid.arrayBuffer();
+    }
+
+    // Disconnect after the real parser has seen bytes, before HTTP body completion.
+    const received = new Promise<void>(resolve => { observeBody = resolve; });
+    const aborted = new Promise<void>(resolve => { observeAbort = resolve; });
+    const beforeDisconnect = completedUploads;
+    let receivedResponse = false;
+    const request = http.request(url, {
+      method: "POST", headers: { ...headers, "content-length": complete.length },
+    }, response => { receivedResponse = true; response.resume(); });
+    const closed = new Promise<void>(resolve => request.once("close", resolve));
+    request.on("error", () => {}); // Deliberately destroyed client socket.
+    request.write(complete.subarray(0, fileStart + 5));
+    await received;
+    assert.equal((await post(complete)).status, 503, "partial request really holds admission");
+    request.destroy();
+    await Promise.all([aborted, closed]);
+    await new Promise<void>(resolve => setImmediate(resolve));
+    assert.equal(receivedResponse, false, "disconnected client receives no HTTP response");
+    assert.equal(completedUploads, beforeDisconnect, "disconnect cannot enter route side effects");
+    assert.equal(admittedRequest?.aborted, true);
+    const recovered = await post(complete);
+    assert.equal(recovered.status, 200, "abort releases the slot for the next upload");
+    await recovered.arrayBuffer();
+    console.info("Multipart investigation:", JSON.stringify({ errors, receivedResponse, completedUploads }));
+  } finally {
+    server.closeAllConnections();
+    await new Promise<void>(resolve => server.close(() => resolve()));
+  }
+});
+
 test("failed multipart parsing, oversized files, and disconnects release shared upload capacity", { timeout: 15_000 }, async () => {
   const app = express();
   const upload = createImageUpload(1_024);

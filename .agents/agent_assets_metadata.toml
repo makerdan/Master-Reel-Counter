@@ -98,3 +98,17 @@ mtime_ms = 1795809843447
 storage_uri = "gcs://replit-rams-assets-janeway/rams/assets/repl:49cb79aa-e0b4-43e3-9725-318db9cca44f/9358f862-8092-45ef-b8f4-6ac4566d6435/d5683d08-a659-470d-9f0d-0e3258247066"
 storage_version_token = "1795809931242271"
 content_type = "text/html"
+
+[[outputs]]
+id = "O2Dr1F8oa2xoL9D8wITy1"
+uri = "file://docs/validation/incomplete-photo-upload-investigation.md"
+type = "text"
+title = "Incomplete photo upload investigation"
+description = "Evidence-backed diagnosis, parser/disconnect checks, repair proposals, and explicit validation limitations."
+logical_id = "faeefd93-d845-4e80-90e5-15b5b620e56e"
+content_hash = "sha256:acea7e8167bc06062a7defccfd572a05c3365303668eec6988ea74005030e4e5"
+size = 14343
+mtime_ms = 1795840964636
+storage_uri = "gcs://replit-rams-assets-janeway/rams/assets/repl:49cb79aa-e0b4-43e3-9725-318db9cca44f/faeefd93-d845-4e80-90e5-15b5b620e56e/a29c75f9-31ae-4109-8ab9-c6a10cb7c3ed"
+storage_version_token = "1795840983291878"
+content_type = "text/markdown"

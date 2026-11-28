@@ -40,3 +40,17 @@ or a reason to weaken authentication.
 
 **How to apply:** Keep response substitution only where the scenario requires it;
 assert actual HTTP outcomes before diagnosing a failed UI assertion as stale data.
+
+Multipart request rewrites also need independent HTTP-framing and parser-admission
+evidence before their failures can be interpreted as upload behavior.
+
+**Why:** Forwarded requests, native body replacement and explicit Content-Length
+replacement produced different failures (401, timeout, closed context), without
+establishing durable queue recovery. Interceptor failure was not production or
+iOS background-execution evidence.
+
+**How to apply:** Use real parser/socket fixtures for server interruption facts;
+separately prove authenticated browser transport and registration recovery. Keep
+failed experiments distinct from passing assertions, preserve primary failure
+evidence before teardown can mask it, and stop rather than guessing an auth or
+upload repair outside approved scope.
