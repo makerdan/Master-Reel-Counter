@@ -89,3 +89,4 @@
 - [npm local-folder overrides stall installs](npm-local-file-overrides.md) — file:vendor overrides hang npm planning; bisect overrides in a disposable copy before raising memory.
 - [Package firewall blocks audit-clean versions](package-firewall-blocks.md) — clean installs can 403 on a version npm audit accepts; bump same-major patch in every lockfile.
 - [Nested artifact install drift](nested-artifact-install-drift.md) — after merges, artifact node_modules can lag their own lockfile; npm ci there before blaming dependency tests.
+- [Gate lost-supervisor recovery](gate-lost-supervisor-recovery.md) — env markers don't prove containment; run long tiers in background so the shell limit can't kill supervisors.

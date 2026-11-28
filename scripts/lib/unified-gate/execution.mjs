@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { appendFileSync, closeSync, constants, existsSync, fsyncSync, mkdirSync, openSync,
+import { appendFileSync, closeSync, constants, existsSync, fsyncSync, mkdirSync, openSync, readdirSync,
   readFileSync, statSync, writeFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { platform } from "node:os";
@@ -80,6 +80,52 @@ function processOwner(pid) {
   const bootId = currentBootId();
   return { pid, startTime: processStartTime(pid), ...(bootId ? { bootId } : {}) };
 }
+// A step supervisor killed without warning (for example SIGKILL of the whole
+// shell session) cannot append its step-cleanup row. Environment markers are
+// not proof of containment: workloads may launch children with a sanitized
+// environment or a new session. Every workload descendant, however, started
+// after its supervisor. So on the same boot, report every live same-user
+// process that started at or after the lost supervisor, excluding only this
+// recovery process and its ancestor chain. Recovery requires an empty list; an
+// unreadable same-user process returns null (uncertain). This over-approximates
+// and fails closed when unrelated newer processes exist.
+export function processesStartedSince(startTime) {
+  if (platform() !== "linux" || typeof process.getuid !== "function" ||
+    typeof startTime !== "string" || !/^\d+$/.test(startTime)) return null;
+  const since = BigInt(startTime);
+  const uid = process.getuid();
+  const read = (pid) => {
+    const stat = readFileSync(`/proc/${pid}/stat`, "utf8");
+    const fields = stat.slice(stat.lastIndexOf(")") + 1).trim().split(/\s+/);
+    return { state: fields[0], parentPid: Number(fields[1]), startTime: fields[19] };
+  };
+  const ancestors = new Set();
+  try {
+    for (let pid = process.pid; pid > 1 && !ancestors.has(pid);) {
+      ancestors.add(pid);
+      pid = read(pid).parentPid;
+    }
+  } catch { return null; }
+  let entries;
+  try { entries = readdirSync("/proc"); } catch { return null; }
+  const newer = [];
+  for (const name of entries) {
+    if (!/^\d+$/.test(name)) continue;
+    const pid = Number(name);
+    if (ancestors.has(pid)) continue;
+    try {
+      if (statSync(`/proc/${name}`).uid !== uid) continue;
+      const info = read(pid);
+      if (info.state === "Z" || info.state === "X") continue;
+      if (!/^\d+$/.test(info.startTime ?? "")) return null;
+      if (BigInt(info.startTime) >= since) newer.push(pid);
+    } catch (error) {
+      if (error.code === "ENOENT" || error.code === "ESRCH") continue;
+      return null;
+    }
+  }
+  return newer;
+}
 function recoveredCleanupConfirmed(root, entry) {
   try {
     if (entry.owner !== undefined) {
@@ -100,21 +146,35 @@ function recoveredCleanupConfirmed(root, entry) {
     const allowed = new Set(["dispatch-intent", "step-supervisor", "step-cleanup"]);
     invariant(rows.every((row) => row && typeof row === "object" &&
       allowed.has(row.type) && typeof row.stepName === "string"), "invalid supervision journal row");
+    let method = "recorded";
     for (const intent of intents) {
       const supervisors = rows.filter((row) => row.type === "step-supervisor" &&
         row.stepName === intent.stepName);
       const cleanups = rows.filter((row) => row.type === "step-cleanup" &&
         row.stepName === intent.stepName);
-      invariant(supervisors.length === 1 && cleanups.length === 1 &&
-        cleanups[0].cleanupComplete === true, "step cleanup is unverified");
+      invariant(supervisors.length === 1 && cleanups.length <= 1, "step cleanup is unverified");
       invariant(Number.isInteger(supervisors[0].pid) &&
         typeof supervisors[0].startTime === "string", "supervisor identity unavailable");
       invariant(proveDead(supervisors[0]) === true,
         "step supervisor may still be active or its identity is uncertain");
+      if (cleanups.length === 1) {
+        invariant(cleanups[0].cleanupComplete === true, "step cleanup is unverified");
+        continue;
+      }
+      // Supervisor lost before it could record cleanup: only the final dispatched
+      // step may lack the row, and no possible descendant may still be alive.
+      invariant(intent === intents.at(-1), "step cleanup is unverified");
+      const bootChanged = typeof supervisors[0].bootId === "string" &&
+        currentBootId() !== null && supervisors[0].bootId !== currentBootId();
+      if (!bootChanged) {
+        const newer = processesStartedSince(supervisors[0].startTime);
+        invariant(Array.isArray(newer) && newer.length === 0, "abandoned workload may still be active");
+      }
+      method = bootChanged ? "host-restarted" : "no-newer-process";
     }
     invariant(rows.every((row) => intents.some((intent) => intent.stepName === row.stepName)),
       "supervision journal contains an unclaimed record");
-    return true;
+    return method;
   } catch {
     return false;
   }
@@ -283,7 +343,8 @@ export async function run(root, context, options = {}) {
       invariant(recoverOnly, "previous run unresolved; use --recover after its bounded deadline");
       invariant(Date.now() > Date.parse(state.runs.at(-1).cleanupDeadline),
         "previous supervised workload may still be stopping; bounded deadline has not elapsed");
-      invariant(recoveredCleanupConfirmed(root, state.runs.at(-1)),
+      const cleanupMethod = recoveredCleanupConfirmed(root, state.runs.at(-1));
+      invariant(cleanupMethod,
         "previous supervised workload cleanup is uncertain; run remains unresolved");
       // Exclusive writer lock + elapsed independent step-supervisor deadline.
       // No workspace receipt or copied PID is used as task authority.
@@ -293,7 +354,12 @@ export async function run(root, context, options = {}) {
       runs.at(-1).finishedAt = new Date().toISOString();
       runs.at(-1).cleanupConfirmed = true;
       runs.at(-1).recovery = { cleanupConfirmed: true,
-        method: "step cleanup records verified and all recorded supervisors confirmed stopped after their bounded deadline",
+        method: cleanupMethod === "recorded"
+          ? "step cleanup records verified and all recorded supervisors confirmed stopped after their bounded deadline"
+          : cleanupMethod === "host-restarted"
+            ? "final step supervisor lost before recording cleanup; host restarted since dispatch"
+            : "final step supervisor lost before recording cleanup; confirmed stopped and no live same-user process started after it",
+        ...(cleanupMethod !== "recorded" ? { cleanupRecordMissing: true } : {}),
         confirmedAt: runs.at(-1).finishedAt };
       append(registry, { ...state, runs }, "run"); saveRegistry(root, registry);
       reportRun(root, runs.at(-1), { recovered: true });

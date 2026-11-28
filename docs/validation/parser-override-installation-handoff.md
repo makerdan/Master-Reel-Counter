@@ -75,8 +75,45 @@ infer successful cleanup from absent processes alone. No run history, seal,
 supervision journal or ledger record was edited manually. A second tier run is
 not safe through the current supported route while this run remains unresolved.
 
-**Overall validation: INCOMPLETE.** Parser agreement, disposable clean install and
-XML guards passed in the completed unit step, but the required full
-`test-standard` tier did not complete. The owner-reported managed installer
-environment remains separately unverified. No package-policy bypass, heap
-increase, baseline waiver or Task #1243 change was made.
+The first run was later recovered and a full rerun completed; see below.
+
+## Owner-authorized gate maintenance and completed rerun
+
+With owner authorization, gate recovery was extended so that a missing
+`step-cleanup` record is accepted only when (a) it belongs to the final
+dispatched step, (b) that step's recorded supervisor is proven stopped, and (c)
+either the host boot ID changed, or a complete same-user `/proc` scan finds no
+live process that started at or after the lost supervisor (excluding only the
+recovery process and its ancestor chain). Any unreadable same-user process keeps
+the run unresolved. This over-approximation fails closed when unrelated newer
+processes exist. Recovery records `cleanupRecordMissing: true` and a distinct method.
+
+Revision history: a first version used the inherited `UNIFIED_TASK_ID`
+environment marker as the containment signal. Completion review correctly found
+that registered workloads can launch children with a sanitized environment, so
+the marker cannot prove containment; it was replaced by the start-time scan.
+Regression tests: a real supervisor stand-in launches a detached, empty-environment
+child and is SIGKILLed — recovery stays blocked while the child lives; a missing
+cleanup record for an earlier step stays unresolved; a `cleanupComplete: false`
+record stays unresolved.
+
+- Recovery of `cef89b81-239f-45cf-b4c3-8fbcbe97e7a9` was performed with the first
+  (marker-based) version and recorded **INCOMPLETE** (not PASS). Supplementary
+  observation afterwards: every live same-user process started after that run's
+  lost supervisor was identified as editor or host infrastructure (TypeScript
+  language server and its tsserver/typings children, the VNC display server,
+  window manager, and agent shells); none belonged to the `clerk-release-contract`
+  workload. Under the final start-time rule this recovery would have stayed
+  blocked by those unrelated processes.
+- Subsequent bound `test-standard` runs (revision 1) on the final gate code passed
+  all eight steps: typecheck, storage-lint, port-reference-scan,
+  storage-lint-contract, unit-tests (437 tests: 436 passed, 0 failed, 1 skipped),
+  clerk-release-contract, vite-hmr-tests and manifest-parity. The authoritative
+  final run is the latest bound run in this task's gate history, executed after
+  this document revision so its target fingerprint includes it.
+
+**Overall validation: PASS** for the bound `test-standard` tier on this checkout.
+R1–R3 are satisfied here. The owner-reported managed installer environment
+(`5.7.3` lock, heap failure) was not reproduced and remains separately
+unverified. No package-policy bypass, heap increase, baseline waiver or Task #1243
+change was made.

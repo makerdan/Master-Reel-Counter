@@ -2,7 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, rmSync, copyFileSync,
   cpSync, symlinkSync, existsSync, chmodSync, readdirSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { tmpdir, platform } from "node:os";
 import { resolve, join, dirname } from "node:path";
 import { pathToFileURL } from "node:url";
 import { spawnSync, spawn } from "node:child_process";
@@ -18,7 +18,7 @@ import { emptyRegistry, readRegistry, taskState, pins, hash, TIERS, compareRegis
 import { V2_DIRECTORY, validateV2Store } from "../lib/unified-gate/registry-v2.mjs";
 import { provision, amend, guard, restorePlan, cancel, classifyFailure, prepareDraft,
   baselineWarnings } from "../lib/unified-gate/plans.mjs";
-import { run, classificationLog, proveDead } from "../lib/unified-gate/execution.mjs";
+import { run, classificationLog, proveDead, processesStartedSince } from "../lib/unified-gate/execution.mjs";
 import { summaryHistory, eligibility } from "../lib/unified-gate/summaries.mjs";
 import { SCALE, populateScale, taskDirectory, identityFile } from "./fixtures/registry-scale.mjs";
 
@@ -954,8 +954,8 @@ test("abrupt runner loss leaves bounded supervision; recovery waits, records INC
   const supervisionRows = supervision.trimEnd().split("\n").map((line) => JSON.parse(line));
   assert.equal(supervisionRows.filter((row) => row.type === "step-cleanup").length, 1);
   writeFileSync(supervisionFile, supervisionRows
-    .filter((row) => row.type !== "step-cleanup")
-    .map((row) => JSON.stringify(row)).join("\n") + "\n");
+    .map((row) => JSON.stringify(row.type === "step-cleanup" ? { ...row, cleanupComplete: false } : row))
+    .join("\n") + "\n");
   await assert.rejects(run(root, ctx(state), { recoverOnly: true }), /cleanup is uncertain/);
   await assert.rejects(run(root, ctx(state)), /previous run unresolved/);
   assert.equal(current(root, state.id).runs.at(-1).state, "RUNNING");
@@ -973,6 +973,73 @@ test("abrupt runner loss leaves bounded supervision; recovery waits, records INC
   assert.equal(resumed.state, "INCOMPLETE");
   assert.deepEqual(resumed.resume.reusedSteps, []);
   assert.match(resumed.resume.decisionReason, /source target differs/);
+});
+
+test("killed supervisor with a surviving sanitized-environment descendant blocks recovery until it stops", async (t) => {
+  if (platform() !== "linux") return t.skip("process start-time scan requires Linux /proc");
+  const root = fixture(t), state = await provision(root, spec());
+  // A real supervisor stand-in launches a detached workload child with an empty
+  // environment (no task marker, new session), then is SIGKILLed.
+  const supervisorProcess = spawn(process.execPath, ["-e", `
+    const c = require("child_process").spawn(process.execPath, ["-e", "setInterval(()=>{},50)"],
+      { env: {}, detached: true, stdio: "ignore" });
+    process.stdout.write(String(c.pid) + "\\n"); setInterval(()=>{},50);`],
+    { env: { PATH: process.env.PATH }, stdio: ["ignore", "pipe", "ignore"] });
+  let survivorPid;
+  t.after(() => {
+    if (supervisorProcess.exitCode === null) supervisorProcess.kill("SIGKILL");
+    if (survivorPid) try { process.kill(survivorPid, "SIGKILL"); } catch {}
+  });
+  const [line] = await once(supervisorProcess.stdout, "data");
+  survivorPid = Number(String(line).trim());
+  const supervisorIdentity = hostProcessIdentity(supervisorProcess.pid);
+  supervisorProcess.kill("SIGKILL"); await once(supervisorProcess, "exit");
+  assert.equal(proveDead(supervisorIdentity), true);
+  const { id, active } = await addInterruptedRun(root, state, { owner: undefined, supervisor: supervisorIdentity });
+  const supervisionFile = join(root, active.supervisionPath);
+  writeFileSync(supervisionFile, readFileSync(supervisionFile, "utf8").trimEnd().split("\n")
+    .filter((line) => JSON.parse(line).type !== "step-cleanup").join("\n") + "\n");
+  assert.ok(processesStartedSince(supervisorIdentity.startTime).includes(survivorPid));
+  await assert.rejects(run(root, ctx(state), { recoverOnly: true }), /cleanup is uncertain/);
+  assert.equal(current(root, state.id).runs.at(-1).state, "RUNNING");
+  process.kill(survivorPid, "SIGKILL");
+  const survivorStopped = () => {
+    try { return /\)\s+[ZX]\s/.test(readFileSync(`/proc/${survivorPid}/stat`, "utf8")); }
+    catch { return true; }
+  };
+  for (let i = 0; i < 300 && !survivorStopped(); i++) await delay(10);
+  assert.ok(survivorStopped());
+  const newer = processesStartedSince(supervisorIdentity.startTime);
+  assert.ok(Array.isArray(newer) && !newer.includes(survivorPid));
+  if (newer.length) {
+    // Unrelated newer same-user processes (for example parallel test files) keep
+    // the over-approximation fail-closed.
+    await assert.rejects(run(root, ctx(state), { recoverOnly: true }), /cleanup is uncertain/);
+    return;
+  }
+  const recovered = await run(root, ctx(state), { recoverOnly: true });
+  assert.equal(recovered.id, id);
+  assert.equal(recovered.state, "INCOMPLETE");
+  assert.equal(recovered.recovery.cleanupRecordMissing, true);
+  assert.match(recovered.recovery.method, /no live same-user process started after it/);
+});
+
+test("missing cleanup for an earlier step stays unresolved", async (t) => {
+  const currentIdentity = hostProcessIdentity();
+  const deadSupervisor = { pid: currentIdentity.pid,
+    startTime: currentIdentity.startTime === "0" ? "1" : "0", bootId: currentIdentity.bootId };
+  const root = fixture(t), state = await provision(root, spec());
+  const { active } = await addInterruptedRun(root, state, { owner: undefined, supervisor: deadSupervisor });
+  const rows = [
+    { type: "dispatch-intent", stepName: "first" },
+    { type: "step-supervisor", stepName: "first", ...deadSupervisor },
+    { type: "dispatch-intent", stepName: "second" },
+    { type: "step-supervisor", stepName: "second", ...deadSupervisor },
+    { type: "step-cleanup", stepName: "second", cleanupComplete: true },
+  ];
+  writeFileSync(join(root, active.supervisionPath), rows.map((row) => JSON.stringify(row)).join("\n") + "\n");
+  await assert.rejects(run(root, ctx(state), { recoverOnly: true }), /cleanup is uncertain/);
+  assert.equal(current(root, state.id).runs.at(-1).state, "RUNNING");
 });
 
 test("previous-boot Gate run and supervisor owners recover only to INCOMPLETE", async (t) => {
