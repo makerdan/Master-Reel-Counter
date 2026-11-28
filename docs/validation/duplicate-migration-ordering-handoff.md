@@ -155,3 +155,36 @@ The active **Repair Dependency Audit Findings** task already covers Vite and
 disposable clean installs. Do not overlap its dependency edits here.
 After its repair is merged or package access is restored, rerun the full bound
 tier against the resulting target. Nothing was published or deployed.
+
+## Post-dependency-merge reruns
+
+After the dependency repair merged, HEAD `d38757ae` contains the 0033 order,
+R1–R3 tests and Vite 7.3.8. The guard returned ADMITTED for revision 2.
+
+- Run `329b2652-d9dd-4fef-bddd-856302a661db`: **INCOMPLETE**. Steps through
+  storage-lint-contract passed; unit-tests had two failing Mockup Sandbox tests.
+  Diagnostic `b88a2a1f-9f36-4ee0-b77b-209e4225169c` found that Mockup Sandbox still
+  had Vite 7.3.7 installed while its lockfile required 7.3.8. A lockfile-exact
+  `npm ci` in that folder fixed this without changing tracked files. Diagnostic
+  `ca6e7387-4ec5-4e7e-bf7c-03d147ca81ad` passed all 20 media clean-install tests,
+  so the earlier E403 no longer reproduces. The host also changed `exposeLocalhost`
+  in `.replit` during the run, which changed the tested files.
+- Run `37a02131-40b6-442c-aab2-d5440f0ba268`: **INCOMPLETE**, cleanup confirmed.
+  Every step through collision-smoke passed, including unit-tests,
+  both Vite HMR steps, manifest-parity and nested-tier-regression. Browser-tests
+  hit the 1020000 ms tier budget at 124 of 210 tests. The host-managed
+  `.replit` exposure flag changed again during the run.
+- One browser failure was observed and reproduced by exact-file diagnostic
+  `5443849d-8671-4cda-ad99-ab19f3da783b` (FAIL, 1/1).
+  `tests/multi-user-photo-concurrency.spec.ts:401` expected two direct-upload request
+  bodies but received three. The page showed "Session ownership changed" and was
+  reconnecting.
+  [SELF-CLASSIFIED PRE-EXISTING] multi-user-photo-concurrency › two collaborators
+  overlap Mobile Flow uploads — evidence: this task changes only the migration
+  journal declaration and migration/workspace contract tests. It does not change
+  upload, session or realtime code, or that spec. This is an inference from the
+  diff, not a baseline record.
+
+Overall state: **INCOMPLETE**. No bound tier PASS was established, and completion
+is not claimed. No baseline, skip, budget or tier change was made. Nothing was
+published or deployed.
