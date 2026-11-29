@@ -302,3 +302,178 @@ test.describe("mobile Flagged detail review @mobile-image-orientation", () => {
       .toEqual(expect.arrayContaining([fixture.selectedPinId, fixture.siblingPinId]));
   });
 });
+
+// The desktop and mobile projects use the same cases and displayed group ordering.
+for (const mobile of [false, true]) {
+  test.describe(`linked Flagged preview${mobile ? " @mobile-image-orientation" : ""}`, () => {
+    test("grouped linked-photo navigation and responsive viewer controls", async ({
+      page, request, cleanupIds,
+    }) => {
+      await page.setViewportSize(mobile
+        ? { width: 320, height: 740 }
+        : { width: 1280, height: 800 });
+      const fixture = await createFlaggedFixture(request, cleanupIds);
+      const photosResponse = await request.get(`/api/sessions/${fixture.sessionId}/photos`);
+      const [parent] = await photosResponse.json() as Array<{ id: number }>;
+      const otherParent = await uploadTestPhoto(request, fixture.sessionId);
+      const flag = await request.post(`/api/photos/${otherParent.id}/pins`, {
+        data: { xPercent: 50, yPercent: 50, label: "OTHER", reelCount: 1, flagged: true },
+      });
+      expect(flag.ok()).toBe(true);
+      const image = await sharp({
+        create: { width: 1200, height: 900, channels: 3, background: "#b85073" },
+      }).jpeg().toBuffer();
+      const addDetail = async (parentId: number, name: string) => {
+        const upload = await request.post("/api/uploads/direct", {
+          multipart: { file: { name, mimeType: "image/jpeg", buffer: image } },
+        });
+        expect(upload.ok()).toBe(true);
+        const { objectPath } = await upload.json();
+        const saved = await request.post(`/api/sessions/${fixture.sessionId}/photos`, {
+          data: {
+            objectStorageKey: objectPath, originalFilename: name,
+            mimeType: "image/jpeg", fileSize: image.length, aisle: "A", section: "1",
+            isDetailShot: true, parentPhotoId: parentId, linkReason: "Detail",
+          },
+        });
+        expect(saved.ok(), await saved.text()).toBe(true);
+        return saved.json() as Promise<{ id: number; objectStorageKey: string }>;
+      };
+      const details: Array<{ id: number; objectStorageKey: string }> = [];
+      for (let i = 0; i < 3; i++) details.push(await addDetail(parent.id, `linked-${i}.jpg`));
+      const unrelated = await addDetail(otherParent.id, "other-group.jpg");
+      await page.goto(`/session/${fixture.sessionId}?tab=flagged`);
+      if (mobile) {
+        await page.getByTestId("button-toggle-mobile").click();
+        await page.getByTestId("tab-flagged-mode").click();
+      }
+      const prefix = mobile ? "mobile" : "desktop";
+      const modal = page.getByTestId("modal-detail-photo-preview");
+      const preview = page.getByTestId("img-detail-preview");
+      const previous = page.getByRole("button", { name: "Previous linked photo", exact: true });
+      const next = page.getByRole("button", { name: "Next linked photo", exact: true });
+      const zoomIn = page.getByRole("button", { name: "Zoom in", exact: true });
+      const zoomOut = page.getByRole("button", { name: "Zoom out", exact: true });
+      const close = page.getByRole("button", { name: "Close detail photo", exact: true });
+      const press = (control: import("@playwright/test").Locator) =>
+        mobile ? control.tap() : control.click();
+      const source = (photo: typeof unrelated) =>
+        photo.objectStorageKey.startsWith("/uploads/") ? photo.objectStorageKey : `/uploads/${photo.objectStorageKey}`;
+      const expectPhoto = async (photo: typeof unrelated) => {
+        await expect(preview).toHaveAttribute("src", source(photo));
+        await expect.poll(() => preview.evaluate(img => (img as HTMLImageElement).naturalWidth)).toBe(1200);
+        await expect(preview).toHaveCSS("transform", "matrix(1, 0, 0, 1, 0, 0)");
+      };
+      // Read the actual thumbnail order, rather than assuming API insertion order.
+      const row = page.getByTestId(`detail-photos-${prefix}-${fixture.selectedPinId}`);
+      await expect(row).toBeVisible();
+      const orderedIds = await row.locator("button").evaluateAll(buttons =>
+        buttons.map(button => Number(button.getAttribute("data-testid")!.split("-").at(-1))));
+      const ordered = orderedIds.map(id => details.find(photo => photo.id === id)!);
+      expect(ordered).toHaveLength(3);
+      await row.getByTestId(`detail-thumb-${prefix}-${ordered[1].id}`).click();
+      await expectPhoto(ordered[1]);
+      await expect(previous).toBeEnabled();
+      await expect(next).toBeEnabled();
+
+      const controls = [close, previous, next, zoomIn, zoomOut];
+      const boxes = [];
+      for (const control of controls) {
+        await expect(control).toBeVisible();
+        const box = (await control.boundingBox())!;
+        expect(box.width).toBeGreaterThanOrEqual(44);
+        expect(box.height).toBeGreaterThanOrEqual(44);
+        expect(box.x).toBeGreaterThanOrEqual(0);
+        expect(box.y).toBeGreaterThanOrEqual(0);
+        expect(box.x + box.width).toBeLessThanOrEqual(mobile ? 320 : 1280);
+        expect(box.y + box.height).toBeLessThanOrEqual(mobile ? 740 : 800);
+        boxes.push(box);
+      }
+      expect(boxes[4].y - (boxes[3].y + boxes[3].height)).toBeCloseTo(52, 0);
+      for (let a = 0; a < boxes.length; a++) {
+        for (let b = a + 1; b < boxes.length; b++) {
+          const x = boxes[a], y = boxes[b];
+          expect(x.x + x.width <= y.x || y.x + y.width <= x.x ||
+            x.y + x.height <= y.y || y.y + y.height <= x.y,
+          `controls ${a} and ${b} overlap: ${JSON.stringify(boxes)}`).toBe(true);
+        }
+      }
+      await expect(zoomOut).toBeDisabled();
+      for (let i = 0; i < 8; i++) await press(zoomIn);
+      await expect(zoomIn).toBeDisabled();
+      await expect(preview).toHaveCSS("transform", "matrix(5, 0, 0, 5, 0, 0)");
+      const imageBox = (await preview.boundingBox())!;
+      const start = { x: mobile ? 120 : 550, y: 350 };
+      if (mobile) {
+        // Dispatch a real single-touch event sequence at the image boundary.
+        await preview.dispatchEvent("touchstart", { touches: [{ identifier: 1, clientX: start.x, clientY: start.y }] });
+        await preview.dispatchEvent("touchmove", { touches: [{ identifier: 1, clientX: start.x + 35, clientY: start.y + 25 }] });
+        await preview.dispatchEvent("touchend", {
+          touches: [], changedTouches: [{ identifier: 1, clientX: start.x + 35, clientY: start.y + 25 }],
+        });
+      } else {
+        expect(imageBox.width).toBeGreaterThan(768);
+        await page.mouse.move(start.x, start.y);
+        await page.mouse.down();
+        await page.mouse.move(start.x + 35, start.y + 25, { steps: 3 });
+        await page.mouse.up();
+      }
+      await expect.poll(() => preview.evaluate(img => {
+        const matrix = new DOMMatrix(getComputedStyle(img).transform);
+        return Math.abs(matrix.e) + Math.abs(matrix.f);
+      })).toBeGreaterThan(10);
+      await press(previous);
+      await expectPhoto(ordered[0]);
+      await expect(previous).toBeDisabled();
+      await expect(next).toBeEnabled();
+      await press(next);
+      await expectPhoto(ordered[1]);
+      await press(next);
+      await expectPhoto(ordered[2]);
+      await expect(next).toBeDisabled();
+      await expect(preview).not.toHaveAttribute("src", source(unrelated));
+      await press(zoomIn);
+      // Overlay touch/mouse-down must not establish a new image drag.
+      await zoomOut.dispatchEvent(mobile ? "touchstart" : "mousedown",
+        mobile ? { touches: [{ identifier: 1, clientX: 270, clientY: 220 }] } : { clientX: 900, clientY: 220 });
+      await preview.dispatchEvent(mobile ? "touchmove" : "mousemove",
+        mobile ? { touches: [{ identifier: 1, clientX: 200, clientY: 280 }] } : { clientX: 850, clientY: 280 });
+      await expect(preview).toHaveCSS("transform", "matrix(1.5, 0, 0, 1.5, 0, 0)");
+      await press(zoomOut);
+      await expectPhoto(ordered[2]);
+      await expect(zoomOut).toBeDisabled();
+      await expect(modal).toBeVisible();
+      await press(zoomIn);
+      await press(close);
+      await expect(modal).toBeHidden();
+      await page.getByTestId(`detail-thumb-${prefix}-${unrelated.id}`).click();
+      await expectPhoto(unrelated);
+      await expect(previous).toBeDisabled();
+      await expect(next).toBeDisabled();
+      await modal.click({ position: { x: 2, y: 2 } });
+      await expect(modal).toBeHidden();
+      await row.getByTestId(`detail-thumb-${prefix}-${ordered[1].id}`).click();
+      await expectPhoto(ordered[1]);
+
+      // Live refresh removes the selected photo, then empties only its group.
+      const changedPhotos = await request.get(`/api/sessions/${fixture.sessionId}/photos`);
+      let currentPhotos = await changedPhotos.json() as Array<{ id: number }>;
+      await page.route(`**/api/sessions/${fixture.sessionId}/photos`, route =>
+        route.fulfill({ json: currentPhotos }));
+      currentPhotos = currentPhotos.filter(photo => photo.id !== ordered[1].id);
+      await page.evaluate(async () => {
+        const modulePath = "/src/lib/queryClient.ts";
+        const { queryClient } = await import(modulePath);
+        await queryClient.invalidateQueries({ queryKey: ["/api/sessions"] });
+      });
+      await expectPhoto(ordered[0]);
+      currentPhotos = currentPhotos.filter(photo => !orderedIds.includes(photo.id));
+      await page.evaluate(async () => {
+        const modulePath = "/src/lib/queryClient.ts";
+        const { queryClient } = await import(modulePath);
+        await queryClient.invalidateQueries({ queryKey: ["/api/sessions"] });
+      });
+      await expect(modal).toBeHidden();
+    });
+  });
+}

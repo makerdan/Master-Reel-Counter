@@ -18,3 +18,28 @@ were absent; native completion did not supply that execution prerequisite.
 **How to apply:** use the existing exact-plan recovery route only for the
 affected task when continuation is authorized. Do not re-provision its identity,
 copy an isolated ledger or declare other tasks blocked because its file is absent.
+
+Do not tell the owner to refresh a task's connection to Main unless an actual
+supported control has been verified.
+
+**Why:** The owner reported that no such refresh route was available after
+internal task-to-Main Git access was denied. Repeating that instruction did not
+give them an actionable remedy.
+
+**How to apply:** Distinguish internal shared-repository access from GitHub
+access, stop repeating denied fetches without changed conditions, and describe
+the unavailable capability plainly rather than inventing a user-facing repair.
+
+Raw Git access failure does not establish that every supported Main
+synchronization route is unavailable.
+
+**Why:** The authorized task-completion process subsequently synchronized with
+Main and exposed a normal file conflict even though direct SSH fetches had
+returned permission denied. Its supported conflict-resolution callback completed
+that synchronization.
+
+**How to apply:** Report the boundary actually observed: direct fetch failed.
+When legitimate task completion or another documented platform operation requests
+conflict resolution, follow that supported route and preserve both sides. Do not
+claim it is unavailable based only on SSH, or mark unfinished work complete merely
+to force synchronization.

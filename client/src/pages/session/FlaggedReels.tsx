@@ -1,6 +1,6 @@
 import { useState, useCallback, useMemo, useEffect, useRef } from "react";
 import { useQuery, useMutation } from "@tanstack/react-query";
-import { Flag, Loader2, MapPin, Eye, X, Check, Share2, Camera, AlertTriangle, Pencil, ChevronDown, ChevronUp, Save, Copy, Trash2, ScanSearch, ArrowUpDown, CheckCircle2, ImageIcon, ZoomIn, ZoomOut } from "lucide-react";
+import { Flag, Loader2, MapPin, Eye, X, Check, Share2, Camera, AlertTriangle, Pencil, ChevronDown, ChevronUp, ChevronLeft, ChevronRight, Save, Copy, Trash2, ScanSearch, ArrowUpDown, CheckCircle2, ImageIcon, ZoomIn, ZoomOut } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { PullToRefresh } from "@/components/PullToRefresh";
 import { Badge } from "@/components/ui/badge";
@@ -402,7 +402,11 @@ export default function FlaggedReels({ sessionId, onBack: _onBack, onReshoot, on
   const [reviewCatalogSuggestions, setReviewCatalogSuggestions] = useState<ParsedCatalogEntry[]>([]);
   const [showReviewCatalogSuggestions, setShowReviewCatalogSuggestions] = useState(false);
   const [activeReviewSuggestionIndex, setActiveReviewSuggestionIndex] = useState(-1);
-  const [previewPhotoUrl, setPreviewPhotoUrl] = useState<string | null>(null);
+  const [linkedPreview, setLinkedPreview] = useState<{
+    sessionId: number;
+    parentId: number;
+    photoId: number;
+  } | null>(null);
   const [previewZoom, setPreviewZoom] = useState(1);
   const [previewPan, setPreviewPan] = useState({ x: 0, y: 0 });
   const previewContainerRef = useRef<HTMLDivElement>(null);
@@ -429,12 +433,6 @@ export default function FlaggedReels({ sessionId, onBack: _onBack, onReshoot, on
   useEffect(() => {
     setLocalDismissed(new Set());
   }, [dismissedKeysFromDb]);
-
-  useEffect(() => {
-    setPreviewZoom(1);
-    setPreviewPan({ x: 0, y: 0 });
-    isDragging.current = false;
-  }, [previewPhotoUrl]);
 
   const disregardedKeys = useMemo(() => {
     const merged = new Set(dismissedKeysFromDb);
@@ -763,7 +761,7 @@ export default function FlaggedReels({ sessionId, onBack: _onBack, onReshoot, on
   const detailPhotosByParent = useMemo(() => {
     const map = new Map<number, Photo[]>();
     for (const p of sessionPhotos) {
-      if (p.parentPhotoId) {
+      if (p.parentPhotoId && p.objectStorageKey) {
         const arr = map.get(p.parentPhotoId) || [];
         arr.push(p);
         map.set(p.parentPhotoId, arr);
@@ -771,6 +769,35 @@ export default function FlaggedReels({ sessionId, onBack: _onBack, onReshoot, on
     }
     return map;
   }, [sessionPhotos]);
+
+  const previewPhotos = linkedPreview?.sessionId === sessionId
+    ? detailPhotosByParent.get(linkedPreview.parentId) ?? []
+    : [];
+  const previewIndex = previewPhotos.findIndex(p => p.id === linkedPreview?.photoId);
+  const previewPhoto = previewPhotos[previewIndex];
+  const previewPhotoUrl = previewPhoto ? photoUrl(previewPhoto.objectStorageKey) : null;
+
+  useEffect(() => {
+    setPreviewZoom(1);
+    setPreviewPan({ x: 0, y: 0 });
+    isDragging.current = false;
+    dragStart.current = { mouseX: 0, mouseY: 0, panX: 0, panY: 0 };
+  }, [linkedPreview?.sessionId, linkedPreview?.parentId, linkedPreview?.photoId, previewPhotoUrl]);
+
+  useEffect(() => {
+    if (!linkedPreview) return;
+    if (linkedPreview.sessionId !== sessionId || !previewPhotos.length) {
+      setLinkedPreview(null);
+    } else if (previewIndex < 0) {
+      // A refreshed group may lose its selected photo, never its group boundary.
+      setLinkedPreview({ ...linkedPreview, photoId: previewPhotos[0].id });
+    }
+  }, [linkedPreview, sessionId, previewPhotos, previewIndex]);
+
+  const navigateLinkedPreview = (offset: number) => {
+    const next = previewPhotos[previewIndex + offset];
+    if (linkedPreview && next) setLinkedPreview({ ...linkedPreview, photoId: next.id });
+  };
 
   const duplicateGroups = useMemo<DuplicateGroup[]>(() => {
     if (!sessionPins.length || !sessionPhotos.length) return [];
@@ -1176,7 +1203,7 @@ export default function FlaggedReels({ sessionId, onBack: _onBack, onReshoot, on
                                 key={dp.id}
                                 type="button"
                                 className="relative w-16 h-16 rounded overflow-hidden border-2 border-blue-400 cursor-pointer hover:border-blue-300 hover:shadow-lg shrink-0 transition-all"
-                                onClick={() => setPreviewPhotoUrl(photoUrl(dp.objectStorageKey))}
+                                onClick={() => setLinkedPreview({ sessionId, parentId: pin.photoId, photoId: dp.id })}
                                 data-testid={`detail-thumb-desktop-${dp.id}`}
                                 title={`${dp.linkReason || "Detail"} — click to enlarge`}
                               >
@@ -1456,7 +1483,7 @@ export default function FlaggedReels({ sessionId, onBack: _onBack, onReshoot, on
                               key={dp.id}
                               type="button"
                               className="relative w-16 h-16 rounded overflow-hidden border-2 border-blue-400 cursor-pointer active:border-blue-300 shrink-0"
-                              onClick={() => setPreviewPhotoUrl(photoUrl(dp.objectStorageKey))}
+                              onClick={() => setLinkedPreview({ sessionId, parentId: pin.photoId, photoId: dp.id })}
                               data-testid={`detail-thumb-mobile-${dp.id}`}
                               title={`${dp.linkReason || "Detail"} — tap to enlarge`}
                             >
@@ -2016,12 +2043,12 @@ export default function FlaggedReels({ sessionId, onBack: _onBack, onReshoot, on
       {previewPhotoUrl && (
         <div
           className="fixed inset-0 z-50 bg-black/80 flex items-center justify-center p-4"
-          onClick={() => setPreviewPhotoUrl(null)}
+          onClick={() => setLinkedPreview(null)}
           data-testid="modal-detail-photo-preview"
         >
           <div
             ref={previewContainerRef}
-            className="relative max-w-3xl w-full max-h-[90vh] overflow-hidden rounded-lg shadow-2xl border border-blue-400 bg-black flex items-center justify-center"
+            className="relative max-w-3xl w-full h-[90dvh] overflow-hidden rounded-lg shadow-2xl border border-blue-400 bg-black flex items-center justify-center"
             onClick={(e) => e.stopPropagation()}
             onMouseDown={(e) => {
               if (previewZoom <= 1) return;
@@ -2045,11 +2072,13 @@ export default function FlaggedReels({ sessionId, onBack: _onBack, onReshoot, on
             onMouseUp={() => { isDragging.current = false; }}
             onMouseLeave={() => { isDragging.current = false; }}
             onTouchStart={(e) => {
+              e.stopPropagation();
               if (previewZoom <= 1 || e.touches.length !== 1) return;
               isDragging.current = true;
               dragStart.current = { mouseX: e.touches[0].clientX, mouseY: e.touches[0].clientY, panX: previewPan.x, panY: previewPan.y };
             }}
             onTouchMove={(e) => {
+              e.stopPropagation();
               if (!isDragging.current || e.touches.length !== 1) return;
               e.preventDefault();
               const dx = e.touches[0].clientX - dragStart.current.mouseX;
@@ -2063,14 +2092,15 @@ export default function FlaggedReels({ sessionId, onBack: _onBack, onReshoot, on
                 y: Math.max(-maxY, Math.min(maxY, dragStart.current.panY + dy)),
               });
             }}
-            onTouchEnd={() => { isDragging.current = false; }}
+            onTouchEnd={(e) => { e.stopPropagation(); isDragging.current = false; }}
+            onTouchCancel={(e) => { e.stopPropagation(); isDragging.current = false; }}
             style={{ cursor: previewZoom > 1 ? "grab" : "default", touchAction: previewZoom > 1 ? "none" : "auto" }}
           >
             <img
               ref={previewImgRef}
               src={previewPhotoUrl}
               alt="Detail photo"
-              className="w-full h-auto select-none"
+              className="max-w-full max-h-full w-auto h-auto object-contain select-none"
               draggable={false}
               style={{
                 transform: `scale(${previewZoom}) translate(${previewPan.x / previewZoom}px, ${previewPan.y / previewZoom}px)`,
@@ -2080,21 +2110,45 @@ export default function FlaggedReels({ sessionId, onBack: _onBack, onReshoot, on
               data-testid="img-detail-preview"
             />
 
+            <div
+              className="absolute inset-0 pointer-events-none"
+              onMouseDown={e => e.stopPropagation()}
+              onTouchStart={e => e.stopPropagation()}
+              onTouchMove={e => e.stopPropagation()}
+            >
             <Button
               size="sm"
               variant="secondary"
-              className="absolute top-2 right-2 z-10"
-              onClick={() => setPreviewPhotoUrl(null)}
+              className="!absolute top-2 right-2 z-10 w-11 h-11 p-0 pointer-events-auto"
+              aria-label="Close detail photo"
+              onClick={() => setLinkedPreview(null)}
               data-testid="button-close-detail-preview"
             >
               <X className="h-4 w-4" />
             </Button>
 
-            <div className="absolute right-2 top-1/2 -translate-y-1/2 flex flex-col gap-1 z-10">
+            <Button
+              variant="secondary"
+              className="!absolute bottom-2 left-2 w-11 h-11 p-0 pointer-events-auto disabled:!pointer-events-auto"
+              aria-label="Previous linked photo"
+              data-testid="button-previous-detail-preview"
+              disabled={previewIndex <= 0}
+              onClick={() => navigateLinkedPreview(-1)}
+            ><ChevronLeft className="h-5 w-5" /></Button>
+            <Button
+              variant="secondary"
+              className="!absolute bottom-2 right-2 w-11 h-11 p-0 pointer-events-auto disabled:!pointer-events-auto"
+              aria-label="Next linked photo"
+              data-testid="button-next-detail-preview"
+              disabled={previewIndex >= previewPhotos.length - 1}
+              onClick={() => navigateLinkedPreview(1)}
+            ><ChevronRight className="h-5 w-5" /></Button>
+            <div className="absolute right-2 top-16 flex flex-col gap-[52px] z-10 [@media(max-height:360px)]:right-1/2 [@media(max-height:360px)]:translate-x-1/2 [@media(max-height:360px)]:top-1/2 [@media(max-height:360px)]:-translate-y-1/2">
               <Button
                 size="sm"
                 variant="secondary"
-                className="w-8 h-8 p-0"
+                className="w-11 h-11 p-0 pointer-events-auto disabled:!pointer-events-auto"
+                aria-label="Zoom in"
                 onClick={() => {
                   const next = Math.min(5, parseFloat((previewZoom + 0.5).toFixed(1)));
                   setPreviewZoom(next);
@@ -2117,7 +2171,8 @@ export default function FlaggedReels({ sessionId, onBack: _onBack, onReshoot, on
               <Button
                 size="sm"
                 variant="secondary"
-                className="w-8 h-8 p-0"
+                className="w-11 h-11 p-0 pointer-events-auto disabled:!pointer-events-auto"
+                aria-label="Zoom out"
                 onClick={() => {
                   const next = Math.max(1, parseFloat((previewZoom - 0.5).toFixed(1)));
                   setPreviewZoom(next);
@@ -2142,10 +2197,11 @@ export default function FlaggedReels({ sessionId, onBack: _onBack, onReshoot, on
                 <ZoomOut className="h-4 w-4" />
               </Button>
               {previewZoom > 1 && (
-                <span className="text-[10px] text-white/70 text-center font-mono leading-none mt-0.5">
+                <span className="absolute top-full right-0 mt-2 text-[10px] text-white/70 text-center font-mono leading-none">
                   {previewZoom.toFixed(1)}×
                 </span>
               )}
+            </div>
             </div>
           </div>
         </div>
