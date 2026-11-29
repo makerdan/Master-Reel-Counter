@@ -94,3 +94,4 @@
 - [Gate lost-supervisor recovery](gate-lost-supervisor-recovery.md) — env markers don't prove containment; run long tiers in background so the shell limit can't kill supervisors.
 - [Photo upload busy waits](photo-upload-busy-waits.md) — two upload consumers race for the single image slot; count accepted uploads, treat 503/429 as persisted waits.
 - [Synthetic touch event fidelity](synthetic-touch-event-fidelity.md) — dispatched touch events do not populate changedTouches automatically; preserve the real event shape.
+- [Radix multiple dialog triggers](radix-multiple-dialog-triggers.md) — shared thumbnail dialogs need explicit focus return to the opened trigger, not the last mounted control.

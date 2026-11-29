@@ -10,6 +10,9 @@ import {
   createSessionViaApi,
   createEntryViaApi,
 } from "./fixtures";
+import {
+  createReviewEvidence, enterReview, expectLinkedSet, expectOverviewCrop, openReview,
+} from "./review-linked-photo-fixtures";
 
 test.describe("review tab persistence @review", () => {
   test("reviewer position is restored after hard reload", async ({
@@ -68,5 +71,184 @@ test.describe("review tab persistence @review", () => {
     await expect(counterEl).toBeVisible({ timeout: 10_000 });
     const counterAfter = await counterEl.textContent();
     expect(counterAfter).toBe(counterBefore);
+  });
+});
+
+test.describe("Review linked evidence @review", () => {
+  test.setTimeout(120_000);
+
+  test("R1 R2 exact linked evidence keeps overview and accessible independent previews", async ({ page, request }) => {
+    const fixture = await createReviewEvidence(request);
+    await page.clock.install();
+    await openReview(page, fixture.session.id);
+    await expect(page.getByTestId(`card-review-entry-${fixture.entry.id}`)).toBeVisible();
+    await expect(page.getByTestId("review-spinner")).toBeVisible();
+    await expect(page.getByTestId("canvas-review-thumbnail")).toHaveCount(0);
+    await expect(page.getByTestId("review-linked-photos")).toHaveCount(0);
+    await expect(page.getByTestId("dialog-review-linked-photo")).toHaveCount(0);
+    await page.clock.fastForward(61_000);
+    await expectOverviewCrop(page, fixture.overview);
+    await expectLinkedSet(page, fixture.expected);
+    for (const excluded of fixture.nonmatches) {
+      await expect(page.getByTestId(`button-review-linked-photo-${excluded.id}`)).toHaveCount(0);
+    }
+    const canvas = page.getByTestId("canvas-review-thumbnail");
+    await page.getByTestId("btn-review-zoom-in").click();
+    const bounds = (await canvas.boundingBox())!;
+    await page.mouse.move(bounds.x + 130, bounds.y + 130);
+    await page.mouse.down();
+    await page.mouse.move(bounds.x + 145, bounds.y + 135, { steps: 3 });
+    await page.mouse.up();
+    const mainState = await canvas.evaluate(element => ({
+      zoom: element.getAttribute("data-zoom"),
+      panX: element.getAttribute("data-pan-x"),
+      panY: element.getAttribute("data-pan-y"),
+    }));
+    expect(Number(mainState.zoom)).toBeLessThan(0.12);
+    expect(Number(mainState.panX)).not.toBe(0);
+
+    for (const [index, photo] of fixture.expected.entries()) {
+      const thumbnail = page.getByTestId(`button-review-linked-photo-${photo.id}`);
+      await thumbnail.focus();
+      await page.keyboard.press("Enter");
+      const dialog = page.getByTestId("dialog-review-linked-photo");
+      await expect(dialog).toBeVisible();
+      await expect(dialog).toHaveAttribute("role", "dialog");
+      const preview = page.getByTestId("img-review-linked-preview");
+      await expect(preview).toHaveAttribute("src", photo.objectStorageKey);
+      await expect.poll(() => preview.evaluate((image: HTMLImageElement) => image.naturalWidth)).toBe(160);
+      await dialog.evaluate(element => Promise.all(
+        element.getAnimations({ subtree: true }).map(animation => animation.finished),
+      ));
+      // The actual rendered image, not just a zoom label, must enlarge.
+      const initialWidth = (await preview.boundingBox())!.width;
+      await page.getByTestId("button-review-linked-zoom-in").click();
+      await expect.poll(async () => (await preview.boundingBox())!.width).toBeGreaterThan(initialWidth);
+      await page.getByTestId("button-review-linked-zoom-out").click();
+      await expect.poll(async () => (await preview.boundingBox())!.width).toBeCloseTo(initialWidth, 0);
+      await page.keyboard.press("Tab");
+      expect(await dialog.evaluate(element => element.contains(document.activeElement))).toBe(true);
+      if (index % 2 === 0) await page.keyboard.press("Escape");
+      else await dialog.getByRole("button", { name: "Close", exact: true }).last().click();
+      await expect(dialog).toBeHidden();
+      await expect(thumbnail).toBeFocused();
+      expect(await canvas.evaluate(element => ({
+        zoom: element.getAttribute("data-zoom"),
+        panX: element.getAttribute("data-pan-x"),
+        panY: element.getAttribute("data-pan-y"),
+      }))).toEqual(mainState);
+      await expect(page.getByTestId(`card-review-entry-${fixture.entry.id}`)).toBeVisible();
+    }
+    await page.reload();
+    await enterReview(page);
+    await expectOverviewCrop(page, fixture.overview);
+    await expectLinkedSet(page, fixture.expected);
+
+    // A remote reviewer unlinks the selected photo while its dialog is open.
+    const selected = fixture.expected[0];
+    await page.getByTestId(`button-review-linked-photo-${selected.id}`).click();
+    await expect(page.getByTestId("dialog-review-linked-photo")).toBeVisible();
+    const unlink = await request.patch(`/api/photos/${selected.id}`, { data: { linkedPinLabel: null } });
+    expect(unlink.ok(), await unlink.text()).toBe(true);
+    await expect(page.getByTestId(`button-review-linked-photo-${selected.id}`)).toHaveCount(0);
+    await expect(page.getByTestId("dialog-review-linked-photo")).toBeHidden();
+    // Navigation caused by removing the current entry must also close an open
+    // preview, even though the Review component stays mounted.
+    await page.getByTestId(`button-review-linked-photo-${fixture.expected[1].id}`).click();
+    const deletion = await request.delete(`/api/entries/${fixture.entry.id}`);
+    expect(deletion.ok(), await deletion.text()).toBe(true);
+    await expect(page.getByTestId(`card-review-entry-${fixture.noLinkEntry.id}`)).toBeVisible();
+    await expect(page.getByTestId("dialog-review-linked-photo")).toBeHidden();
+    await expect(page.getByTestId("review-linked-photos")).toHaveCount(0);
+  });
+
+  test("R2 R3 narrow themed thumbnails isolate image failures and persist verdicts", async ({ page, request }) => {
+    const fixture = await createReviewEvidence(request);
+    await page.setViewportSize({ width: 390, height: 844 });
+    await page.clock.install();
+    const failed = fixture.expected[1];
+    await page.route(`**${failed.objectStorageKey}`, route => route.fulfill({ status: 503, body: "Unavailable" }));
+    await openReview(page, fixture.session.id);
+    await expect(page.getByTestId("review-linked-photos")).toHaveCount(0);
+    await page.clock.fastForward(61_000);
+    await expectOverviewCrop(page, fixture.overview);
+    await expect(page.getByTestId(`review-linked-unavailable-${failed.id}`)).toBeVisible();
+    await page.getByTestId(`button-review-linked-photo-${failed.id}`).click();
+    await expect(page.getByTestId("dialog-review-linked-photo").getByText("Photo unavailable", { exact: true })).toBeVisible();
+    await page.getByTestId("dialog-review-linked-photo").getByRole("button", { name: "Close", exact: true }).last().click();
+    await expect(page.getByTestId("dialog-review-linked-photo")).toBeHidden();
+    const strip = page.getByTestId("review-linked-photos");
+    const metrics = await strip.evaluate(element => ({
+      width: element.clientWidth, scroll: element.scrollWidth,
+      right: element.getBoundingClientRect().right,
+    }));
+    expect(metrics.scroll).toBeGreaterThan(metrics.width);
+    expect(metrics.right).toBeLessThanOrEqual(390);
+    for (const photo of fixture.expected.filter(photo => photo.id !== failed.id)) {
+      const control = page.getByTestId(`button-review-linked-photo-${photo.id}`);
+      const controlBox = (await control.boundingBox())!;
+      expect(controlBox.width).toBeGreaterThanOrEqual(44);
+      expect(controlBox.height).toBeGreaterThanOrEqual(44);
+      const imageBox = (await page.getByTestId(`img-review-linked-photo-${photo.id}`).boundingBox())!;
+      expect(imageBox.width).toBeGreaterThanOrEqual(39);
+      expect(imageBox.width).toBeLessThanOrEqual(41);
+      expect(imageBox.height).toBeGreaterThanOrEqual(39);
+      expect(imageBox.height).toBeLessThanOrEqual(41);
+    }
+    // Exercise the real theme tokens in both themes without changing user prefs.
+    const initialDark = await page.locator("html").evaluate(element => element.classList.contains("dark"));
+    for (const dark of [false, true]) {
+      await page.locator("html").evaluate((element, enabled) => element.classList.toggle("dark", enabled), dark);
+      const control = page.getByTestId(`button-review-linked-photo-${fixture.expected[0].id}`);
+      await control.click();
+      await expect(page.getByTestId("img-review-linked-preview")).toHaveAttribute("src", fixture.expected[0].objectStorageKey);
+      await page.getByTestId("button-review-linked-zoom-in").click();
+      await page.getByTestId("dialog-review-linked-photo").getByRole("button", { name: "Close", exact: true }).last().click();
+      await expect(control).toBeFocused();
+    }
+    await page.locator("html").evaluate((element, dark) => element.classList.toggle("dark", dark), initialDark);
+    await page.getByTestId("button-approve").click();
+    await expect(page.getByTestId("button-remove-approval")).toBeVisible();
+    await expect(page.getByTestId("badge-review-progress")).toContainText("1 of 3");
+    await page.reload();
+    await enterReview(page);
+    // Narrow screens re-enter Full Mode after reload. Existing Review behavior
+    // can choose the next unreviewed entry; explicitly revisit the saved verdict.
+    if (!(await page.getByTestId(`card-review-entry-${fixture.entry.id}`).isVisible())) {
+      await page.getByTestId("button-review-prev").click();
+    }
+    await expect(page.getByTestId("text-existing-verdict")).toContainText("Approved");
+    await page.getByTestId(`button-review-linked-photo-${fixture.expected[0].id}`).click();
+    await page.getByTestId("dialog-review-linked-photo").getByRole("button", { name: "Close", exact: true }).last().click();
+    await expect(page.getByTestId("text-existing-verdict")).toContainText("Approved");
+    const persistedApprovals = await request.get(`/api/sessions/${fixture.session.id}/review-responses`);
+    expect(await persistedApprovals.json()).toEqual(expect.arrayContaining([
+      expect.objectContaining({ entryId: fixture.entry.id, verdict: "approved" }),
+    ]));
+    await page.getByTestId("button-review-next").click();
+    await expect(page.getByTestId(`card-review-entry-${fixture.noLinkEntry.id}`)).toBeVisible();
+    await expect(page.getByTestId("review-linked-photos")).toHaveCount(0);
+    await expect(page.getByTestId("canvas-review-thumbnail")).toHaveAttribute("data-photo-url", fixture.otherParent.objectStorageKey);
+    await page.getByTestId("button-flag").click();
+    await page.getByTestId("input-flag-reason").fill("Supporting label is unreadable");
+    await page.getByTestId("button-confirm-flag").click();
+    await expect(page.getByTestId("text-existing-verdict")).toContainText("Flagged");
+    await page.reload();
+    await enterReview(page);
+    if (!(await page.getByTestId(`card-review-entry-${fixture.noLinkEntry.id}`).isVisible())) {
+      await page.getByTestId("button-review-prev").click();
+    }
+    const persistedFlags = await request.get(`/api/sessions/${fixture.session.id}/review-responses`);
+    expect(await persistedFlags.json()).toEqual(expect.arrayContaining([
+      expect.objectContaining({ entryId: fixture.noLinkEntry.id, verdict: "flagged", flagReason: "Supporting label is unreadable" }),
+    ]));
+    await expect(page.getByTestId("text-review-entry-counter")).toContainText("Entry 2 of 3");
+    await expect(page.getByTestId("review-linked-photos")).toHaveCount(0);
+    await page.getByTestId("button-review-next").click();
+    await expect(page.getByTestId(`card-review-entry-${fixture.noPhotoEntry.id}`)).toBeVisible();
+    await page.clock.fastForward(61_000);
+    await expect(page.getByText("No photo available", { exact: true })).toBeVisible();
+    await expect(page.getByTestId("review-linked-photos")).toHaveCount(0);
+    await expect(page.getByTestId("button-approve")).toBeEnabled();
   });
 });

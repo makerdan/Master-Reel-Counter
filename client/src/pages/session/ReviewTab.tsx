@@ -1,4 +1,4 @@
-import { useState, useEffect, useRef, useCallback, useMemo, forwardRef, useImperativeHandle } from "react";
+import { useState, useEffect, useRef, useCallback, useMemo } from "react";
 import { ErrorBoundary } from "@/components/error-boundary";
 import { useQuery, useMutation } from "@tanstack/react-query";
 import {
@@ -15,6 +15,9 @@ import { reviewCohortKey, reviewQueueKey, reviewPosKey } from "@/lib/storageKeys
 import { useToast } from "@/hooks/use-toast";
 import { useAuth } from "@/hooks/use-auth";
 import type { Entry, Photo, Pin, ReviewResponse } from "@shared/schema";
+import { ReviewLinkedPhotos } from "./ReviewLinkedPhotos";
+import { ZoomablePhoto } from "./ReviewPhotoViewer";
+import type { ZoomablePhotoHandle } from "./ReviewPhotoViewer";
 
 const REVEAL_DELAY_MS = 60_000;
 
@@ -120,175 +123,13 @@ function CropCanvas({
       onMouseDown={handleDown} onMouseMove={handleMove} onMouseUp={handleUp} onMouseLeave={handleUp}
       onTouchStart={handleDown} onTouchMove={handleMove} onTouchEnd={handleUp} onTouchCancel={handleUp}
       data-testid="canvas-review-thumbnail"
+      data-photo-url={photoUrl}
+      data-zoom={zoomLevel}
+      data-pan-x={panX}
+      data-pan-y={panY}
     />
   );
 }
-
-// ─── ZoomablePhoto (mirrors PhotoMode's photo viewer) ────────────────────────
-
-type ZoomablePhotoHandle = { clamp: (px: number, py: number, s: number) => { x: number; y: number } };
-
-const ZoomablePhoto = forwardRef<ZoomablePhotoHandle, {
-  photoUrl: string; scale: number; panX: number; panY: number;
-  rotation: number; panMode: boolean;
-  onScale: (s: number) => void; onPan: (x: number, y: number) => void;
-  onReady?: () => void;
-}>(function ZoomablePhoto({
-  photoUrl, scale, panX, panY, rotation, panMode,
-  onScale, onPan, onReady,
-}, ref) {
-  const containerRef = useRef<HTMLDivElement>(null);
-  const panStart = useRef({ x: 0, y: 0, panX: 0, panY: 0 });
-  const isPanningRef = useRef(false);
-  const scaleRef = useRef(scale);
-  scaleRef.current = scale;
-  const panXRef = useRef(panX);
-  panXRef.current = panX;
-  const panYRef = useRef(panY);
-  panYRef.current = panY;
-  const panModeRef = useRef(panMode);
-  panModeRef.current = panMode;
-
-  const clamp = useCallback((px: number, py: number, s: number) => {
-    const el = containerRef.current;
-    if (!el || s <= 1) return { x: 0, y: 0 };
-    const rect = el.getBoundingClientRect();
-    const maxX = (rect.width * (s - 1)) / (2 * s);
-    const maxY = (rect.height * (s - 1)) / (2 * s);
-    return { x: Math.max(-maxX, Math.min(maxX, px)), y: Math.max(-maxY, Math.min(maxY, py)) };
-  }, []);
-
-  useImperativeHandle(ref, () => ({ clamp }), [clamp]);
-
-  const zoomAtPoint = useCallback((clientX: number, clientY: number, newScale: number) => {
-    const el = containerRef.current;
-    if (!el) return;
-    const rect = el.getBoundingClientRect();
-    const cursorX = clientX - rect.left - rect.width / 2;
-    const cursorY = clientY - rect.top - rect.height / 2;
-    const oldScale = scaleRef.current;
-    const adjX = panXRef.current + cursorX * (1 / newScale - 1 / oldScale) * newScale;
-    const adjY = panYRef.current + cursorY * (1 / newScale - 1 / oldScale) * newScale;
-    const clamped = clamp(adjX / newScale, adjY / newScale, newScale);
-    onScale(newScale);
-    onPan(clamped.x, clamped.y);
-  }, [clamp, onScale, onPan]);
-
-  const zoomAtPointRef = useRef(zoomAtPoint);
-  zoomAtPointRef.current = zoomAtPoint;
-
-  // Mouse wheel zoom
-  useEffect(() => {
-    const el = containerRef.current;
-    if (!el) return;
-    const onWheel = (e: WheelEvent) => {
-      e.preventDefault();
-      const delta = e.deltaY < 0 ? 0.2 : -0.2;
-      const newScale = Math.max(1, Math.min(12, scaleRef.current + delta));
-      zoomAtPointRef.current(e.clientX, e.clientY, newScale);
-    };
-    el.addEventListener("wheel", onWheel, { passive: false });
-    return () => el.removeEventListener("wheel", onWheel);
-  }, []);
-
-  // Touch pinch + pan
-  const pinchRef = useRef<{ dist: number; midX: number; midY: number } | null>(null);
-  const touchPanRef = useRef<{ x: number; y: number; panX: number; panY: number } | null>(null);
-
-  useEffect(() => {
-    const el = containerRef.current;
-    if (!el) return;
-    const onTouchStart = (e: TouchEvent) => {
-      if (e.touches.length === 2) {
-        touchPanRef.current = null;
-        const dx = e.touches[1].clientX - e.touches[0].clientX;
-        const dy = e.touches[1].clientY - e.touches[0].clientY;
-        pinchRef.current = { dist: Math.hypot(dx, dy), midX: (e.touches[0].clientX + e.touches[1].clientX) / 2, midY: (e.touches[0].clientY + e.touches[1].clientY) / 2 };
-      } else if (e.touches.length === 1 && (panModeRef.current || scaleRef.current > 1)) {
-        e.preventDefault();
-        touchPanRef.current = { x: e.touches[0].clientX, y: e.touches[0].clientY, panX: panXRef.current, panY: panYRef.current };
-      }
-    };
-    const onTouchMove = (e: TouchEvent) => {
-      if (e.touches.length === 2 && pinchRef.current) {
-        e.preventDefault();
-        const dx = e.touches[1].clientX - e.touches[0].clientX;
-        const dy = e.touches[1].clientY - e.touches[0].clientY;
-        const newDist = Math.hypot(dx, dy);
-        const newScale = Math.max(1, Math.min(12, scaleRef.current * (newDist / pinchRef.current.dist)));
-        pinchRef.current.dist = newDist;
-        const midX = (e.touches[0].clientX + e.touches[1].clientX) / 2;
-        const midY = (e.touches[0].clientY + e.touches[1].clientY) / 2;
-        zoomAtPointRef.current(midX, midY, newScale);
-      } else if (e.touches.length === 1 && touchPanRef.current) {
-        e.preventDefault();
-        const dx = e.touches[0].clientX - touchPanRef.current.x;
-        const dy = e.touches[0].clientY - touchPanRef.current.y;
-        const el2 = containerRef.current;
-        const rect = el2?.getBoundingClientRect();
-        const s = scaleRef.current;
-        const maxX = rect ? (rect.width * (s - 1)) / (2 * s) : 0;
-        const maxY = rect ? (rect.height * (s - 1)) / (2 * s) : 0;
-        onPan(Math.max(-maxX, Math.min(maxX, touchPanRef.current.panX + dx / s)), Math.max(-maxY, Math.min(maxY, touchPanRef.current.panY + dy / s)));
-      }
-    };
-    const onTouchEnd = () => { pinchRef.current = null; touchPanRef.current = null; };
-    el.addEventListener("touchstart", onTouchStart, { passive: false });
-    el.addEventListener("touchmove", onTouchMove, { passive: false });
-    el.addEventListener("touchend", onTouchEnd);
-    return () => {
-      el.removeEventListener("touchstart", onTouchStart);
-      el.removeEventListener("touchmove", onTouchMove);
-      el.removeEventListener("touchend", onTouchEnd);
-    };
-  }, [onPan]);
-
-  // Mouse drag pan
-  const handleMouseDown = (e: React.MouseEvent) => {
-    if (!panMode && scale <= 1) return;
-    e.preventDefault();
-    isPanningRef.current = true;
-    panStart.current = { x: e.clientX, y: e.clientY, panX, panY };
-  };
-  const handleMouseMove = (e: React.MouseEvent) => {
-    if (!isPanningRef.current) return;
-    const dx = e.clientX - panStart.current.x;
-    const dy = e.clientY - panStart.current.y;
-    const clamped = clamp(panStart.current.panX + dx / scale, panStart.current.panY + dy / scale, scale);
-    onPan(clamped.x, clamped.y);
-  };
-  const handleMouseUp = () => { isPanningRef.current = false; };
-
-  return (
-    <div
-      ref={containerRef}
-      className="relative w-full overflow-hidden rounded border border-border bg-black"
-      style={{ cursor: panMode || scale > 1 ? "grab" : "default", maxHeight: "360px" }}
-      onMouseDown={handleMouseDown}
-      onMouseMove={handleMouseMove}
-      onMouseUp={handleMouseUp}
-      onMouseLeave={handleMouseUp}
-      data-testid="review-photo-viewer"
-    >
-      <div
-        style={{
-          transform: `scale(${scale}) translate(${panX}px, ${panY}px) rotate(${rotation}deg)`,
-          transformOrigin: "center center",
-          transition: "transform 0.05s",
-        }}
-      >
-        <img
-          src={photoUrl}
-          alt="Section photo"
-          draggable={false}
-          className="w-full select-none block"
-          data-testid="img-review-photo"
-          onLoad={onReady}
-        />
-      </div>
-    </div>
-  );
-});
 
 // ─── Helpers ─────────────────────────────────────────────────────────────────
 
@@ -334,16 +175,6 @@ export default function ReviewTab({
   }, [sessionPins]);
 
   const photoMap = useMemo(() => new Map(photos.map(p => [p.id, p])), [photos]);
-
-  const detailPhotoByPinLabel = useMemo(() => {
-    const map = new Map<string, Photo>();
-    for (const p of photos) {
-      if (p.isDetailShot && p.linkedPinLabel) {
-        map.set(p.linkedPinLabel, p);
-      }
-    }
-    return map;
-  }, [photos]);
 
   const flaggedEntryIds = useMemo(() => {
     const ids = new Set<number>();
@@ -912,7 +743,6 @@ export default function ReviewTab({
   const currentPhoto = currentPin?.photoId
     ? photoMap.get(currentPin.photoId) ?? (currentEntry?.photoId ? photoMap.get(currentEntry.photoId) : null)
     : currentEntry?.photoId ? photoMap.get(currentEntry.photoId) : null;
-  const detailPhoto = currentPin?.label ? detailPhotoByPinLabel.get(currentPin.label) : undefined;
   const isRevealed = currentEntry ? revealedEntries.has(currentEntry.id) : false;
   // Synchronous ready check — avoids the one-frame flash that a useEffect reset would cause
   const photoReadyKey = `${currentIndex}-${isRevealed}`;
@@ -1159,52 +989,6 @@ export default function ReviewTab({
                     Syncing... {timerSeconds !== null ? `${timerSeconds}s` : ""}
                   </p>
                 </div>
-              ) : isPinEntry && detailPhoto ? (
-                /* ── Detail photo cropped view (linked detail shot, centered) ── */
-                <div className="w-full">
-                  <div className="flex justify-center">
-                    <div className="flex gap-2 items-center">
-                      <div className="relative inline-block">
-                        <CropCanvas
-                          photoUrl={getPhotoUrl(detailPhoto)}
-                          xPercent={50}
-                          yPercent={50}
-                          zoomLevel={pinZoom}
-                          panX={pinPanX}
-                          panY={pinPanY}
-                          onPan={(px, py) => { setPinPanX(px); setPinPanY(py); }}
-                          onReady={() => setPhotoReadyForKey(photoReadyKey)}
-                          size={260}
-                        />
-                        {!photoReady && (
-                          <div
-                            className="absolute inset-0 rounded-md bg-muted animate-pulse"
-                            style={{ width: 260, height: 260 }}
-                            data-testid="photo-skeleton"
-                          />
-                        )}
-                      </div>
-                      <div className="flex flex-col gap-1">
-                        <button
-                          className="photo-overlay-btn"
-                          onClick={() => setCardZoom(Math.max(ZOOM_MIN, pinZoom - ZOOM_CLICK_STEP))}
-                          title="Zoom in"
-                          data-testid="btn-review-detail-zoom-in"
-                        >
-                          <ZoomIn className="h-4 w-4" />
-                        </button>
-                        <button
-                          className="photo-overlay-btn"
-                          onClick={() => setCardZoom(Math.min(ZOOM_MAX, pinZoom + ZOOM_CLICK_STEP))}
-                          title="Zoom out"
-                          data-testid="btn-review-detail-zoom-out"
-                        >
-                          <ZoomOut className="h-4 w-4" />
-                        </button>
-                      </div>
-                    </div>
-                  </div>
-                </div>
               ) : isPinEntry && currentPhoto ? (
                 /* ── Pin / AI Scanner view (cropped) ── */
                 <div className="w-full">
@@ -1324,6 +1108,16 @@ export default function ReviewTab({
                 </div>
               )}
             </div>
+
+            {isRevealed && currentEntry && currentPin && (
+              <ReviewLinkedPhotos
+                key={`${sessionId}:${currentEntry.id}`}
+                sessionId={sessionId}
+                entryId={currentEntry.id}
+                pin={currentPin}
+                photos={photos}
+              />
+            )}
 
             {/* Verdict actions */}
             {isRevealed && (
