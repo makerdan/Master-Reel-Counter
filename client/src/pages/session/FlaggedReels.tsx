@@ -2112,6 +2112,7 @@ export default function FlaggedReels({ sessionId, onBack: _onBack, onReshoot, on
                 transition: isDragging.current ? "none" : "transform 0.15s ease",
               }}
               data-testid="img-detail-preview"
+              data-photo-id={previewPhoto.id}
             />
 
             <div
