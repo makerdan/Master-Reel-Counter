@@ -3275,6 +3275,7 @@ async function createIsolatedPatchTestSchema(): Promise<() => Promise<void>> {
 async function buildProductionPatchRouteContext(
   useLegacyPinDeleteRoute = false,
   asEditor = false,
+  requestUserId?: (req: express.Request, ownerId: string) => string | null,
 ): Promise<PatchRouteTestContext> {
   const app = express();
   app.use(express.json());
@@ -3382,16 +3383,16 @@ async function buildProductionPatchRouteContext(
       })
       .returning();
 
-    const testAuth = Object.assign(
-      () => ({
-        userId,
-        sessionClaims: { sub: userId },
-        tokenType: "session_token",
-      }),
-      { [Symbol.for("@clerk/express.auth")]: true },
-    );
     app.use((req, _res, next) => {
-      (req as any).auth = testAuth;
+      const identity = requestUserId ? requestUserId(req, userId) : userId;
+      (req as any).auth = Object.assign(
+        () => ({
+          userId: identity,
+          sessionClaims: identity ? { sub: identity } : null,
+          tokenType: "session_token",
+        }),
+        { [Symbol.for("@clerk/express.auth")]: true },
+      );
       next();
     });
 
@@ -3422,6 +3423,77 @@ async function buildProductionPatchRouteContext(
     throw error;
   }
 }
+
+test("mounted uploaded-photo route enforces per-user image access", { timeout: 30_000 }, async (t) => {
+  const context = await buildProductionPatchRouteContext(false, false, (req) =>
+    typeof req.headers["x-test-identity"] === "string" ? req.headers["x-test-identity"] : null,
+  );
+  const filename = `${context.userId}-photo.jpg`;
+  const filePath = `${process.cwd()}/uploads/${filename}`;
+  let fileCreated = false;
+  t.after(async () => {
+    try {
+      t.mock.restoreAll();
+      if (fileCreated) await fsPromises.unlink(filePath);
+    } finally {
+      await context.cleanup();
+    }
+  });
+
+  const fixtureBytes = await sharp(randomBytes(12), {
+    raw: { width: 2, height: 2, channels: 3 },
+  }).jpeg().toBuffer();
+  // Exclusive creation and exact-path cleanup cannot overwrite or remove an
+  // existing upload. All database rows belong to the disposable fixture schema.
+  await fsPromises.writeFile(filePath, fixtureBytes, { flag: "wx" });
+  fileCreated = true;
+  const unrelatedUserId = `unrelated-photo-user-${randomUUID()}`;
+  await db.insert(authUsers).values({
+    id: unrelatedUserId,
+    clerkUserId: unrelatedUserId,
+    approved: true,
+    rejected: false,
+    role: "User",
+  });
+  assert.equal((await authStorage.getUser(unrelatedUserId))?.approved, true);
+  const photo = await storage.getPhoto(context.photoId);
+  assert.equal(photo?.objectStorageKey, `/uploads/${filename}`);
+  assert.equal((await storage.getSession(photo!.sessionId))?.userId, context.userId);
+  assert.equal(await storage.getCollaborator(photo!.sessionId, unrelatedUserId), undefined);
+
+  // Keep this authorization test independent of cloud credentials/availability.
+  // The owner still streams the actual temporary file via the production route.
+  const cloudReads = t.mock.method(objectStorageClient, "bucket", () => {
+    throw new Error("Cloud storage unavailable in uploaded-photo access fixture");
+  });
+  const request = (identity?: string) => fetch(`${context.baseUrl}/uploads/${filename}`, {
+    headers: identity ? { "x-test-identity": identity } : {},
+    signal: AbortSignal.timeout(10_000),
+    redirect: "manual",
+  });
+  const assertDenied = async (response: Response, status: number, expectedBody: unknown) => {
+    const bytes = Buffer.from(await response.arrayBuffer());
+    assert.equal(response.status, status);
+    assert.match(response.headers.get("content-type") ?? "", /^application\/json\b/);
+    assert.equal(bytes.includes(fixtureBytes), false, "denied responses must not contain the photo bytes");
+    assert.deepEqual(JSON.parse(bytes.toString("utf8")), expectedBody);
+    assert.equal(cloudReads.mock.callCount(), 0, "denied requests must not reach image storage");
+  };
+
+  await t.test("no session is rejected without image bytes", async () => {
+    await assertDenied(await request(), 401, { message: "Unauthorized" });
+  });
+  await t.test("an approved unrelated account is denied without image bytes", async () => {
+    await assertDenied(await request(unrelatedUserId), 403, { error: "Access denied" });
+  });
+  await t.test("the authorized owner receives the exact JPEG bytes", async () => {
+    const response = await request(context.userId);
+    assert.equal(response.status, 200);
+    assert.equal(response.headers.get("content-type"), "image/jpeg");
+    assert.deepEqual(Buffer.from(await response.arrayBuffer()), fixtureBytes);
+    assert.equal(cloudReads.mock.callCount(), 1);
+  });
+});
 
 test("authenticated session creation validates and inserts through the mounted route", async (t) => {
   const context = await buildProductionPatchRouteContext();
