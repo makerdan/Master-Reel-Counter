@@ -95,3 +95,4 @@
 - [Photo upload busy waits](photo-upload-busy-waits.md) — two upload consumers race for the single image slot; count accepted uploads, treat 503/429 as persisted waits.
 - [Synthetic touch event fidelity](synthetic-touch-event-fidelity.md) — dispatched touch events do not populate changedTouches automatically; preserve the real event shape.
 - [Radix multiple dialog triggers](radix-multiple-dialog-triggers.md) — shared thumbnail dialogs need explicit focus return to the opened trigger, not the last mounted control.
+- [Browser upload side-effect counts](browser-upload-side-effect-counts.md) — count successful uploads and durable registrations, not raw authentication-path request events.

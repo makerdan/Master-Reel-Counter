@@ -11,6 +11,9 @@ type FlaggedFixture = {
   selectedPinId: number;
   siblingPinId: number;
   flagReason: string;
+  parentPhotoId: number;
+  selectedLabel: string;
+  siblingLabel: string;
 };
 
 async function createFlaggedFixture(
@@ -28,7 +31,7 @@ async function createFlaggedFixture(
       data: {
         xPercent: label === "SELECTED" ? 30 : 70,
         yPercent: 45,
-        label: `${label}-${suffix}`,
+        label: label === "SELECTED" ? "019" : "020",
         reelCount: 1,
         flagged: true,
         flagReason: label === "SELECTED" ? flagReason : "Sibling still needs review",
@@ -46,6 +49,9 @@ async function createFlaggedFixture(
     selectedPinId: selectedPin.id,
     siblingPinId: siblingPin.id,
     flagReason,
+    parentPhotoId: parent.id,
+    selectedLabel: "019",
+    siblingLabel: "020",
   };
 }
 
@@ -141,6 +147,142 @@ async function expectNarrowActionsToFit(page: import("@playwright/test").Page): 
 }
 
 test.describe("mobile Flagged detail review @mobile-image-orientation", () => {
+  test("local capture retries a lost registration response without uploading bytes twice", async ({
+    page, request, cleanupIds,
+  }) => {
+    const fixture = await createFlaggedFixture(request, cleanupIds);
+    await beginMobileDetailCapture(page, fixture);
+    let uploads = 0;
+    let committedId: number | undefined;
+    const payloads: any[] = [];
+    page.on("response", response => {
+      if (response.request().method() === "POST" && new URL(response.url()).pathname === "/api/uploads/direct" && response.ok()) uploads++;
+    });
+    await page.route(`**/api/sessions/${fixture.sessionId}/photos`, async route => {
+      if (route.request().method() !== "POST") return route.continue();
+      payloads.push(route.request().postDataJSON());
+      if (payloads.length === 1) {
+        const committed = await request.post(`/api/sessions/${fixture.sessionId}/photos`, {
+          data: route.request().postDataJSON(),
+        });
+        expect(committed.ok(), `initial registration: ${committed.status()} ${await committed.text()}`).toBe(true);
+        committedId = (await committed.json()).id;
+        return route.abort("connectionreset");
+      }
+      return route.continue();
+    });
+    const image = await sharp({ create: { width: 24, height: 32, channels: 3, background: "orange" } })
+      .jpeg().toBuffer();
+    await page.getByTestId("input-mobile-file").setInputFiles({
+      name: "lost-registration.jpg", mimeType: "image/jpeg", buffer: image,
+    });
+    await expect(page.getByTestId("img-detail-review")).toBeVisible({ timeout: 20_000 });
+    expect(payloads.length).toBeGreaterThanOrEqual(2);
+    expect(uploads).toBe(1);
+    for (const payload of payloads) {
+      expect(payload).toMatchObject({
+        registrationKey: payloads[0].registrationKey,
+        objectStorageKey: payloads[0].objectStorageKey,
+        parentPhotoId: fixture.parentPhotoId, linkedPinLabel: fixture.selectedLabel, isDetailShot: true,
+      });
+    }
+    const response = await request.get(`/api/sessions/${fixture.sessionId}/photos`);
+    const photos = await response.json();
+    expect(photos.filter((photo: any) => photo.registrationKey === payloads[0].registrationKey))
+      .toMatchObject([{ id: committedId, linkedPinLabel: fixture.selectedLabel, parentPhotoId: fixture.parentPhotoId }]);
+    await page.getByTestId("button-detail-save-all").tap();
+    await expect(page.getByTestId("tab-flagged-mode")).toBeVisible();
+  });
+
+  test("captures two sibling pins with their own persisted association after reopening", async ({
+    page, request, cleanupIds,
+  }) => {
+    const fixture = await createFlaggedFixture(request, cleanupIds);
+    const captured: Array<{ id: number; label: string }> = [];
+    for (const [pinId, label] of [
+      [fixture.selectedPinId, fixture.selectedLabel],
+      [fixture.siblingPinId, fixture.siblingLabel],
+    ] as const) {
+      await beginMobileDetailCapture(page, { ...fixture, selectedPinId: pinId });
+      const id = await captureDetailPhoto(page, fixture.sessionId);
+      await page.getByTestId("button-detail-save-all").tap();
+      await expect(page.getByTestId("tab-flagged-mode")).toBeVisible();
+      captured.push({ id, label });
+    }
+    await page.reload();
+    const response = await request.get(`/api/sessions/${fixture.sessionId}/photos`);
+    expect(response.ok()).toBe(true);
+    const photos = await response.json();
+    for (const { id, label } of captured) {
+      expect(photos.find((photo: { id: number }) => photo.id === id)).toMatchObject({
+        parentPhotoId: fixture.parentPhotoId, linkedPinLabel: label, isDetailShot: true,
+      });
+    }
+    expect(photos.find((photo: { id: number }) => photo.id === fixture.parentPhotoId))
+      .toMatchObject({ parentPhotoId: null, linkedPinLabel: null, isDetailShot: false });
+    expect((await readFlaggedPins(request, fixture.sessionId)).map(pin => pin.id))
+      .toEqual(expect.arrayContaining([fixture.selectedPinId, fixture.siblingPinId]));
+  });
+
+  for (const layout of ["mobile", "desktop"] as const) {
+    test(`${layout} linked thumbnails prioritize exact labels and retain sibling and legacy photos`, async ({
+      page, request, cleanupIds,
+    }) => {
+      const fixture = await createFlaggedFixture(request, cleanupIds);
+      const makeDetail = async (label: string | null, reason: string | null, parent = fixture.parentPhotoId) => {
+        const photo = await uploadTestPhoto(request, fixture.sessionId);
+        const response = await request.patch(`/api/photos/${photo.id}`, {
+          data: { parentPhotoId: parent, isDetailShot: true, linkedPinLabel: label, linkReason: reason },
+        });
+        expect(response.ok()).toBe(true);
+        return photo.id;
+      };
+      const sibling = await makeDetail(fixture.siblingLabel, "Sibling reason");
+      const older = await makeDetail(fixture.selectedLabel, "Older close-up");
+      const legacy = await makeDetail(null, "Legacy reason");
+      const tieLow = await makeDetail(fixture.selectedLabel, "Close-up");
+      const tieHigh = await makeDetail(fixture.selectedLabel, "Close-up");
+      const nearMatch = await makeDetail("19", "Not an exact stored label");
+      const otherParent = await uploadTestPhoto(request, fixture.sessionId);
+      const unrelated = await makeDetail(fixture.selectedLabel, "Other parent", otherParent.id);
+      const photosPath = `/api/sessions/${fixture.sessionId}/photos`;
+      const response = await request.get(photosPath);
+      expect(response.ok()).toBe(true);
+      const persisted = await response.json();
+      // Deliberately shuffled input with controlled timestamps exercises the
+      // actual component comparator, including ties, independently of API order.
+      const inputIds = [sibling, tieLow, legacy, older, tieHigh, nearMatch];
+      const byId = new Map<number, any>(persisted.map((photo: any) => [photo.id, photo]));
+      const shuffled = [
+        ...persisted.filter((photo: any) => !inputIds.includes(photo.id)),
+        ...inputIds.map(id => ({ ...byId.get(id), createdAt:
+          id === older ? "2025-01-01T00:00:00Z" : "2026-01-01T00:00:00Z" })),
+      ];
+      await page.route(`**${photosPath}`, route => route.fulfill({ json: shuffled }));
+      await page.setViewportSize(layout === "mobile"
+        ? { width: 390, height: 844 } : { width: 1280, height: 900 });
+      await page.goto(`/session/${fixture.sessionId}?tab=flagged`);
+      // Mobile Flow initially occupies the workspace on narrow displays.
+      if (layout === "mobile") await page.getByTestId("button-toggle-mobile").click();
+      const group = page.getByTestId(`detail-photos-${layout}-${fixture.selectedPinId}`);
+      await expect(group).toBeVisible();
+      const thumbs = group.locator("button");
+      const expected = [tieHigh, tieLow, older, sibling, legacy, nearMatch];
+      await expect(thumbs).toHaveCount(expected.length);
+      expect(await thumbs.evaluateAll(elements => elements.map(element => element.getAttribute("data-testid"))))
+        .toEqual(expected.map(id => `detail-thumb-${layout}-${id}`));
+      await expect(thumbs.nth(0)).toHaveText("P019 · Close-up");
+      await expect(thumbs.nth(3)).toHaveText("P020 · Sibling reason");
+      await expect(thumbs.nth(4)).toHaveText("Legacy reason");
+      await expect(group.getByTestId(`detail-thumb-${layout}-${unrelated}`)).toHaveCount(0);
+      const siblingGroup = page.getByTestId(`detail-photos-${layout}-${fixture.siblingPinId}`);
+      await expect(siblingGroup.locator("button").first()).toHaveAttribute("data-testid", `detail-thumb-${layout}-${sibling}`);
+      await page.reload();
+      if (layout === "mobile") await page.getByTestId("button-toggle-mobile").click();
+      await expect(group.locator("button").first()).toHaveAttribute("data-testid", `detail-thumb-${layout}-${tieHigh}`);
+    });
+  }
+
   test("Save All saves notes, keeps the pin flagged, and fits all actions", async ({
     page,
     request,

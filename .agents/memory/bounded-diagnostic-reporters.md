@@ -34,3 +34,14 @@ passing checks while the actual current run is still executing or has failed.
 **How to apply:** Read the current command's final run identity and evidence path
 before publishing validation outcomes. A list ordered by modification time is
 not reliable attribution.
+
+Also check a generic browser JSON report's embedded start time against the run.
+
+**Why:** A full browser invocation refreshed its error-context files but left an
+older diagnostic JSON report untouched. That old report contained unrelated
+failures and was not evidence for the current run.
+
+**How to apply:** Use run-bound evidence and timestamp-matched artifacts. If a
+custom reporter omits assertion details and generates no error-context file, use
+a temporary bounded test-boundary capture through the guarded route, then remove
+the instrumentation before delivery.

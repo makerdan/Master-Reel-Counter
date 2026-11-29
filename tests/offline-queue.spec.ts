@@ -8,6 +8,7 @@ import { clerk as clerkTesting, setupClerkTestingToken } from "@clerk/testing/pl
 import { parsePublishableKey } from "@clerk/shared/keys";
 import { BASE_URL, test, expect, createSessionViaApi, uploadTestPhoto } from "./fixtures";
 import type { Page } from "@playwright/test";
+import sharp from "sharp";
 
 declare global {
   interface Window {
@@ -262,6 +263,130 @@ test.describe("queue indicator activity @offline-queue", () => {
     await expect(page.getByTestId("text-queue-recovery-failed")).toBeVisible();
     await expect(page.getByTestId("button-reload-queue-recovery")).toBeVisible();
   });
+});
+
+test.describe("Flagged capture queue association @mobile-image-orientation", () => {
+  for (const drainer of ["global", "local"] as const) {
+    test(`${drainer} recovery retains capture metadata and leaves legacy photos unlinked`, async ({
+      page, request, cleanupIds,
+    }) => {
+      const session = await createSessionViaApi(request, `Flagged queue ${drainer} ${Date.now()}`);
+      cleanupIds.push(session.id);
+      const parent = await uploadTestPhoto(request, session.id);
+      const otherParent = await uploadTestPhoto(request, session.id);
+      const pinIds: number[] = [];
+      for (const [photoId, label] of [[parent.id, "019"], [otherParent.id, "020"]] as const) {
+        const response = await request.post(`/api/photos/${photoId}/pins`, {
+          data: { label, xPercent: 30, yPercent: 45, reelCount: 1, flagged: true, flagReason: "Close-up needed" },
+        });
+        expect(response.ok()).toBe(true);
+        pinIds.push((await response.json()).id);
+      }
+      // Keep queue consumers offline while allowing navigation/API reads. The
+      // real offline/online events and real IndexedDB control both drainers.
+      await page.addInitScript(() => {
+        Object.defineProperty(navigator, "onLine", { configurable: true, value: false });
+      });
+      await page.setViewportSize({ width: 390, height: 844 });
+      const enterCapture = async (pinId: number) => {
+        await page.goto(`/session/${session.id}?tab=flagged`);
+        await page.getByTestId("button-toggle-mobile").click();
+        await page.getByTestId(`button-edit-mobile-${pinId}`).click();
+        await page.getByTestId(`button-reshoot-mobile-${pinId}`).click();
+        await expect(page.getByTestId("text-detail-shot-banner")).toBeVisible();
+      };
+      await enterCapture(pinIds[0]);
+      const image = await sharp({ create: { width: 24, height: 32, channels: 3, background: "orange" } })
+        .jpeg().toBuffer();
+      await page.getByTestId("input-mobile-file").setInputFiles({
+        name: "queued-pin-019.jpg", mimeType: "image/jpeg", buffer: image,
+      });
+      const queuedPhotos = () => page.evaluate(async sessionId => {
+        const modulePath = "/src/lib/offlineQueue.ts";
+        const queue = await import(modulePath) as typeof import("../client/src/lib/offlineQueue");
+        const user = await (await fetch("/api/auth/user")).json();
+        return (await queue.getQueuedPhotos(sessionId, user.id)).map(({ blob, ...record }) => record);
+      }, session.id);
+      await expect.poll(queuedPhotos).toHaveLength(1);
+      const [captured] = await queuedPhotos();
+      expect(captured).toMatchObject({ parentPhotoId: parent.id, linkedPinLabel: "019", isDetailShot: true });
+      await page.evaluate(async sessionId => {
+        const modulePath = "/src/lib/offlineQueue.ts";
+        const queue = await import(modulePath) as typeof import("../client/src/lib/offlineQueue");
+        const user = await (await fetch("/api/auth/user")).json();
+        const [photo] = await queue.getQueuedPhotos(sessionId, user.id);
+        const { parentPhotoId, linkedPinLabel, isDetailShot, ...ordinary } = photo;
+        await queue.saveToQueue({ ...ordinary, id: "ordinary-control", registrationKey: "ordinary-control" });
+        // Compatibility record predating registration keys and detail metadata.
+        await queue.saveToQueue({
+          ...ordinary, id: "legacy-control", registrationKey: undefined,
+        } as unknown as import("../client/src/lib/offlineQueue").QueuedPhoto);
+      }, session.id);
+      if (drainer === "global") {
+        await page.goto("/"); // Capture unmounted; global startup owns recovery.
+      } else {
+        await enterCapture(pinIds[1]); // Local restore while a different parent/pin is active.
+      }
+      expect(await queuedPhotos()).toEqual(expect.arrayContaining([
+        expect.objectContaining({ id: captured.id, parentPhotoId: parent.id, linkedPinLabel: "019" }),
+      ]));
+      let uploads = 0;
+      let lostResponse = false;
+      const registrationKeys: string[] = [];
+      // Count successful byte uploads, not Clerk redirect/handshake requests.
+      page.on("response", response => {
+        if (response.request().method() === "POST" && new URL(response.url()).pathname === "/api/uploads/direct" && response.ok()) uploads++;
+      });
+      await page.route(`**/api/sessions/${session.id}/photos`, async route => {
+        if (route.request().method() !== "POST") return route.continue();
+        const body = route.request().postDataJSON();
+        registrationKeys.push(body.registrationKey);
+        if (drainer === "global" && body.registrationKey === captured.registrationKey && !lostResponse) {
+          const response = await request.post(`/api/sessions/${session.id}/photos`, { data: body });
+          expect(response.ok(), `initial registration: ${response.status()} ${await response.text()}`).toBe(true);
+          lostResponse = true;
+          return route.abort("connectionreset");
+        }
+        return route.continue();
+      });
+      const reconnect = () => page.evaluate(() => {
+        Object.defineProperty(navigator, "onLine", { configurable: true, value: true });
+        window.dispatchEvent(new Event("online"));
+      });
+      await reconnect();
+      if (drainer === "global") {
+        await expect.poll(() => lostResponse).toBe(true);
+        await expect.poll(async () => (await queuedPhotos()).find(photo => photo.id === captured.id)?.inFlight)
+          .toBe(false);
+        const pending = (await queuedPhotos()).find(photo => photo.id === captured.id);
+        expect(pending?.uploadedObjectPath).toBeTruthy();
+        await page.reload(); // The uploaded object/key and association survive reload.
+        await reconnect();
+      }
+      await expect.poll(async () => (await request.get(`/api/sessions/${session.id}/photos`)).json()
+        .then((photos: any[]) => photos.filter(photo => photo.registrationKey).length),
+      { timeout: 25_000 }).toBe(3);
+      const response = await request.get(`/api/sessions/${session.id}/photos`);
+      expect(response.ok()).toBe(true);
+      const persisted = await response.json() as any[];
+      expect(persisted.filter(photo => photo.registrationKey === captured.registrationKey))
+        .toMatchObject([{ parentPhotoId: parent.id, linkedPinLabel: "019", isDetailShot: true }]);
+      for (const key of ["ordinary-control", "legacy-control"]) {
+        expect(persisted.find(photo => photo.registrationKey === key))
+          .toMatchObject({ parentPhotoId: null, linkedPinLabel: null, isDetailShot: false });
+      }
+      for (const overviewId of [parent.id, otherParent.id]) {
+        expect(persisted.find(photo => photo.id === overviewId))
+          .toMatchObject({ parentPhotoId: null, linkedPinLabel: null, isDetailShot: false });
+      }
+      await expect.poll(queuedPhotos).toHaveLength(0);
+      expect(uploads).toBe(3);
+      if (drainer === "local") await expect(page.getByTestId("button-detail-save-unflag")).toHaveCount(0);
+      if (drainer === "global") {
+        expect(registrationKeys.filter(key => key === captured.registrationKey).length).toBeGreaterThanOrEqual(2);
+      }
+    });
+  }
 });
 
 const protectedPaths = (sessionId: number) => [

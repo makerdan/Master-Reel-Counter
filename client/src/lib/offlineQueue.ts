@@ -34,6 +34,9 @@ export interface QueuedPhoto {
   inFlight?: boolean;
   claimedAt?: number;
   uploadedObjectPath?: string;
+  isDetailShot?: boolean;
+  parentPhotoId?: number;
+  linkedPinLabel?: string;
   /**
    * Epoch ms before which no consumer may claim this photo. Set when the
    * server answered a direct upload with a temporary busy/429 reply.

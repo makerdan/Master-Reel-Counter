@@ -169,7 +169,7 @@ test("R2 sign-in again retains the return path and genuine logout clears protect
   await expect(page.getByText("Session could not be confirmed", { exact: true })).toBeVisible();
   await page.evaluate(() => sessionStorage.setItem("dash:resume-owner:fixture", "private"));
   await page.getByTestId("button-sign-in-again").click();
-  expect(await page.evaluate(() => (window as any).resumeFixture.redirect))
+  await expect.poll(() => page.evaluate(() => (window as any).resumeFixture.redirect))
     .toBe("/sign-in?redirect_url=%2Fsettings%3Ftab%3Dprofile");
   expect(await page.evaluate(() => sessionStorage.getItem("dash:resume-owner:fixture"))).toBeNull();
   await expect(page.getByTestId("protected-settings")).not.toBeVisible();

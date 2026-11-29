@@ -586,12 +586,11 @@ function MobileCaptureView({ sessionId, photos, initialAisle, initialSection, de
           section: nextItem.section,
           notes: nextItem.notes || undefined,
         };
-        const detailParent = activeDetailRef.current;
-        const isDetail = detailParent != null;
-        if (isDetail) {
-          photoPayload.isDetailShot = true;
-          photoPayload.parentPhotoId = detailParent;
-        }
+        // Use the durable claimed capture, never the currently active screen.
+        const isDetail = claimedPhoto.isDetailShot === true;
+        photoPayload.isDetailShot = claimedPhoto.isDetailShot;
+        photoPayload.parentPhotoId = claimedPhoto.parentPhotoId;
+        photoPayload.linkedPinLabel = claimedPhoto.linkedPinLabel;
         const res = await apiRequest("POST", `/api/sessions/${sessionId}/photos`, photoPayload, { signal: abortController.signal });
         const savedPhoto = await res.json();
         assertIdentityUnchanged();
@@ -601,7 +600,12 @@ function MobileCaptureView({ sessionId, photos, initialAisle, initialSection, de
           return;
         }
 
-        if (isDetail) {
+        // A recovered capture must not acquire another pin's review callback.
+        // Reopening an interrupted review is a separate recovery workflow.
+        const canReviewDetail = isDetail &&
+          claimedPhoto.parentPhotoId === activeDetailRef.current &&
+          claimedPhoto.linkedPinLabel === detailFlagContext?.pinLabel;
+        if (canReviewDetail) {
           try {
             try {
               await removeFromQueue(nextItem.queueId, uploadIdentity);
@@ -645,7 +649,7 @@ function MobileCaptureView({ sessionId, photos, initialAisle, initialSection, de
           notes: nextItem.notes,
           aisle: nextItem.aisle,
           section: nextItem.section,
-          isDetailShot: false,
+          isDetailShot: isDetail,
         }]);
         URL.revokeObjectURL(nextItem.blobUrl);
         blobUrlsRef.current.delete(nextItem.blobUrl);
@@ -702,7 +706,7 @@ function MobileCaptureView({ sessionId, photos, initialAisle, initialSection, de
         processingRef.current = false;
       }
     })();
-  }, [uploadQueue, sessionId, identityId, toast, isOnline, scheduleWaitingRetry]);
+  }, [uploadQueue, sessionId, identityId, toast, isOnline, scheduleWaitingRetry, detailFlagContext]);
 
   const retryUpload = useCallback((queueId: string) => {
     setUploadQueue(prev => prev.map(q => q.queueId === queueId ? { ...q, status: "pending" as const, retries: 0 } : q));
@@ -770,6 +774,13 @@ function MobileCaptureView({ sessionId, photos, initialAisle, initialSection, de
     const files = e.target.files;
     if (!files || files.length === 0) return;
     const selectedFiles = Array.from(files);
+    // Snapshot before image preparation yields or navigation changes context.
+    const parentPhotoId = activeDetailRef.current;
+    const detailMetadata = parentPhotoId != null ? {
+      isDetailShot: true,
+      parentPhotoId,
+      linkedPinLabel: detailFlagContext?.pinLabel,
+    } : {};
     if (fileInputRef.current) fileInputRef.current.value = "";
     if (cameraInputRef.current) cameraInputRef.current.value = "";
     let queuedCount = 0;
@@ -818,6 +829,7 @@ function MobileCaptureView({ sessionId, photos, initialAisle, initialSection, de
           notes: item.notes,
           isReceiving: item.aisle.toLowerCase() === "receiving",
           isOnFloor: item.isOnFloor,
+          ...detailMetadata,
           createdAt: Date.now(),
         });
         queuedCount++;

@@ -296,7 +296,6 @@ test.describe("Mobile Flow photo queue @mobile-photo-upload", () => {
     await expect.poll(() => queuedPhotoCount(page)).toBe(1);
     expect(await queuedPhotoNotes(page)).toEqual([editedNote]);
   });
-
   test("rejects failed session readiness without toggling and recovers through Retry @mobile-image-orientation", async ({
     page,
     request,
@@ -1046,6 +1045,8 @@ test.describe("Mobile Flow photo queue @mobile-photo-upload", () => {
     let uploadAttempts = 0;
     const uploadStatuses: number[] = [];
     let registrationAttempts = 0;
+    let successfulUploads = 0;
+    let successfulRegistrations = 0;
     const registrationPayloads: any[] = [];
     context.on("request", (outgoing) => {
       if (outgoing.method() === "POST" && outgoing.url().endsWith("/api/uploads/direct")) {
@@ -1059,15 +1060,21 @@ test.describe("Mobile Flow photo queue @mobile-photo-upload", () => {
         registrationPayloads.push(outgoing.postDataJSON());
       }
     });
-    context.on("response", (incoming) => {
-      if (incoming.request().method() === "POST" && incoming.url().endsWith("/api/uploads/direct")) {
-        uploadStatuses.push(incoming.status());
-      }
-    });
     // The foreground queue and the background drainer may both pick up a
     // restored photo at once; the server's single image slot then answers one
     // of them busy (503), which both consumers wait out and retry by design.
-    const acceptedUploads = () => uploadStatuses.filter(status => status === 200).length;
+    // Authentication/retry requests are not additional successful writes.
+    // Count completed writes as well as asserting persisted identities below.
+    context.on("response", response => {
+      if (response.request().method() !== "POST") return;
+      if (response.url().endsWith("/api/uploads/direct")) {
+        uploadStatuses.push(response.status());
+        if (response.ok()) successfulUploads++;
+      }
+      if (response.url().endsWith(`/api/sessions/${session.id}/photos`) && response.ok()) {
+        successfulRegistrations++;
+      }
+    });
 
     await page.goto(`/session/${session.id}`);
     await enterMobileFlow(page);
@@ -1119,8 +1126,8 @@ test.describe("Mobile Flow photo queue @mobile-photo-upload", () => {
 
     await restoredPage.waitForTimeout(1_000);
     expect(uploadAttempts).toBe(0);
-    await expect.poll(acceptedUploads, { timeout: 30_000 }).toBe(2);
-    await expect.poll(() => registrationAttempts, { timeout: 30_000 }).toBe(2);
+    await expect.poll(() => successfulUploads, { timeout: 30_000 }).toBe(2);
+    await expect.poll(() => successfulRegistrations, { timeout: 30_000 }).toBe(2);
     await expect.poll(() => queuedPhotoCount(restoredPage), { timeout: 20_000 }).toBe(0);
     await expect(restoredPage.locator('[data-testid="upload-queue-status"]')).toBeHidden();
     await restoredPage.locator('[data-testid="button-toggle-mobile"]').click();
@@ -1130,6 +1137,8 @@ test.describe("Mobile Flow photo queue @mobile-photo-upload", () => {
     expect(photosResponse.ok()).toBe(true);
     const photos = await photosResponse.json();
     expect(photos).toHaveLength(2);
+    expect(new Set(photos.map((photo: any) => photo.id)).size).toBe(2);
+    expect(new Set(photos.map((photo: any) => photo.objectStorageKey)).size).toBe(2);
     expect(photos).toEqual(expect.arrayContaining([
       expect.objectContaining({
         mimeType: "image/jpeg",
@@ -1147,13 +1156,15 @@ test.describe("Mobile Flow photo queue @mobile-photo-upload", () => {
       }),
     ]));
     expect(encodedQualities).toEqual([0.65, 0.65]);
-    expect(acceptedUploads()).toBe(2);
     expect(uploadStatuses.length).toBe(uploadAttempts);
     expect(
       uploadStatuses.filter(status => status !== 200),
       "every extra upload attempt was a busy reply that was waited out",
     ).toEqual(uploadStatuses.filter(status => status === 503 || status === 429));
     expect(registrationAttempts).toBe(2);
+    expect(successfulUploads, JSON.stringify({ uploadAttempts, uploadStatuses })).toBe(2);
+    expect(successfulRegistrations).toBe(2);
+    expect(new Set(registrationPayloads.map(payload => payload.registrationKey)).size).toBe(2);
     expect(registrationPayloads).toEqual(expect.arrayContaining([
       expect.objectContaining({ originalFilename: "mobile-source.png", width: 37, height: 23, registrationKey: expect.any(String) }),
       expect.objectContaining({ originalFilename: "mobile-source.jpg", width: 19, height: 31, registrationKey: expect.any(String) }),

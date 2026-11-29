@@ -287,8 +287,10 @@ test("two collaborators overlap Mobile Flow uploads and preserve shared photo an
   // upload at a time, so overlapping requests may get a busy 503 that the
   // client waits out and resends; those attempts are tracked in uploadStatuses.
   const uploadBodies: Buffer[] = [];
+  const rawUploadBodies: Buffer[] = [];
   const uploadStatuses: number[] = [];
-  let uploadsStarted = 0;
+  const uploadActors = new Set<Page>();
+  const successfulUploads = new Map<Page, number>();
   const photoReadCounts = [0, 0];
   const entryReadCounts = [0, 0];
   const watchPhotoReads = (clientPage: Page, index: number) => {
@@ -375,14 +377,20 @@ test("two collaborators overlap Mobile Flow uploads and preserve shared photo an
     ] as const;
 
     for (const { page: clientPage } of photoSpecs) {
+      clientPage.on("response", response => {
+        if (isResponseFor(response, "/api/uploads/direct", "POST") && response.ok()) {
+          successfulUploads.set(clientPage, (successfulUploads.get(clientPage) ?? 0) + 1);
+        }
+      });
       await clientPage.route("**/api/uploads/direct", async route => {
         if (route.request().method() !== "POST") {
           await route.continue();
           return;
         }
         const body = route.request().postDataBuffer() ?? Buffer.alloc(0);
-        uploadsStarted++;
-        if (uploadsStarted === 2) releaseUploads();
+        rawUploadBodies.push(body);
+        uploadActors.add(clientPage);
+        if (uploadActors.size === 2) releaseUploads();
         await bothUploadRequestsReleased;
         await route.continue();
         const upstream = await route.request().response();
@@ -396,8 +404,8 @@ test("two collaborators overlap Mobile Flow uploads and preserve shared photo an
       clientPage.waitForResponse(response => isResponseFor(response, photoRegistrationPath, "POST")));
     const captureActions = Promise.all(photoSpecs.map(async ({ page: clientPage, ...input }) =>
       captureMobilePhoto(clientPage, input)));
-    await expect.poll(() => uploadsStarted, {
-      message: "both direct upload requests must be waiting at the overlap barrier",
+    await expect.poll(() => uploadActors.size, {
+      message: "both distinct clients must reach the direct-upload overlap barrier",
       timeout: 30_000,
     }).toBe(2);
     releaseUploads();
@@ -412,6 +420,10 @@ test("two collaborators overlap Mobile Flow uploads and preserve shared photo an
       "every extra upload attempt was a busy reply that the client waited out",
     ).toEqual(uploadStatuses.filter(status => status === 503 || status === 429));
     expect(uploadBodies.every(body => body.length > 0)).toBe(true);
+    expect(rawUploadBodies.every(body => body.length > 0)).toBe(true);
+    // Failed/authentication retry requests may repeat; successful writes may not.
+    expect(photoSpecs.map(({ page: clientPage }) => successfulUploads.get(clientPage) ?? 0))
+      .toEqual([1, 1]);
 
     const ownerPhotoIds = await readAndSortPhotos(ownerRequest, session.id);
     const collaboratorPhotoIds = await readAndSortPhotos(secondContext.request, session.id);

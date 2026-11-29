@@ -21,6 +21,7 @@ import { useVendorCodes } from "@/hooks/use-vendor-codes";
 import { useEffectiveWireCatalog } from "@/hooks/use-effective-wire-catalog";
 import { SharedWireCatalogStatus } from "@/components/SharedWireCatalogStatus";
 import type { UndoAction } from "@/hooks/use-undo";
+import { orderFlaggedDetailPhotos, flaggedDetailCaption } from "./flaggedDetailPhotos";
 
 interface FlaggedPin {
   id: number;
@@ -46,6 +47,7 @@ interface FlaggedPin {
 
 export interface FlaggedPinDetailContext {
   pinId: number;
+  pinLabel: string;
   flagReason: string | null;
   entryId: number | null;
   existingNotes: string | null;
@@ -1198,17 +1200,17 @@ export default function FlaggedReels({ sessionId, onBack: _onBack, onReshoot, on
                         {pin.photoId && (detailPhotosByParent.get(pin.photoId) || []).length > 0 && (
                           <div className="flex gap-2 mt-2 flex-wrap items-start" data-testid={`detail-photos-desktop-${pin.id}`}>
                             <span className="text-[10px] text-muted-foreground flex items-center gap-1 self-center"><ImageIcon className="h-3 w-3" /> Linked:</span>
-                            {(detailPhotosByParent.get(pin.photoId) || []).map((dp) => (
+                            {orderFlaggedDetailPhotos(detailPhotosByParent.get(pin.photoId) || [], pin.label).map((dp) => (
                               <button
                                 key={dp.id}
                                 type="button"
                                 className="relative w-16 h-16 rounded overflow-hidden border-2 border-blue-400 cursor-pointer hover:border-blue-300 hover:shadow-lg shrink-0 transition-all"
                                 onClick={() => setLinkedPreview({ sessionId, parentId: pin.photoId, photoId: dp.id })}
                                 data-testid={`detail-thumb-desktop-${dp.id}`}
-                                title={`${dp.linkReason || "Detail"} — click to enlarge`}
+                                title={`${flaggedDetailCaption(dp)} — click to enlarge`}
                               >
                                 <img src={photoUrl(dp.objectStorageKey)} alt="detail" className="w-full h-full object-cover" />
-                                <span className="absolute bottom-0 left-0 right-0 bg-blue-600/90 text-white text-[7px] text-center leading-3 py-px truncate px-0.5">{dp.linkReason || "Detail"}</span>
+                                <span className="absolute bottom-0 left-0 right-0 bg-blue-600/90 text-white text-[7px] text-center leading-3 py-px truncate px-0.5">{flaggedDetailCaption(dp)}</span>
                               </button>
                             ))}
                           </div>
@@ -1237,6 +1239,7 @@ export default function FlaggedReels({ sessionId, onBack: _onBack, onReshoot, on
                               className="w-full"
                               onClick={() => onReshoot(group.photoAisle || "", group.photoSection || "", group.photoId, {
                                 pinId: pin.id,
+                                pinLabel: pin.label,
                                 flagReason: pin.flagReason,
                                 entryId: pin.entryId,
                                 existingNotes: pin.entryNotes || null,
@@ -1478,17 +1481,17 @@ export default function FlaggedReels({ sessionId, onBack: _onBack, onReshoot, on
                           <p className="w-full text-[10px] text-muted-foreground flex items-center gap-1">
                             <ImageIcon className="h-3 w-3" /> Linked photos — tap to enlarge:
                           </p>
-                          {(detailPhotosByParent.get(pin.photoId) || []).map((dp) => (
+                          {orderFlaggedDetailPhotos(detailPhotosByParent.get(pin.photoId) || [], pin.label).map((dp) => (
                             <button
                               key={dp.id}
                               type="button"
                               className="relative w-16 h-16 rounded overflow-hidden border-2 border-blue-400 cursor-pointer active:border-blue-300 shrink-0"
                               onClick={() => setLinkedPreview({ sessionId, parentId: pin.photoId, photoId: dp.id })}
                               data-testid={`detail-thumb-mobile-${dp.id}`}
-                              title={`${dp.linkReason || "Detail"} — tap to enlarge`}
+                              title={`${flaggedDetailCaption(dp)} — tap to enlarge`}
                             >
                               <img src={photoUrl(dp.objectStorageKey)} alt="detail" className="w-full h-full object-cover" />
-                              <span className="absolute bottom-0 left-0 right-0 bg-blue-600/90 text-white text-[7px] text-center leading-3 py-px truncate px-0.5">{dp.linkReason || "Detail"}</span>
+                              <span className="absolute bottom-0 left-0 right-0 bg-blue-600/90 text-white text-[7px] text-center leading-3 py-px truncate px-0.5">{flaggedDetailCaption(dp)}</span>
                             </button>
                           ))}
                         </div>
@@ -1525,6 +1528,7 @@ export default function FlaggedReels({ sessionId, onBack: _onBack, onReshoot, on
                               className="w-full"
                               onClick={() => onReshoot(group.photoAisle || "", group.photoSection || "", group.photoId, {
                                 pinId: pin.id,
+                                pinLabel: pin.label,
                                 flagReason: pin.flagReason,
                                 entryId: pin.entryId,
                                 existingNotes: pin.entryNotes || null,
