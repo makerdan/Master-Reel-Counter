@@ -1,5 +1,81 @@
 # Review linked photo thumbnails — delivery handoff
 
+## Current successor delivery — Task 1305
+
+**Disposition: PASS.** The complete admitted `test-heavy` workload passed on
+2026-11-29. The earlier failure below is retained as historical evidence, not
+relabelled as success.
+
+- Fresh admission: `ec2e612f-5b2e-495c-b47e-66e21f6bcdb3`, revision 1,
+  stable claim `native-1305-review-linked-photo-thumbnails`.
+- Plan SHA-256: `b7c052708543074230a5cdc6a6dc3a71ea284cf7ea6fb31fe1579f3cc2312c93`.
+- Unified full contract: `93b7acdb815b3a486751ee9999db60e0b50204982ba2ebcee0af24f793b9f525`;
+  Regression Guard full contract:
+  `1e19c766f4eb453d7a123df93a10ea43925dc520a10f6fa078b9143d1d2bf4a3`.
+- `gate:new` provisioned the new identity; `gate:guard --tier test-heavy`
+  returned `ADMITTED` before dispatch. No old identity or sealed plan was reused.
+- Baseline catalog: schema version 1, zero records; no ignored or owned baseline.
+- Checkout reconciliation found the valid Review implementation, fixture and
+  three authenticated Review cases already present. The `0033` declaration
+  already matched journal order exactly:
+  `0033_add_storage_cleanup_retries`, then
+  `0033_reliable_profile_image_cleanup`. Consequently no application, test,
+  migration SQL, journal entry, schema, workload or database repair was made.
+- Proportionality decision: retain the existing focused linked-photo and viewer
+  components; no additional framework or general Review refactor was needed.
+- Independent verification: **not selected**. Authenticated browser execution
+  is executor validation, not a separate verification claim.
+
+### Current requirement-to-delivery map
+
+| Label | Delivered cases and assertions | Observed result |
+| --- | --- | --- |
+| R1 | `tests/review-tab.spec.ts` — **R1 R2 exact linked evidence keeps overview and accessible independent previews** with `tests/review-linked-photo-fixtures.ts`: persisted overview pin for a detail-source entry; seven distinct linked photos; exact ordered IDs and image URLs, timestamp/ID tie break, nonmatching exclusions, reload, and overview canvas pixels. | Passed in the full browser step, Chromium, first attempt. |
+| R2 | Same desktop case: hidden before reveal, correct enlarged image for every thumbnail, actual rendered zoom, keyboard open/close, focus containment/return, retained main zoom/pan, remote unlink and entry-deletion reset. **R2 R3 narrow themed thumbnails isolate image failures and persist verdicts**: 390px viewport, horizontal scroll, 40px images and at-least-44px controls, both themes, failed thumbnail/preview isolated from other images and actions. The retained implementation also bounds preview zoom to 1–12 and applies an 8-second loading deadline independently to each image. | Both cases passed in the full browser step. HTTP failure was exercised; the separate stall deadline and extreme gesture bounds were assessed in source, not claimed as separately executed browser cases. |
+| R3 | Narrow case: Approve and Flag through Review, reload and reread persisted API responses, unchanged approval after preview, progress/counter, no-link overview and no-photo fallbacks. **reviewer position is restored after hard reload**: same counter after reload. Existing assignment, resolved-flag exclusion and timers were not edited. | All three Review cases passed, none skipped or retried. |
+| R4 | Full-tier `schema-check` invokes `scripts/validate-schema.mjs` against the live journal and enforces exact duplicate-group membership and order. | Passed: 37 journal-ordered migrations and four explicit same-prefix groups. No migration execution or SQL edit. |
+
+### Full bound run and target
+
+```sh
+TASK_ID=ec2e612f-5b2e-495c-b47e-66e21f6bcdb3 \
+TASK_PLAN_FILE=.local/tasks/ec2e612f-5b2e-495c-b47e-66e21f6bcdb3.md \
+npm run gate:run -- --tier test-heavy
+```
+
+- Run `0a47d36e-b2f7-47fe-be78-19095cd14b62`: **PASS**, all 19 steps
+  passed, none unreached; cleanup confirmed, no timeout or interruption.
+  Started `2026-11-29T03:23:38.927Z`, finished `2026-11-29T03:46:37.904Z`.
+- Current registered workload: `docs/validation/manifest.json`, 2,040,000ms
+  total budget; workload SHA-256
+  `2e719de508c6cb6ecb2776ba0a18be40f2243ec75132ccd358eca3ab0da13840`.
+  This preserves the current workload rather than restoring the older audit
+  step or older timeout mentioned in the historical report.
+- Tested HEAD: `9f7ef00f5f1140a2f06ae927cccb0e9577e93dd7`.
+  Before/after files SHA-256 both:
+  `9bf10f6111d713c47fc557fa34c44fdd369c55c636eda28ff4cc4248d13b9ba2`.
+- Browser report: **227 passed, 2 skipped, 0 unexpected failures, 0 flaky**.
+  Those two existing skips are not counted as passes. All three Review cases
+  executed successfully. Local projects were Chromium and mobile Chromium;
+  the narrow Review case runs in Chromium with a phone-sized viewport.
+  No local WebKit or full cross-engine matrix claim is made.
+- Immutable run evidence:
+  `docs/validation/unified-registry-v2/objects/db/db1263c6849c47b241b7ec35d3a387318dfc54c1be3c70cf87385ab7d69d9472.json`.
+  It records all step commands, outcomes, output hashes, target and cleanup.
+  Reporter details were inspected in `test-results/failure-gate/playwright.json`;
+  that generated report is not a new source deliverable.
+- A final signed-out preview loaded normally. It does not show protected
+  Review; protected Review was exercised by the authenticated cases above.
+  This result-only handoff update does not claim a new application run or
+  invalidate unchanged application evidence.
+
+## Historical predecessor delivery — Task 1254
+
+The remaining sections describe the predecessor's scope and results at that
+time. Statements that it remained incomplete or needed a journal correction
+are historical; the successor's reconciliation and full PASS above supersede
+that delivery disposition without altering its recorded failure.
+
 ## Governing scope and revision
 
 - Approved scope: Task 1254, existing Master Reel Counter Review only; keep overview crop, reveal-gated very small explicit linked-detail thumbnails and independent zoomable enlargement.
