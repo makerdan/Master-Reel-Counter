@@ -1,0 +1,32 @@
+{
+  "claim": "photo-upload-window-guard-follow-up",
+  "title": "Catch upload limits that fail to reset",
+  "scope": "UNADMITTED_NATIVE_DRAFT. Pure server regression tests for the existing resourceRateLimiter, not a policy change. The current investigation fixture verifies 30 successful requests, the next 429, shared socket-IP/PDF scope and relative retry headers, but does not exercise real window expiry or accounting for rejected/failed handlers. Extend its isolated loopback fixture using the actual source policy and installed express-rate-limit MemoryStore with a deterministic clock. Prove rejected/failed downstream requests consume the existing budget, repeated 429s do not slide its deadline, and a new window admits requests at the boundary. Check Retry-After and draft-6 RateLimit-Reset as relative seconds, not epoch times. Never generate production load or use real accounts, images, storage, databases or pending queues. Do not change middleware options, auth, proxy trust, tier definitions or application behavior. First execution action: canonical preflight, inspect/reuse stable claim with gate:new, seal one tier and gate:guard before workloads or edits. Proposal is not admission.",
+  "tier": "test-standard",
+  "why": "The unit-tests step runs server/__tests__/routes.test.ts, covering the isolated HTTP middleware and deterministic clock without a browser.",
+  "coverage": "docs/validation/manifest.json tiers.test-standard unit-tests invokes npm run test:unit including server/__tests__/routes.test.ts. After admission use TASK_ID and TASK_PLAN_FILE with npm run gate:run -- --tier test-standard. Focused diagnostics supplement the complete bound tier.",
+  "approval": {
+    "reference": "Unadmitted follow-up proposal, not approval",
+    "direction": "Ordinary approval must be checked by the executing Agent.",
+    "applicability": "Pure isolated server tests only; no product, policy, gate or production changes."
+  },
+  "ignoredBaselines": [],
+  "ownedBaselines": [],
+  "assertions": [
+    {
+      "requirement": "R1 Preserve abuse accounting",
+      "check": "In an isolated actual-policy fixture, a mixture of downstream rejected and failed requests consumes the same 30-request budget and the next request returns 429 without reaching its handler."
+    },
+    {
+      "requirement": "R2 Preserve a bounded non-sliding reset",
+      "check": "At controlled times before and at the actual 900-second reset, repeated 429s leave the deadline unchanged, relative Retry-After decreases, and the first eligible request in the new window is admitted with a replenished budget."
+    }
+  ],
+  "regression": {
+    "form": "self",
+    "material": false,
+    "rationale": "Pure tests for unchanged limiter accounting and expiry; no separate application or harness behavior change.",
+    "testLocation": "server/__tests__/routes.test.ts upload limiter investigation fixture and window/accounting cases",
+    "assertion": "Failed requests count toward the actual source-policy limit, throttled requests do not extend the reset, retry headers decrease, and the boundary request is admitted after reset."
+  }
+}

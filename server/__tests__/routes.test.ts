@@ -25,6 +25,63 @@ import { diagnosePhotoStorageTimeouts } from "./photo-storage-timeout-diagnosis.
 test("photo storage timeout diagnosis with isolated route and internal reads", { timeout: 45000 },
   diagnosePhotoStorageTimeouts);
 
+test("upload limiter investigation records shared IP budget and retry headers", async (t) => {
+  // Evaluate only the unchanged limiter declaration, not the application or DB.
+  const { rateLimit } = await import("express-rate-limit");
+  const source = readFileSync("server/routes.ts", "utf8");
+  const declaration = source.match(/const resourceRateLimiter = (rateLimit\(\{[\s\S]*?\n\}\));/);
+  assert.ok(declaration, "locate the actual source policy rather than duplicate it");
+  const limiter = new Function("rateLimit", "process", `return ${declaration[1]}`)(
+    rateLimit, { env: { NODE_ENV: "production" } },
+  );
+  const app = express(); // Same default trust proxy=false as server/index.ts.
+  app.use((req: any, _res, next) => {
+    req.user = { claims: { sub: req.get("x-fixture-account") || "fixture-a" } };
+    next();
+  });
+  app.all(["/api/uploads/direct", "/api/sessions/1/export/pdf"], limiter,
+    (_req, res) => res.json({ fixtureOnly: true }));
+  const server = app.listen(0, "127.0.0.1");
+  await new Promise<void>(resolve => server.once("listening", resolve));
+  const address = server.address() as import("node:net").AddressInfo;
+  const base = `http://127.0.0.1:${address.port}`;
+  t.after(async () => {
+    server.closeAllConnections();
+    await new Promise<void>((resolve, reject) => server.close(err => err ? reject(err) : resolve()));
+  });
+  for (let i = 0; i < 30; i++) {
+    const response = await fetch(`${base}/api/uploads/direct`, {
+      method: "POST", signal: AbortSignal.timeout(3000),
+      headers: { "x-fixture-account": i % 2 ? "fixture-b" : "fixture-a", "x-replit-e2e": "1" },
+    });
+    assert.equal(response.status, 200);
+    await response.arrayBuffer();
+  }
+  const blocked = await fetch(`${base}/api/uploads/direct`, {
+    method: "POST", signal: AbortSignal.timeout(3000),
+  });
+  assert.equal(blocked.status, 429);
+  assert.equal(blocked.headers.get("ratelimit-limit"), "30");
+  assert.equal(blocked.headers.get("ratelimit-remaining"), "0");
+  assert.equal(blocked.headers.get("ratelimit-policy"), "30;w=900");
+  const retryAfter = Number(blocked.headers.get("retry-after"));
+  assert.ok(retryAfter > 0 && retryAfter <= 900);
+  assert.equal(Number(blocked.headers.get("ratelimit-reset")), retryAfter,
+    "express-rate-limit 8 draft-6 reset is a relative number of seconds");
+  assert.equal(blocked.headers.get("x-ratelimit-limit"), null);
+  assert.deepEqual(await blocked.json(), { message: "Too many requests, please try again later." });
+  const pdf = await fetch(`${base}/api/sessions/1/export/pdf`, {
+    signal: AbortSignal.timeout(3000),
+    headers: { "x-fixture-account": "fixture-c" },
+  });
+  assert.equal(pdf.status, 429, "a third account and the PDF route share the socket-IP bucket");
+  await pdf.arrayBuffer();
+  console.log("UPLOAD_LIMIT_DIAGNOSTIC", JSON.stringify({
+    limit: 30, windowSeconds: 900, retryAfterSeconds: retryAfter,
+    sharedAccounts: true, sharedPdfRoute: true, productionE2eBypass: false,
+  }));
+});
+
 test("committed pin metadata/count-only edits omit rounded footage; explicit edits retain null and zero", () => {
   for (const total of [101, 100, null, 0]) {
     for (const count of [1, 2, 3]) {

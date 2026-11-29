@@ -296,6 +296,84 @@ test.describe("Mobile Flow photo queue @mobile-photo-upload", () => {
     await expect.poll(() => queuedPhotoCount(page)).toBe(1);
     expect(await queuedPhotoNotes(page)).toEqual([editedNote]);
   });
+
+  test("records controlled 429 timing and retained photo identity @mobile-image-orientation", async ({
+    page, context, request, cleanupIds,
+  }, testInfo) => {
+    const session = await createSessionViaApi(request, `Upload throttle diagnostic ${Date.now()}`);
+    cleanupIds.push(session.id);
+    let allowRecovery = false;
+    const attempts: number[] = [];
+    const registrations: string[] = [];
+    await context.route("**/api/uploads/direct", async route => {
+      attempts.push(Date.now());
+      if (allowRecovery) return route.continue();
+      await route.fulfill({
+        status: 429,
+        contentType: "application/json",
+        headers: {
+          "Retry-After": "120",
+          "RateLimit-Limit": "30",
+          "RateLimit-Remaining": "0",
+          "RateLimit-Reset": "120",
+          "RateLimit-Policy": "30;w=900",
+        },
+        body: JSON.stringify({ message: "Too many requests, please try again later." }),
+      });
+    });
+    context.on("request", outgoing => {
+      if (outgoing.method() === "POST"
+        && new URL(outgoing.url()).pathname === `/api/sessions/${session.id}/photos`) {
+        registrations.push(outgoing.postDataJSON().registrationKey);
+      }
+    });
+    const snapshot = () => page.evaluate(async () => {
+      const moduleUrl = "/src/lib/offlineQueue.ts";
+      const { getQueuedPhotos } = await import(/* @vite-ignore */ moduleUrl);
+      const items = await getQueuedPhotos();
+      return Promise.all(items.map(async (item: { id: string; registrationKey: string; blob: Blob; uploadedObjectPath?: string }) => ({
+        id: item.id,
+        registrationKey: item.registrationKey,
+        bytes: Array.from(new Uint8Array(await item.blob.arrayBuffer())),
+        uploadedObjectPath: item.uploadedObjectPath ?? null,
+      })));
+    });
+    await page.goto(`/session/${session.id}`);
+    await enterMobileFlow(page);
+    await context.setOffline(true);
+    const jpeg = await sharp({
+      create: { width: 17, height: 13, channels: 3, background: "#5078c8" },
+    }).jpeg().toBuffer();
+    await page.getByTestId("input-mobile-file").setInputFiles({
+      name: "throttle-diagnostic.jpg", mimeType: "image/jpeg", buffer: jpeg,
+    });
+    await expect.poll(() => queuedPhotoCount(page)).toBe(1);
+    const before = await snapshot();
+    expect(before[0].bytes.length).toBeGreaterThan(0);
+    await context.setOffline(false);
+    await expect.poll(() => attempts.length, { timeout: 20_000 }).toBeGreaterThanOrEqual(2);
+    const elapsed = attempts[1] - attempts[0];
+    expect(elapsed).toBeLessThan(120_000);
+    expect(registrations).toEqual([]);
+    expect(await snapshot()).toEqual(before);
+    await testInfo.attach("controlled-429-observation", {
+      contentType: "application/json",
+      body: JSON.stringify({
+        injectedRetryAfterSeconds: 120, elapsedBetweenFirstAttemptsMs: elapsed,
+        attemptsBeforeRecovery: attempts.length, queueBytesAndIdentityRetained: true,
+        registrationBeforeUpload: false,
+      }),
+    });
+    allowRecovery = true;
+    // A reconnect is an explicit isolated-fixture recovery trigger, not a
+    // production retry or an assertion that automatic cooldown handling exists.
+    await page.evaluate(() => window.dispatchEvent(new Event("online")));
+    await expect.poll(() => queuedPhotoCount(page), { timeout: 20_000 }).toBe(0);
+    expect(new Set(registrations)).toEqual(new Set([before[0].registrationKey]));
+    const photos = await request.get(`/api/sessions/${session.id}/photos`);
+    expect(photos.ok()).toBe(true);
+    expect(await photos.json()).toHaveLength(1);
+  });
   test("rejects failed session readiness without toggling and recovers through Retry @mobile-image-orientation", async ({
     page,
     request,

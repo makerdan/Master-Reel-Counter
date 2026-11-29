@@ -1,0 +1,33 @@
+{
+  "claim": "photo-upload-cooldown-follow-up",
+  "title": "Respect upload cooldowns without losing queued photos",
+  "scope": "UNADMITTED_NATIVE_DRAFT. Repair the verified client cooldown defect only: MobileCaptureView discards a direct-upload 429 response and retries after short backoffs; useNetworkStatus retries queued photos on its five-second sweep without observing Retry-After. The admitted controlled phone diagnostic in docs/validation/photo-upload-rate-limits-handoff.md passed while observing another upload before a supplied 120-second cooldown, unchanged queued bytes/key and one eventual photo. Preserve this evidence; update the diagnostic into a detecting repair assertion. Share a durable owner-scoped not-before deadline across foreground/background photo consumers, reconnects and reloads; honor valid Retry-After delta seconds or HTTP dates, provide bounded handling for missing/invalid guidance and actionable waiting UI. Preserve bytes, registration key, uploaded object path, atomic claims, auth isolation and single registration. No server limit increase/removal, proxy/auth changes, production uploads, original device queue access, Test 003 recovery or entry-recovery timer changes. First execution action: canonical preflight, inspect/reuse a stable claim with gate:new, seal one intended tier and gate:guard before edits or workloads. Assignment approval must cover this material repair; this proposal is not admission.",
+  "tier": "test-heavy",
+  "why": "Only this tier exercises the real Mobile Flow durable browser queue and both upload consumers.",
+  "coverage": "docs/validation/manifest.json tiers.test-heavy browser-tests via scripts/run-browser-tests.mjs includes tests/mobile-photo-upload.spec.ts; unit-tests also runs. After supported admission use TASK_ID and TASK_PLAN_FILE with npm run gate:run -- --tier test-heavy. Supervised focused diagnostics do not replace the full bound workload.",
+  "approval": {
+    "reference": "Unadmitted follow-up proposal, not approval",
+    "direction": "Ordinary approval must be checked by the executing Agent.",
+    "applicability": "Only the described frontend photo cooldown repair; no production or gate maintenance authority."
+  },
+  "ignoredBaselines": [],
+  "ownedBaselines": [],
+  "assertions": [
+    {
+      "requirement": "R1 Honor a shared durable photo cooldown",
+      "check": "Controlled 429 with Retry-After=120: no additional direct-upload request before the deadline through either consumer, reconnect or reload; both delta and HTTP-date forms, missing/invalid guidance bounded."
+    },
+    {
+      "requirement": "R2 Preserve and recover one photo",
+      "check": "During cooldown queue bytes/key/path stay identical; waiting UI states when retry is allowed; after expiry recover exactly one registered photo with original registration key. Preserve owner isolation and claims."
+    }
+  ],
+  "regression": {
+    "form": "normal",
+    "material": true,
+    "rationale": "Changes existing photo retry, persistence and recovery behavior; the verified premature retry must not recur.",
+    "covers": "A direct-upload 429 must not cause foreground/background retries before the advertised cooldown, including reconnect/reload, or lose the retained photo identity.",
+    "testLocation": "tests/mobile-photo-upload.spec.ts controlled 429 timing and retained photo identity case",
+    "assertion": "Advance a controlled clock to just before/at expiry, asserting zero premature requests across both drainers and reload, unchanged queue bytes/key/path, visible waiting guidance and one eventual photo."
+  }
+}
