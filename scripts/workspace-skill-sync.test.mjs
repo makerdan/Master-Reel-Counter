@@ -248,11 +248,12 @@ test("all unrelated scripts, validation order/budgets and private-state ignore b
   // Exact authorized deltas: four retired aliases, the retained gate:migrate-storage
   // alias, approved test-heavy timeout increase, and merged migration-validation
   // aliases/steps, plus moving npm audit out of test-heavy into its dedicated
-   // workflow, and the owner-approved 34-minute heavy budget. Other scripts,
-   // workloads, budgets and ignore rules remain protected.
+   // workflow, the owner-approved 34-minute heavy budget, and registration of
+   // the deterministic uploadBackoff unit test. Other scripts, workloads,
+   // budgets and ignore rules remain protected.
   // Future policy amendments must update these assertions.
   assert.equal(sha(JSON.stringify(JSON.parse(readFileSync("package.json")).scripts)),
-    "ed4c4c4f4be51b6f61426cdb0615e342eec02aee51f57daf40ca333a7dd53ce5");
+    "a97870b1451735b06bd609c7894cbef2a5bb3f74b55e57c70392f9627a0ad8ec");
   const scripts = JSON.parse(readFileSync("package.json")).scripts;
   assert.equal(scripts["test:migration-contract"], "node --test scripts/__tests__/migration-contract.test.mjs");
   assert.equal(scripts["test:release-schema-contract"], "node --test scripts/__tests__/release-schema-preflight.test.mjs");
