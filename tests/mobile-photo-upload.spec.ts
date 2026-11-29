@@ -1044,6 +1044,7 @@ test.describe("Mobile Flow photo queue @mobile-photo-upload", () => {
     });
 
     let uploadAttempts = 0;
+    const uploadStatuses: number[] = [];
     let registrationAttempts = 0;
     const registrationPayloads: any[] = [];
     context.on("request", (outgoing) => {
@@ -1058,6 +1059,15 @@ test.describe("Mobile Flow photo queue @mobile-photo-upload", () => {
         registrationPayloads.push(outgoing.postDataJSON());
       }
     });
+    context.on("response", (incoming) => {
+      if (incoming.request().method() === "POST" && incoming.url().endsWith("/api/uploads/direct")) {
+        uploadStatuses.push(incoming.status());
+      }
+    });
+    // The foreground queue and the background drainer may both pick up a
+    // restored photo at once; the server's single image slot then answers one
+    // of them busy (503), which both consumers wait out and retry by design.
+    const acceptedUploads = () => uploadStatuses.filter(status => status === 200).length;
 
     await page.goto(`/session/${session.id}`);
     await enterMobileFlow(page);
@@ -1109,8 +1119,8 @@ test.describe("Mobile Flow photo queue @mobile-photo-upload", () => {
 
     await restoredPage.waitForTimeout(1_000);
     expect(uploadAttempts).toBe(0);
-    await expect.poll(() => uploadAttempts, { timeout: 20_000 }).toBe(2);
-    await expect.poll(() => registrationAttempts, { timeout: 20_000 }).toBe(2);
+    await expect.poll(acceptedUploads, { timeout: 30_000 }).toBe(2);
+    await expect.poll(() => registrationAttempts, { timeout: 30_000 }).toBe(2);
     await expect.poll(() => queuedPhotoCount(restoredPage), { timeout: 20_000 }).toBe(0);
     await expect(restoredPage.locator('[data-testid="upload-queue-status"]')).toBeHidden();
     await restoredPage.locator('[data-testid="button-toggle-mobile"]').click();
@@ -1137,7 +1147,12 @@ test.describe("Mobile Flow photo queue @mobile-photo-upload", () => {
       }),
     ]));
     expect(encodedQualities).toEqual([0.65, 0.65]);
-    expect(uploadAttempts).toBe(2);
+    expect(acceptedUploads()).toBe(2);
+    expect(uploadStatuses.length).toBe(uploadAttempts);
+    expect(
+      uploadStatuses.filter(status => status !== 200),
+      "every extra upload attempt was a busy reply that was waited out",
+    ).toEqual(uploadStatuses.filter(status => status === 503 || status === 429));
     expect(registrationAttempts).toBe(2);
     expect(registrationPayloads).toEqual(expect.arrayContaining([
       expect.objectContaining({ originalFilename: "mobile-source.png", width: 37, height: 23, registrationKey: expect.any(String) }),
@@ -1250,6 +1265,135 @@ test.describe("Mobile Flow photo queue @mobile-photo-upload", () => {
     const photosResponse = await request.get(`/api/sessions/${session.id}/photos`);
     expect(photosResponse.ok()).toBe(true);
     expect(await photosResponse.json()).toHaveLength(1);
+  });
+
+  test("waits out busy and rate-limited upload replies without failing or duplicating the photo", async ({
+    page,
+    context,
+    request,
+    cleanupIds,
+  }) => {
+    test.setTimeout(120_000);
+    const session = await createSessionViaApi(request, `Busy Upload Wait ${Date.now()}`);
+    cleanupIds.push(session.id);
+    const advertisedWaitMs = 3_000;
+    const busyReplies = 4;
+    const uploadAttemptTimes: number[] = [];
+    const registrationKeys: string[] = [];
+
+    await context.route("**/api/uploads/direct", async route => {
+      if (route.request().method() !== "POST") {
+        await route.continue();
+        return;
+      }
+      uploadAttemptTimes.push(Date.now());
+      const attempt = uploadAttemptTimes.length;
+      if (attempt <= busyReplies) {
+        // First reply advertises Retry-After; later ones mix a 429 and plain busy 503s.
+        await route.fulfill({
+          status: attempt === 3 ? 429 : 503,
+          contentType: "application/json",
+          headers: attempt === 1 ? { "Retry-After": String(advertisedWaitMs / 1000) } : {},
+          body: JSON.stringify({ message: "Image uploads are busy. Please retry shortly." }),
+        });
+        return;
+      }
+      await route.continue();
+    });
+    await context.route(`**/api/sessions/${session.id}/photos`, async route => {
+      if (route.request().method() === "POST") {
+        registrationKeys.push(route.request().postDataJSON().registrationKey);
+      }
+      await route.continue();
+    });
+
+    await page.goto(`/session/${session.id}`);
+    await enterMobileFlow(page);
+    await page.evaluate(() => {
+      const seen: string[] = [];
+      (window as any).__uploadFailureSignals = seen;
+      const inspect = () => {
+        const text = document.body.innerText;
+        if (/Upload failed|after 3 attempts/i.test(text)) seen.push(text.match(/.*(Upload failed|after 3 attempts).*/i)?.[0] ?? "toast");
+        if (document.querySelector('[data-testid^="upload-retrying-"], [data-testid^="upload-failed-"], [data-testid^="button-retry-"]')) {
+          seen.push("failed-retry UI");
+        }
+      };
+      new MutationObserver(inspect).observe(document.body, { childList: true, subtree: true, characterData: true });
+    });
+    await page.locator('[data-testid="input-mobile-aisle"]').fill("B");
+    const jpeg = await sharp({
+      create: { width: 19, height: 11, channels: 3, background: { r: 150, g: 90, b: 40 } },
+    }).jpeg().toBuffer();
+    await page.locator('[data-testid="input-mobile-file"]').setInputFiles({
+      name: "busy.jpg",
+      mimeType: "image/jpeg",
+      buffer: jpeg,
+    });
+
+    await expect.poll(() => uploadAttemptTimes.length, { timeout: 15_000 }).toBeGreaterThanOrEqual(1);
+    await expect(page.locator('[data-testid="upload-waiting-status"]')).toBeVisible();
+    const persistedKeys = await queuedRegistrationKeys(page);
+    expect(persistedKeys).toHaveLength(1);
+
+    await expect.poll(() => queuedPhotoCount(page), { timeout: 90_000 }).toBe(0);
+    expect(uploadAttemptTimes.length).toBe(busyReplies + 1);
+    expect(
+      uploadAttemptTimes[1] - uploadAttemptTimes[0],
+      "the retry waits for the advertised Retry-After",
+    ).toBeGreaterThanOrEqual(advertisedWaitMs - 100);
+    for (let i = 2; i < uploadAttemptTimes.length; i++) {
+      expect(uploadAttemptTimes[i] - uploadAttemptTimes[i - 1], `wait before attempt ${i + 1}`).toBeGreaterThanOrEqual(400);
+    }
+    expect(registrationKeys).toEqual([persistedKeys[0]]);
+    expect(await page.evaluate(() => (window as any).__uploadFailureSignals)).toEqual([]);
+    const photosResponse = await request.get(`/api/sessions/${session.id}/photos`);
+    expect(photosResponse.ok()).toBe(true);
+    expect(await photosResponse.json()).toHaveLength(1);
+  });
+
+  test("icon-only discard button still requires confirmation before deleting queued photos", async ({
+    page,
+    context,
+    request,
+    cleanupIds,
+  }) => {
+    const session = await createSessionViaApi(request, `Discard Icon ${Date.now()}`);
+    cleanupIds.push(session.id);
+    await page.goto(`/session/${session.id}`);
+    await enterMobileFlow(page);
+    await page.locator('[data-testid="input-mobile-aisle"]').fill("C");
+    const jpeg = await sharp({
+      create: { width: 15, height: 9, channels: 3, background: { r: 20, g: 160, b: 90 } },
+    }).jpeg().toBuffer();
+    await context.setOffline(true);
+    try {
+      await page.locator('[data-testid="input-mobile-file"]').setInputFiles({
+        name: "discard.jpg",
+        mimeType: "image/jpeg",
+        buffer: jpeg,
+      });
+      await expect.poll(() => queuedPhotoCount(page)).toBe(1);
+
+      const discard = page.getByRole("button", { name: "Discard all queued photos", exact: true });
+      await expect(discard).toBeVisible();
+      await expect(discard).toHaveAttribute("data-testid", "button-discard-all-queued");
+      expect((await discard.innerText()).trim()).toBe("");
+      await expect(discard.locator("svg")).toHaveCount(1);
+      const box = await discard.boundingBox();
+      expect(box?.width ?? 0).toBeGreaterThanOrEqual(44);
+      expect(box?.height ?? 0).toBeGreaterThanOrEqual(44);
+
+      await discard.click();
+      const dialog = page.getByRole("alertdialog");
+      await expect(dialog.getByText("Discard all queued photos?", { exact: true })).toBeVisible();
+      await page.locator('[data-testid="button-discard-cancel"]').click();
+      await expect(dialog).toBeHidden();
+      expect(await queuedPhotoCount(page)).toBe(1);
+      await expect(discard).toBeVisible();
+    } finally {
+      await context.setOffline(false);
+    }
   });
 
   test("does not retain stale items while an online multi-file selection is still preparing", async ({

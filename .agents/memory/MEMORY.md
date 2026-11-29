@@ -92,3 +92,4 @@
 - [Package firewall blocks audit-clean versions](package-firewall-blocks.md) — clean installs can 403 on a version npm audit accepts; bump same-major patch in every lockfile.
 - [Nested artifact install drift](nested-artifact-install-drift.md) — after merges, artifact node_modules can lag their own lockfile; npm ci there before blaming dependency tests.
 - [Gate lost-supervisor recovery](gate-lost-supervisor-recovery.md) — env markers don't prove containment; run long tiers in background so the shell limit can't kill supervisors.
+- [Photo upload busy waits](photo-upload-busy-waits.md) — two upload consumers race for the single image slot; count accepted uploads, treat 503/429 as persisted waits.

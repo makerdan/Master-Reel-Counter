@@ -34,6 +34,13 @@ export interface QueuedPhoto {
   inFlight?: boolean;
   claimedAt?: number;
   uploadedObjectPath?: string;
+  /**
+   * Epoch ms before which no consumer may claim this photo. Set when the
+   * server answered a direct upload with a temporary busy/429 reply.
+   */
+  retryNotBefore?: number;
+  /** Consecutive busy/429 waits, used for the capped backoff step. */
+  uploadWaitCount?: number;
 }
 
 export interface QueuedEntry {
@@ -363,7 +370,10 @@ export async function claimPhotoInFlight(id: string, expectedOwner?: string): Pr
     req.onsuccess = () => {
       const item = req.result as QueuedPhoto | undefined;
       if (!item || item.inFlight || (expectedOwner && item.userId !== expectedOwner)) return;
-      store.put({ ...item, inFlight: true, claimedAt: Date.now() });
+      // A photo waiting out a busy/429 reply is not eligible until its wait ends.
+      const now = Date.now();
+      if (isPhotoWaiting(item, now)) return;
+      store.put({ ...item, inFlight: true, claimedAt: now });
       claimed = true;
     };
     tx.oncomplete = () => resolve(claimed);
@@ -424,6 +434,31 @@ async function patchEntryRecord(id: string, patch: Partial<QueuedEntry>, expecte
 
 export async function clearPhotoInFlight(id: string, expectedOwner?: string): Promise<void> {
   return patchPhotoRecord(id, { inFlight: false }, expectedOwner);
+}
+
+/**
+ * Releases the caller's claim and records when the photo may next be tried.
+ * The bytes, registration key and any uploaded object path are untouched.
+ */
+export async function deferPhotoUpload(
+  id: string,
+  retryNotBefore: number,
+  uploadWaitCount: number,
+  expectedOwner?: string,
+): Promise<void> {
+  return patchPhotoRecord(id, { inFlight: false, claimedAt: undefined, retryNotBefore, uploadWaitCount }, expectedOwner);
+}
+
+// Any persisted wait further out than this (for example after the device clock
+// moved backwards) is ignored so a photo can never be parked indefinitely.
+export const PHOTO_WAIT_MAX_HORIZON_MS = 6 * 60 * 1000;
+
+/** True while a persisted busy/429 wait has not yet elapsed. */
+export function isPhotoWaiting(item: Pick<QueuedPhoto, "retryNotBefore">, now = Date.now()): boolean {
+  return typeof item.retryNotBefore === "number"
+    && Number.isFinite(item.retryNotBefore)
+    && item.retryNotBefore > now
+    && item.retryNotBefore - now <= PHOTO_WAIT_MAX_HORIZON_MS;
 }
 
 export async function clearEntryInFlight(id: string, expectedOwner?: string): Promise<void> {

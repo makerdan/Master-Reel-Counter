@@ -661,6 +661,9 @@ async function getEncryptionKey(userId: string): Promise<Buffer | null> {
   return unwrapKey(settings.encryptionKey, kek);
 }
 
+// Per-IP limit for expensive PDF export work. Direct photo uploads are
+// intentionally not limited here: their memory is bounded by the one-at-a-time
+// image admission slot, and Mobile Flow waits out its busy (503) replies.
 const resourceRateLimiter = rateLimit({
   windowMs: 15 * 60 * 1000,
   max: 30,
@@ -1269,7 +1272,7 @@ export async function registerRoutes(
 
   const upload = createImageUpload();
 
-  app.post("/api/uploads/direct", isAuthenticated, resourceRateLimiter, withImageUploadAdmission(upload.single("file")), async (req: any, res) => {
+  app.post("/api/uploads/direct", isAuthenticated, withImageUploadAdmission(upload.single("file")), async (req: any, res) => {
     const authedReq = req as AuthenticatedRequest<UploadBody> & { file?: Express.Multer.File; _rejectedMimetype?: string };
     taskTracker.increment();
     try {

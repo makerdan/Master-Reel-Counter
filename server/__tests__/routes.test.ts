@@ -4049,6 +4049,63 @@ test("production upload routes validate image content before all persistence and
   }
 });
 
+test("direct photo uploads are not rate limited while PDF export keeps its per-IP limit", { timeout: 90_000 }, async () => {
+  const context = await buildProductionPatchRouteContext();
+  const mutableStorage = storage as any;
+  const originalCreateUploadIntent = mutableStorage.createUploadIntent;
+  const originalFetch = globalThis.fetch;
+  const intents: string[] = [];
+  try {
+    mutableStorage.createUploadIntent = async (key: string) => { intents.push(key); };
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url === "http://127.0.0.1:1106/object-storage/signed-object-url") {
+        return new Response(JSON.stringify({ signed_url: "https://upload-rate-fixture.invalid/object" }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      if (url === "https://upload-rate-fixture.invalid/object" && init?.method === "PUT") {
+        return new Response(null, { status: 200 });
+      }
+      return originalFetch(input, init);
+    }) as typeof fetch;
+
+    const jpeg = await sharp({ create: { width: 8, height: 6, channels: 3, background: "#336699" } }).jpeg().toBuffer();
+    const uploadCount = 35;
+    const statuses: number[] = [];
+    for (let i = 0; i < uploadCount; i++) {
+      // Deliberately no x-replit-e2e header: the production limiter path applies.
+      const response = await originalFetch(`${context.baseUrl}/api/uploads/direct`, {
+        method: "POST",
+        headers: { "Content-Type": "multipart/form-data; boundary=upload-route-fixture" },
+        body: uploadMultipart(jpeg, "image/jpeg", `rate-${i}.jpg`),
+      });
+      statuses.push(response.status);
+      await response.arrayBuffer();
+    }
+    assert.ok(!statuses.includes(429), `no direct upload is rate limited: ${statuses.join(",")}`);
+    assert.deepEqual(statuses, Array(uploadCount).fill(200), "every sequential direct upload succeeds");
+    assert.equal(intents.length, uploadCount, "each upload records exactly one intent");
+
+    const pdfStatuses: number[] = [];
+    for (let i = 0; i < 31; i++) {
+      const response = await originalFetch(`${context.baseUrl}/api/sessions/${(await storage.getPhoto(context.photoId))!.sessionId}/export/pdf/start`, {
+        method: "POST",
+      });
+      pdfStatuses.push(response.status);
+      await response.arrayBuffer();
+      if (response.status === 429) break;
+    }
+    assert.equal(pdfStatuses.at(-1), 429, `PDF export is still rate limited: ${pdfStatuses.join(",")}`);
+    assert.ok(pdfStatuses.filter(status => status === 200).length <= 30, "PDF export allows at most 30 requests per window");
+  } finally {
+    globalThis.fetch = originalFetch;
+    mutableStorage.createUploadIntent = originalCreateUploadIntent;
+    await context.cleanup();
+  }
+});
+
 test("cross-account folder mutations — production HTTP and PostgreSQL", { timeout: 30000 }, async (t) => {
   const context = await buildProductionPatchRouteContext();
   t.after(async () => {

@@ -426,7 +426,7 @@ function hostProcessIdentity(pid = process.pid) {
   try { bootId = readFileSync("/proc/sys/kernel/random/boot_id", "utf8").trim() || null; } catch {}
   return { pid, startTime, ...(bootId ? { bootId } : {}) };
 }
-async function addInterruptedRun(root, state, { owner, supervisor }) {
+async function addInterruptedRun(root, state, { owner, supervisor, cleanup = true }) {
   const successful = await run(root, ctx(state));
   const id = randomUUID();
   const supervisionPath = `.local/failure-gate-unified/supervision/${id}.jsonl`;
@@ -444,7 +444,7 @@ async function addInterruptedRun(root, state, { owner, supervisor }) {
   const rows = [
     { type: "dispatch-intent", stepName },
     { type: "step-supervisor", stepName, ...supervisorFields },
-    { type: "step-cleanup", stepName, cleanupComplete: true },
+    ...(cleanup ? [{ type: "step-cleanup", stepName, cleanupComplete: true }] : []),
   ];
   write(root, supervisionPath, rows.map((row) => JSON.stringify(row)).join("\n") + "\n");
   await withWriter(root, (registry) => {
@@ -1042,13 +1042,13 @@ test("missing cleanup for an earlier step stays unresolved", async (t) => {
   assert.equal(current(root, state.id).runs.at(-1).state, "RUNNING");
 });
 
-test("previous-boot Gate run and supervisor owners recover only to INCOMPLETE", async (t) => {
+test("previous-boot Gate owners recover without a cleanup row only to INCOMPLETE", async (t) => {
   const currentIdentity = hostProcessIdentity();
   if (!currentIdentity.bootId) return t.skip("host does not expose a boot ID");
   const root = fixture(t), state = await provision(root, spec());
   const previousBootOwner = { ...currentIdentity, bootId: "00000000-0000-0000-0000-000000000000" };
   const { id } = await addInterruptedRun(root, state, {
-    owner: previousBootOwner, supervisor: previousBootOwner,
+    owner: previousBootOwner, supervisor: previousBootOwner, cleanup: false,
   });
   const recovered = await run(root, ctx(state), { recoverOnly: true });
   assert.equal(recovered.id, id);

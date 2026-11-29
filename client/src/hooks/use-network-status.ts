@@ -19,8 +19,11 @@ import {
   getFailedQueuedEntries,
   clearLegacyQueueItems,
   initializeOfflineQueueIdentity,
+  deferPhotoUpload,
+  isPhotoWaiting,
 } from "@/lib/offlineQueue";
 import { queryClient } from "@/lib/queryClient";
+import { computeUploadWaitMs, isUploadWaitStatus } from "@/lib/uploadBackoff";
 
 // Ownerless legacy records remain quarantined. Run the compatibility check once
 // per page session even though multiple components subscribe to this hook.
@@ -241,6 +244,8 @@ export function useNetworkStatus(currentUserId?: string, identityAliases: readon
         if (currentUserRef.current !== currentUserId) break;
         // Fast path: snapshot already shows this item as in-flight.
         if (photo.inFlight) continue;
+        // Waiting out a busy/429 reply; the periodic sweep retries it later.
+        if (isPhotoWaiting(photo)) continue;
         if (!navigator.onLine) break;
 
         // Atomically claim the photo item before submitting.
@@ -272,6 +277,15 @@ export function useNetworkStatus(currentUserId?: string, identityAliases: readon
             if (uploadRes.status === 401) {
               await clearPhotoInFlight(photo.id, currentUserId);
               queryClient.invalidateQueries({ queryKey: ["/api/auth/user"] });
+              break;
+            }
+            if (isUploadWaitStatus(uploadRes.status)) {
+              // Busy upload slot or rate limit: not a failure of this photo.
+              // Persist an owner-scoped wait so no consumer retries it early,
+              // then stop draining photos until the server has capacity.
+              const waitCount = claimedPhoto.uploadWaitCount ?? 0;
+              const waitMs = computeUploadWaitMs(uploadRes.headers.get("Retry-After"), waitCount);
+              await deferPhotoUpload(photo.id, Date.now() + waitMs, waitCount + 1, currentUserId);
               break;
             }
             if (!uploadRes.ok) {

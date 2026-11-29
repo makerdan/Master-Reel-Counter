@@ -283,7 +283,11 @@ test("two collaborators overlap Mobile Flow uploads and preserve shared photo an
   let secondContext: BrowserContext | undefined;
   let releaseUploads!: () => void;
   const bothUploadRequestsReleased = new Promise<void>(resolve => { releaseUploads = resolve; });
+  // Bodies of accepted (200) direct uploads. The server admits one image
+  // upload at a time, so overlapping requests may get a busy 503 that the
+  // client waits out and resends; those attempts are tracked in uploadStatuses.
   const uploadBodies: Buffer[] = [];
+  const uploadStatuses: number[] = [];
   let uploadsStarted = 0;
   const photoReadCounts = [0, 0];
   const entryReadCounts = [0, 0];
@@ -376,11 +380,15 @@ test("two collaborators overlap Mobile Flow uploads and preserve shared photo an
           await route.continue();
           return;
         }
-        uploadBodies.push(route.request().postDataBuffer() ?? Buffer.alloc(0));
+        const body = route.request().postDataBuffer() ?? Buffer.alloc(0);
         uploadsStarted++;
         if (uploadsStarted === 2) releaseUploads();
         await bothUploadRequestsReleased;
         await route.continue();
+        const upstream = await route.request().response();
+        const status = upstream?.status() ?? 0;
+        uploadStatuses.push(status);
+        if (status === 200) uploadBodies.push(body);
       });
     }
     const photoRegistrationPath = `/api/sessions/${session.id}/photos`;
@@ -399,6 +407,10 @@ test("two collaborators overlap Mobile Flow uploads and preserve shared photo an
       expect(response.ok(), `photo registration returned ${response.status()}: ${await response.text()}`).toBe(true);
     }
     expect(uploadBodies).toHaveLength(2);
+    expect(
+      uploadStatuses.filter(status => status !== 200),
+      "every extra upload attempt was a busy reply that the client waited out",
+    ).toEqual(uploadStatuses.filter(status => status === 503 || status === 429));
     expect(uploadBodies.every(body => body.length > 0)).toBe(true);
 
     const ownerPhotoIds = await readAndSortPhotos(ownerRequest, session.id);

@@ -24,7 +24,8 @@ import {
 import { apiRequest, queryClient } from "@/lib/queryClient";
 import { useToast } from "@/hooks/use-toast";
 import { useAuth } from "@/hooks/use-auth";
-import { saveToQueue, removeFromQueue, getQueuedPhotos, clearAllQueuedPhotos, claimPhotoInFlight, clearPhotoInFlight, ensurePhotoRegistrationKey, persistPhotoUploadedObjectPath, onQueueChange, initializeOfflineQueueIdentity } from "@/lib/offlineQueue";
+import { saveToQueue, removeFromQueue, getQueuedPhotos, clearAllQueuedPhotos, claimPhotoInFlight, clearPhotoInFlight, ensurePhotoRegistrationKey, persistPhotoUploadedObjectPath, onQueueChange, initializeOfflineQueueIdentity, deferPhotoUpload, isPhotoWaiting } from "@/lib/offlineQueue";
+import { UploadWaitError, computeUploadWaitMs, isUploadWaitStatus } from "@/lib/uploadBackoff";
 import { MobileImageFormatError, prepareMobileImage } from "@/lib/prepareMobileImage";
 import SingleEntryMode from "./SingleEntryMode";
 import type { FlaggedPinDetailContext } from "./FlaggedReels";
@@ -59,9 +60,10 @@ type UploadQueueItem = {
   section: string;
   notes: string;
   isOnFloor: boolean;
-  status: "pending" | "uploading" | "failed" | "terminal";
+  status: "pending" | "uploading" | "waiting" | "failed" | "terminal";
   errorMessage?: string;
   retries: number;
+  waitUntil?: number;
   uploadedObjectPath?: string;
 };
 
@@ -473,6 +475,24 @@ function MobileCaptureView({ sessionId, photos, initialAisle, initialSection, de
     }
   }, [photos]);
 
+  const scheduleWaitingRetry = useCallback((queueId: string, waitUntil: number) => {
+    const existing = retryTimersRef.current.get(queueId);
+    if (existing !== undefined) clearTimeout(existing);
+    setUploadQueue(prev => prev.map(q =>
+      q.queueId === queueId ? { ...q, status: "waiting" as const, waitUntil } : q
+    ));
+    const timer = setTimeout(() => {
+      retryTimersRef.current.delete(queueId);
+      if (!mountedRef.current) return;
+      setUploadQueue(prev => prev.map(q =>
+        q.queueId === queueId && q.status === "waiting"
+          ? { ...q, status: "pending" as const, waitUntil: undefined }
+          : q
+      ));
+    }, Math.max(0, waitUntil - Date.now()));
+    retryTimersRef.current.set(queueId, timer);
+  }, []);
+
   useEffect(() => {
     if (!isOnline || processingRef.current) return;
     const nextItem = uploadQueue.find(q => q.status === "pending");
@@ -510,6 +530,8 @@ function MobileCaptureView({ sessionId, photos, initialAisle, initialSection, de
             URL.revokeObjectURL(nextItem.blobUrl);
             blobUrlsRef.current.delete(nextItem.blobUrl);
             setUploadQueue(prev => prev.filter(item => item.queueId !== nextItem.queueId));
+          } else if (!persisted.inFlight && isPhotoWaiting(persisted)) {
+            scheduleWaitingRetry(nextItem.queueId, persisted.retryNotBefore!);
           }
           return;
         }
@@ -524,6 +546,12 @@ function MobileCaptureView({ sessionId, photos, initialAisle, initialSection, de
           const formData = new FormData();
           formData.append("file", nextItem.file);
           const uploadRes = await fetch("/api/uploads/direct", { method: "POST", body: formData, credentials: "include", signal: abortController.signal });
+          if (isUploadWaitStatus(uploadRes.status)) {
+            throw new UploadWaitError(
+              uploadRes.status,
+              computeUploadWaitMs(uploadRes.headers.get("Retry-After"), claimedPhoto.uploadWaitCount ?? 0),
+            );
+          }
           if (!uploadRes.ok) throw new Error("Upload failed");
           const uploadResult = await uploadRes.json();
           if (typeof uploadResult.objectPath !== "string" || uploadResult.objectPath.length === 0) {
@@ -623,6 +651,24 @@ function MobileCaptureView({ sessionId, photos, initialAisle, initialSection, de
         setUploadQueue(prev => prev.filter(q => q.queueId !== nextItem.queueId));
         queryClient.invalidateQueries({ queryKey: ["/api/sessions", sessionId.toString(), "photos"] });
       } catch (err) {
+        if (err instanceof UploadWaitError) {
+          if (abortController.signal.aborted || !mountedRef.current) {
+            await clearPhotoInFlight(nextItem.queueId, uploadIdentity).catch(() => {});
+            return;
+          }
+          const waitUntil = Date.now() + err.waitMs;
+          const persisted = (await getQueuedPhotos(sessionId, uploadIdentity).catch(() => []))
+            .find(item => item.id === nextItem.queueId);
+          try {
+            await deferPhotoUpload(nextItem.queueId, waitUntil, (persisted?.uploadWaitCount ?? 0) + 1, uploadIdentity);
+          } catch {
+            await clearPhotoInFlight(nextItem.queueId, uploadIdentity).catch(() => {});
+          }
+          if (mountedRef.current && !discardedIdsRef.current.has(nextItem.queueId)) {
+            scheduleWaitingRetry(nextItem.queueId, waitUntil);
+          }
+          return;
+        }
         if (claimed) {
           await clearPhotoInFlight(nextItem.queueId, uploadIdentity).catch(() => {});
         }
@@ -655,7 +701,7 @@ function MobileCaptureView({ sessionId, photos, initialAisle, initialSection, de
         processingRef.current = false;
       }
     })();
-  }, [uploadQueue, sessionId, identityId, toast, isOnline]);
+  }, [uploadQueue, sessionId, identityId, toast, isOnline, scheduleWaitingRetry]);
 
   const retryUpload = useCallback((queueId: string) => {
     setUploadQueue(prev => prev.map(q => q.queueId === queueId ? { ...q, status: "pending" as const, retries: 0 } : q));
@@ -825,6 +871,7 @@ function MobileCaptureView({ sessionId, photos, initialAisle, initialSection, de
     (q.status === "failed" && q.retries < MAX_AUTO_RETRIES)
   );
   const permanentlyFailedItems = uploadQueue.filter(q => q.status === "terminal" || (q.status === "failed" && q.retries >= MAX_AUTO_RETRIES));
+  const waitingItems = uploadQueue.filter(q => q.status === "waiting");
 
   const handleOnFloorToggle = useCallback((checked: boolean) => {
     setOnFloorChecked(checked);
@@ -1175,12 +1222,18 @@ function MobileCaptureView({ sessionId, photos, initialAisle, initialSection, de
               </Button>
             </div>
           </div>
-          {(freshPendingCount > 0 || retryingItems.length > 0 || permanentlyFailedItems.length > 0) && (
+          {(freshPendingCount > 0 || waitingItems.length > 0 || retryingItems.length > 0 || permanentlyFailedItems.length > 0) && (
             <div className="space-y-2" data-testid="upload-queue-status">
               {freshPendingCount > 0 && (
                 <div className="flex items-center gap-2 text-sm text-muted-foreground">
                   <Loader2 className="h-4 w-4 animate-spin" />
                   <span>Uploading {freshPendingCount} photo{freshPendingCount > 1 ? "s" : ""} in background...</span>
+                </div>
+              )}
+              {waitingItems.length > 0 && (
+                <div className="flex items-center gap-2 text-sm text-muted-foreground" data-testid="upload-waiting-status">
+                  <Loader2 className="h-4 w-4 animate-spin" />
+                  <span>Server busy — {waitingItems.length} photo{waitingItems.length > 1 ? "s" : ""} waiting to upload...</span>
                 </div>
               )}
               {retryingItems.length > 0 && (
@@ -1228,13 +1281,14 @@ function MobileCaptureView({ sessionId, photos, initialAisle, initialSection, de
         >
           <Button
             variant="destructive"
-            size="sm"
-            className="shadow-lg opacity-90 hover:opacity-100"
+            size="icon"
+            className="h-11 w-11 min-h-11 min-w-11 rounded-full shadow-lg opacity-90 hover:opacity-100"
             onClick={() => setShowDiscardDialog(true)}
+            aria-label="Discard all queued photos"
+            title="Discard all queued photos"
             data-testid="button-discard-all-queued"
           >
-            <Trash2 className="h-4 w-4 mr-1.5" />
-            Discard all queued photos
+            <Trash2 className="h-5 w-5" aria-hidden="true" />
           </Button>
         </div>
       )}
