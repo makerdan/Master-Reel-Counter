@@ -1,0 +1,29 @@
+{
+  "claim": "photo-read-unavailable-status",
+  "title": "Distinguish temporarily unavailable photos from missing files",
+  "scope": "Repair verified existence-outcome conflation in protected /uploads and internal loadPhotoBuffer in server/routes.ts. Preserve owner checks and local fallback. Distinguish confirmed false from provider rejection/deadline: no local file plus unknown cloud availability must return bounded temporary-unavailable behavior rather than HTTP 404 or fabricated ENOENT. Map an explicit internal unavailable error intentionally at affected analysis/sampling callers. Preserve true cloud success, false-plus-missing 404 and local success. Exclude timer-only cleanup, writes, stream teardown, optional PDF-logo bounds, retry/telemetry systems, production access and deployment. Coordinate with any accepted timer cleanup; do not duplicate it.",
+  "tier": "test-standard",
+  "why": "Backend existence classification and HTTP error mapping require registered route unit tests and compiler checks, not changed browser flows.",
+  "coverage": "docs/validation/manifest.json tiers.test-standard unit-tests includes server/__tests__/routes.test.ts. Execute admitted TASK_ID and TASK_PLAN_FILE with npm run gate:run -- --tier test-standard.",
+  "approval": {
+    "reference": "Not an approval record",
+    "direction": "Proposed separate repair; executing Agent checks ordinary authorization before admission and implementation.",
+    "applicability": "UNADMITTED_NATIVE_DRAFT; no identity, tier binding or implementation approval is claimed."
+  },
+  "ignoredBaselines": [],
+  "ownedBaselines": [],
+  "assertions": [
+    {
+      "requirement": "R1 unavailable is not missing",
+      "check": "Actual protected handler and internal caller boundary fixtures: stalled or rejected provider with absent local copy yields bounded HTTP 503 / explicit unavailable error, including late exists=true. Genuine false plus absent local remains missing; local copy yields success; denied user reaches no provider. Preserve existing successful read bytes."
+    }
+  ],
+  "regression": {
+    "form": "normal",
+    "material": true,
+    "rationale": "Material existing error-path and reliability change: cloud uncertainty must not be reported as authoritative object absence.",
+    "covers": "A cloud-only saved photo whose existence check stalls or rejects must not be misreported missing when local fallback is absent.",
+    "testLocation": "server/__tests__/routes.test.ts controlled protected HTTP and internal photo-read caller fixtures",
+    "assertion": "Unknown availability plus absent local copy yields 503 within the deadline, late provider true does not cause double response, confirmed absence remains 404, authorized local/cloud bytes succeed and denied access starts no storage work."
+  }
+}

@@ -20,6 +20,10 @@ import {
   withImageUploadAdmission,
 } from "../lib/imageUpload";
 import { committedPinFootagePatch } from "../../shared/committed-pin-footage";
+import { diagnosePhotoStorageTimeouts } from "./photo-storage-timeout-diagnosis.test";
+
+test("photo storage timeout diagnosis with isolated route and internal reads", { timeout: 45000 },
+  diagnosePhotoStorageTimeouts);
 
 test("committed pin metadata/count-only edits omit rounded footage; explicit edits retain null and zero", () => {
   for (const total of [101, 100, null, 0]) {

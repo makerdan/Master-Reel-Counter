@@ -1,0 +1,40 @@
+{
+  "claim": "photo-storage-timeout-recheck-main-updates",
+  "title": "Recheck Photo Storage Diagnosis",
+  "scope": "Read-only checkout inspection plus controlled diagnostics and the complete registered test-heavy workload for the unchanged photo-storage diagnosis. Verify Main dependency changes in root and independent Mockup Sandbox declarations, locks and installed copies; do not edit dependencies or application behavior. Preserve previous controlled findings. Run full test-heavy only after fresh supported local admission and guard. If synchronization is unavailable or any check fails, report the exact blocker without waiver, unrelated repair or claiming PASS.",
+  "tier": "test-heavy",
+  "why": "The assigned diagnosis requires isolated storage outcomes and the protected Photos Reel image reload journey, which is present only in the registered heavy tier.",
+  "coverage": "docs/validation/manifest.json tiers.test-heavy runs unit-tests and browser-tests via scripts/run-browser-tests.mjs, including server/__tests__/routes.test.ts and tests/mobile-photo-upload.spec.ts, plus the registered startup, audit, compiler and schema checks. After new task assignment, use supported gate:new with stable claim and gate:guard; execute with TASK_ID, TASK_PLAN_FILE and npm run gate:run -- --tier test-heavy.",
+  "approval": {
+    "reference": "Not an approval record",
+    "direction": "Owner requested a new task based on the revised plan; ordinary execution authorization is checked by the executing Agent.",
+    "applicability": "Proposal only; no local identity, binding, seal, validation permission or task acceptance is claimed."
+  },
+  "ignoredBaselines": [],
+  "ownedBaselines": [],
+  "assertions": [
+    {
+      "requirement": "R1 Current dependency state",
+      "check": "Verify Main dependency declarations and lockfiles in root and Mockup Sandbox and compare installed versions without editing dependencies; record synchronization blocker if mismatch."
+    },
+    {
+      "requirement": "R2 Controlled storage outcomes",
+      "check": "Bound run executes route and internal-loader cases for fast true/false/rejection, real stall, local fallback present/absent, access denial, warning timing, and late provider settlement."
+    },
+    {
+      "requirement": "R3 Protected saved-image journey",
+      "check": "Bound browser tests execute Photos Reel protected GET, decoded dimensions, persistence, and successful protected image reload."
+    },
+    {
+      "requirement": "R4 Honest full-tier result",
+      "check": "Record every required test-heavy step. PASS only when all required steps pass; identify failures and not-reached steps without waiver or substitution by filtered diagnostics."
+    }
+  ],
+  "regression": {
+    "form": "self",
+    "material": false,
+    "rationale": "This follow-up changes no application, dependency, validation, or error-handling behavior; it refreshes evidence only.",
+    "testLocation": "server/__tests__/photo-storage-timeout-diagnosis.test.ts invoked by server/__tests__/routes.test.ts; tests/mobile-photo-upload.spec.ts protected image reload case",
+    "assertion": "The unchanged storage outcome matrix and protected saved-image journey execute under the complete bound heavy tier; the recorded disposition matches the actual complete tier result."
+  }
+}

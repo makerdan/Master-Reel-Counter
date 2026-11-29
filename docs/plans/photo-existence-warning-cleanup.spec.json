@@ -1,0 +1,29 @@
+{
+  "claim": "photo-existence-warning-cleanup",
+  "title": "Stop successful photo reads from logging timeout warnings",
+  "scope": "Repair only the two existence-race timer lifecycles in server/routes.ts identified by docs/validation/photo-storage-timeout-diagnosis-handoff.md. Clear the timer when true, false or rejection wins. Preserve five-second deadline, current fallback/status decisions and owner checks. No write, stream teardown, PDF-logo, retry, telemetry, production access or deployment changes.",
+  "tier": "test-standard",
+  "why": "This isolated backend timer lifecycle repair is covered by unit-tests and compiler checks; no browser behavior is changed.",
+  "coverage": "docs/validation/manifest.json tiers.test-standard unit-tests invokes the registered server/__tests__/routes.test.ts workload. Use TASK_ID and TASK_PLAN_FILE with npm run gate:run -- --tier test-standard after admission.",
+  "approval": {
+    "reference": "Not an approval record",
+    "direction": "Proposed separate repair; ordinary owner authorization must be checked by the executing Agent.",
+    "applicability": "UNADMITTED_NATIVE_DRAFT; no identity, binding or permission to implement is claimed."
+  },
+  "ignoredBaselines": [],
+  "ownedBaselines": [],
+  "assertions": [
+    {
+      "requirement": "R1 truthful warning lifecycle",
+      "check": "Both actual protected route and internal loader: settle true, false or rejection before 5000ms; advance past deadline and assert no warning and no retained timer. Real stalls warn once, still return existing fallback outcome and cannot double-complete."
+    }
+  ],
+  "regression": {
+    "form": "normal",
+    "material": true,
+    "rationale": "Existing timeout logging and timer resource lifecycle are materially repaired without altering fallback semantics.",
+    "covers": "Successful, missing or rejected existence checks must not later emit a false timeout warning or retain their timer.",
+    "testLocation": "server/__tests__/routes.test.ts and photo-storage-timeout-diagnosis.test.ts protected route and internal loader cases",
+    "assertion": "No pending timer or timeout warning after early settlement; genuine stalled checks warn once at the unchanged deadline with unchanged authorization and response results."
+  }
+}
