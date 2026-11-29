@@ -70,7 +70,9 @@ export default function PhotoMode({ sessionId, photos, navigateToPhotoId, naviga
   const { toast } = useToast();
   const onTriggerUndoRef = useRef(onTriggerUndo);
   useEffect(() => { onTriggerUndoRef.current = onTriggerUndo; }, [onTriggerUndo]);
-  const { uploadFile, isUploading } = useUpload();
+  const { uploadFile, isUploading, retryAt, cancelUpload } = useUpload();
+  const uploadBatchCancelledRef = useRef(false);
+  useEffect(() => () => { uploadBatchCancelledRef.current = true; }, []);
   const { allCodes: vendorCodes, addCustomCode } = useVendorCodes();
   const { supplementalCatalog: userParsedCatalog, sharedError, retryShared } = useEffectiveWireCatalog();
   const { data: photoSettings } = useQuery<{ defaultUnit: string }>({
@@ -977,11 +979,14 @@ export default function PhotoMode({ sessionId, photos, navigateToPhotoId, naviga
   const handleFileUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const files = Array.from(e.target.files || []);
     if (!files.length) return;
+    uploadBatchCancelledRef.current = false;
     const isRec = aisle.trim().toLowerCase() === "receiving";
     let nextRecNum = isRec ? parseInt(getNextReceivingSection(), 10) : 0;
 
     for (const file of files) {
+      if (uploadBatchCancelledRef.current) break;
       const fileKey = await directPhotoFileKey(file);
+      if (uploadBatchCancelledRef.current) break;
       const registrationKey = pendingRegistrationKeysRef.current.get(fileKey)
         ?? createDirectPhotoRegistrationKey();
       pendingRegistrationKeysRef.current.set(fileKey, registrationKey);
@@ -990,6 +995,7 @@ export default function PhotoMode({ sessionId, photos, navigateToPhotoId, naviga
         if (!result) {
           const uploadResult = await uploadFile(file);
           if (!uploadResult.success) {
+            if (uploadResult.cancelled) break;
             if (uploadResult.networkError) {
               const blob = file.slice(0, file.size, file.type);
               const queueId = `photo-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
@@ -1898,6 +1904,15 @@ export default function PhotoMode({ sessionId, photos, navigateToPhotoId, naviga
         data-testid="input-photo-camera"
       />
       <h2 className="sm:hidden text-lg font-semibold underline text-center mb-2">Reel IDs</h2>
+      {isUploading && (
+        <div className="flex items-center gap-2">
+          <span role="status">{retryAt ? "Upload busy. Waiting to retry…" : "Uploading photo…"}</span>
+          <Button type="button" variant="outline" onClick={() => {
+            uploadBatchCancelledRef.current = true;
+            cancelUpload();
+          }} data-testid="button-cancel-photo-upload">Cancel upload</Button>
+        </div>
+      )}
       <div className="space-y-2 sm:space-y-0">
         <div className="flex items-end gap-2 flex-wrap justify-center sm:justify-start">
           <div>

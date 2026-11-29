@@ -71,7 +71,7 @@ export default function SingleEntryMode({
   const { toast } = useToast();
   const onTriggerUndoRef = useRef(onTriggerUndo);
   useEffect(() => { onTriggerUndoRef.current = onTriggerUndo; }, [onTriggerUndo]);
-  const { uploadFile, isUploading } = useUpload();
+  const { uploadFile, isUploading, retryAt, cancelUpload } = useUpload();
   const { allCodes: vendorCodes } = useVendorCodes();
   const singleFileRef = useRef<HTMLInputElement>(null);
   const singleCameraRef = useRef<HTMLInputElement>(null);
@@ -402,7 +402,9 @@ export default function SingleEntryMode({
     if (!result) {
       const uploadResult = await uploadFile(file);
       if (!uploadResult.success) {
-        if (uploadResult.networkError) {
+        if (uploadResult.cancelled) {
+          // Cancellation is intentional, not an offline or failed upload.
+        } else if (uploadResult.networkError) {
           try {
             const blob = file.slice(0, file.size, file.type);
             const queueId = `photo-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
@@ -698,6 +700,13 @@ export default function SingleEntryMode({
         </div>
       )}
 
+      {isUploading && (
+        <div className="flex items-center gap-2">
+          <span role="status">{retryAt ? "Upload busy. Waiting to retry…" : "Uploading photo…"}</span>
+          <Button type="button" variant="outline" onClick={cancelUpload}
+            data-testid="button-cancel-photo-upload">Cancel upload</Button>
+        </div>
+      )}
       <div className="grid grid-cols-2 gap-3">
         <div className="space-y-1">
           <Label className="text-xs underline">Aisle: <span className="text-destructive">*</span></Label>
