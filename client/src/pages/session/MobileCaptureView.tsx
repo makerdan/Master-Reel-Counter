@@ -222,6 +222,7 @@ function MobileCaptureView({ sessionId, photos, initialAisle, initialSection, de
       photoQuality: data?.photoQuality ?? 95,
     }),
   });
+
   const fileInputRef = useRef<HTMLInputElement>(null);
   const cameraInputRef = useRef<HTMLInputElement>(null);
   const aisleInputRef = useRef<HTMLInputElement>(null);
@@ -1024,7 +1025,7 @@ function MobileCaptureView({ sessionId, photos, initialAisle, initialSection, de
                     userEditVersion: nextLocationEditVersion(),
                   });
                 }}
-                className="mobile-flow-large-input border-red-500 text-center text-[55px] font-bold w-full h-[4.5rem] !py-0"
+                className="mobile-flow-large-input border-red-500 text-center text-[55px] font-bold w-full h-[4.5rem] !py-0 px-0"
                 disabled={isReceiving}
                 enterKeyHint="next"
                 data-testid="input-mobile-aisle"
@@ -1126,7 +1127,7 @@ function MobileCaptureView({ sessionId, photos, initialAisle, initialSection, de
                   value: e.target.value,
                   userEditVersion: nextLocationEditVersion(),
                 })}
-                className={`mobile-flow-large-input text-center text-[55px] font-bold w-full h-[4.5rem] !py-0${isReceiving ? "" : " border-red-500"}`}
+                className={`mobile-flow-large-input text-center text-[55px] font-bold w-full h-[4.5rem] !py-0 px-0${isReceiving ? "" : " border-red-500"}`}
                 enterKeyHint="done"
                 data-testid="input-mobile-section"
                 onKeyDown={(e) => { if (e.key === "Enter") { sectionInputRef.current?.blur(); } }}

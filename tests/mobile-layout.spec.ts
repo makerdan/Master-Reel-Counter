@@ -7,6 +7,9 @@
  */
 import { test, expect, createSessionViaApi, uploadTestPhoto } from "./fixtures";
 import type { Page } from "@playwright/test";
+import {
+  mobileInputMetrics, assertMobileInputFit, mobileInputVisibleInk, assertCompleteMobileGlyphs,
+} from "./helpers/mobile-input-visibility";
 
 async function dispatchTouchGesture(
   page: Page,
@@ -440,12 +443,15 @@ async function installWebSocketMockCompatibility(page: Page) {
 test.describe("mobile layout parity @mobile", () => {
   test.use({ viewport: { width: 390, height: 844 } });
 
-  test("Mobile Flow input text size remains stable across rotation @mobile-image-orientation", async ({
+  for (const width of [320, 359, 360, 375, 393]) {
+  test(`Mobile Flow two-digit glyphs remain complete at ${width}px across rotation @mobile-image-orientation`, async ({
     page,
     request,
     cleanupIds,
   }) => {
-    const sess = await createSessionViaApi(request, `Mobile input sizing ${Date.now()}`);
+    test.setTimeout(180_000);
+    await page.setViewportSize({ width, height: 852 });
+    const sess = await createSessionViaApi(request, `Mobile input glyphs ${width} ${Date.now()}`);
     cleanupIds.push(sess.id);
 
     await page.goto(`/session/${sess.id}`);
@@ -460,74 +466,93 @@ test.describe("mobile layout parity @mobile", () => {
 
     const aisle = page.locator('[data-testid="input-mobile-aisle"]');
     const section = page.locator('[data-testid="input-mobile-section"]');
-    await aisle.fill("A-12");
-    await section.fill("7");
+    await aisle.fill("04");
+    await section.fill("08");
+    const surroundingMetrics = () => page.evaluate(() => ({
+      labelFontSize: getComputedStyle(document.querySelector("label")!).fontSize,
+      cameraFontSize: getComputedStyle(document.querySelector('[data-testid="button-mobile-camera"]')!).fontSize,
+      columns: getComputedStyle(document.querySelector('[data-testid="input-mobile-aisle"]')!.closest("form")!)
+        .gridTemplateColumns.split(" ").length,
+    }));
+    const surrounding = await surroundingMetrics();
+    expect(surrounding.columns).toBe(3);
+    const assertDigits = async (blurred: boolean) => {
+      for (const [input, value] of [[aisle, "04"], [section, "08"]] as const) {
+        const metrics = await mobileInputMetrics(input);
+        assertMobileInputFit(metrics, value);
+        if (blurred) {
+          expect(metrics.scrollLeft, "no retained horizontal scroll after blur").toBe(0);
+          expect(metrics.scrollWidth).toBeLessThanOrEqual(metrics.clientWidth + 1);
+        }
+        assertCompleteMobileGlyphs(await mobileInputVisibleInk(input));
+      }
+      expect(await surroundingMetrics()).toEqual(surrounding);
+    };
+    const blur = () => page.evaluate(() => (document.activeElement as HTMLElement)?.blur());
+    await blur();
+    await assertDigits(true);
 
-    const portraitMetrics = await page.evaluate(() => {
-      const getMetrics = (testId: string) => {
-        const input = document.querySelector<HTMLInputElement>(`[data-testid="${testId}"]`);
-        if (!input) throw new Error(`Missing ${testId}`);
-        const styles = getComputedStyle(input);
-        return {
-          value: input.value,
-          fontSize: styles.fontSize,
-          height: input.getBoundingClientRect().height,
-        };
-      };
-      const label = document.querySelector("label");
-      const cameraButton = document.querySelector('[data-testid="button-mobile-camera"]');
-      if (!label || !cameraButton) throw new Error("Missing Mobile Flow surrounding controls");
-      return {
-        aisle: getMetrics("input-mobile-aisle"),
-        section: getMetrics("input-mobile-section"),
-        labelFontSize: getComputedStyle(label).fontSize,
-        cameraButtonFontSize: getComputedStyle(cameraButton).fontSize,
-      };
+    // Calibrate BOTH geometry and painted-ink assertions against the exact old
+    // padding, only in this disposable DOM. Restore before the positive matrix.
+    if (width === 320) {
+      for (const [input, value] of [[aisle, "04"], [section, "08"]] as const) {
+        const originalStyle = await input.getAttribute("style");
+        await input.evaluate(element => {
+          (element as HTMLElement).style.setProperty("padding-left", "12px", "important");
+          (element as HTMLElement).style.setProperty("padding-right", "12px", "important");
+        });
+        try {
+          const clipped = await mobileInputMetrics(input);
+          expect(() => assertMobileInputFit(clipped, value)).toThrow(/full text must fit/);
+          const ink = await mobileInputVisibleInk(input);
+          expect(() => assertCompleteMobileGlyphs(ink)).toThrow(/native input must paint/);
+        } finally {
+          await input.evaluate((element, style) => {
+            if (style === null) element.removeAttribute("style");
+            else element.setAttribute("style", style);
+          }, originalStyle);
+        }
+      }
+      await assertDigits(true);
+    }
+
+    for (const focus of [null, aisle, section]) {
+      if (focus) await focus.focus(); else await blur();
+      for (let cycle = 0; cycle < 2; cycle++) {
+        await page.setViewportSize({ width: 852, height: width });
+        await assertDigits(!focus);
+        await page.setViewportSize({ width, height: 852 });
+        await assertDigits(!focus);
+      }
+      await blur();
+      await assertDigits(true);
+    }
+    for (const [name, input, original, incremented] of [
+      ["aisle", aisle, "04", "05"], ["section", section, "08", "09"],
+    ] as const) {
+      await page.getByTestId(`button-${name}-increment`).click();
+      await expect(input).toHaveValue(incremented);
+      assertMobileInputFit(await mobileInputMetrics(input), incremented);
+      assertCompleteMobileGlyphs(await mobileInputVisibleInk(input));
+      await page.getByTestId(`button-${name}-decrement`).click();
+      await expect(input).toHaveValue(original);
+      await blur();
+      await assertDigits(true);
+    }
+    const chooserPromise = page.waitForEvent("filechooser");
+    await page.getByTestId("button-mobile-camera").click();
+    await (await chooserPromise).setFiles([]);
+    // Empty chooser plus synthetic foreground events, not physical iOS camera
+    // suspension. No photo is selected or uploaded.
+    await page.evaluate(() => {
+      window.dispatchEvent(new PageTransitionEvent("pageshow", { persisted: true }));
+      document.dispatchEvent(new Event("visibilitychange", { bubbles: true }));
+      window.dispatchEvent(new Event("focus"));
     });
-
-    expect(portraitMetrics.aisle).toMatchObject({ value: "A-12", fontSize: "55px" });
-    expect(portraitMetrics.section).toMatchObject({ value: "7", fontSize: "55px" });
-    expect(portraitMetrics.aisle.height).toBe(72);
-    expect(portraitMetrics.section.height).toBe(72);
-
-    await page.setViewportSize({ width: 844, height: 390 });
-    await expect.poll(async () => page.evaluate(() => ({
-      aisle: (document.querySelector('[data-testid="input-mobile-aisle"]') as HTMLInputElement)?.value,
-      section: (document.querySelector('[data-testid="input-mobile-section"]') as HTMLInputElement)?.value,
-      aisleFontSize: getComputedStyle(document.querySelector('[data-testid="input-mobile-aisle"]')!).fontSize,
-      sectionFontSize: getComputedStyle(document.querySelector('[data-testid="input-mobile-section"]')!).fontSize,
-    }))).toEqual({
-      aisle: "A-12",
-      section: "7",
-      aisleFontSize: "55px",
-      sectionFontSize: "55px",
-    });
-
-    await page.setViewportSize({ width: 390, height: 844 });
-    const returnedMetrics = await page.evaluate(() => {
-      const getMetrics = (testId: string) => {
-        const input = document.querySelector<HTMLInputElement>(`[data-testid="${testId}"]`);
-        if (!input) throw new Error(`Missing ${testId}`);
-        const styles = getComputedStyle(input);
-        return {
-          value: input.value,
-          fontSize: styles.fontSize,
-          height: input.getBoundingClientRect().height,
-        };
-      };
-      const label = document.querySelector("label");
-      const cameraButton = document.querySelector('[data-testid="button-mobile-camera"]');
-      if (!label || !cameraButton) throw new Error("Missing Mobile Flow surrounding controls");
-      return {
-        aisle: getMetrics("input-mobile-aisle"),
-        section: getMetrics("input-mobile-section"),
-        labelFontSize: getComputedStyle(label).fontSize,
-        cameraButtonFontSize: getComputedStyle(cameraButton).fontSize,
-      };
-    });
-
-    expect(returnedMetrics).toEqual(portraitMetrics);
+    await blur();
+    await assertDigits(true);
   });
+  }
 
   test("offline pending-count badge is visible on mobile", async ({
     page,

@@ -239,6 +239,35 @@ test("migration parser rejects unsupported or incomplete statement shapes with f
   }
 });
 
+test("repository 0033 journal order is explicit and rejects missing or reversed declarations", async () => {
+  const root = resolve(import.meta.dirname, "../..");
+  const migrationsPath = resolve(root, "migrations");
+  const journal = JSON.parse(await readFile(resolve(migrationsPath, "meta/_journal.json"), "utf8"));
+  const expectedOrder = [
+    "0033_add_storage_cleanup_retries",
+    "0033_reliable_profile_image_cleanup",
+  ];
+  assert.deepEqual(journal.entries.filter(({ tag }) => tag.startsWith("0033_")).map(({ tag }) => tag),
+    expectedOrder, "metadata must preserve the existing journal order");
+  assert.deepEqual(journal.samePrefixOrder.find(group => group[0]?.startsWith("0033_")), expectedOrder);
+  assert.doesNotThrow(() => validateMigrationSet({ migrationsPath }));
+
+  // Change only disposable journal copies. Never edit migration SQL, apply
+  // migrations, or touch a database to demonstrate the original failure.
+  const directory = await mkdtemp(resolve(tmpdir(), "migration-0033-order-"));
+  const journalPath = resolve(directory, "_journal.json");
+  try {
+    const without0033 = journal.samePrefixOrder.filter(group => !group[0]?.startsWith("0033_"));
+    for (const samePrefixOrder of [without0033, [...without0033, [...expectedOrder].reverse()]]) {
+      await writeFile(journalPath, JSON.stringify({ ...journal, samePrefixOrder }));
+      assert.throws(() => validateMigrationSet({ migrationsPath, journalPath }),
+        /duplicate migration prefix 0033 requires an explicit samePrefixOrder matching journal order/);
+    }
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
 test("heavy validation isolates migration and release-schema contracts before browser tests", async () => {
   const root = resolve(import.meta.dirname, "../..");
   const [manifestText, packageText] = await Promise.all([

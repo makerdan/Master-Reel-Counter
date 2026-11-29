@@ -233,3 +233,246 @@ The diagnosis remains delivered; aggregate validation is not claimed green.
 |---|---|---|---|
 | R1 | Reproduce trigger or identify specific device gap | Narrow-width reproduction, reversible padding probe, before/after images, 123 metric snapshots; original physical Safari trigger explicitly unverified | Diagnosis delivered with bounded device evidence gap |
 | R2 | Targeted fix and detecting assertion | Input-local padding recommendation and original-padding-failing glyph-fit/scroll/visual assertion specified above | Proposed only; no application fix or permanent regression test delivered |
+
+## Input-padding correction delivery
+
+The investigation-only restrictions above describe the historical diagnosis.
+The subsequent assigned correction authorizes only the input-local padding fix
+and browser guard specified there. No physical Safari orientation fix is claimed.
+
+### Admission and delivered target
+
+- Local identity: `6a91f4eb-4dfb-4111-9d61-514ce582fbd3`, sealed revision 1,
+  plan hash `43be909225e9bc48c10f6d8b0e792d74108c191494e2bfe5bca4502ed356a4f2`.
+- Unified contract: `93b7acdb815b3a486751ee9999db60e0b50204982ba2ebcee0af24f793b9f525`;
+  Regression Guard: `1e19c766f4eb453d7a123df93a10ea43925dc520a10f6fa078b9143d1d2bf4a3`.
+  Normal/material: repairs existing visible clipping. Catalog inspected: empty.
+  Pre-implementation `gate:guard --tier test-heavy`: ADMITTED.
+- Existing infrastructure retained, consistent with Unified Light. No workflow,
+  provider, viewport, global Input, root-font or accessibility changes.
+- Delivered application diff: only `px-0` on the two large MobileCaptureView
+  inputs. Text remains 55px bold, height 72px, with the existing three-column grid.
+- Guard: `tests/mobile-layout.spec.ts` two-digit matrix plus focused helper
+  `tests/helpers/mobile-input-visibility.ts`. Loaded-font advance/ink width is
+  checked against content width; blurred inputs must have zero horizontal scroll
+  and no internal overflow. Native-input glyph screenshots are compared with
+  wider same-browser native-input clones (ink area and span, calibrated against
+  the old-padding negative control). Disposable paint styling suppresses borders,
+  shadows, caret and selection, without changing font or geometry.
+- Matrix: `04`/`08` at 320, 359, 360, 375, 393 CSS px; two landscape/portrait
+  cycles blurred, Aisle-focused and Section-focused; both step pairs, and empty
+  camera chooser cancellation with synthetic foreground events. No real images.
+  This is Chromium emulation, not physical Safari/keyboard/camera restoration.
+- Separate read-only verification: not selected.
+
+### Current requirement map
+
+| Label | Expected outcome and planned guard | Actual delivery | Evidence / disposition |
+|---|---|---|---|
+| R1 | Correct narrow-width clipping without changing sizing/layout | Two input-local horizontal-padding overrides; matrix asserts 55px, weight 700, 72px, three columns and stable surrounding font sizes | All five browser cases passed diagnostic below; full required tier pending |
+| R2 | Prevent clipped two-digit values after transitions | Matrix asserts values, geometry, scroll and complete painted glyphs; original 12px-per-side DOM control must fail both fit and pixel assertions, then restored inputs must pass | Both original-padding controls rejected, corrected inputs passed; full required tier pending |
+| R3 | Preserve the existing 0033 migration order explicitly | `migrations/meta/_journal.json` lists the pair in existing entry order; `scripts/__tests__/migration-contract.test.mjs` validates the real set, then rejects omitted and reversed ordering in disposable journal copies | Owner-approved revision 2 delivery; required full-tier rerun pending |
+| R4 | Reconcile stale fingerprints without weakening checks | Existing exact-snapshot case in `scripts/workspace-skill-sync.test.mjs` retains all assertions; only package-scripts/manifest expected hashes reflect the proven historical migration-test change | Owner-approved revision 3 delivery; full-tier rerun pending |
+
+### Validation route and evidence interpretation
+
+Use `TASK_ID=6a91f4eb-4dfb-4111-9d61-514ce582fbd3` and
+`TASK_PLAN_FILE=.local/tasks/6a91f4eb-4dfb-4111-9d61-514ce582fbd3.md` with:
+
+```sh
+npm run gate:run -- --tier test-heavy --step browser-tests \
+  --file tests/mobile-layout.spec.ts --pattern 'Mobile Flow two-digit glyphs'
+npm run gate:run -- --tier test-heavy
+```
+
+This handoff is prepared before dispatch so documentation does not change the
+tested target mid-run. Exact run identifiers, source fingerprints, selected cases,
+results and cleanup live in the append-only history associated with this sealed
+identity. A successful selected diagnostic is not the required full-tier PASS.
+The final delivery message reports actual outcomes and remaining gaps separately.
+
+Observed selected diagnostic: `9e47b0d2-8ce9-4fa8-8552-7e43adcb9d07`,
+`diagnostic.outcome: SUCCEEDED`; five selected/executed/passed cases, zero
+failed/skipped/cancelled, cleanup confirmed. Target files hash
+`61429da45914bb1513f252efbd98a3771897cef010e8a6d80c3aa9b6857b70c2`
+was unchanged during execution. It also ran the existing full typecheck wrapper.
+Parent INCOMPLETE/exit 1 is expected for a selected diagnostic, not a product
+failure or full-tier success. Subsequent edits before full dispatch update this
+handoff only, not the tested application/helper/matrix.
+
+The development workflow restarted cleanly. Public preview screenshot at 393px
+showed the signed-out landing page; the protected inputs were verified by the
+authenticated isolated browser matrix, not the public screenshot. No Safari
+or physical-device result is inferred.
+
+### Required full-tier result: FAIL, completion withheld
+
+Bound run `928af772-ab95-4811-8ccd-96766caee529` finished in 27.506s,
+cleanup confirmed, unchanged target files hash
+`345955145accff397040a85b2548a476b1433bd16a6dff2c3d40e847bf8216b8`.
+Startup smoke, startup-boundary tests and the audit threshold passed.
+`schema-check` failed with the same historical error:
+
+```text
+duplicate migration prefix 0033 requires an explicit samePrefixOrder matching journal order
+```
+
+Later steps were not reached. No full-tier PASS or completed acceptance is claimed.
+R1 and R2 have passing selected-browser evidence; aggregate acceptance remains
+blocked on the required tier. The application and browser guard did not change
+after the passing diagnostic; this subsequent handoff update records the outcome.
+
+Provenance: `git diff --exit-code HEAD -- scripts/validate-schema.mjs
+shared/migration-schema.ts migrations` returned zero. Pre-task HEAD contains both
+`0033_add_storage_cleanup_retries` and `0033_reliable_profile_image_cleanup`,
+while its `samePrefixOrder` omits that pair. The unchanged validator rejects
+these exact journal/filesystem inputs before schema export. The earlier
+investigation's full-tier attempt above documents the identical failure.
+This is source-based pre-existing classification, not a passing-retry inference.
+`schema-check` is a lint step, so the supported isolated test-retry route does not
+admit it; no unguarded retry was attempted.
+
+No unrelated migration or runner repair was made. The smallest next action is
+owner authorization to record the existing 0033 pair's journal order explicitly,
+amend the sealed task scope through the supported route, and rerun `test-heavy`.
+That metadata change would not run migrations or write production data.
+
+### Approved metadata repair and revision 2 handoff
+
+The owner answered **“Repair metadata and rerun (recommended)”**. The supported
+amendment retained the same local identity and `test-heavy` binding, producing
+revision 2 with plan hash
+`a7871da602040c861c3849de50a63878246c3ac7acda96c5c3d9e82496b88a6c`.
+`gate:guard --tier test-heavy` returned ADMITTED before the metadata/test edits.
+The earlier diagnostic and failure remain revision 1 evidence, not revision 2
+acceptance. The already-delivered Mobile Flow application/helper/matrix were
+preserved unchanged; amendment does not retrospectively certify a run.
+
+The additional scope is only the existing pair's explicit `samePrefixOrder`
+declaration and a migration-contract recurrence guard. No SQL, schema model,
+runner, workload or database was changed. The guard requires the existing two
+entries' order, validates the actual repository migration set, and uses disposable
+journal files to prove that omission and reversal both reject with the original
+ordering error. R3 joins R1/R2 in the amended normal-form declaration; Regression
+Guard and Unified contract identities above remain unchanged. The full required
+tier now covers `schema-check`, `migration-contract`, compilation and all browser
+cases with no selector, skip, workload change or tier switch.
+
+This amendment handoff is finalized before the revision 2 full-tier dispatch.
+The append-only history records its actual outcome and tested target; the final
+chat reports that observation rather than treating this planned rerun as PASS.
+Separate verification remains not selected.
+
+### Revision 2 full-tier result and next existing blocker
+
+Run `de9984ea-997a-4651-a4c4-005e8f8305b7` returned FAIL in 35.989s;
+cleanup confirmed and target files hash
+`9e4f89a2ddcbb1c374638345e24deef7db2494996c46ef88d4ccec0d72e33666`
+was unchanged. `schema-check`, `migration-contract` (including R3's acceptance
+and both negative controls) and `release-schema-contract` now passed.
+`workspace-skill-contract` failed its case **“all unrelated scripts, validation
+order/budgets and private-state ignore bytes are preserved”**. Later steps
+were not reached, so completion remains withheld.
+
+Its package-scripts expectation is the old hash
+`e6e6ae4d60296699603b21931824012c4984a9c737cb9730ee1c0cc78d66eecb`;
+actual scripts hash is
+`ed4c4c4f4be51b6f61426cdb0615e342eec02aee51f57daf40ca333a7dd53ce5`.
+Static comparison also finds its manifest expectation stale:
+`dd9f0837858a9ebb0a22067309a07f1ac4fad8293d6789a334a9555059a27b15`
+versus actual
+`2bc39fe0e2773d88a49a25b0df3c5a1e1ef77a07df1e125b006ae561b0aa55d0`.
+Both ignore-file hashes still match.
+
+Provenance is exact: `git diff c9b48792 --exit-code --
+scripts/workspace-skill-sync.test.mjs package.json docs/validation/manifest.json`
+returned zero against the pre-task source. Both stale expectations exactly
+match the files before historical commit `f0676891`, which added the migration
+and release-schema aliases and tier steps. The current actual bytes match those
+previously committed changes; this task did not change scripts or workloads.
+The supported isolated retry in
+`generated-artifacts/mobile-workspace-retry.log` reproduced the same single
+failure. It is diagnostic evidence only, not full-tier acceptance.
+
+No fingerprint assertion was weakened or changed. Updating these two stale
+expected snapshots is a distinct approval decision; neither the original input
+fix nor the owner's specific 0033 metadata approval is treated as blanket
+permission to edit unrelated validation expectations.
+
+### Approved fingerprint refresh and revision 3 handoff
+
+The owner answered **“Refresh fingerprints and rerun (recommended)”**.
+Supported amendment retained identity and tier, producing sealed revision 3,
+plan hash `79786a768375fb98f22e73eb0081e7eae63c8fd5e50c613d7e7cf515b3f0fb39`.
+The pre-implementation guard returned ADMITTED before edits to the snapshot case.
+
+Only its two stale expected hashes and explanatory comment were refreshed.
+The previously committed migration-test change above accounts exactly for both
+old/new hashes. No package script, manifest, workload, timeout, skip rule, ignore
+file or priority was changed. The existing test still requires exact hashes,
+unchanged private-state ignores, priority 3, timeout 1020000 and its retained
+workspace-skill step. This pure assertion-metadata refresh is covered by that
+existing snapshot case, not a redundant test of the test.
+
+R1/R2 browser delivery and R3 journal/negative controls remain unchanged.
+Revision 3 will rerun the complete bound tier with no filters. This handoff is
+prepared before dispatch; the associated append-only gate history records actual
+target/outcome, and the final chat reports them. Earlier failed runs and selected
+diagnostics remain historical observations, not revision 3 acceptance.
+
+### Revision 3 full-tier result: metadata checks passed; package install blocked
+
+Run `66f74589-f83c-47fa-9811-0e21cc22018f` returned FAIL in 141.355s,
+cleanup confirmed, unchanged target files hash
+`e28496660a6c801352cca0055782ba1e66313d0a8c946e4a015c2145b8725098`.
+The fingerprint refresh passed. Startup, audit, schema, migration contracts,
+workspace-skill contract, full compilation, storage lint, port-reference scan
+and storage-lint contract all passed. Unit tests reported 418 passed, two failed,
+one skipped; later steps were not reached.
+
+Guarded tooling retry `37ad48dd-f7ef-4903-beb5-67cf32114c34` identified
+**“portable locked installs retain fixed Zod and compatible adapters”**
+as the one failing case out of 26 in that file. The guarded media retry of
+**“portable locked install resolves only patched Multer copies”** also failed.
+Both cases run a clean `npm ci` in disposable directories. npm's retained
+diagnostic log records E403: pinned `vite@7.3.7` is blocked by package security
+policy. Existing root and sandbox installations match their locks, and their
+installed-tooling build cases passed. No firewall bypass or registry override
+was attempted.
+
+Package manifests/lockfiles and both clean-install cases are unchanged against
+pre-task `c9b48792`. This is an external clean-install policy/availability blocker
+on existing dependency inputs, not a failure caused by the input-padding or
+approved metadata corrections. Classification does not turn this run into PASS.
+The required full tier remains unmet, so completion remains withheld.
+
+Read-only package metadata shows latest Vite is 8.4.0; the existing React plugin
+supports Vite only through major 7. The latest compatible 7.x release is 7.3.8.
+Trying that same-major patch in root and sandbox, with ordinary package security
+checks still active, is a distinct dependency-change approval decision. No package
+update, major upgrade, coverage change or additional product edit was made.
+
+### Owner-requested update from Main
+
+The owner requested **“Update from Main.”** The fetched Main snapshot
+`bdb792ac` was merged while preserving the two input-local padding overrides,
+the five-width browser matrix and native-glyph helper. The two merge conflicts
+were limited to the memory index and the preserved-script snapshot test. The
+latest Main snapshot expectations and additional checks were retained; duplicate
+firewall guidance was consolidated without losing its diagnostic-log lesson.
+The staged registry merge guard passed (92 identities/tombstones, 486 objects).
+
+Main already contains the Vite 7.3.8 dependency repairs and explicit migration
+ordering, so no separate dependency upgrade was authorized or implemented here.
+Main also owns a changed validation workload: the audit moved to its dedicated
+check, and `test-heavy` now has a 2040000ms budget. Preserve that imported policy;
+do not silently execute the old sealed workload or imply the former tier
+fingerprint certifies the new one.
+
+Installed root and Mockup Sandbox Vite copies still report 7.3.7 while both
+merged lockfiles require 7.3.8. The source synchronization is delivered, but
+dependency synchronization and supported plan/workload amendment are prerequisites
+to the next task-bound validation. No required-tier PASS or task completion is
+claimed by this Main update. The configured post-merge script also pushes the
+database schema, so it was not run merely to install dependencies under this
+task's no-migration boundary.
