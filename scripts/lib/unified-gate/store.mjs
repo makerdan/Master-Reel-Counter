@@ -11,6 +11,7 @@ import {
   appendV2, findClaim, hasIdentity, isV2, mergeV2Guard, migrateV1, readV2Registry,
   saveV2Registry, importLegacyTasks,
 } from "./registry-v2.mjs";
+import { mergeParentCommits } from "./merge-parents.mjs";
 
 export const REGISTRY = "docs/validation/unified-registry.json";
 export const PIN = "docs/validation/unified-pin.json";
@@ -301,8 +302,9 @@ export function mergeGuard(root, candidate, staged = false) {
     candidate = gitRegistry(root, "");
   }
   compareRegistry(committedRegistry(root, "HEAD"), candidate);
-  const merging = git(root, ["rev-parse", "--verify", "MERGE_HEAD"], true);
-  if (merging.status === 0) compareRegistry(committedRegistry(root, "MERGE_HEAD"), candidate);
+  for (const parent of mergeParentCommits(root, git, invariant)) {
+    compareRegistry(committedRegistry(root, parent), candidate);
+  }
   for (const record of Object.values(candidate.tasks)) {
     for (const event of record.history) {
       pins(root, event.state.pin);

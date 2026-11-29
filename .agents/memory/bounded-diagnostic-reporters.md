@@ -45,3 +45,13 @@ failures and was not evidence for the current run.
 custom reporter omits assertion details and generates no error-context file, use
 a temporary bounded test-boundary capture through the guarded route, then remove
 the instrumentation before delivery.
+
+The last emitted Node TAP case is not necessarily the currently executing case.
+
+**Why:** A gate-suite log stopped after an earlier case while process inspection
+showed a later scale fixture still running. Synchronous fixture work delayed
+reporter output, so the last printed case would have been a false hang diagnosis.
+
+**How to apply:** On a timeout, record the incomplete result without attributing
+it to the last printed test. Use the owned process tree and final TAP summary, if
+available, to identify actual execution progress.

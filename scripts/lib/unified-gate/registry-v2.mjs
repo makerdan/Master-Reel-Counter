@@ -10,6 +10,7 @@ import {
   REGISTRY, invariant, stable, digest, hash, safePath, atomicWrite, validateRegistry,
   pins, taskState, git,
 } from "./store.mjs";
+import { mergeParentCommits } from "./merge-parents.mjs";
 
 export const V1_SOURCE = "docs/validation/unified-registry.json.v1.json";
 export const V2_DIRECTORY = "docs/validation/unified-registry-v2";
@@ -889,8 +890,9 @@ export function mergeV2Guard(root, staged = false) {
       }
     });
     compareParent(root, "HEAD", candidateRoot);
-    const merging = git(root, ["rev-parse", "--verify", "MERGE_HEAD"], true);
-    if (merging.status === 0) compareParent(root, "MERGE_HEAD", candidateRoot);
+    for (const parent of mergeParentCommits(root, git, invariant)) {
+      compareParent(root, parent, candidateRoot);
+    }
     return report;
   } finally {
     if (staged) rmSync(candidateRoot, { recursive: true, force: true });

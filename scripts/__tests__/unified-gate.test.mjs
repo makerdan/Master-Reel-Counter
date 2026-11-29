@@ -1865,6 +1865,201 @@ test("merge guard compares both merge parents and accepts unioned independent id
   mergeGuard(root, union, true);
 });
 
+async function multiParentFixture(t, format) {
+  const root = fixture(t);
+  const paths = format === "v2"
+    ? ["docs/validation"]
+    : ["docs/validation/unified-registry.json"];
+  if (format === "v2") await migrateRegistryStorage(root);
+  git(root, ["add", ...paths]);
+  git(root, ["commit", "--allow-empty", "-qm", "multi-parent base"]);
+  const base = git(root, ["rev-parse", "HEAD"]).stdout.trim();
+  const snapshots = [];
+
+  const branch = async (name, scope, amendHistory = false) => {
+    git(root, ["checkout", "-qb", name, base]);
+    const state = await provision(root, { ...spec(), scope });
+    let before;
+    if (amendHistory) {
+      before = { registry: readRegistry(root) };
+      if (format === "v2") {
+        before.tree = mkdtempSync(join(tmpdir(), "unified-multi-parent-before-"));
+        t.after(() => rmSync(before.tree, { recursive: true, force: true }));
+        cpSync(join(root, V2_DIRECTORY), join(before.tree, V2_DIRECTORY), { recursive: true });
+      }
+      await amend(root, state.id, { ...spec(), scope: `${scope} with an appended event` },
+        "Create a later-parent history fixture");
+    }
+    git(root, ["add", ...paths]);
+    git(root, ["commit", "-qm", `${name} history`]);
+    const snapshot = {
+      name,
+      id: state.id,
+      oid: git(root, ["rev-parse", "HEAD"]).stdout.trim(),
+      registry: readRegistry(root),
+      before,
+    };
+    if (format === "v2") {
+      snapshot.tree = mkdtempSync(join(tmpdir(), "unified-multi-parent-tree-"));
+      t.after(() => rmSync(snapshot.tree, { recursive: true, force: true }));
+      cpSync(join(root, V2_DIRECTORY), join(snapshot.tree, V2_DIRECTORY), { recursive: true });
+    }
+    snapshots.push(snapshot);
+    return snapshot;
+  };
+
+  const head = await branch("multi-parent-head", "HEAD-only identity");
+  const first = await branch("multi-parent-first", "First incoming identity");
+  const later = await branch("multi-parent-later", "Later incoming history", true);
+  git(root, ["checkout", "-q", head.name]);
+
+  const writeUnion = () => {
+    if (format === "v2") {
+      for (const snapshot of snapshots) {
+        cpSync(join(snapshot.tree, V2_DIRECTORY), join(root, V2_DIRECTORY),
+          { recursive: true, force: true });
+      }
+    } else {
+      const union = { schemaVersion: 1, tasks: {}, tombstones: [] };
+      for (const snapshot of snapshots) {
+        Object.assign(union.tasks, snapshot.registry.tasks);
+        union.tombstones.push(...snapshot.registry.tombstones);
+      }
+      union.tombstones = [...new Set(union.tombstones)];
+      write(root, "docs/validation/unified-registry.json", union);
+    }
+    const mergeHead = git(root, ["rev-parse", "--git-path", "MERGE_HEAD"]).stdout.trim();
+    writeFileSync(resolve(root, mergeHead), `${first.oid}\n${later.oid}\n`);
+  };
+
+  const stage = () => git(root, ["add", ...paths]);
+  const assertGuard = (staged) => format === "v2"
+    ? mergeGuard(root, undefined, staged)
+    : mergeGuard(root, staged ? undefined : readRegistry(root), staged);
+  const removeLaterIdentity = () => {
+    if (format === "v2") {
+      rmSync(join(root, V2_DIRECTORY, "tasks", later.id.slice(0, 2), later.id),
+        { recursive: true, force: true });
+      rmSync(join(root, V2_DIRECTORY, "identities", later.id.slice(0, 2),
+        `${later.id}.json`), { force: true });
+    } else {
+      const candidate = readRegistry(root);
+      delete candidate.tasks[later.id];
+      candidate.tombstones = candidate.tombstones.filter((id) => id !== later.id);
+      write(root, "docs/validation/unified-registry.json", candidate);
+    }
+  };
+  const shortenLaterHistory = () => {
+    if (format === "v2") {
+      const task = `tasks/${later.id.slice(0, 2)}/${later.id}`;
+      rmSync(join(root, V2_DIRECTORY, task), { recursive: true, force: true });
+      cpSync(join(later.before.tree, V2_DIRECTORY, task),
+        join(root, V2_DIRECTORY, task), { recursive: true });
+    } else {
+      const candidate = readRegistry(root);
+      candidate.tasks[later.id] = later.before.registry.tasks[later.id];
+      write(root, "docs/validation/unified-registry.json", candidate);
+    }
+  };
+
+  return { root, format, head, first, later, writeUnion, stage, assertGuard,
+    removeLaterIdentity, shortenLaterHistory };
+}
+
+test("every merge parent protects later-only identities and history in staged and working guards",
+  { timeout: 120_000 }, async (t) => {
+  for (const format of ["v1", "v2"]) {
+    await t.test(`${format} merge parents`, async (t) => {
+      const fixtureState = await multiParentFixture(t, format);
+      const { writeUnion, stage, assertGuard, removeLaterIdentity, shortenLaterHistory, later } = fixtureState;
+
+      for (const staged of [false, true]) {
+        writeUnion();
+        stage();
+        const preserved = assertGuard(staged);
+        assert.ok(format === "v2" ? preserved.tasks >= 3
+          : Object.hasOwn(preserved.tasks, later.id),
+        "a candidate preserving every parent must pass");
+
+        writeUnion();
+        removeLaterIdentity();
+        stage();
+        assert.throws(() => assertGuard(staged),
+          new RegExp(`(?:task ID|tombstone) disappeared: ${later.id}`),
+          `${format} ${staged ? "staged" : "working"} guard rejects later-parent identity loss`);
+
+        writeUnion();
+        shortenLaterHistory();
+        stage();
+        assert.throws(() => assertGuard(staged),
+          new RegExp(`committed task history rewritten: ${later.id}|history`),
+          `${format} ${staged ? "staged" : "working"} guard rejects later-parent history loss`);
+      }
+    });
+  }
+});
+
+test("merge-parent discovery fails closed for malformed state and permits ordinary commits",
+  { timeout: 60_000 }, async (t) => {
+  for (const format of ["v1", "v2"]) {
+    await t.test(`${format} parent-state boundary`, async (t) => {
+      const root = fixture(t);
+      if (format === "v2") await migrateRegistryStorage(root);
+      git(root, ["add", "docs/validation"]);
+      git(root, ["commit", "--allow-empty", "-qm", "ordinary commit control"]);
+      for (const staged of [false, true]) {
+        const ordinary = format === "v2"
+          ? mergeGuard(root, undefined, staged)
+          : mergeGuard(root, readRegistry(root), staged);
+        assert.ok(ordinary, "missing MERGE_HEAD is normal outside a merge");
+      }
+
+      const mergeHead = git(root, ["rev-parse", "--git-path", "MERGE_HEAD"]).stdout.trim();
+      const path = resolve(root, mergeHead);
+      for (const staged of [false, true]) {
+        writeFileSync(path, "not-a-commit-id\n");
+        const check = () => format === "v2"
+          ? mergeGuard(root, undefined, staged)
+          : mergeGuard(root, readRegistry(root), staged);
+        assert.throws(check, /malformed Git merge-parent state/,
+          `${format} ${staged ? "staged" : "working"} guard rejects malformed state`);
+
+        rmSync(path);
+        mkdirSync(path);
+        assert.throws(check, /MERGE_HEAD is not a regular file/,
+          `${format} ${staged ? "staged" : "working"} guard rejects unreadable state`);
+        rmSync(path, { recursive: true });
+      }
+    });
+  }
+});
+
+test("staged Git hook rejects later-parent loss and accepts the complete three-parent merge",
+  { timeout: 60_000 }, async (t) => {
+  const state = await multiParentFixture(t, "v1");
+  const { root, writeUnion, stage, removeLaterIdentity, later } = state;
+  cpSync(join(project, ".githooks"), join(root, ".githooks"), { recursive: true });
+  for (const hook of ["pre-commit", "pre-merge-commit"]) chmodSync(join(root, ".githooks", hook), 0o755);
+  git(root, ["config", "core.hooksPath", ".githooks"]);
+
+  writeUnion();
+  removeLaterIdentity();
+  stage();
+  const rejected = git(root, ["commit", "-qm", "must retain every parent"], true);
+  assert.notEqual(rejected.status, 0);
+  assert.match(rejected.stdout + rejected.stderr,
+    new RegExp(`(?:task ID|tombstone) disappeared: ${later.id}`));
+  assert.equal(git(root, ["rev-parse", "HEAD"]).stdout.trim(), state.head.oid,
+    "the hook must reject before creating the merge commit");
+
+  writeUnion();
+  stage();
+  git(root, ["commit", "-qm", "preserve all merge parents"]);
+  const parents = git(root, ["rev-list", "--parents", "-n", "1", "HEAD"]).stdout.trim().split(/\s+/);
+  assert.deepEqual(parents.slice(1), [state.head.oid, state.first.oid, state.later.oid]);
+  assert.deepEqual(mergeGuard(root, readRegistry(root)), readRegistry(root));
+});
+
 test("existing npm-tier entry cannot bypass task guards using execute/no-plan flags or manifest overrides", async (t) => {
   const root = fixture(t), state = await provision(root, spec());
   for (const args of [["test-heavy", "--allow-no-plan"], ["--execute", "test-heavy"]]) {
