@@ -258,7 +258,7 @@ test("all unrelated scripts, validation order/budgets and private-state ignore b
   assert.equal(scripts["test:migration-contract"], "node --test scripts/__tests__/migration-contract.test.mjs");
   assert.equal(scripts["test:release-schema-contract"], "node --test scripts/__tests__/release-schema-preflight.test.mjs");
   for (const [path, hash] of [
-    ["docs/validation/manifest.json", "4dc1ebecf9262b12003889a486073eb82a7dc4ceba0ed27c2a60b73a7411951f"],
+    ["docs/validation/manifest.json", "64199b599fd349c641ecc5cf2aa43ba87afd97931e386a6112ebeec67cc7f1b1"],
     [".gitignore", "bf0957e64dddaab8c18caeac8b9da5e975059598f3b1c4159fee2050b9ff869f"],
     [".replitignore", "201ae5654f40fb151fe08baf32dda4d323d8514cdc9e91d8f3fc82a6750b566d"],
   ]) assert.equal(sha(readFileSync(path)), hash, path);

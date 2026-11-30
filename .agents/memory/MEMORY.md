@@ -96,3 +96,4 @@
 - [Synthetic touch event fidelity](synthetic-touch-event-fidelity.md) — dispatched touch events do not populate changedTouches automatically; preserve the real event shape.
 - [Radix multiple dialog triggers](radix-multiple-dialog-triggers.md) — shared thumbnail dialogs need explicit focus return to the opened trigger, not the last mounted control.
 - [Browser upload side-effect counts](browser-upload-side-effect-counts.md) — count successful uploads and durable registrations, not raw authentication-path request events.
+- [Isolated browser evidence](isolated-browser-evidence.md) — guarded browser reporters can omit both stdout and attachments; retain identity-safe test-owned artifacts outside next-run cleanup.

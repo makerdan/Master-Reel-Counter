@@ -112,3 +112,17 @@ mtime_ms = 1795840964636
 storage_uri = "gcs://replit-rams-assets-janeway/rams/assets/repl:49cb79aa-e0b4-43e3-9725-318db9cca44f/faeefd93-d845-4e80-90e5-15b5b620e56e/a29c75f9-31ae-4109-8ab9-c6a10cb7c3ed"
 storage_version_token = "1795840983291878"
 content_type = "text/markdown"
+
+[[outputs]]
+id = "7h01YmR-ucTJjZ98m21ow"
+uri = "file://generated-artifacts/photo-upload-attempts/final-validation.json"
+type = "unspecified"
+title = "Photo upload validation results"
+description = "Revision-bound R1–R5 results: all 19 checks passed, 233 browser passes, accounted upload retries, cleanup and remaining coverage limits."
+logical_id = "7a0b9495-7f9c-4576-a21a-ccc1fdc7fe70"
+content_hash = "sha256:c211270df38625e1a16f4f1dd35243d431fa74830ccee7e40a52b4a41b8593bc"
+size = 6545
+mtime_ms = 1795973327973
+storage_uri = "gcs://replit-rams-assets-janeway/rams/assets/repl:49cb79aa-e0b4-43e3-9725-318db9cca44f/7a0b9495-7f9c-4576-a21a-ccc1fdc7fe70/a42c1ea4-2dd6-4ead-be7f-20cb2c938987"
+storage_version_token = "1795973348735984"
+content_type = "application/octet-stream"

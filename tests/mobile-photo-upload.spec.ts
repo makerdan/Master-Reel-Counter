@@ -3,6 +3,7 @@
  * Guards Mobile Flow's browser image preparation and durable queue lifecycle.
  */
 import sharp from "sharp";
+import { observeUploadAttempts } from "./helpers/upload-attempts";
 import {
   test,
   expect,
@@ -94,6 +95,21 @@ async function queuedPhotoCount(page: import("@playwright/test").Page): Promise<
     };
     request.onerror = () => reject(request.error);
   }));
+}
+
+async function queuedPhotoSnapshot(page: import("@playwright/test").Page) {
+  return page.evaluate(async () => {
+    const modulePath = "/src/lib/offlineQueue.ts";
+    const queue = await import(/* @vite-ignore */ modulePath) as typeof import("../client/src/lib/offlineQueue");
+    const items = await queue.getQueuedPhotos();
+    return Promise.all(items.map(async ({ blob, inFlight, claimedAt, ...record }) => ({
+      ...record,
+      blobSize: blob.size,
+      blobType: blob.type,
+      blobSha256: Array.from(new Uint8Array(await crypto.subtle.digest("SHA-256", await blob.arrayBuffer())))
+        .map(byte => byte.toString(16).padStart(2, "0")).join(""),
+    })));
+  });
 }
 
 async function queuedPhotoNotes(page: import("@playwright/test").Page): Promise<string[]> {
@@ -1080,7 +1096,7 @@ test.describe("Mobile Flow photo queue @mobile-photo-upload", () => {
     context,
     request,
     cleanupIds,
-  }) => {
+  }, testInfo) => {
     const session = await createSessionViaApi(request, `Mobile Photo ${Date.now()}`);
     cleanupIds.push(session.id);
     const originalSettingsResponse = await request.get("/api/settings");
@@ -1095,6 +1111,7 @@ test.describe("Mobile Flow photo queue @mobile-photo-upload", () => {
       useOnFloorQuality: boolean;
       onFloorPhotoQuality: number;
     };
+    const uploadEvidence = observeUploadAttempts(context, "restored-queue", testInfo);
 
     try {
       const settingsResponse = await request.patch("/api/settings", {
@@ -1138,9 +1155,9 @@ test.describe("Mobile Flow photo queue @mobile-photo-upload", () => {
         registrationPayloads.push(outgoing.postDataJSON());
       }
     });
-    // The foreground queue and the background drainer may both pick up a
-    // restored photo at once; the server's single image slot then answers one
-    // of them busy (503), which both consumers wait out and retry by design.
+    // The foreground queue and background drainer can claim distinct restored
+    // photos concurrently; the server's single image slot then answers one
+    // busy (503). Atomic claims still exclude duplicate work on the same photo.
     // Authentication/retry requests are not additional successful writes.
     // Count completed writes as well as asserting persisted identities below.
     context.on("response", response => {
@@ -1193,17 +1210,39 @@ test.describe("Mobile Flow photo queue @mobile-photo-upload", () => {
     expect(uploadAttempts).toBe(0);
     expect(registrationAttempts).toBe(0);
     const encodedQualities = await page.evaluate(() => (window as any).__mobileJpegQualities);
+    const queuedBeforeReplacement = await queuedPhotoSnapshot(page);
+    expect(queuedBeforeReplacement).toHaveLength(2);
+    expect(queuedBeforeReplacement.map(item => item.blobType)).toEqual(["image/jpeg", "image/jpeg"]);
+    expect(queuedBeforeReplacement.every(item => item.blobSize > 0 && item.blobSha256.length === 64)).toBe(true);
+    const originalRegistrationKeys = queuedBeforeReplacement.map(item => item.registrationKey).sort();
     // Simulate an upload-owning page disappearing while its claims are still
     // fresh. The replacement page must retry after expiry without another reload.
-    await ageQueuedPhotoClaims(page, 110_000);
+    await ageQueuedPhotoClaims(page, 0);
     await page.close();
     await context.setOffline(false);
     const restoredPage = await context.newPage();
     await restoredPage.goto(`/session/${session.id}`);
     await enterMobileFlow(restoredPage);
 
-    await restoredPage.waitForTimeout(1_000);
+    expect(await queuedPhotoSnapshot(restoredPage)).toEqual(queuedBeforeReplacement);
+    const freshClaims = await restoredPage.evaluate(async () => {
+      const modulePath = "/src/lib/offlineQueue.ts";
+      const queue = await import(/* @vite-ignore */ modulePath) as typeof import("../client/src/lib/offlineQueue");
+      const before = await queue.getQueuedPhotos();
+      await queue.clearStaleInFlight(before[0].userId!);
+      const after = await queue.getQueuedPhotos();
+      return {
+        before: before.map(item => ({ id: item.id, inFlight: item.inFlight, claimedAt: item.claimedAt })),
+        after: after.map(item => ({ id: item.id, inFlight: item.inFlight, claimedAt: item.claimedAt })),
+      };
+    });
+    expect(freshClaims.before).toHaveLength(2);
+    expect(freshClaims.before.every(item => item.inFlight === true)).toBe(true);
+    expect(freshClaims.after).toEqual(freshClaims.before);
     expect(uploadAttempts).toBe(0);
+    // Expire only these synthetic claims; the real periodic recovery and both
+    // consumers must converge without sleeping or another page replacement.
+    await ageQueuedPhotoClaims(restoredPage, 121_000);
     await expect.poll(() => successfulUploads, { timeout: 30_000 }).toBe(2);
     await expect.poll(() => successfulRegistrations, { timeout: 30_000 }).toBe(2);
     await expect.poll(() => queuedPhotoCount(restoredPage), { timeout: 20_000 }).toBe(0);
@@ -1243,11 +1282,32 @@ test.describe("Mobile Flow photo queue @mobile-photo-upload", () => {
     expect(successfulUploads, JSON.stringify({ uploadAttempts, uploadStatuses })).toBe(2);
     expect(successfulRegistrations).toBe(2);
     expect(new Set(registrationPayloads.map(payload => payload.registrationKey)).size).toBe(2);
+    expect(registrationPayloads.map(payload => payload.registrationKey).sort()).toEqual(originalRegistrationKeys);
+    expect(uploadEvidence.records).toHaveLength(uploadAttempts);
+    expect(uploadEvidence.registrations).toHaveLength(2);
+    expect(uploadEvidence.registrations.every(record => record.status === 200 && record.outcome === "successful")).toBe(true);
+    expect(uploadEvidence.records.every(record =>
+      record.outcome === "successful" && record.status === 200
+      || record.outcome === "rejected" && (record.status === 503 || record.status === 429),
+    )).toBe(true);
+    expect(uploadEvidence.records.filter(record => record.outcome === "successful")
+      .map(record => record.fileSha256).sort())
+      .toEqual(queuedBeforeReplacement.map(item => item.blobSha256).sort());
+    for (const queued of queuedBeforeReplacement) {
+      const attempts = uploadEvidence.records.filter(record => record.fileSha256 === queued.blobSha256);
+      expect(attempts.length).toBeGreaterThanOrEqual(1);
+      expect(attempts.every(record => record.fileBytes === queued.blobSize)).toBe(true);
+      for (let index = 1; index < attempts.length; index++) {
+        expect(attempts[index - 1].outcome).toBe("rejected");
+        expect(attempts[index].startedMs - attempts[index - 1].respondedMs!).toBeGreaterThanOrEqual(500);
+      }
+    }
     expect(registrationPayloads).toEqual(expect.arrayContaining([
       expect.objectContaining({ originalFilename: "mobile-source.png", width: 37, height: 23, registrationKey: expect.any(String) }),
       expect.objectContaining({ originalFilename: "mobile-source.jpg", width: 19, height: 31, registrationKey: expect.any(String) }),
     ]));
     } finally {
+      uploadEvidence.finish();
       const restoreResponse = await request.patch("/api/settings", {
         data: {
           photoQuality: originalSettings.photoQuality,

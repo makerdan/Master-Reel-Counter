@@ -6,6 +6,7 @@
  * This is local browser coverage, not production or capacity testing.
  */
 import sharp from "sharp";
+import { observeUploadAttempts } from "./helpers/upload-attempts";
 import { clerk as clerkTesting, setupClerkTestingToken } from "@clerk/testing/playwright";
 import { parsePublishableKey } from "@clerk/shared/keys";
 import type { APIRequestContext, BrowserContext, Page, Response } from "@playwright/test";
@@ -291,6 +292,7 @@ test("two collaborators overlap Mobile Flow uploads and preserve shared photo an
   const uploadStatuses: number[] = [];
   const uploadActors = new Set<Page>();
   const successfulUploads = new Map<Page, number>();
+  const uploadEvidence: ReturnType<typeof observeUploadAttempts>[] = [];
   const photoReadCounts = [0, 0];
   const entryReadCounts = [0, 0];
   const watchPhotoReads = (clientPage: Page, index: number) => {
@@ -377,6 +379,9 @@ test("two collaborators overlap Mobile Flow uploads and preserve shared photo an
     ] as const;
 
     for (const { page: clientPage } of photoSpecs) {
+      uploadEvidence.push(observeUploadAttempts(
+        clientPage.context(), clientPage === ownerPage ? "owner" : "editor", testInfo,
+      ));
       clientPage.on("response", response => {
         if (isResponseFor(response, "/api/uploads/direct", "POST") && response.ok()) {
           successfulUploads.set(clientPage, (successfulUploads.get(clientPage) ?? 0) + 1);
@@ -421,6 +426,24 @@ test("two collaborators overlap Mobile Flow uploads and preserve shared photo an
     ).toEqual(uploadStatuses.filter(status => status === 503 || status === 429));
     expect(uploadBodies.every(body => body.length > 0)).toBe(true);
     expect(rawUploadBodies.every(body => body.length > 0)).toBe(true);
+    expect(uploadStatuses).toHaveLength(rawUploadBodies.length);
+    for (const evidence of uploadEvidence) {
+      expect(evidence.records.filter(record => record.outcome === "successful")).toHaveLength(1);
+      expect(evidence.registrations).toHaveLength(1);
+      expect(evidence.registrations[0]).toMatchObject({ status: 200, outcome: "successful" });
+      expect(evidence.records.every(record =>
+        record.outcome === "successful" && record.status === 200
+        || record.outcome === "rejected" && (record.status === 503 || record.status === 429),
+      )).toBe(true);
+      expect(evidence.records.every(record => record.fileSha256 && record.fileBytes! > 0)).toBe(true);
+      expect(new Set(evidence.records.map(record => record.fileSha256)).size).toBe(1);
+      for (let index = 1; index < evidence.records.length; index++) {
+        expect(evidence.records[index - 1].outcome).toBe("rejected");
+        expect(evidence.records[index].startedMs - evidence.records[index - 1].respondedMs!)
+          .toBeGreaterThanOrEqual(500);
+      }
+    }
+    expect(uploadEvidence.flatMap(evidence => evidence.records)).toHaveLength(rawUploadBodies.length);
     // Failed/authentication retry requests may repeat; successful writes may not.
     expect(photoSpecs.map(({ page: clientPage }) => successfulUploads.get(clientPage) ?? 0))
       .toEqual([1, 1]);
@@ -854,6 +877,7 @@ test("two collaborators overlap Mobile Flow uploads and preserve shared photo an
     observations.failure = error instanceof Error ? error.message : String(error);
     throw error;
   } finally {
+    for (const evidence of uploadEvidence) evidence.finish();
     releaseUploads();
     if (secondContext) await secondContext.close().catch(() => {});
     if (collaboratorId !== undefined) {
