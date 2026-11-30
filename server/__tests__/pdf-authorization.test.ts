@@ -1,7 +1,10 @@
 import assert from "node:assert/strict";
 import { after, describe, test } from "node:test";
+import { createServer, get as httpGet } from "node:http";
+import { createHash } from "node:crypto";
 
 import { pool } from "../db.js";
+import { streamPdfDownload } from "../lib/pdf-download.js";
 import {
   getCurrentPdfJobAccess,
   invalidatePdfJobsForUser,
@@ -101,6 +104,49 @@ describe("PDF export authorization", () => {
       buffer: pdf,
       filename: "session-export.pdf",
     });
+  });
+
+  test("streams large PDF downloads without a fixed content length", async (t) => {
+    const pdf = Buffer.alloc(34 * 1024 * 1024, 0x5a);
+    const expectedDigest = createHash("sha256").update(pdf).digest("hex");
+    const server = createServer((_, response) => {
+      void streamPdfDownload(response, pdf, "large-export.pdf").catch(error => {
+        if (!response.headersSent) response.writeHead(500);
+        response.destroy(error);
+      });
+    });
+    server.listen(0, "127.0.0.1");
+    await new Promise<void>(resolve => server.once("listening", resolve));
+    t.after(async () => {
+      server.closeAllConnections();
+      await new Promise<void>((resolve, reject) => server.close(error => error ? reject(error) : resolve()));
+    });
+
+    const received = await new Promise<{ status: number; length: number; digest: string; headers: import("node:http").IncomingHttpHeaders }>((resolve, reject) => {
+      httpGet(`http://127.0.0.1:${(server.address() as import("node:net").AddressInfo).port}`, response => {
+        const hash = createHash("sha256");
+        let length = 0;
+        response.on("data", chunk => {
+          length += chunk.length;
+          hash.update(chunk);
+        });
+        response.on("end", () => resolve({
+          status: response.statusCode ?? 0,
+          length,
+          digest: hash.digest("hex"),
+          headers: response.headers,
+        }));
+        response.on("error", reject);
+      }).on("error", reject);
+    });
+
+    assert.equal(received.status, 200);
+    assert.equal(received.headers["content-type"], "application/pdf");
+    assert.match(received.headers["content-disposition"] ?? "", /large-export\.pdf/);
+    assert.equal(received.headers["content-length"], undefined);
+    assert.equal(received.headers["transfer-encoding"], "chunked");
+    assert.equal(received.length, pdf.length);
+    assert.equal(received.digest, expectedDigest);
   });
 
   test("does not return a completed PDF after collaborator access is revoked", async () => {

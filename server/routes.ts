@@ -76,6 +76,7 @@ import {
 } from "./lib/labelScanResources";
 import ExcelJS from "exceljs";
 import { taskTracker } from "./lib/taskTracker";
+import { streamPdfDownload } from "./lib/pdf-download";
 import {
   DELETE_STALE_UNCOMMITTED_PINS_QUERY,
   STALE_UNCOMMITTED_PINS_QUERY,
@@ -3838,11 +3839,8 @@ export async function registerRoutes(
     }
     if (result.kind === "not_ready") return res.status(202).json({ message: "Not ready" });
     if (result.kind === "failed") return res.status(500).json({ error: result.error });
-    res.setHeader("Content-Type", "application/pdf");
-    res.setHeader("Content-Disposition", `attachment; filename="${result.filename}"`);
-    res.setHeader("Content-Length", result.buffer.length);
     pdfJobs.delete(req.params.jobId);
-    res.send(result.buffer);
+    await streamPdfDownload(res, result.buffer, result.filename);
   });
 
   app.get("/api/sessions/:id/export/pdf", isAuthenticated, resourceRateLimiter, async (req: any, res) => {
