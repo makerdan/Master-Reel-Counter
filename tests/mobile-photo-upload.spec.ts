@@ -1593,6 +1593,119 @@ test.describe("Mobile Flow photo queue @mobile-photo-upload", () => {
     }
   });
 
+  test("keeps two deliberate identical offline captures separate through registration", async ({
+    page,
+    context,
+    request,
+    cleanupIds,
+  }, testInfo) => {
+    test.setTimeout(120_000);
+    const session = await createSessionViaApi(request, `Identical Captures ${Date.now()}`);
+    cleanupIds.push(session.id);
+    const trace = await traceMobileUploads(context, session.id, "identical-captures");
+    try {
+      await page.goto(`/session/${session.id}`);
+      await enterMobileFlow(page);
+      await page.getByTestId("input-mobile-aisle").fill("A");
+      expect(await trace.snapshot(page)).toEqual([]);
+      const buffer = await sharp({
+        create: {
+          width: 37, height: 23, channels: 3,
+          background: { r: 32, g: 128, b: 224 },
+        },
+      }).png().toBuffer();
+      const file = { name: "identical-capture.png", mimeType: "image/png", buffer };
+
+      await context.setOffline(true);
+      const input = page.locator('[data-testid="input-mobile-file"]');
+      await input.setInputFiles(file);
+      await expect.poll(() => queuedPhotoCount(page)).toBe(1);
+      const [first] = await trace.snapshot(page);
+      // Two separate user captures, not a multi-file selection or retry.
+      await input.setInputFiles(file);
+      await expect.poll(() => queuedPhotoCount(page)).toBe(2);
+      const captures = await trace.snapshot(page);
+      expect(captures).toContainEqual(first);
+      expect(new Set(captures.map(capture => capture.id)).size).toBe(2);
+      expect(new Set(captures.map(capture => capture.registrationKey)).size).toBe(2);
+      expect(captures.every(capture => capture.id && capture.registrationKey)).toBe(true);
+      expect(captures.map(capture => capture.digest)).toEqual([first.digest, first.digest]);
+      expect(first.digest).toMatch(/^[a-f0-9]{64}$/);
+      expect(captures.map(capture => capture.originalFilename))
+        .toEqual([file.name, file.name]);
+      expect(captures.map(capture => capture.uploadFilename))
+        .toEqual(["identical-capture.jpg", "identical-capture.jpg"]);
+      expect(trace.uploads).toHaveLength(0);
+      expect(trace.registrations).toHaveLength(0);
+
+      await context.setOffline(false);
+      await expect.poll(() => queuedPhotoCount(page), { timeout: 90_000 }).toBe(0);
+      await expect(page.locator('[data-testid="upload-queue-status"]')).toBeHidden();
+      // Snapshot committed queue transitions, then finish parsing real responses.
+      expect(await trace.snapshot(page)).toEqual([]);
+      await trace.attach(testInfo);
+      const events = await page.evaluate(() =>
+        (window as typeof window & {
+          __mobileUploadQueueTrace: Array<{
+            operation: "put" | "delete";
+            item: { id: string; registrationKey?: string; uploadedObjectPath?: string };
+          }>;
+        }).__mobileUploadQueueTrace);
+      const acceptedUploads = trace.uploads.filter(upload => upload.status === 200);
+      expect(acceptedUploads).toHaveLength(2);
+      expect(trace.uploads.every(upload => [200, 429, 503].includes(upload.status!))).toBe(true);
+      expect(trace.uploads.every(upload =>
+        upload.digest === first.digest && upload.filename === "identical-capture.jpg")).toBe(true);
+      expect(new Set(acceptedUploads.map(upload => upload.objectPath)).size).toBe(2);
+      expect(trace.registrations).toHaveLength(2);
+
+      // Bytes and filenames are deliberately ambiguous. The committed queue ID
+      // links each capture to its uploaded path and original registration key.
+      for (const capture of captures) {
+        const writes = events.filter(event => event.operation === "put" && event.item.id === capture.id);
+        expect(writes.length).toBeGreaterThan(0);
+        expect(writes.every(event => event.item.registrationKey === capture.registrationKey)).toBe(true);
+        const paths = [...new Set(writes.map(event => event.item.uploadedObjectPath).filter(Boolean))];
+        expect(paths).toHaveLength(1);
+        const accepted = acceptedUploads.filter(upload => upload.objectPath === paths[0]);
+        expect(accepted).toHaveLength(1);
+        const registrations = trace.registrations.filter(item =>
+          item.registrationKey === capture.registrationKey);
+        expect(registrations).toHaveLength(1);
+        expect(registrations[0]).toMatchObject({
+          objectStorageKey: paths[0],
+          originalFilename: file.name,
+          photoId: expect.any(Number),
+        });
+        expect([200, 201]).toContain(registrations[0].status);
+        expect(events.some(event => event.operation === "delete" && event.item.id === capture.id)).toBe(true);
+      }
+      const response = await request.get(`/api/sessions/${session.id}/photos`);
+      expect(response.ok()).toBe(true);
+      const photos = await response.json() as Array<{
+        id: number; registrationKey: string; objectStorageKey: string; originalFilename: string;
+      }>;
+      expect(photos).toHaveLength(2);
+      expect(new Set(photos.map(photo => photo.id)).size).toBe(2);
+      expect(new Set(photos.map(photo => photo.registrationKey)))
+        .toEqual(new Set(captures.map(capture => capture.registrationKey)));
+      for (const registration of trace.registrations) {
+        // Saved rows use generated session/photo names, not the source filename.
+        // The source filename is checked on both queued captures and requests.
+        expect(photos).toContainEqual(expect.objectContaining({
+          id: registration.photoId,
+          registrationKey: registration.registrationKey,
+          objectStorageKey: registration.objectStorageKey,
+        }));
+      }
+      expect(await queuedPhotoCount(page)).toBe(0);
+    } finally {
+      await context.setOffline(false);
+      await trace.attach(testInfo);
+      trace.dispose();
+    }
+  });
+
   test("reuses the durable registration key after the first response is lost", async ({
     page,
     context,
