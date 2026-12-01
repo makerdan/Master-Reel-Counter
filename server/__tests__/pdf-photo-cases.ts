@@ -281,6 +281,119 @@ export function registerPdfPhotoTests(build: () => Promise<Context>) {
     }
   });
 
+  test("PDF photos: long flagged captions stay clear after a page break", async t => {
+    const f = await fixture(t);
+    const filename = `flagged-caption-start ${Array.from(
+      { length: 250 },
+      (_, i) => `caption-part-${String(i + 1).padStart(3, "0")}`,
+    ).join(" ")}.jpg`;
+    const targetImage = await sharp({
+      create: { width: 61, height: 31, channels: 3, background: "gold" },
+    }).jpeg().toBuffer();
+    f.images.set(path.basename(f.flagged.objectStorageKey), targetImage);
+    await db.update(photos).set({
+      aisle: "3", section: "3", originalFilename: filename,
+      createdAt: new Date("2024-01-04T00:00:00.000Z"),
+    }).where(eq(photos.id, f.flagged.id));
+
+    const fillers = [
+      { aisle: "1", section: "1", name: "Flagged filler one", color: "red" },
+      { aisle: "2", section: "2", name: "Flagged filler two", color: "green" },
+      { aisle: "4", section: "4", name: "After-break", color: "orange" },
+    ] as const;
+    for (const [index, filler] of fillers.entries()) {
+      const objectStorageKey = `/uploads/${f.userId}-flagged-layout-${index}.jpg`;
+      const [photo] = await db.insert(photos).values({
+        sessionId: f.sessionId, userId: f.userId, objectStorageKey,
+        aisle: filler.aisle, section: filler.section, originalFilename: filler.name,
+        createdAt: new Date(Date.UTC(2024, 0, 1 + index)),
+      }).returning();
+      f.images.set(path.basename(objectStorageKey), await sharp({
+        create: { width: 61, height: 31, channels: 3, background: filler.color },
+      }).jpeg().toBuffer());
+      await db.insert(pins).values({
+        photoId: photo.id, xPercent: 50, yPercent: 50, label: String(index + 3),
+        flagged: true, flagReason: `Fixture ${filler.name}`,
+        wireDetails: filler.name, vendorCode: "Fixture vendor",
+        reelCount: 1, footage: 10,
+      });
+    }
+
+    t.mock.method(pdfCloudPhotos, "open", async (_bucket: string, key: string) => {
+      const image = f.images.get(path.basename(key));
+      assert.ok(image, "only the flagged layout fixture photos should be read");
+      return Readable.from([image]);
+    });
+    const response = await fetchPdf(`${f.baseUrl}/api/sessions/${f.sessionId}/export/pdf?quality=standard`);
+    assert.equal(response.status, 200, await response.clone().text());
+    const pdf = drawnImages(Buffer.from(await response.arrayBuffer()));
+    const expectedTarget = await sharp(targetImage).resize(1600, 1200, {
+      fit: "inside", withoutEnlargement: true,
+    }).jpeg({ quality: 82 }).toBuffer();
+    const targetImages = pdf.drawn.filter(image => image.hash === digest(expectedTarget));
+    assert.ok(targetImages.length >= 2, "the flagged photo must appear in its section and flagged reels");
+    const targetPhoto = targetImages.sort((a, b) => b.page - a.page)[0];
+    assert.ok(targetPhoto.page > 1, "the long flagged photo must be moved to a continuation page");
+
+    const captionRuns = pdf.textRuns
+      .filter(run => run.page === targetPhoto.page
+        && run.fontSize === 5.5
+        && run.x >= targetPhoto.x - 1
+        && run.x < targetPhoto.x + targetPhoto.widthPoints
+        && run.y >= targetPhoto.y + targetPhoto.heightPoints - 1
+        && run.y < 612)
+      .sort((a, b) => a.y - b.y);
+    assert.ok(captionRuns.length >= 2, "the long flagged filename must wrap into measured lines");
+    const normalizedFilename = filename.replace(/\s+/g, " ").trim();
+    const normalizedCaption = captionRuns.map(run => run.text).join(" ")
+      .replace(/-\s+/g, "-").replace(/\s+/g, " ").trim();
+    assert.ok(normalizedCaption.includes(normalizedFilename),
+      "the complete flagged filename must remain in the caption");
+
+    const lineY = [...new Set(captionRuns.map(run => Math.round(run.y * 10) / 10))];
+    for (let i = 1; i < lineY.length; i++) {
+      assert.ok(lineY[i] - lineY[i - 1] >= 5.5, "flagged caption lines must not collide");
+    }
+    const pageHeight = 612;
+    const pageWidth = 792;
+    const margin = 36;
+    const geometryDoc = new PDFDocument({ autoFirstPage: false });
+    const widthOf = (run: typeof captionRuns[number]) => {
+      geometryDoc.font("Helvetica").fontSize(run.fontSize);
+      return geometryDoc.widthOfString(run.text);
+    };
+    const captionBoxes = captionRuns.map(run => ({
+      left: run.x, right: run.x + widthOf(run),
+      top: run.y - run.fontSize, bottom: run.y + 1,
+    }));
+    const infoColumnX = targetPhoto.x + 280 + 14;
+    for (const box of captionBoxes) {
+      assert.ok(box.left >= 0 && box.right <= pageWidth, "caption text must stay within page width");
+      assert.ok(box.top >= 0 && box.bottom <= pageHeight - margin,
+        "the complete caption must stay within the page's bottom margin");
+      assert.ok(box.right <= infoColumnX, "caption text must not enter the flagged information column");
+      for (const photo of pdf.drawn.filter(image => image.page === targetPhoto.page)) {
+        const photoRight = photo.x + photo.widthPoints;
+        const photoBottom = photo.y + photo.heightPoints;
+        if (photo === targetPhoto) {
+          assert.ok(box.top >= photoBottom - 2, "flagged caption must begin below its photo");
+          continue;
+        }
+        assert.ok(box.right <= photo.x || box.left >= photoRight || box.bottom <= photo.y || box.top >= photoBottom,
+          "flagged caption text must not intersect a photo");
+      }
+      for (const run of pdf.textRuns.filter(run => run.page === targetPhoto.page && !captionRuns.includes(run))) {
+        const otherRight = run.x + widthOf(run);
+        const otherTop = run.y - run.fontSize;
+        const otherBottom = run.y + 1;
+        assert.ok(box.right <= run.x || box.left >= otherRight || box.bottom <= otherTop || box.top >= otherBottom,
+          `flagged caption text must not overlap report details or continuation content: ${run.text}`);
+      }
+    }
+    assert.ok(pdf.textRuns.some(run => run.page > targetPhoto.page && run.text.includes("After-break")),
+      "the following flagged item must continue after the long caption's page");
+  });
+
   test("PDF photos: canonical and legacy aliases draw the same legitimate local photo", async t => {
     const f = await fixture(t);
     // One photo isolates fallback and makes exact image comparison possible.

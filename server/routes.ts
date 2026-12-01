@@ -5302,17 +5302,18 @@ export async function registerRoutes(
           const flaggedCaptionHeight = (width: number) => flaggedCaption
             ? measureCaption(flaggedCaption, width, "Helvetica", 5.5)
             : 0;
-          const flaggedLayout = pl
-            ? fitPhotoWithCaption(
-              pl, photoW, maxY - currentY - 22, flaggedCaptionHeight, 1, 130,
-            )
+          const layoutFlaggedPhoto = (y: number) => pl
+            ? fitPhotoWithCaption(pl, photoW, maxY - y - 22, flaggedCaptionHeight, 1, 130)
             : undefined;
-          const itemHeight = Math.max(flaggedItemH, 22 + (flaggedLayout?.renderedH || 0));
+          let flaggedLayout = layoutFlaggedPhoto(currentY);
+          let itemHeight = Math.max(flaggedItemH, 22 + (flaggedLayout?.renderedH || 0));
           if (currentY + itemHeight > maxY) {
             doc.addPage({ size: "LETTER", layout: "landscape", margin: 36 });
             currentY = 36;
             doc.fontSize(14).fillColor(accentHex).text("Flagged Reels (cont.)", 36, currentY);
             currentY += 22;
+            flaggedLayout = layoutFlaggedPhoto(currentY);
+            itemHeight = Math.max(flaggedItemH, 22 + (flaggedLayout?.renderedH || 0));
           }
 
           const a = item.photo?.aisle || "—";
