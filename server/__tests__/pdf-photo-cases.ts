@@ -531,6 +531,87 @@ export function registerPdfPhotoTests(build: () => Promise<Context>) {
     }
   });
 
+  test("PDF photos: unbroken flagged filenames stay within page and details bounds", async t => {
+    const f = await fixture(t);
+    const filename = `flaggedphotofilename${"x".repeat(220)}.jpg`;
+    const targetImage = await sharp({
+      create: { width: 61, height: 31, channels: 3, background: "gold" },
+    }).jpeg().toBuffer();
+    f.images.set(path.basename(f.flagged.objectStorageKey), targetImage);
+    await db.update(photos).set({
+      aisle: "3", section: "3", originalFilename: filename,
+      createdAt: new Date("2024-01-04T00:00:00.000Z"),
+    }).where(eq(photos.id, f.flagged.id));
+    t.mock.method(pdfCloudPhotos, "open", async (_bucket: string, key: string) => {
+      const image = f.images.get(path.basename(key));
+      assert.ok(image, "only fixture photos should be read");
+      return Readable.from([image]);
+    });
+
+    const response = await fetchPdf(`${f.baseUrl}/api/sessions/${f.sessionId}/export/pdf?quality=standard`);
+    assert.equal(response.status, 200, await response.clone().text());
+    const pdf = drawnImages(Buffer.from(await response.arrayBuffer()));
+    const expectedTarget = await sharp(targetImage).resize(1600, 1200, {
+      fit: "inside", withoutEnlargement: true,
+    }).jpeg({ quality: 82 }).toBuffer();
+    const targetImages = pdf.drawn.filter(image => image.hash === digest(expectedTarget));
+    assert.ok(targetImages.length >= 2, "the flagged photo must appear in its section and flagged reels");
+    const targetPhoto = targetImages.sort((a, b) => b.page - a.page)[0];
+
+    const infoColumnX = targetPhoto.x + 280 + 14;
+    const captionRuns = pdf.textRuns
+      .filter(run => run.page === targetPhoto.page
+        && run.fontSize === 5.5
+        && run.x >= targetPhoto.x - 1
+        && run.x < infoColumnX
+        && run.y >= targetPhoto.y + targetPhoto.heightPoints - 1
+        && run.y < 612)
+      .sort((a, b) => a.y - b.y);
+    assert.ok(captionRuns.length > 0, "the flagged filename must render below its photo");
+    assert.ok(captionRuns.length >= 2, "the unbroken filename must wrap into measured lines");
+    assert.ok(captionRuns.map(run => run.text).join("").includes(filename),
+      "the complete unbroken filename must remain in the rendered caption");
+
+    const pageHeight = 612;
+    const pageWidth = 792;
+    const margin = 36;
+    const geometryDoc = new PDFDocument({ autoFirstPage: false });
+    const widthOf = (run: typeof captionRuns[number]) => {
+      geometryDoc.font("Helvetica").fontSize(run.fontSize);
+      return geometryDoc.widthOfString(run.text);
+    };
+    geometryDoc.font("Helvetica").fontSize(5.5);
+    assert.ok(geometryDoc.widthOfString(filename) > infoColumnX - targetPhoto.x,
+      "the filename must exceed the available caption width");
+    const captionBoxes = captionRuns.map(run => ({
+      left: run.x, right: run.x + widthOf(run),
+      top: run.y - run.fontSize, bottom: run.y + 1,
+    }));
+    for (const box of captionBoxes) {
+      assert.ok(box.left >= 0 && box.right <= pageWidth, "caption text must stay within page width");
+      assert.ok(box.top >= 0 && box.bottom <= pageHeight - margin,
+        "caption text must stay within the page's bottom margin");
+      assert.ok(box.right <= infoColumnX, "caption text must not enter the flagged information column");
+      for (const photo of pdf.drawn.filter(image => image.page === targetPhoto.page)) {
+        const photoRight = photo.x + photo.widthPoints;
+        const photoBottom = photo.y + photo.heightPoints;
+        if (photo === targetPhoto) {
+          assert.ok(box.top >= photoBottom - 2, "flagged caption must begin below its photo");
+          continue;
+        }
+        assert.ok(box.right <= photo.x || box.left >= photoRight || box.bottom <= photo.y || box.top >= photoBottom,
+          "flagged caption text must not intersect another photo");
+      }
+      for (const run of pdf.textRuns.filter(run => run.page === targetPhoto.page && !captionRuns.includes(run))) {
+        const otherRight = run.x + widthOf(run);
+        const otherTop = run.y - run.fontSize;
+        const otherBottom = run.y + 1;
+        assert.ok(box.right <= run.x || box.left >= otherRight || box.bottom <= otherTop || box.top >= otherBottom,
+          `flagged caption text must not overlap report details: ${run.text}`);
+      }
+    }
+  });
+
   test("PDF photos: canonical and legacy aliases draw the same legitimate local photo", async t => {
     const f = await fixture(t);
     // One photo isolates fallback and makes exact image comparison possible.
