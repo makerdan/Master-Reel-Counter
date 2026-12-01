@@ -8,6 +8,7 @@ import { createHash } from "node:crypto";
 import fs from "node:fs/promises";
 import path from "node:path";
 import sharp from "sharp";
+import PDFDocument from "pdfkit";
 import { eq } from "drizzle-orm";
 import { db } from "../db";
 import { entries, photos, pins } from "../../shared/schema";
@@ -39,15 +40,35 @@ function drawnImages(pdf: Buffer) {
     const size = Number(/\/Length\s+(\d+)/.exec(object)![1]);
     return Buffer.from(object.slice(start.index + start[0].length, start.index + start[0].length + size), "latin1");
   }
-  const drawn: { width: number; height: number; hash: string }[] = [];
+  const drawn: { width: number; height: number; hash: string; page: number; x: number; y: number; widthPoints: number; heightPoints: number }[] = [];
+  const textRuns: { page: number; text: string; x: number; y: number; fontSize: number }[] = [];
   let text = "";
-  for (const page of objects.values()) {
+  const pages = [...objects.entries()]
+    .filter(([, page]) => /\/Type\s*\/Page\b/.test(page))
+    .sort(([a], [b]) => a - b);
+  for (const [pageIndex, [, page]] of pages.entries()) {
     if (!/\/Type\s*\/Page\b/.test(page)) continue;
     const content = objects.get(Number(/\/Contents\s+(\d+) 0 R/.exec(page)![1]))!;
     const ops = inflateSync(stream(content)).toString("latin1");
+    const pageHeight = Number(/\/MediaBox\s+\[\s*[-\d.]+\s+[-\d.]+\s+[-\d.]+\s+([-\d.]+)/.exec(page)?.[1] || 792);
     text += [...ops.matchAll(/<([0-9a-f]+)>/gi)].map(m => Buffer.from(m[1], "hex").toString("latin1")).join("");
+    for (const [, block] of ops.matchAll(/BT([\s\S]*?)ET/g)) {
+      const matrix = /1 0 0 1\s+([-\d.]+)\s+([-\d.]+)\s+Tm/.exec(block);
+      const font = /\/F\d+\s+([\d.]+)\s+Tf/.exec(block);
+      const renderedText = [...block.matchAll(/<([0-9a-f]+)>/gi)]
+        .map(match => Buffer.from(match[1], "hex").toString("latin1"))
+        .join("");
+      if (!matrix || !font || !renderedText) continue;
+      textRuns.push({
+        page: pageIndex + 1,
+        text: renderedText,
+        x: Number(matrix[1]),
+        y: pageHeight - Number(matrix[2]),
+        fontSize: Number(font[1]),
+      });
+    }
     const resources = objects.get(Number(/\/Resources\s+(\d+) 0 R/.exec(page)![1]))!;
-    for (const [, name] of ops.matchAll(/\/(\w+)\s+Do\b/g)) {
+    for (const [, a, d, x, y, name] of ops.matchAll(/([-\d.]+)\s+0\s+0\s+([-\d.]+)\s+([-\d.]+)\s+([-\d.]+)\s+cm\s*\/(\w+)\s+Do\b/g)) {
       const reference = new RegExp(`/${name}\\s+(\\d+) 0 R`).exec(resources);
       assert.ok(reference, "drawing operation must reference a page resource");
       const image = objects.get(Number(reference[1]))!;
@@ -56,10 +77,15 @@ function drawnImages(pdf: Buffer) {
         width: Number(/\/Width\s+(\d+)/.exec(image)![1]),
         height: Number(/\/Height\s+(\d+)/.exec(image)![1]),
         hash: digest(stream(image)),
+        page: pageIndex + 1,
+        x: Number(x),
+        y: Number(y) - Math.abs(Number(d)),
+        widthPoints: Number(a),
+        heightPoints: Math.abs(Number(d)),
       });
     }
   }
-  return { drawn, text, source: pdf.toString("latin1") };
+  return { drawn, text, textRuns, source: pdf.toString("latin1") };
 }
 
 export function registerPdfPhotoTests(build: () => Promise<Context>) {
@@ -136,6 +162,124 @@ export function registerPdfPhotoTests(build: () => Promise<Context>) {
       assert.equal(reads.length, 8);
     });
   }
+
+  test("PDF photos: long Standard Quality captions wrap and move with photos near page bottoms", async t => {
+    const f = await fixture(t);
+    await db.delete(pins).where(eq(pins.photoId, f.parent.id));
+    await db.delete(pins).where(eq(pins.photoId, f.detail.id));
+    await db.delete(pins).where(eq(pins.photoId, f.flagged.id));
+    await db.delete(entries).where(eq(entries.id, f.entryId));
+    await db.delete(photos).where(eq(photos.id, f.detail.id));
+    await db.delete(photos).where(eq(photos.id, f.flagged.id));
+
+    const filename = `near-bottom-caption-start ${Array.from({ length: 110 }, (_, i) => `caption-part-${String(i + 1).padStart(2, "0")}`).join(" ")}.jpg`;
+    const fillerImage = await sharp({
+      create: { width: 73, height: 41, channels: 3, background: "green" },
+    }).jpeg().toBuffer();
+    const targetImage = await sharp({
+      create: { width: 73, height: 41, channels: 3, background: "gold" },
+    }).jpeg().toBuffer();
+    const fillerKeys = [
+      `${f.userId}-caption-filler-1.jpg`,
+      `${f.userId}-caption-filler-2.jpg`,
+      `${f.userId}-caption-target.jpg`,
+    ];
+    await db.update(photos).set({
+      aisle: "A", section: "1", originalFilename: "Caption fixture original", rotation: 0,
+      createdAt: new Date("2024-01-04T00:00:00.000Z"),
+    }).where(eq(photos.id, f.parent.id));
+    for (let i = 0; i < fillerKeys.length; i++) {
+      const isTarget = i === fillerKeys.length - 1;
+      const objectStorageKey = `/uploads/${fillerKeys[i]}`;
+      await db.insert(photos).values({
+        sessionId: f.sessionId, userId: f.userId, objectStorageKey,
+        aisle: "A", section: "1", originalFilename: isTarget ? filename : `Caption filler ${i + 1}`,
+        rotation: 0, createdAt: new Date(Date.UTC(2024, 0, 3 - i)),
+      });
+      f.images.set(path.basename(objectStorageKey), isTarget ? targetImage : fillerImage);
+    }
+    t.mock.method(pdfCloudPhotos, "open", async (_bucket: string, key: string) => {
+      const image = f.images.get(path.basename(key));
+      assert.ok(image, "only the layout fixture photos should be read");
+      return Readable.from([image]);
+    });
+
+    const response = await fetchPdf(`${f.baseUrl}/api/sessions/${f.sessionId}/export/pdf?quality=standard`);
+    assert.equal(response.status, 200, await response.clone().text());
+    const pdf = drawnImages(Buffer.from(await response.arrayBuffer()));
+    const expectedTarget = await sharp(targetImage).resize(1600, 1200, {
+      fit: "inside", withoutEnlargement: true,
+    }).jpeg({ quality: 82 }).toBuffer();
+    const targetPhoto = pdf.drawn.find(image => image.hash === digest(expectedTarget));
+    assert.ok(targetPhoto, "the uniquely colored target photo must be drawn");
+    const previousPhotoPage = Math.max(...pdf.drawn.filter(image => image.page < targetPhoto.page).map(image => image.page));
+    assert.ok(Number.isFinite(previousPhotoPage), "earlier photo content must precede the target row");
+    const previousRowBottom = Math.max(...pdf.drawn
+      .filter(image => image.page === previousPhotoPage)
+      .map(image => image.y + image.heightPoints));
+    const expectedFiller = await sharp(fillerImage).resize(1600, 1200, {
+      fit: "inside", withoutEnlargement: true,
+    }).jpeg({ quality: 82 }).toBuffer();
+    assert.ok(pdf.drawn.some(image => image.hash === digest(expectedFiller)
+      && image.page === targetPhoto.page
+      && Math.abs(image.y - targetPhoto.y) < 0.1), "the complete photo row must move together");
+
+    const pageHeight = 612;
+    const margin = 36;
+    const captionRuns = pdf.textRuns
+      .filter(run => run.page === targetPhoto.page
+        && run.fontSize === 6
+        && run.x >= targetPhoto.x - 1
+        && run.x < targetPhoto.x + targetPhoto.widthPoints
+        && run.y >= targetPhoto.y + targetPhoto.heightPoints - 1
+        && run.y < pageHeight - margin)
+      .sort((a, b) => a.y - b.y);
+    assert.ok(captionRuns.length >= 2, "the long filename must render on multiple measured lines");
+    const normalizedFilename = filename.replace(/\s+/g, " ").trim();
+    const normalizedCaption = captionRuns.map(run => run.text).join(" ")
+      .replace(/-\s+/g, "-").replace(/\s+/g, " ").trim();
+    assert.ok(normalizedCaption.includes(normalizedFilename),
+      "all filename words must remain in the rendered caption");
+
+    const lineY = [...new Set(captionRuns.map(run => Math.round(run.y * 10) / 10))];
+    assert.ok(lineY.length >= 2, "wrapped lines must have distinct baselines");
+    for (let i = 1; i < lineY.length; i++) {
+      assert.ok(lineY[i] - lineY[i - 1] >= 6, "caption baselines must not collide");
+    }
+    const attemptedNextRowY = previousRowBottom + 18;
+    const captionHeight = lineY[lineY.length - 1] - lineY[0] + captionRuns[0].fontSize;
+    assert.ok(attemptedNextRowY + targetPhoto.heightPoints + captionHeight > pageHeight - margin,
+      "the fixture must force the long caption block past the previous page's bottom margin");
+    for (const run of captionRuns) {
+      assert.ok(run.y + 1 <= pageHeight - margin, "caption text must stay above the page's bottom margin");
+      assert.ok(run.y - run.fontSize >= targetPhoto.y + targetPhoto.heightPoints - 2, "caption must begin below its photo");
+    }
+
+    const geometryDoc = new PDFDocument({ autoFirstPage: false });
+    const widthOf = (run: typeof captionRuns[number]) => {
+      geometryDoc.font("Helvetica").fontSize(run.fontSize);
+      return geometryDoc.widthOfString(run.text);
+    };
+    const captionBoxes = captionRuns.map(run => ({
+      left: run.x, right: run.x + widthOf(run),
+      top: run.y - run.fontSize, bottom: run.y + 1,
+    }));
+    for (const box of captionBoxes) {
+      for (const photo of pdf.drawn.filter(image => image.page === targetPhoto.page)) {
+        const photoRight = photo.x + photo.widthPoints;
+        const photoBottom = photo.y + photo.heightPoints;
+        assert.ok(box.right <= photo.x || box.left >= photoRight || box.bottom <= photo.y || box.top >= photoBottom,
+          "caption text must not intersect a photo");
+      }
+      for (const run of pdf.textRuns.filter(run => run.page === targetPhoto.page && !captionRuns.includes(run))) {
+        const otherRight = run.x + widthOf(run);
+        const otherTop = run.y - run.fontSize;
+        const otherBottom = run.y + 1;
+        assert.ok(box.right <= run.x || box.left >= otherRight || box.bottom <= otherTop || box.top >= otherBottom,
+          `caption text must not overlap nearby report text: ${run.text}`);
+      }
+    }
+  });
 
   test("PDF photos: canonical and legacy aliases draw the same legitimate local photo", async t => {
     const f = await fixture(t);

@@ -4455,21 +4455,64 @@ export async function registerRoutes(
         },
       );
 
-      const renderPhoto = (pl: PhotoLayout, x: number, y: number, maxW: number, maxH: number, photoEntries?: any[]) => {
-        const captionH = 12;
-        const availH = maxH - captionH;
+      const measureCaption = (text: string, width: number, font: string, fontSize: number) => {
+        doc.font(font).fontSize(fontSize);
+        return doc.heightOfString(text, { width, align: "center" }) + 1;
+      };
+
+      const fitPhotoWithCaption = (
+        pl: PhotoLayout,
+        maxW: number,
+        maxH: number,
+        captionHeightAtWidth: (width: number) => number,
+        captionGap: number,
+        maxImageH = maxH,
+      ) => {
         const aspect = pl.origW / pl.origH;
-        let w: number, h: number;
-        w = maxW;
-        h = maxW / aspect;
-        if (h > availH) {
-          h = availH;
-          w = availH * aspect;
-          if (w > maxW) {
-            w = maxW;
-            h = maxW / aspect;
+        let w = maxW;
+        let h = Math.min(maxImageH, maxW / aspect);
+        let captionH = captionHeightAtWidth(w);
+        for (let i = 0; i < 8; i++) {
+          const availImgH = Math.max(1, Math.min(maxImageH, maxH - captionGap - captionH));
+          const nextW = Math.min(maxW, availImgH * aspect);
+          const nextH = nextW / aspect;
+          const nextCaptionH = captionHeightAtWidth(nextW);
+          if (Math.abs(nextW - w) < 0.05 && Math.abs(nextCaptionH - captionH) < 0.05) {
+            w = nextW;
+            h = nextH;
+            captionH = nextCaptionH;
+            break;
           }
+          w = nextW;
+          h = nextH;
+          captionH = nextCaptionH;
         }
+        return { w, h, captionH, renderedH: h + captionGap + captionH };
+      };
+
+      const photoCaptionText = (pl: PhotoLayout, photoEntries?: any[]) => {
+        const photoPins = allPinsMap.get(pl.photo.id) || [];
+        const reelTotal = photoEntries
+          ? photoEntries.reduce((s: number, e: any) => s + (e.reelCount || 1), 0)
+          : photoPins.reduce((s: number, p: any) => s + (p.reelCount || 1), 0);
+        const captionParts = [pl.photo.originalFilename || `Photo ${pl.photo.id}`, `${reelTotal} reel${reelTotal !== 1 ? "s" : ""}`];
+        if (pl.photo.createdAt) captionParts.push(formatCT(new Date(pl.photo.createdAt)));
+        return captionParts.join("  |  ");
+      };
+
+      const photoCaptionBlockHeight = (pl: PhotoLayout, maxW: number, maxH: number, photoEntries?: any[]) => {
+        const text = photoCaptionText(pl, photoEntries);
+        return fitPhotoWithCaption(
+          pl, maxW, maxH, width => measureCaption(text, width, "Helvetica", 6), 2,
+        ).renderedH;
+      };
+
+      const renderPhoto = (pl: PhotoLayout, x: number, y: number, maxW: number, maxH: number, photoEntries?: any[]) => {
+        const captionText = photoCaptionText(pl, photoEntries);
+        const layout = fitPhotoWithCaption(
+          pl, maxW, maxH, width => measureCaption(captionText, width, "Helvetica", 6), 2,
+        );
+        const { w, h } = layout;
         const imgX = x;
         doc.image(pl.buffer, imgX, y, { width: w, height: h });
 
@@ -4486,33 +4529,19 @@ export async function registerRoutes(
 
         doc.rect(imgX, y, w, h).strokeColor(borderColor).lineWidth(0.5).stroke();
 
-        const photoName = pl.photo.originalFilename || `Photo ${pl.photo.id}`;
-        const reelTotal = photoEntries
-          ? photoEntries.reduce((s: number, e: any) => s + (e.reelCount || 1), 0)
-          : photoPins.reduce((s: number, p: any) => s + (p.reelCount || 1), 0);
-        const captionParts: string[] = [photoName];
-        captionParts.push(`${reelTotal} reel${reelTotal !== 1 ? "s" : ""}`);
-        if (pl.photo.createdAt) {
-          captionParts.push(formatCT(new Date(pl.photo.createdAt)));
-        }
         doc.font('Helvetica').fontSize(6).fillColor("#666666")
-          .text(captionParts.join("  |  "), imgX, y + h + 2, { width: w, align: "center", lineBreak: false });
+          .text(captionText, imgX, y + h + 2, { width: w, align: "center" });
 
-        return { renderedW: w, renderedH: h + captionH, imgX };
+        return { renderedW: w, renderedH: layout.renderedH, imgX };
       };
 
       const renderCompactPhotoWithEntries = (pl: PhotoLayout, entries: any[], x: number, y: number, maxW: number, maxH: number) => {
         const imgW = Math.min(maxW * 0.35, 200);
-        const captionH = 10;
-        const aspect = pl.origW / pl.origH;
-        let w = imgW;
-        let h = imgW / aspect;
-        const availImgH = maxH - captionH;
-        if (h > availImgH) {
-          h = availImgH;
-          w = availImgH * aspect;
-          if (w > imgW) { w = imgW; h = imgW / aspect; }
-        }
+        const captionText = photoCaptionText(pl, entries);
+        const layout = fitPhotoWithCaption(
+          pl, imgW, maxH, width => measureCaption(captionText, width, "Helvetica", 5.5), 1,
+        );
+        const { w, h } = layout;
 
         doc.image(pl.buffer, x, y, { width: w, height: h });
         const photoPins = allPinsMap.get(pl.photo.id) || [];
@@ -4527,15 +4556,8 @@ export async function registerRoutes(
         }
         doc.rect(x, y, w, h).strokeColor(borderColor).lineWidth(0.5).stroke();
 
-        const photoName = pl.photo.originalFilename || `Photo ${pl.photo.id}`;
-        const reelTotal = entries.reduce((s: number, e: any) => s + (e.reelCount || 1), 0);
-        const compactCaptionParts: string[] = [photoName];
-        compactCaptionParts.push(`${reelTotal} reel${reelTotal !== 1 ? "s" : ""}`);
-        if (pl.photo.createdAt) {
-          compactCaptionParts.push(formatCT(new Date(pl.photo.createdAt)));
-        }
         doc.font('Helvetica').fontSize(5.5).fillColor("#666666")
-          .text(compactCaptionParts.join("  |  "), x, y + h + 1, { width: w, align: "center", lineBreak: false });
+          .text(captionText, x, y + h + 1, { width: w, align: "center" });
 
         const listX = x + w + 8;
         const listW = maxW - w - 8;
@@ -4589,7 +4611,7 @@ export async function registerRoutes(
           listY += 3;
         }
 
-        const totalH = Math.max(h + captionH, listY - y);
+        const totalH = Math.max(layout.renderedH, listY - y);
         return { renderedH: totalH };
       };
 
@@ -4826,6 +4848,7 @@ export async function registerRoutes(
         const compactBlockMinH = 100;
         const neededForReceivingStack = sectionHeaderH + compactBlockMinH;
         const canFitOnCurrentPage = isReceivingCompactSingle && currentY > 36 && (currentY + neededForReceivingStack <= maxY);
+        const photoContentMaxH = maxY - 64;
 
         if (!canFitOnCurrentPage) {
           doc.addPage({ size: "LETTER", layout: "landscape", margin: 36 });
@@ -4878,15 +4901,46 @@ export async function registerRoutes(
           return layoutMap;
         };
 
+        const detailShotCaption = (pl: PhotoLayout, photoEntries: any[]) => {
+          const hasDetailLabel = pl.photo.isDetailShot && pl.photo.parentPhotoId;
+          const captionText = photoCaptionText(pl, photoEntries);
+          let detailLabel = "";
+          if (hasDetailLabel) {
+            const parentPh = allPhotosFlat.find((p: any) => p.id === pl.photo.parentPhotoId);
+            const parentName = parentPh?.originalFilename || `Photo ${pl.photo.parentPhotoId}`;
+            const reason = pl.photo.linkReason || "Detail";
+            const pinRef = pl.photo.linkedPinLabel ? formatPinLabel(String(pl.photo.linkedPinLabel)) : "";
+            const reasonParts = [reason];
+            if (pinRef) reasonParts.push(`of ${pinRef}`);
+            detailLabel = `Detail: ${reasonParts.join(" ")} (from ${parentName})`;
+          }
+          return { detailLabel, captionText };
+        };
+
+        const detailShotBlockHeight = (pl: PhotoLayout, photoEntries: any[], maxH: number) => {
+          const imgW = Math.min(pageWidth * 0.38, 220);
+          const { detailLabel, captionText } = detailShotCaption(pl, photoEntries);
+          return fitPhotoWithCaption(
+            pl, imgW, maxH,
+            width => (detailLabel ? measureCaption(detailLabel, width, "Helvetica-Bold", 5) + 1 : 0)
+              + measureCaption(captionText, width, "Helvetica", 5.5),
+            1,
+          ).renderedH;
+        };
+
         const renderDetailShotColumnList = (pl: PhotoLayout, photoEntries: any[], x: number, y: number, maxW: number, maxH: number) => {
           const imgW = Math.min(maxW * 0.38, 220);
-          const hasDetailLabel = pl.photo.isDetailShot && pl.photo.parentPhotoId;
-          const captionH = hasDetailLabel ? 17 : 10;
-          const aspect = pl.origW / pl.origH;
-          let w = imgW;
-          let h = imgW / aspect;
-          const availImgH = maxH - captionH;
-          if (h > availImgH) { h = availImgH; w = h * aspect; if (w > imgW) { w = imgW; h = imgW / aspect; } }
+          const { detailLabel, captionText } = detailShotCaption(pl, photoEntries);
+          const detailLabelHeight = (width: number) => detailLabel
+            ? measureCaption(detailLabel, width, "Helvetica-Bold", 5)
+            : 0;
+          const captionTextHeight = (width: number) => measureCaption(captionText, width, "Helvetica", 5.5);
+          const layout = fitPhotoWithCaption(
+            pl, imgW, maxH,
+            width => detailLabelHeight(width) + (detailLabel ? 1 : 0) + captionTextHeight(width),
+            1,
+          );
+          const { w, h } = layout;
 
           doc.image(pl.buffer, x, y, { width: w, height: h });
           const photoPins = allPinsMap.get(pl.photo.id) || [];
@@ -4901,31 +4955,14 @@ export async function registerRoutes(
           }
           doc.rect(x, y, w, h).strokeColor(borderColor).lineWidth(0.5).stroke();
 
-          const photoName = pl.photo.originalFilename || `Photo ${pl.photo.id}`;
-          const reelTotal = photoEntries.length > 0 ? photoEntries.reduce((s: number, e: any) => s + (e.reelCount || 1), 0) : photoPins.reduce((s: number, p: any) => s + (p.reelCount || 1), 0);
-          const capParts: string[] = [photoName];
-          capParts.push(`${reelTotal} reel${reelTotal !== 1 ? "s" : ""}`);
-          if (pl.photo.createdAt) capParts.push(formatCT(new Date(pl.photo.createdAt)));
-
-          let detailLabel = "";
-          if (pl.photo.isDetailShot && pl.photo.parentPhotoId) {
-            const parentPh = allPhotosFlat.find((p: any) => p.id === pl.photo.parentPhotoId);
-            const parentName = parentPh?.originalFilename || `Photo ${pl.photo.parentPhotoId}`;
-            const reason = pl.photo.linkReason || "Detail";
-            const pinRef = pl.photo.linkedPinLabel ? formatPinLabel(String(pl.photo.linkedPinLabel)) : "";
-            const reasonParts = [reason];
-            if (pinRef) reasonParts.push(`of ${pinRef}`);
-            detailLabel = `Detail: ${reasonParts.join(" ")} (from ${parentName})`;
-          }
-
           let captionY = y + h + 1;
           if (detailLabel) {
             doc.font('Helvetica-Bold').fontSize(5).fillColor("#3B82F6")
-              .text(detailLabel, x, captionY, { width: w, align: "center", lineBreak: false });
-            captionY += 7;
+              .text(detailLabel, x, captionY, { width: w, align: "center" });
+            captionY += detailLabelHeight(w) + 1;
           }
           doc.font('Helvetica').fontSize(5.5).fillColor("#666666")
-            .text(capParts.join("  |  "), x, captionY, { width: w, align: "center", lineBreak: false });
+            .text(captionText, x, captionY, { width: w, align: "center" });
 
           const tblX = x + w + 10;
           const tblW = maxW - w - 10;
@@ -4951,7 +4988,7 @@ export async function registerRoutes(
             tblEndY = drawEntriesTable(augmentedEntries, tblX, tblW, y, 5.5, 14, entryPinMap.size > 0 ? entryPinMap : undefined);
           }
 
-          const totalH = Math.max(h + captionH, tblEndY - y);
+          const totalH = Math.max(layout.renderedH, tblEndY - y);
           return { renderedH: totalH };
         };
 
@@ -4966,7 +5003,7 @@ export async function registerRoutes(
               deferFailedEntries(photoEntries);
               continue;
             }
-            ensureSpace(detailMinH);
+            ensureSpace(Math.max(detailMinH, detailShotBlockHeight(dpl, photoEntries, 200)));
             const availH = Math.min(maxY - currentY, 200);
             const result = renderDetailShotColumnList(dpl, photoEntries, tableLeft, currentY, pageWidth, availH);
             currentY += result.renderedH + gap;
@@ -4974,7 +5011,7 @@ export async function registerRoutes(
           for (const photoMeta of (detailMetaWithoutByParent.get(parentPhotoId) || [])) {
             const dpl = layouts.get(photoMeta.id);
             if (!dpl) continue;
-            ensureSpace(detailMinH);
+            ensureSpace(Math.max(detailMinH, detailShotBlockHeight(dpl, [], 200)));
             const availH = Math.min(maxY - currentY, 200);
             const result = renderDetailShotColumnList(dpl, [], tableLeft, currentY, pageWidth, availH);
             currentY += result.renderedH + gap;
@@ -4999,7 +5036,7 @@ export async function registerRoutes(
               deferFailedEntries(item.entries);
               continue;
             }
-            ensureSpace(compactMinH);
+            ensureSpace(Math.max(compactMinH, photoCaptionBlockHeight(pl, Math.min(pageWidth * 0.35, 200), 180, item.entries)));
             const availH = Math.min(maxY - currentY, 180);
             const result = renderCompactPhotoWithEntries(pl, item.entries, tableLeft, currentY, pageWidth, availH);
             currentY += result.renderedH + gap;
@@ -5024,12 +5061,11 @@ export async function registerRoutes(
             ];
             const layouts = await loadLayouts(photosNeeded);
             const cellW = (pageWidth - gap * (perRow - 1)) / perRow;
-            const rowAspects: number[] = rowPhotos.map((p: any) => {
-              const pl = layouts.get(p.id);
-              return pl ? pl.origW / pl.origH : 1;
-            });
-            const estimatedH = Math.max(...rowAspects.map(a => cellW / a)) + 14;
-            ensureSpace(Math.min(estimatedH, 200));
+            const estimatedH = Math.max(...rowPhotos.map((photo: any) => {
+              const pl = layouts.get(photo.id);
+              return pl ? photoCaptionBlockHeight(pl, cellW, photoContentMaxH) : 0;
+            }));
+            ensureSpace(estimatedH);
             const availH = maxY - currentY;
             let maxRowH = 0;
             for (let c = 0; c < perRow; c++) {
@@ -5080,9 +5116,9 @@ export async function registerRoutes(
             deferFailedEntries(item.entries);
             continue;
           }
-          ensureSpace(minPhotoH);
           const photoW = pageWidth * 0.45;
           const tblW = pageWidth - photoW - gap;
+          ensureSpace(Math.max(minPhotoH, photoCaptionBlockHeight(pl, photoW, photoContentMaxH, item.entries)));
           const r = renderStandardPhotoAt({ pl, entries: item.entries }, tableLeft, photoW, tblW, currentY, maxY - currentY);
           currentY = r.bottomY + gap;
           renderedParentIds.add(item.photoMeta.id);
@@ -5106,8 +5142,8 @@ export async function registerRoutes(
               const layouts = await loadLayouts(photosNeeded);
               const pl = layouts.get(photoMeta.id);
               if (pl) {
-                ensureSpace(minPhotoH);
                 const maxW = pageWidth * 0.6;
+                ensureSpace(Math.max(minPhotoH, photoCaptionBlockHeight(pl, maxW, photoContentMaxH)));
                 const availH = maxY - currentY;
                 const centeredX = tableLeft + (pageWidth - maxW) / 2;
                 const result = renderPhoto(pl, centeredX, currentY, maxW, availH);
@@ -5127,8 +5163,12 @@ export async function registerRoutes(
                 ]),
               ];
               const layouts = await loadLayouts(photosNeeded);
-              ensureSpace(minPhotoH);
               const cellW = (pageWidth - gap) / 2;
+              const estimatedRowH = Math.max(...rowPhotos.map((photo: any) => {
+                const pl = layouts.get(photo.id);
+                return pl ? photoCaptionBlockHeight(pl, cellW, photoContentMaxH) : 0;
+              }));
+              ensureSpace(Math.max(minPhotoH, estimatedRowH));
               const availH = maxY - currentY;
               let maxRowH = 0;
               for (let c = 0; c < photosInRow; c++) {
@@ -5161,7 +5201,7 @@ export async function registerRoutes(
               deferFailedEntries(photoEntries);
               continue;
             }
-            ensureSpace(80);
+            ensureSpace(Math.max(80, photoCaptionBlockHeight(pl, Math.min(pageWidth * 0.35, 200), 180, photoEntries)));
             const availH = Math.min(maxY - currentY, 180);
             const result = renderCompactPhotoWithEntries(pl, photoEntries, tableLeft, currentY, pageWidth, availH);
             currentY += result.renderedH + gap;
@@ -5173,7 +5213,7 @@ export async function registerRoutes(
             const layouts = await loadLayouts([photoMeta]);
             const pl = layouts.get(photoMeta.id);
             if (!pl) continue;
-            ensureSpace(80);
+            ensureSpace(Math.max(80, photoCaptionBlockHeight(pl, pageWidth * 0.35, 180)));
             const availH = Math.min(maxY - currentY, 180);
             const result = renderPhoto(pl, tableLeft, currentY, pageWidth * 0.35, availH);
             currentY += result.renderedH + gap;
@@ -5253,7 +5293,22 @@ export async function registerRoutes(
         const flaggedGap = 12;
 
         for (const item of sortedFlaggedItems) {
-          if (currentY + flaggedItemH > maxY) {
+          const pl = item.photo ? await loadPhoto(item.photo) : undefined;
+          const photoW = Math.min(pageWidth * 0.4, 280);
+          const flaggedCaptionParts: string[] = [];
+          if (pl?.photo.originalFilename) flaggedCaptionParts.push(pl.photo.originalFilename);
+          if (pl?.photo.createdAt) flaggedCaptionParts.push(formatCT(new Date(pl.photo.createdAt)));
+          const flaggedCaption = flaggedCaptionParts.join("  |  ");
+          const flaggedCaptionHeight = (width: number) => flaggedCaption
+            ? measureCaption(flaggedCaption, width, "Helvetica", 5.5)
+            : 0;
+          const flaggedLayout = pl
+            ? fitPhotoWithCaption(
+              pl, photoW, maxY - currentY - 22, flaggedCaptionHeight, 1, 130,
+            )
+            : undefined;
+          const itemHeight = Math.max(flaggedItemH, 22 + (flaggedLayout?.renderedH || 0));
+          if (currentY + itemHeight > maxY) {
             doc.addPage({ size: "LETTER", layout: "landscape", margin: 36 });
             currentY = 36;
             doc.fontSize(14).fillColor(accentHex).text("Flagged Reels (cont.)", 36, currentY);
@@ -5277,20 +5332,12 @@ export async function registerRoutes(
           doc.rect(tableLeft, currentY, pageWidth, 18).stroke(borderColor);
           currentY += 22;
 
-          const pl = item.photo ? await loadPhoto(item.photo) : undefined;
-          const photoW = Math.min(pageWidth * 0.4, 280);
           const infoX = tableLeft + photoW + 14;
           const infoW = pageWidth - photoW - 14;
           let photoBottomY = currentY;
 
-          if (pl) {
-            const captionH = 10;
-            const photoMaxH = 140;
-            const availH = photoMaxH - captionH;
-            const aspect = pl.origW / pl.origH;
-            let w = photoW;
-            let h = photoW / aspect;
-            if (h > availH) { h = availH; w = availH * aspect; if (w > photoW) { w = photoW; h = photoW / aspect; } }
+          if (pl && flaggedLayout) {
+            const { w, h } = flaggedLayout;
 
             doc.image(pl.buffer, tableLeft, currentY, { width: w, height: h });
 
@@ -5310,9 +5357,9 @@ export async function registerRoutes(
             if (pl.photo.originalFilename) captionParts.push(pl.photo.originalFilename);
             if (pl.photo.createdAt) captionParts.push(formatCT(new Date(pl.photo.createdAt)));
             doc.font('Helvetica').fontSize(5.5).fillColor("#666666")
-              .text(captionParts.join("  |  "), tableLeft, currentY + h + 1, { width: w, align: "center", lineBreak: false });
+              .text(captionParts.join("  |  "), tableLeft, currentY + h + 1, { width: w, align: "center" });
 
-            photoBottomY = currentY + h + captionH;
+            photoBottomY = currentY + flaggedLayout.renderedH;
           }
 
           const e = item.entry;

@@ -98,3 +98,4 @@
 - [Browser upload side-effect counts](browser-upload-side-effect-counts.md) — count successful uploads and durable registrations, not raw authentication-path request events.
 - [Isolated browser evidence](isolated-browser-evidence.md) — guarded browser reporters can omit both stdout and attachments; retain identity-safe test-owned artifacts outside next-run cleanup.
 - [Large production downloads can 5xx at the edge](autoscale-large-download-5xx.md) — app logs 200 but endpoint metrics show 5xx for ~30 MB fixed-length responses; check metrics first.
+- [PDFKit coordinate transforms](pdfkit-coordinate-transforms.md) — text baselines and image transforms use different y conversions in compressed page streams.
