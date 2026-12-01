@@ -5542,6 +5542,27 @@ export async function registerRoutes(
         for (const item of sortedFlaggedItems) {
           const pl = item.photo ? await loadPhoto(item.photo) : undefined;
           const photoW = Math.min(pageWidth * 0.4, 280);
+          const e = item.entry;
+          const lineH = 13;
+          const infoX = tableLeft + photoW + 14;
+          const infoW = pageWidth - photoW - 14;
+          const a = item.photo?.aisle || "—";
+          const s = item.photo?.section || "—";
+          const aisleDisplay = a.toLowerCase() === "receiving" ? "Receiving Area" : `Aisle ${a}`;
+          const pinLabel = item.pin.label ? formatPinLabel(String(item.pin.label)) : "P???";
+          const reasonText = item.pin.flagReason ? `Reason: ${item.pin.flagReason}` : undefined;
+          const infoLines: [string, string, boolean][] = [
+            ["Catalog:", isSentinel(e.reelTag) ? CORRUPT_DISPLAY : (e.reelTag || "Unknown"), isSentinel(e.reelTag)],
+            ["Vendor:", isSentinel(e.manufacturer) ? CORRUPT_DISPLAY : (e.manufacturer || "Unknown"), isSentinel(e.manufacturer)],
+            ["Reels:", String(e.reelCount || 1), false],
+            ["Footage:", e.footage ? `${fmtFootage(e.footage)} ${pdfULabel}` : `0 ${pdfULabel}`, false],
+          ];
+          if (e.notes) infoLines.push(["Notes:", fmtSentinel(e.notes), isSentinel(e.notes)]);
+          const infoContentHeight = lineH + 2
+            + (reasonText
+              ? (doc.font("Helvetica-Oblique").fontSize(7).heightOfString(reasonText, { width: infoW }) + 4)
+              : 0)
+            + infoLines.length * lineH;
           const flaggedCaptionParts: string[] = [];
           if (pl?.photo.originalFilename) flaggedCaptionParts.push(pl.photo.originalFilename);
           if (pl?.photo.createdAt) flaggedCaptionParts.push(formatCT(new Date(pl.photo.createdAt)));
@@ -5553,20 +5574,23 @@ export async function registerRoutes(
             ? fitPhotoWithCaption(pl, photoW, maxY - y - 22, flaggedCaptionHeight, 1, 130)
             : undefined;
           let flaggedLayout = layoutFlaggedPhoto(currentY);
-          let itemHeight = Math.max(flaggedItemH, 22 + (flaggedLayout?.renderedH || 0));
+          let itemHeight = Math.max(
+            flaggedItemH,
+            22 + (flaggedLayout?.renderedH || 0),
+            22 + infoContentHeight,
+          );
           if (currentY + itemHeight > maxY) {
             doc.addPage({ size: "LETTER", layout: "landscape", margin: 36 });
             currentY = 36;
             doc.fontSize(14).fillColor(accentHex).text("Flagged Reels (cont.)", 36, currentY);
             currentY += 22;
             flaggedLayout = layoutFlaggedPhoto(currentY);
-            itemHeight = Math.max(flaggedItemH, 22 + (flaggedLayout?.renderedH || 0));
+            itemHeight = Math.max(
+              flaggedItemH,
+              22 + (flaggedLayout?.renderedH || 0),
+              22 + infoContentHeight,
+            );
           }
-
-          const a = item.photo?.aisle || "—";
-          const s = item.photo?.section || "—";
-          const aisleDisplay = a.toLowerCase() === "receiving" ? "Receiving Area" : `Aisle ${a}`;
-          const pinLabel = item.pin.label ? formatPinLabel(String(item.pin.label)) : "P???";
 
           doc.rect(tableLeft, currentY, pageWidth, 18).fill("#e8e0d8");
           doc.fontSize(9).fillColor(accentHex).text(
@@ -5580,8 +5604,6 @@ export async function registerRoutes(
           doc.rect(tableLeft, currentY, pageWidth, 18).stroke(borderColor);
           currentY += 22;
 
-          const infoX = tableLeft + photoW + 14;
-          const infoW = pageWidth - photoW - 14;
           let photoBottomY = currentY;
 
           if (pl && flaggedLayout) {
@@ -5610,27 +5632,17 @@ export async function registerRoutes(
             photoBottomY = currentY + flaggedLayout.renderedH;
           }
 
-          const e = item.entry;
-          const lineH = 13;
           let infoY = currentY;
 
           doc.font('Helvetica-Bold').fontSize(9).fillColor("#cc4400")
             .text(`${pinLabel}  [FLAGGED]`, infoX, infoY, { width: infoW, lineBreak: false });
           infoY += lineH + 2;
 
-          if (item.pin.flagReason) {
+          if (reasonText) {
             doc.font('Helvetica-Oblique').fontSize(7).fillColor("#cc4400")
-              .text(`Reason: ${item.pin.flagReason}`, infoX, infoY, { width: infoW, lineBreak: true });
-            infoY += doc.heightOfString(`Reason: ${item.pin.flagReason}`, { width: infoW }) + 4;
+              .text(reasonText, infoX, infoY, { width: infoW, lineBreak: true });
+            infoY += doc.heightOfString(reasonText, { width: infoW }) + 4;
           }
-
-          const infoLines: [string, string, boolean][] = [
-            ["Catalog:", isSentinel(e.reelTag) ? CORRUPT_DISPLAY : (e.reelTag || "Unknown"), isSentinel(e.reelTag)],
-            ["Vendor:", isSentinel(e.manufacturer) ? CORRUPT_DISPLAY : (e.manufacturer || "Unknown"), isSentinel(e.manufacturer)],
-            ["Reels:", String(e.reelCount || 1), false],
-            ["Footage:", e.footage ? `${fmtFootage(e.footage)} ${pdfULabel}` : `0 ${pdfULabel}`, false],
-          ];
-          if (e.notes) infoLines.push(["Notes:", fmtSentinel(e.notes), isSentinel(e.notes)]);
 
           for (const [label, value, isCorrupted] of infoLines) {
             doc.font('Helvetica-Bold').fontSize(7).fillColor("#555555")

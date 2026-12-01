@@ -726,6 +726,111 @@ export function registerPdfPhotoTests(build: () => Promise<Context>) {
     }
   });
 
+  test("PDF photos: long flagged reasons keep details and following items within page bounds", async t => {
+    const f = await fixture(t);
+    const reason = Array.from({ length: 240 }, (_, index) => `reviewsegment${index + 1}`).join(" ");
+    const [targetPin] = await db.select().from(pins).where(eq(pins.photoId, f.flagged.id));
+    await db.update(photos).set({
+      aisle: "2", section: "2", originalFilename: "Long-reason-target",
+    }).where(eq(photos.id, f.flagged.id));
+    await db.update(pins).set({
+      flagReason: reason, wireDetails: "Long reason catalog", vendorCode: "Long reason vendor",
+      reelCount: 2, footage: 160,
+    }).where(eq(pins.id, targetPin.id));
+
+    const fillerSpecs = [
+      { aisle: "1", section: "1", label: "1", filename: "Before-long-reason", color: "green" },
+      { aisle: "3", section: "3", label: "3", filename: "After-long-reason", color: "orange" },
+    ] as const;
+    const fillerImages: Buffer[] = [];
+    for (const [index, filler] of fillerSpecs.entries()) {
+      const objectStorageKey = `/uploads/${f.userId}-reason-layout-${index}.jpg`;
+      const [photo] = await db.insert(photos).values({
+        sessionId: f.sessionId, userId: f.userId, objectStorageKey,
+        aisle: filler.aisle, section: filler.section, originalFilename: filler.filename,
+      }).returning();
+      const image = await sharp({
+        create: { width: 61, height: 31, channels: 3, background: filler.color },
+      }).jpeg().toBuffer();
+      fillerImages.push(image);
+      f.images.set(path.basename(objectStorageKey), image);
+      await db.insert(pins).values({
+        photoId: photo.id, xPercent: 50, yPercent: 50, label: filler.label,
+        flagged: true, flagReason: "Short fixture reason", wireDetails: filler.filename,
+        vendorCode: "Fixture vendor", reelCount: 1, footage: 10,
+      });
+    }
+
+    t.mock.method(pdfCloudPhotos, "open", async (_bucket: string, key: string) => {
+      const image = f.images.get(path.basename(key));
+      assert.ok(image, "only the flagged reason layout photos should be read");
+      return Readable.from([image]);
+    });
+    const response = await fetchPdf(`${f.baseUrl}/api/sessions/${f.sessionId}/export/pdf?quality=standard`);
+    assert.equal(response.status, 200, await response.clone().text());
+    const pdf = drawnImages(Buffer.from(await response.arrayBuffer()));
+    const expectedTarget = await sharp(f.images.get(path.basename(f.flagged.objectStorageKey))!)
+      .resize(1600, 1200, { fit: "inside", withoutEnlargement: true })
+      .jpeg({ quality: 82 }).toBuffer();
+    const targetPhoto = pdf.drawn
+      .filter(image => image.hash === digest(expectedTarget))
+      .sort((a, b) => b.page - a.page)[0];
+    assert.ok(targetPhoto, "the long-reason flagged photo must be drawn");
+    const pageHeight = 612;
+    const margin = 36;
+    const infoX = targetPhoto.x + 280 + 14;
+    const infoColumnRuns = pdf.textRuns.filter(run => run.page === targetPhoto.page
+      && run.x >= infoX - 1
+      && run.x < 792 - margin
+      && run.y >= targetPhoto.y);
+    const infoRuns = infoColumnRuns.filter(run => Math.abs(run.x - infoX) < 1 && run.fontSize === 7);
+    const catalogRun = infoRuns.find(run => run.text === "Catalog:");
+    assert.ok(catalogRun, "entry details must be rendered after the reason");
+    const reasonRuns = infoRuns.filter(run => run.y < catalogRun.y);
+    assert.ok(reasonRuns.length >= 10, "the flag reason must wrap into multiple lines");
+    assert.ok(reasonRuns.map(run => run.text).join(" ").replace(/\s+/g, " ").includes(reason),
+      "the complete long reason must remain in the report");
+    assert.ok(reasonRuns.every(run => run.y + 1 <= pageHeight - margin),
+      "reason lines must remain within the page's bottom margin");
+    assert.ok(reasonRuns.every(run => run.y - run.fontSize >= margin),
+      "reason lines must remain within the page's top margin");
+    const geometryDoc = new PDFDocument({ autoFirstPage: false });
+    for (const run of [...reasonRuns, ...infoColumnRuns.filter(candidate => candidate.y >= catalogRun.y)]) {
+      geometryDoc.font("Helvetica").fontSize(run.fontSize);
+      const right = run.x + geometryDoc.widthOfString(run.text);
+      assert.ok(run.x >= margin && right <= 792 - margin,
+        "reason and entry detail text must remain within the page's horizontal bounds");
+      assert.ok(run.y - run.fontSize >= margin && run.y + 1 <= pageHeight - margin,
+        "reason and entry detail text must remain within the page's vertical bounds");
+    }
+    for (const label of ["Catalog:", "Vendor:", "Reels:", "Footage:", "Notes:"]) {
+      const run = infoRuns.find(candidate => candidate.text === label);
+      assert.ok(run, `${label} details must be present`);
+      assert.ok(run.y > reasonRuns[reasonRuns.length - 1].y, `${label} must appear below the full reason`);
+      assert.ok(run.y - run.fontSize >= margin && run.y + 1 <= pageHeight - margin,
+        `${label} must remain within the page bounds`);
+    }
+    const detailBottom = Math.max(...infoRuns.map(run => run.y + 1));
+    const nextItem = pdf.textRuns.find(run => run.page >= targetPhoto.page
+      && run.text.includes("Aisle 3 / Section 3"));
+    assert.ok(nextItem, "the flagged item after the long reason must be rendered");
+    assert.ok(nextItem.page > targetPhoto.page || nextItem.y - 9 >= detailBottom,
+      "the following item must start after the complete long-reason details");
+    assert.ok(nextItem.y - 9 >= margin && nextItem.y + 1 <= pageHeight - margin,
+      "the following item header must remain within page bounds");
+
+    const expectedFollowing = await sharp(fillerImages[1]).resize(1600, 1200, {
+      fit: "inside", withoutEnlargement: true,
+    }).jpeg({ quality: 82 }).toBuffer();
+    const followingPhoto = pdf.drawn.find(image => image.hash === digest(expectedFollowing)
+      && image.page >= targetPhoto.page);
+    assert.ok(followingPhoto, "the following flagged photo must appear after the long-reason item");
+    assert.ok(followingPhoto.y >= margin && followingPhoto.y + followingPhoto.heightPoints <= pageHeight - margin,
+      "the following flagged photo must remain within page bounds");
+    assert.ok(followingPhoto.page > targetPhoto.page || followingPhoto.y >= detailBottom,
+      "the following flagged photo must not overlap the long-reason details");
+  });
+
   test("PDF photos: canonical and legacy aliases draw the same legitimate local photo", async t => {
     const f = await fixture(t);
     // One photo isolates fallback and makes exact image comparison possible.
