@@ -45,6 +45,7 @@ type DashboardSessionActionsMenuProps = {
   onActivity: (session: SessionWithStats) => void;
   onExportExcel: (session: SessionWithStats) => void;
   onExportPdf: (session: SessionWithStats) => void;
+  onExportExplodedPdf: (session: SessionWithStats) => void;
   onReset: (session: SessionWithStats) => void;
   onDelete: (session: SessionWithStats) => void;
 };
@@ -62,6 +63,7 @@ export function DashboardSessionActionsMenu({
   onActivity,
   onExportExcel,
   onExportPdf,
+  onExportExplodedPdf,
   onReset,
   onDelete,
 }: DashboardSessionActionsMenuProps) {
@@ -219,6 +221,15 @@ export function DashboardSessionActionsMenu({
                 </DropdownMenuItem>
               </>
             )}
+            <DropdownMenuItem
+              onClick={(event) => {
+                event.stopPropagation();
+                onExportExplodedPdf(session);
+              }}
+              data-testid={`menu-export-pdf-exploded-${session.id}`}
+            >
+              <FileText className="h-4 w-4 mr-2" /> Exploded PDF
+            </DropdownMenuItem>
           </DropdownMenuSubContent>
         </DropdownMenuSub>
         <DropdownMenuSeparator />

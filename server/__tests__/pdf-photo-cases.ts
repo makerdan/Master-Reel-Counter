@@ -11,10 +11,11 @@ import sharp from "sharp";
 import PDFDocument from "pdfkit";
 import { eq } from "drizzle-orm";
 import { db } from "../db";
-import { entries, photos, pins } from "../../shared/schema";
+import { countingSessions, entries, photos, pins } from "../../shared/schema";
 import { objectStorageClient } from "../replit_integrations/object_storage";
 import { loadPdfPhoto, readPdfPhoto, PDF_PHOTO_READ_TIMEOUT_MS } from "../lib/pdfPhoto";
 import { pdfCloudPhotos } from "../lib/pdfCloudPhoto";
+import { taskTracker } from "../lib/taskTracker";
 
 type Context = {
   baseUrl: string; photoId: number; pinId: number; entryId: number; userId: string;
@@ -162,6 +163,119 @@ export function registerPdfPhotoTests(build: () => Promise<Context>) {
       assert.equal(reads.length, 8);
     });
   }
+
+  test("exploded PDF: groups linked details, repeats parents on continuation pages, and labels unresolved pins", { timeout: 30_000 }, async t => {
+    const f = await fixture(t);
+    const extraDetails = await db.insert(photos).values([
+      {
+        sessionId: f.sessionId, userId: f.userId,
+        objectStorageKey: `/uploads/${f.userId}-detail-no-pin.jpg`,
+        originalFilename: "Detail-no-pin", isDetailShot: true, parentPhotoId: f.parent.id,
+        linkReason: "Reel identification", notes: "No pin reference was saved.",
+      },
+      {
+        sessionId: f.sessionId, userId: f.userId,
+        objectStorageKey: `/uploads/${f.userId}-detail-missing-pin.jpg`,
+        originalFilename: "Detail-missing-pin", isDetailShot: true, parentPhotoId: f.parent.id,
+        linkedPinLabel: "99", linkReason: "Tag close-up",
+      },
+      {
+        sessionId: f.sessionId, userId: f.userId,
+        objectStorageKey: `/uploads/${f.userId}-detail-four.jpg`,
+        originalFilename: "Detail-four", isDetailShot: true, parentPhotoId: f.parent.id,
+        linkedPinLabel: "1", linkReason: "Cable jacket",
+      },
+    ]).returning();
+    for (const [photo, width, height, background] of [
+      [extraDetails[0], 59, 31, "yellow"],
+      [extraDetails[1], 57, 33, "purple"],
+      [extraDetails[2], 53, 29, "orange"],
+    ] as const) {
+      f.images.set(path.basename(photo.objectStorageKey), await sharp({
+        create: { width, height, channels: 3, background },
+      }).jpeg().toBuffer());
+    }
+
+    const reads: string[] = [];
+    t.mock.method(pdfCloudPhotos, "open", async (_bucket: string, key: string) => {
+      reads.push(path.basename(key));
+      const image = f.images.get(path.basename(key));
+      assert.ok(image, "the export may read only photos belonging to this session");
+      return Readable.from([image]);
+    });
+
+    const base = `${f.baseUrl}/api/sessions/${f.sessionId}/export/pdf`;
+    const start = await fetchPdf(`${base}/exploded/start?quality=standard`, { method: "POST" });
+    assert.equal(start.status, 200);
+    const { jobId } = await start.json();
+
+    const wrongRenderer = await fetchPdf(`${base}?jobId=${jobId}&quality=standard`);
+    assert.equal(wrongRenderer.status, 404, "an exploded job cannot enter the standard PDF renderer");
+
+    const triggered = await fetchPdf(`${base}/exploded?jobId=${jobId}&quality=standard`);
+    assert.equal(triggered.status, 200);
+    assert.deepEqual(await triggered.json(), { started: true });
+
+    let progress: any;
+    const deadline = Date.now() + 20_000;
+    do {
+      progress = await (await fetchPdf(`${base}/progress/${jobId}`)).json();
+      if (!progress.complete) await new Promise(resolve => setTimeout(resolve, 20));
+    } while (!progress.complete && Date.now() < deadline);
+    assert.equal(progress.complete, true);
+    assert.equal(progress.error, undefined);
+    assert.equal(progress.total, 3, "four detail photos use two pages, followed by the standalone photo");
+    assert.equal(progress.done, 3);
+
+    const download = await fetchPdf(`${base}/download/${jobId}`);
+    assert.equal(download.status, 200);
+    assert.match(download.headers.get("content-disposition") ?? "", /Exploded_Photo_Report\.pdf/);
+    const pdf = drawnImages(Buffer.from(await download.arrayBuffer()));
+    assert.equal(pdf.drawn.filter(image => image.width === 41 && image.height === 73).length, 2,
+      "the parent overview is repeated on its continuation page");
+    assert.equal(pdf.drawn.filter(image => image.width === 67).length, 1);
+    assert.equal(pdf.drawn.filter(image => image.width === 59).length, 1);
+    assert.equal(pdf.drawn.filter(image => image.width === 57).length, 1);
+    assert.equal(pdf.drawn.filter(image => image.width === 53).length, 1);
+    assert.equal(pdf.drawn.filter(image => image.width === 61).length, 1,
+      "the unrelated standalone photo remains included as its own parent page");
+    assert.ok(pdf.drawn.some(image => image.width === 67 && image.page === 1));
+    assert.ok(pdf.drawn.some(image => image.width === 53 && image.page === 2));
+    assert.ok(pdf.drawn.some(image => image.width === 61 && image.page === 3));
+    for (const label of [
+      "PARENT PIN P001",
+      "PIN REF UNAVAILABLE",
+      "P099 NOT FOUND",
+      "No pin reference was saved.",
+      "DETAIL 04",
+      "PAGE 1 OF 3",
+      "PAGE 2 OF 3",
+      "PAGE 3 OF 3",
+    ]) assert.ok(pdf.text.includes(label), `report should contain ${label}`);
+    assert.equal(reads.length, 6, "the parent image is loaded once and only the six session photos are read");
+  });
+
+  test("exploded PDF: rejects users without session access before reading photos", { timeout: 30_000 }, async t => {
+    const f = await fixture(t);
+    await db.update(countingSessions)
+      .set({ userId: `different-owner-${f.userId}` })
+      .where(eq(countingSessions.id, f.sessionId));
+    taskTracker.startSession(f.sessionId, "pdf");
+    t.after(() => taskTracker.endSession(f.sessionId, "pdf"));
+    let photoReads = 0;
+    t.mock.method(pdfCloudPhotos, "open", async () => {
+      photoReads++;
+      throw new Error("an unauthorized request must not read photos");
+    });
+    const response = await fetchPdf(`${f.baseUrl}/api/sessions/${f.sessionId}/export/pdf/exploded/start`, {
+      method: "POST",
+      signal: AbortSignal.timeout(10_000),
+    });
+    assert.equal(response.status, 404, "a session with no owner or collaborator grant is not exportable");
+    assert.equal(photoReads, 0);
+    assert.equal(taskTracker.getSessionTasks(f.sessionId).pdf, true,
+      "a denied request must not clear another active export's session status");
+  });
 
   test("PDF photos: long Standard Quality captions wrap and move with photos near page bottoms", async t => {
     const f = await fixture(t);

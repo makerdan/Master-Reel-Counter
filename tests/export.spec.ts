@@ -301,6 +301,61 @@ test.describe("export checks @export", () => {
     expect(size, "Downloaded PDF file must be non-empty").toBeGreaterThan(0);
   });
 
+  test("Exploded PDF is a separate export option and uses the exploded job routes", async ({
+    page,
+    request,
+    cleanupIds,
+  }) => {
+    const session = await createSessionViaApi(request, `Exploded PDF E2E ${Date.now()}`);
+    cleanupIds.push(session.id);
+    await createEntryViaApi(request, session.id);
+
+    const startCalls: string[] = [];
+    const generationCalls: string[] = [];
+    const startUrl = new RegExp(`/api/sessions/${session.id}/export/pdf/exploded/start\\?.*`);
+    const generationUrl = new RegExp(`/api/sessions/${session.id}/export/pdf/exploded\\?.*`);
+    const progressUrl = new RegExp(`/api/sessions/${session.id}/export/pdf/progress/.*`);
+    const downloadUrl = new RegExp(`/api/sessions/${session.id}/export/pdf/download/.*`);
+    await page.route(startUrl, async (route) => {
+      const quality = new URL(route.request().url()).searchParams.get("quality") ?? "standard";
+      startCalls.push(quality);
+      await route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify({ jobId: `exploded-${quality}` }),
+      });
+    });
+    await page.route(generationUrl, async (route) => {
+      generationCalls.push(route.request().url());
+      await route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify({ started: true }) });
+    });
+    await page.route(progressUrl, async (route) => {
+      await route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify({ done: 1, total: 1, complete: true }),
+      });
+    });
+    await page.route(downloadUrl, async (route) => {
+      await route.fulfill({ status: 200, contentType: "application/pdf", body: "x".repeat(600) });
+    });
+
+    await page.goto(`/session/${session.id}`);
+    await page.getByTestId("button-export").click();
+    await page.getByTestId("button-export-pdf-exploded").click();
+    await expect(page.getByRole("heading", { name: "Exploded PDF Export Quality" })).toBeVisible();
+    await expect(page.getByTestId("button-export-anyway")).toHaveCount(0);
+    await page.getByTestId("button-pdf-quality-standard").click();
+
+    const downloadPromise = page.waitForEvent("download", { timeout: 15_000 });
+    await page.getByTestId("button-pdf-quality-confirm").click();
+    const download = await downloadPromise;
+    expect(download.suggestedFilename()).toMatch(/Exploded.*\.pdf$/);
+    await expect.poll(() => startCalls.sort()).toEqual(["full", "standard"]);
+    expect(generationCalls).toHaveLength(2);
+    expect(generationCalls.every((url) => new URL(url).pathname.endsWith("/export/pdf/exploded"))).toBe(true);
+  });
+
   test("PDF table of contents links to the first rendered page for photo and photo-less sections", async ({
     request,
     cleanupIds,

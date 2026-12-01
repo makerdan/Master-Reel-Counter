@@ -126,7 +126,8 @@ export default function Dashboard() {
   const dashboardExports = useDashboardExports(userSettings);
   const {
     pdfQualityOpen, pdfQualityChoice, setPdfQualityChoice,
-    pdfDialogWaiting, pdfProgress, handleExportExcel, handleExportPdf,
+    pdfDialogWaiting, pdfProgress, handleExportExcel, handleExportPdf, handleExportExplodedPdf,
+    pdfExportLayout,
     confirmPdfQualityExport, cancelPdfQualityDialog,
   } = dashboardExports;
 
@@ -327,6 +328,7 @@ export default function Dashboard() {
       onActivity={(target) => setLocation(`/session/${target.id}?activity=1`)}
       onExportExcel={handleExportExcel}
       onExportPdf={handleExportPdf}
+      onExportExplodedPdf={handleExportExplodedPdf}
       onReset={(target) => setResetSessionTarget({ id: target.id, name: target.name })}
       onDelete={(target) => setDeleteSessionTarget({ id: target.id, name: target.name })}
     />
@@ -1713,6 +1715,7 @@ export default function Dashboard() {
         onQualityChange={setPdfQualityChoice}
         waiting={pdfDialogWaiting}
         progress={pdfProgress}
+        layout={pdfExportLayout}
         onCancel={cancelPdfQualityDialog}
         onConfirm={confirmPdfQualityExport}
       />

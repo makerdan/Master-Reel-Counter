@@ -53,6 +53,7 @@ type DashboardSessionCardProps = {
   onActivity: (session: SessionWithStats) => void;
   onExportExcel: (session: SessionWithStats) => void;
   onExportPdf: (session: SessionWithStats) => void;
+  onExportExplodedPdf: (session: SessionWithStats) => void;
   onReset: (session: SessionWithStats) => void;
   onDelete: (session: SessionWithStats) => void;
 };
@@ -112,6 +113,7 @@ export function DashboardSessionCard({
   onActivity,
   onExportExcel,
   onExportPdf,
+  onExportExplodedPdf,
   onReset,
   onDelete,
 }: DashboardSessionCardProps) {
@@ -341,6 +343,7 @@ export function DashboardSessionCard({
                 onActivity={onActivity}
                 onExportExcel={onExportExcel}
                 onExportPdf={onExportPdf}
+                onExportExplodedPdf={onExportExplodedPdf}
                 onReset={onReset}
                 onDelete={onDelete}
               />

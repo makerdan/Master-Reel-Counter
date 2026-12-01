@@ -11,6 +11,7 @@ type ExportSettings = {
 };
 
 type PdfProgress = { done: number; total: number };
+type PdfExportLayout = "standard" | "exploded";
 
 export function useDashboardExports(userSettings?: ExportSettings) {
   const { toast } = useToast();
@@ -21,6 +22,7 @@ export function useDashboardExports(userSettings?: ExportSettings) {
   const [pdfDialogWaiting, setPdfDialogWaiting] = useState(false);
   const [pdfProgress, setPdfProgress] = useState<PdfProgress | null>(null);
   const [exportSessionTarget, setExportSessionTarget] = useState<SessionWithStats | null>(null);
+  const [pdfExportLayout, setPdfExportLayout] = useState<PdfExportLayout>("standard");
   const fullJobRef = useRef<string | null>(null);
   const stdJobRef = useRef<string | null>(null);
   const pdfPollAbortRef = useRef<AbortController | null>(null);
@@ -58,21 +60,23 @@ export function useDashboardExports(userSettings?: ExportSettings) {
     }
   };
 
-  const buildPdfStartUrl = (sessionId: number, quality: "full" | "standard") => {
+  const buildPdfStartUrl = (sessionId: number, quality: "full" | "standard", layout: PdfExportLayout) => {
     const params = new URLSearchParams();
     if (userSettings?.companyName) params.set("companyName", userSettings.companyName);
     if (userSettings?.exportFooterText) params.set("footerText", userSettings.exportFooterText);
     params.set("quality", quality);
-    return `/api/sessions/${sessionId}/export/pdf/start?${params}`;
+    const path = layout === "exploded" ? "pdf/exploded/start" : "pdf/start";
+    return `/api/sessions/${sessionId}/export/${path}?${params}`;
   };
 
-  const triggerPdfGeneration = (sessionId: number, quality: "full" | "standard", jobId: string) => {
+  const triggerPdfGeneration = (sessionId: number, quality: "full" | "standard", jobId: string, layout: PdfExportLayout) => {
     const params = new URLSearchParams();
     if (userSettings?.companyName) params.set("companyName", userSettings.companyName);
     if (userSettings?.exportFooterText) params.set("footerText", userSettings.exportFooterText);
     params.set("quality", quality);
     params.set("jobId", jobId);
-    fetch(`/api/sessions/${sessionId}/export/pdf?${params}`, { credentials: "include" }).catch(() => null);
+    const path = layout === "exploded" ? "pdf/exploded" : "pdf";
+    fetch(`/api/sessions/${sessionId}/export/${path}?${params}`, { credentials: "include" }).catch(() => null);
   };
 
   const pollPdfJob = async (
@@ -107,29 +111,40 @@ export function useDashboardExports(userSettings?: ExportSettings) {
     return null;
   };
 
-  const startPdfJob = (sessionId: number, quality: "full" | "standard") => {
-    fetch(buildPdfStartUrl(sessionId, quality), { method: "POST", credentials: "include" })
+  const startPdfJob = (sessionId: number, quality: "full" | "standard", layout: PdfExportLayout) => {
+    fetch(buildPdfStartUrl(sessionId, quality, layout), { method: "POST", credentials: "include" })
       .then((res) => res.ok ? res.json() : null)
       .then((data) => {
         if (!data?.jobId) return;
         const jobId = data.jobId;
         if (quality === "full") fullJobRef.current = jobId;
         else stdJobRef.current = jobId;
-        triggerPdfGeneration(sessionId, quality, jobId);
+        triggerPdfGeneration(sessionId, quality, jobId, layout);
       })
       .catch(() => null);
   };
 
   const handleExportPdf = (session: SessionWithStats) => {
     setExportSessionTarget(session);
+    setPdfExportLayout("standard");
     abortPdfFetches();
     setPdfQualityOpen(true);
-    startPdfJob(session.id, "full");
-    startPdfJob(session.id, "standard");
+    startPdfJob(session.id, "full", "standard");
+    startPdfJob(session.id, "standard", "standard");
+  };
+
+  const handleExportExplodedPdf = (session: SessionWithStats) => {
+    setExportSessionTarget(session);
+    setPdfExportLayout("exploded");
+    abortPdfFetches();
+    setPdfQualityOpen(true);
+    startPdfJob(session.id, "full", "exploded");
+    startPdfJob(session.id, "standard", "exploded");
   };
 
   const confirmPdfQualityExport = async () => {
     if (!exportSessionTarget) return;
+    const layout = pdfExportLayout;
     localStorage.setItem(PDF_EXPORT_QUALITY_KEY, pdfQualityChoice);
     const jobId = pdfQualityChoice === "full" ? fullJobRef.current : stdJobRef.current;
     if (!jobId) {
@@ -159,7 +174,9 @@ export function useDashboardExports(userSettings?: ExportSettings) {
         title: "PDF Export Interrupted",
         description: "PDF generation was interrupted — the server may have restarted. Please try again.",
         variant: "destructive",
-        action: session ? createDashboardExportRetryAction(() => handleExportPdf(session)) : undefined,
+        action: session
+          ? createDashboardExportRetryAction(() => layout === "exploded" ? handleExportExplodedPdf(session) : handleExportPdf(session))
+          : undefined,
       });
       return;
     }
@@ -170,7 +187,10 @@ export function useDashboardExports(userSettings?: ExportSettings) {
     const url = URL.createObjectURL(blob);
     const a = document.createElement("a");
     a.href = url;
-    const baseName = buildExportFilename(session, "pdf");
+    const baseName = buildExportFilename(session, "pdf").replace(
+      /\.pdf$/,
+      layout === "exploded" ? " (Exploded).pdf" : ".pdf",
+    );
     a.download = pdfQualityChoice === "standard"
       ? baseName.replace(/\.pdf$/, " (Standard Quality).pdf")
       : baseName;
@@ -189,7 +209,8 @@ export function useDashboardExports(userSettings?: ExportSettings) {
     pdfQualityOpen, setPdfQualityOpen,
     pdfQualityChoice, setPdfQualityChoice,
     pdfDialogWaiting, pdfProgress,
-    handleExportExcel, handleExportPdf,
+    handleExportExcel, handleExportPdf, handleExportExplodedPdf,
+    pdfExportLayout,
     confirmPdfQualityExport, cancelPdfQualityDialog,
   };
 }

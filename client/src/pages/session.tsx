@@ -61,6 +61,7 @@ import { useSessionWebSocket } from "@/hooks/use-websocket";
 import { useAuth } from "@/hooks/use-auth";
 
 type PdfExportQuality = "full" | "standard";
+type PdfExportLayout = "standard" | "exploded";
 
 function readPdfExportQuality(): PdfExportQuality {
   return readKey(PDF_EXPORT_QUALITY_KEY) === "standard" ? "standard" : "full";
@@ -559,6 +560,7 @@ function SessionWorkspace({
   const [pdfQualityChoice, setPdfQualityChoice] = useState<PdfExportQuality>(readPdfExportQuality);
   const [pdfDialogWaiting, setPdfDialogWaiting] = useState(false);
   const [pdfProgress, setPdfProgress] = useState<{done: number, total: number} | null>(null);
+  const [pdfExportLayout, setPdfExportLayout] = useState<PdfExportLayout>("standard");
   const fullJobRef = useRef<string | null>(null);
   const stdJobRef  = useRef<string | null>(null);
   const pdfPollAbortRef = useRef<AbortController | null>(null);
@@ -607,21 +609,23 @@ function SessionWorkspace({
     await doExportExcel();
   };
 
-  const buildPdfStartUrl = (quality: "full" | "standard") => {
+  const buildPdfStartUrl = (quality: "full" | "standard", layout: PdfExportLayout) => {
     const params = new URLSearchParams();
     if (userSettings?.companyName) params.set("companyName", userSettings.companyName);
     if (userSettings?.exportFooterText) params.set("footerText", userSettings.exportFooterText);
     params.set("quality", quality);
-    return `/api/sessions/${sessionId}/export/pdf/start?${params}`;
+    const path = layout === "exploded" ? "pdf/exploded/start" : "pdf/start";
+    return `/api/sessions/${sessionId}/export/${path}?${params}`;
   };
 
-  const triggerPdfGeneration = (quality: "full" | "standard", jobId: string) => {
+  const triggerPdfGeneration = (quality: "full" | "standard", jobId: string, layout: PdfExportLayout) => {
     const params = new URLSearchParams();
     if (userSettings?.companyName) params.set("companyName", userSettings.companyName);
     if (userSettings?.exportFooterText) params.set("footerText", userSettings.exportFooterText);
     params.set("quality", quality);
     params.set("jobId", jobId);
-    fetch(`/api/sessions/${sessionId}/export/pdf?${params}`, { credentials: "include" }).catch(() => null);
+    const path = layout === "exploded" ? "pdf/exploded" : "pdf";
+    fetch(`/api/sessions/${sessionId}/export/${path}?${params}`, { credentials: "include" }).catch(() => null);
   };
 
   const pollPdfJob = async (
@@ -655,8 +659,8 @@ function SessionWorkspace({
     return null;
   };
 
-  const startPdfJob = (quality: "full" | "standard") => {
-    fetch(buildPdfStartUrl(quality), { method: "POST", credentials: "include" })
+  const startPdfJob = (quality: "full" | "standard", layout: PdfExportLayout) => {
+    fetch(buildPdfStartUrl(quality, layout), { method: "POST", credentials: "include" })
       .then(r => r.ok ? r.json() : null)
       .then((data) => {
         if (!data?.jobId) return;
@@ -664,7 +668,7 @@ function SessionWorkspace({
         if (quality === "full") fullJobRef.current = jobId;
         else stdJobRef.current = jobId;
         // Fire-and-forget: trigger actual PDF generation with this job ID
-        triggerPdfGeneration(quality, jobId);
+        triggerPdfGeneration(quality, jobId, layout);
       })
       .catch(() => null);
   };
@@ -677,13 +681,14 @@ function SessionWorkspace({
     setPdfProgress(null);
   };
 
-  const openQualityDialogDirect = async () => {
+  const openQualityDialogDirect = async (layout: PdfExportLayout = "standard") => {
     const canProceed = await flushBeforeExport();
     if (!canProceed) return;
     abortPdfFetches();
+    setPdfExportLayout(layout);
     setPdfQualityOpen(true);
-    startPdfJob("full");
-    startPdfJob("standard");
+    startPdfJob("full", layout);
+    startPdfJob("standard", layout);
   };
 
   const confirmQualityExport = async () => {
@@ -700,7 +705,7 @@ function SessionWorkspace({
           title: "PDF Export Failed",
           description: "Export failed — Try again in a moment.",
           variant: "destructive",
-          action: <ToastAction altText="Try again" onClick={exportPdf}>Try Again</ToastAction>,
+          action: <ToastAction altText="Try again" onClick={() => doExportPdf(pdfExportLayout)}>Try Again</ToastAction>,
         });
         return;
       }
@@ -720,7 +725,7 @@ function SessionWorkspace({
         title: "PDF Export Interrupted",
         description: "PDF generation was interrupted — the server may have restarted. Please try again.",
         variant: "destructive",
-        action: <ToastAction altText="Try again" onClick={exportPdf}>Try Again</ToastAction>,
+        action: <ToastAction altText="Try again" onClick={() => doExportPdf(pdfExportLayout)}>Try Again</ToastAction>,
       });
       return;
     }
@@ -729,14 +734,17 @@ function SessionWorkspace({
         title: "PDF Export Failed",
         description: "Export failed — Try again in a moment.",
         variant: "destructive",
-        action: <ToastAction altText="Try again" onClick={exportPdf}>Try Again</ToastAction>,
+        action: <ToastAction altText="Try again" onClick={() => doExportPdf(pdfExportLayout)}>Try Again</ToastAction>,
       });
       return;
     }
     const url = URL.createObjectURL(blob);
     const a = document.createElement("a");
     a.href = url;
-    const baseName = buildExportFilename(session, "pdf");
+    const baseName = buildExportFilename(session, "pdf").replace(
+      /\.pdf$/,
+      pdfExportLayout === "exploded" ? " (Exploded).pdf" : ".pdf",
+    );
     a.download = pdfQualityChoice === "standard"
       ? baseName.replace(/\.pdf$/, " (Standard Quality).pdf")
       : baseName;
@@ -749,7 +757,7 @@ function SessionWorkspace({
     setPdfQualityOpen(false);
   };
 
-  const doExportPdf = async () => {
+  const doExportPdf = async (layout: PdfExportLayout = "standard") => {
     const quality = readPdfExportQuality();
     const canProceed = await flushBeforeExport();
     if (!canProceed) return;
@@ -758,13 +766,13 @@ function SessionWorkspace({
     const ctrl = new AbortController();
     pdfPollAbortRef.current = ctrl;
     try {
-      const startRes = await fetch(buildPdfStartUrl(quality), {
+      const startRes = await fetch(buildPdfStartUrl(quality, layout), {
         method: "POST", credentials: "include", signal: ctrl.signal,
       });
       if (!startRes.ok) throw new Error("Failed to start PDF export");
       const { jobId } = await startRes.json();
       // Fire-and-forget: trigger actual PDF generation with this job ID
-      triggerPdfGeneration(quality, jobId);
+      triggerPdfGeneration(quality, jobId, layout);
       const blob = await pollPdfJob(jobId, ctrl.signal, setPdfProgress);
       if (ctrl.signal.aborted) return;
       if (blob === "job_missing") {
@@ -772,7 +780,7 @@ function SessionWorkspace({
           title: "PDF Export Interrupted",
           description: "PDF generation was interrupted — the server may have restarted. Please try again.",
           variant: "destructive",
-          action: <ToastAction altText="Try again" onClick={() => doExportPdf()}>Try Again</ToastAction>,
+          action: <ToastAction altText="Try again" onClick={() => doExportPdf(layout)}>Try Again</ToastAction>,
         });
         return;
       }
@@ -780,7 +788,10 @@ function SessionWorkspace({
       const url = URL.createObjectURL(blob);
       const a = document.createElement("a");
       a.href = url;
-      a.download = buildExportFilename(session, "pdf");
+      a.download = buildExportFilename(session, "pdf").replace(
+        /\.pdf$/,
+        layout === "exploded" ? " (Exploded).pdf" : ".pdf",
+      );
       a.click();
       URL.revokeObjectURL(url);
     } catch (err) {
@@ -803,7 +814,7 @@ function SessionWorkspace({
         variant: "destructive",
         ...(!isNetworkError && {
           action: (
-            <ToastAction altText="Try again" onClick={() => doExportPdf()}>
+            <ToastAction altText="Try again" onClick={() => doExportPdf(layout)}>
               Try Again
             </ToastAction>
           ),
@@ -816,8 +827,8 @@ function SessionWorkspace({
     }
   };
 
-  const exportPdf = () => {
-    if (unpinnedEntries.length > 0) {
+  const exportPdf = (layout: PdfExportLayout = "standard") => {
+    if (layout === "standard" && unpinnedEntries.length > 0) {
       setExportWarningOpen(true);
       return;
     }
@@ -825,7 +836,7 @@ function SessionWorkspace({
       toast({ title: "PDF Export Failed", description: "You appear to be offline. Check your internet connection and try again.", variant: "destructive" });
       return;
     }
-    setTimeout(() => openQualityDialogDirect(), 0);
+    setTimeout(() => openQualityDialogDirect(layout), 0);
   };
 
   return (
@@ -990,7 +1001,7 @@ function SessionWorkspace({
                       {(isExcelExporting || serverActiveTasks?.excel) ? <Loader2 className="h-4 w-4 mr-2 animate-spin" /> : <Download className="h-4 w-4 mr-2" />}
                       {(isExcelExporting || serverActiveTasks?.excel) ? "Generating Excel…" : "Excel"}
                     </DropdownMenuItem>
-                    <DropdownMenuItem onClick={exportPdf} data-testid="button-export-pdf" disabled={isAnyExportRunning}>
+                    <DropdownMenuItem onClick={() => exportPdf()} data-testid="button-export-pdf" disabled={isAnyExportRunning}>
                       {(isPdfExporting || serverActiveTasks?.pdf) ? <Loader2 className="h-4 w-4 mr-2 animate-spin" /> : <FileText className="h-4 w-4 mr-2" />}
                       {(isPdfExporting || serverActiveTasks?.pdf)
                         ? (pdfProgress && pdfProgress.total > 0 ? `Generating… ${pdfProgress.done} of ${pdfProgress.total}` : "Generating PDF…")
@@ -999,7 +1010,7 @@ function SessionWorkspace({
                   </>
                 ) : (
                   <>
-                    <DropdownMenuItem onClick={exportPdf} data-testid="button-export-pdf" disabled={isAnyExportRunning}>
+                    <DropdownMenuItem onClick={() => exportPdf()} data-testid="button-export-pdf" disabled={isAnyExportRunning}>
                       {(isPdfExporting || serverActiveTasks?.pdf) ? <Loader2 className="h-4 w-4 mr-2 animate-spin" /> : <FileText className="h-4 w-4 mr-2" />}
                       {(isPdfExporting || serverActiveTasks?.pdf)
                         ? (pdfProgress && pdfProgress.total > 0 ? `Generating… ${pdfProgress.done} of ${pdfProgress.total}` : "Generating PDF…")
@@ -1011,6 +1022,14 @@ function SessionWorkspace({
                     </DropdownMenuItem>
                   </>
                 )}
+                <DropdownMenuItem
+                  onClick={() => exportPdf("exploded")}
+                  data-testid="button-export-pdf-exploded"
+                  disabled={isAnyExportRunning}
+                >
+                  <FileText className="h-4 w-4 mr-2" />
+                  Exploded PDF
+                </DropdownMenuItem>
                 <DropdownMenuItem onClick={shareSession} data-testid="button-share-session">
                   <Mail className="h-4 w-4 mr-2" />
                   Share via Email
@@ -1467,7 +1486,7 @@ function SessionWorkspace({
       <Dialog open={pdfQualityOpen} onOpenChange={(open) => { if (!open) cancelQualityDialog(); }}>
         <DialogContent className="sm:max-w-md">
           <DialogHeader>
-            <DialogTitle>PDF Export Quality</DialogTitle>
+            <DialogTitle>{pdfExportLayout === "exploded" ? "Exploded PDF Export Quality" : "PDF Export Quality"}</DialogTitle>
           </DialogHeader>
           <div className="space-y-3 py-2">
             {(["full", "standard"] as const).map((q) => (

@@ -141,6 +141,57 @@ test.describe("dashboard session actions", () => {
     expect(progressRequests).toBe(0);
   });
 
+  test("dashboard offers Exploded PDF and starts the dedicated export job", async ({
+    page,
+    request,
+  }) => {
+    const session = await createSessionViaApi(request, `Dashboard exploded PDF ${Date.now()}`);
+    const startCalls: string[] = [];
+    const generationCalls: string[] = [];
+    const startUrl = new RegExp(`/api/sessions/${session.id}/export/pdf/exploded/start\\?.*`);
+    const generationUrl = new RegExp(`/api/sessions/${session.id}/export/pdf/exploded\\?.*`);
+    const progressUrl = new RegExp(`/api/sessions/${session.id}/export/pdf/progress/.*`);
+    const downloadUrl = new RegExp(`/api/sessions/${session.id}/export/pdf/download/.*`);
+
+    await page.route(startUrl, async (route) => {
+      const quality = new URL(route.request().url()).searchParams.get("quality") ?? "standard";
+      startCalls.push(quality);
+      await route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify({ jobId: `dashboard-exploded-${quality}` }),
+      });
+    });
+    await page.route(generationUrl, async (route) => {
+      generationCalls.push(route.request().url());
+      await route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify({ started: true }) });
+    });
+    await page.route(progressUrl, async (route) => {
+      await route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify({ done: 1, total: 1, complete: true }),
+      });
+    });
+    await page.route(downloadUrl, async (route) => {
+      await route.fulfill({ status: 200, contentType: "application/pdf", body: "x".repeat(600) });
+    });
+
+    await page.goto("/");
+    await page.getByTestId(`button-session-menu-${session.id}`).click();
+    await page.getByTestId(`menu-export-session-${session.id}`).click();
+    await page.getByTestId(`menu-export-pdf-exploded-${session.id}`).click();
+    await expect(page.getByRole("heading", { name: "Exploded PDF Export Quality" })).toBeVisible();
+
+    const downloadPromise = page.waitForEvent("download", { timeout: 15_000 });
+    await page.getByTestId("button-dashboard-pdf-quality-standard").click();
+    await page.getByTestId("button-dashboard-pdf-quality-confirm").click();
+    expect((await downloadPromise).suggestedFilename()).toMatch(/Exploded.*\.pdf$/);
+    await expect.poll(() => startCalls.sort()).toEqual(["full", "standard"]);
+    expect(generationCalls).toHaveLength(2);
+    expect(generationCalls.every((url) => new URL(url).pathname.endsWith("/export/pdf/exploded"))).toBe(true);
+  });
+
   test("retrying an interrupted dashboard PDF export starts a fresh export", async ({
     page,
     request,

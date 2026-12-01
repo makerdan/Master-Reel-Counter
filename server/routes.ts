@@ -125,6 +125,12 @@ export function resolveLocalUploadPath(
 // Errors are suppressed so logging never disrupts the caller's flow.
 import { insertSessionSchema, insertEntrySchema, insertPinSchema, insertPhotoBodySchema, photos, pins, entries, userSettings, insertFeedbackSchema, insertUserWireCatalogSchema, countingSessions, SESSION_VALIDATION_ERROR_CODE, type InsertSession, type Session } from "@shared/schema";
 import {
+  drawExplodedPhotoPage,
+  type ExplodedPdfDetail,
+  type ExplodedPdfPhoto,
+  type ExplodedPdfPin,
+} from "./lib/explodedPhotoPdf";
+import {
   getPoeProvider,
   getPoeHealthStatus,
   PoeProviderError,
@@ -145,6 +151,7 @@ export type PdfExportJob = {
   completedAt?: number;
   userId: string;
   sessionId: number;
+  layout?: "exploded";
 };
 
 const pdfJobs = new Map<string, PdfExportJob>();
@@ -3788,6 +3795,29 @@ export async function registerRoutes(
     }
   });
 
+  // POST /api/sessions/:id/export/pdf/exploded/start — create a linked-photo PDF job.
+  app.post("/api/sessions/:id/export/pdf/exploded/start", isAuthenticated, resourceRateLimiter, async (req: any, res) => {
+    try {
+      const userId = resolveUserId(req as AuthenticatedRequest);
+      const sessionId = parseInt(req.params.id);
+      const access = await verifySessionAccess(sessionId, userId, getTesterOwner(req as AuthenticatedRequest));
+      if (!access) return res.status(404).json({ message: "Session not found" });
+      const jobId = randomUUID();
+      pdfJobs.set(jobId, {
+        done: 0,
+        total: 0,
+        complete: false,
+        createdAt: Date.now(),
+        userId,
+        sessionId,
+        layout: "exploded",
+      });
+      res.json({ jobId });
+    } catch {
+      res.status(500).json({ message: "Failed to create exploded photo PDF job" });
+    }
+  });
+
   // POST /api/sessions/:id/export/pdf/start — create a background PDF job, returns {jobId}
   app.post("/api/sessions/:id/export/pdf/start", isAuthenticated, resourceRateLimiter, async (req: any, res) => {
     try {
@@ -3843,6 +3873,220 @@ export async function registerRoutes(
     await streamPdfDownload(res, result.buffer, result.filename);
   });
 
+  app.get("/api/sessions/:id/export/pdf/exploded", isAuthenticated, resourceRateLimiter, async (req: any, res) => {
+    const sessionId = parseInt(req.params.id);
+    const jobId = typeof req.query.jobId === "string" ? req.query.jobId : null;
+    const job = jobId ? pdfJobs.get(jobId) : null;
+    if (!jobId || !job || job.layout !== "exploded") {
+      return res.status(404).json({ error: "Exploded photo PDF job not found" });
+    }
+
+    taskTracker.increment();
+    let pdfDoc: InstanceType<typeof PDFDocument> | undefined;
+    let pdfOutput: PassThrough | undefined;
+    let sessionTaskStarted = false;
+    try {
+      const userId = resolveUserId(req as AuthenticatedRequest);
+      const access = await verifySessionAccess(sessionId, userId, getTesterOwner(req as AuthenticatedRequest));
+      if (!access || job.sessionId !== sessionId || job.userId !== userId) {
+        return res.status(404).json({ message: "Session not found" });
+      }
+
+      taskTracker.startSession(sessionId, "pdf");
+      sessionTaskStarted = true;
+      res.json({ started: true });
+      const session = access.session;
+      const sessionPhotos = await storage.getSessionPhotos(sessionId);
+      const allPins = await storage.getSessionPins(sessionId);
+      const pinsByPhotoId = new Map<number, ExplodedPdfPin[]>();
+      for (const pin of allPins) {
+        const photoPins = pinsByPhotoId.get(pin.photoId) || [];
+        photoPins.push({
+          label: pin.label,
+          xPercent: Number.isFinite(pin.xPercent) ? Math.min(100, Math.max(0, pin.xPercent)) : 50,
+          yPercent: Number.isFinite(pin.yPercent) ? Math.min(100, Math.max(0, pin.yPercent)) : 50,
+        });
+        pinsByPhotoId.set(pin.photoId, photoPins);
+      }
+
+      const photosById = new Map(sessionPhotos.map((photo) => [photo.id, photo]));
+      const detailPhotosByParentId = new Map<number, typeof sessionPhotos>();
+      const linkedDetailIds = new Set<number>();
+      for (const photo of sessionPhotos) {
+        if (!photo.isDetailShot || photo.parentPhotoId == null || !photosById.has(photo.parentPhotoId)) continue;
+        const linked = detailPhotosByParentId.get(photo.parentPhotoId) || [];
+        linked.push(photo);
+        detailPhotosByParentId.set(photo.parentPhotoId, linked);
+        linkedDetailIds.add(photo.id);
+      }
+      const roots = sessionPhotos
+        .filter((photo) => !linkedDetailIds.has(photo.id))
+        .sort((a, b) => a.id - b.id);
+      for (const linked of detailPhotosByParentId.values()) linked.sort((a, b) => a.id - b.id);
+
+      const detailsPerPage = 3;
+      const totalPages = roots.length === 0
+        ? 1
+        : roots.reduce((total, parent) => {
+          const details = detailPhotosByParentId.get(parent.id) || [];
+          return total + Math.max(1, Math.ceil(details.length / detailsPerPage));
+        }, 0);
+      job.total = totalPages;
+      job.done = 0;
+
+      const quality = req.query.quality === "full" ? "full" : "standard";
+      const loadExplodedPhoto = (photo: typeof sessionPhotos[number]) => loadPdfPhoto(
+        photo,
+        quality,
+        (signal) => pdfCloudPhotos.open(BUCKET_NAME, toStorageObjectName(photo.objectStorageKey), signal),
+        () => {
+          const localPath = resolveLocalUploadPath(UPLOADS_DIR, photo.objectStorageKey);
+          if (!localPath) throw new Error("No legitimate local photo path");
+          return createReadStream(localPath.path);
+        },
+      );
+      const toExplodedPhoto = (
+        photo: typeof sessionPhotos[number],
+        loaded?: Awaited<ReturnType<typeof loadExplodedPhoto>>,
+      ): ExplodedPdfPhoto => ({
+        id: photo.id,
+        originalFilename: photo.originalFilename,
+        aisle: photo.aisle,
+        section: photo.section,
+        notes: photo.notes,
+        linkReason: photo.linkReason,
+        linkedPinLabel: photo.linkedPinLabel,
+        buffer: loaded?.buffer,
+        width: loaded?.imgW,
+        height: loaded?.imgH,
+      });
+
+      const userSettingsData = await storage.getUserSettings(userId);
+      const timezone = userSettingsData?.timezone || "America/Chicago";
+      const startedAt = new Date(session.startedAt);
+      let dateLabel = "Not recorded";
+      if (!Number.isNaN(startedAt.getTime())) {
+        try {
+          dateLabel = new Intl.DateTimeFormat("en-US", {
+            timeZone: timezone,
+            month: "short",
+            day: "numeric",
+            year: "numeric",
+          }).format(startedAt);
+        } catch {
+          dateLabel = startedAt.toISOString().slice(0, 10);
+        }
+      }
+      const companyName = typeof req.query.companyName === "string" ? req.query.companyName : null;
+      const footerText = typeof req.query.footerText === "string" ? req.query.footerText : null;
+      const doc = new PDFDocument({ autoFirstPage: false, size: "LETTER", layout: "landscape", margin: 0 });
+      pdfDoc = doc;
+      const output = new PassThrough();
+      pdfOutput = output;
+      let streamError: Error | undefined;
+      doc.on("error", (error) => {
+        streamError = error;
+        output.destroy(error);
+      });
+      output.on("error", (error) => { streamError = error; });
+      const chunks: Buffer[] = [];
+      output.on("data", (chunk: Buffer) => chunks.push(chunk));
+      doc.pipe(output);
+      const finished = new Promise<void>((resolve, reject) => {
+        output.once("finish", resolve);
+        output.once("error", reject);
+      });
+
+      let pageNumber = 0;
+      const drawGroupPages = async (
+        parentPhoto: typeof sessionPhotos[number],
+        detailPhotos: typeof sessionPhotos,
+      ) => {
+        const loadedParent = await loadExplodedPhoto(parentPhoto);
+        const parentPins = pinsByPhotoId.get(parentPhoto.id) || [];
+        const detailCount = detailPhotos.length;
+        const pageOffsets = detailCount === 0
+          ? [0]
+          : Array.from({ length: Math.ceil(detailCount / detailsPerPage) }, (_, index) => index * detailsPerPage);
+        for (const offset of pageOffsets) {
+          const pagePhotos = detailPhotos.slice(offset, offset + detailsPerPage);
+          const loadedDetails = await Promise.allSettled(pagePhotos.map(loadExplodedPhoto));
+          const failedDetail = loadedDetails.find((item) => item.status === "rejected");
+          if (failedDetail?.status === "rejected") throw failedDetail.reason;
+          const details: ExplodedPdfDetail[] = pagePhotos.map((photo, index) => {
+            const loaded = (loadedDetails[index] as PromiseFulfilledResult<Awaited<ReturnType<typeof loadExplodedPhoto>>>).value;
+            const pinReference = photo.linkedPinLabel?.trim() || null;
+            const pin = pinReference
+              ? parentPins.find((candidate) => String(candidate.label) === pinReference) || null
+              : null;
+            return { photo: toExplodedPhoto(photo, loaded), pinReference, pin };
+          });
+          pageNumber += 1;
+          drawExplodedPhotoPage(doc, {
+            sessionName: session.name,
+            sessionLocation: session.location,
+            companyName,
+            footerText,
+            dateLabel,
+            pageNumber,
+            totalPages,
+            parent: toExplodedPhoto(parentPhoto, loadedParent),
+            parentPins,
+            details,
+            detailOffset: offset,
+            totalDetails: detailCount,
+          });
+          job.done = pageNumber;
+        }
+      };
+
+      if (roots.length === 0) {
+        pageNumber = 1;
+        drawExplodedPhotoPage(doc, {
+          sessionName: session.name,
+          sessionLocation: session.location,
+          companyName,
+          footerText,
+          dateLabel,
+          pageNumber,
+          totalPages,
+          parent: null,
+          parentPins: [],
+          details: [],
+          detailOffset: 0,
+          totalDetails: 0,
+        });
+        job.done = 1;
+      } else {
+        for (const parentPhoto of roots) {
+          await drawGroupPages(parentPhoto, detailPhotosByParentId.get(parentPhoto.id) || []);
+        }
+      }
+      if (streamError) throw streamError;
+      doc.end();
+      await finished;
+
+      const safeName = session.name.replace(/[^a-zA-Z0-9 _-]/g, "").replace(/\s+/g, " ").trim().replace(/ /g, "_") || "session";
+      const filename = `${safeName}_Exploded_Photo_Report.pdf`;
+      job.buffer = Buffer.concat(chunks);
+      job.filename = filename;
+      job.complete = true;
+      job.completedAt = Date.now();
+      logActivity(session.id, userId, (req as AuthenticatedRequest).user?.claims?.username, "exported_pdf", "session", session.id, "exploded photo report");
+    } catch (error) {
+      pdfDoc?.unpipe();
+      pdfDoc?.destroy();
+      pdfOutput?.destroy();
+      console.error("Error generating exploded photo PDF:", error);
+      job.error = error instanceof Error ? error.message : "Failed to generate exploded photo report";
+      job.complete = true;
+      job.completedAt = Date.now();
+    } finally {
+      taskTracker.decrement();
+      if (sessionTaskStarted) taskTracker.endSession(sessionId, "pdf");
+    }
+  });
+
   app.get("/api/sessions/:id/export/pdf", isAuthenticated, resourceRateLimiter, async (req: any, res) => {
     const _sid = parseInt(req.params.id);
     taskTracker.increment();
@@ -3856,7 +4100,7 @@ export async function registerRoutes(
       const access = await verifySessionAccess(parseInt(req.params.id), userId, getTesterOwner(req as AuthenticatedRequest));
       if (!access) return res.status(404).json({ message: "Session not found" });
       taskTracker.startSession(_sid, "pdf");
-      if (jobId && !job) return res.status(404).json({ error: "Job not found" });
+      if (jobId && (!job || job.layout === "exploded")) return res.status(404).json({ error: "Job not found" });
       // Respond immediately so the client can start polling progress
       if (job) res.json({ started: true });
       const session = access.session;

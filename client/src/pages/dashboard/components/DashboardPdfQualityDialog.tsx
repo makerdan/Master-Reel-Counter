@@ -10,6 +10,7 @@ import {
 type DashboardPdfQualityDialogProps = {
   open: boolean;
   quality: "full" | "standard";
+  layout: "standard" | "exploded";
   onQualityChange: (quality: "full" | "standard") => void;
   waiting: boolean;
   progress: { done: number; total: number } | null;
@@ -20,6 +21,7 @@ type DashboardPdfQualityDialogProps = {
 export function DashboardPdfQualityDialog({
   open,
   quality,
+  layout,
   onQualityChange,
   waiting,
   progress,
@@ -30,7 +32,7 @@ export function DashboardPdfQualityDialog({
     <Dialog open={open} onOpenChange={(isOpen) => { if (!isOpen) onCancel(); }}>
       <DialogContent className="sm:max-w-md">
         <DialogHeader>
-          <DialogTitle>PDF Export Quality</DialogTitle>
+          <DialogTitle>{layout === "exploded" ? "Exploded PDF Export Quality" : "PDF Export Quality"}</DialogTitle>
         </DialogHeader>
         <div className="space-y-3 py-2">
           {(["full", "standard"] as const).map((option) => (

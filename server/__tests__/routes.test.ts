@@ -3238,7 +3238,13 @@ registerSamplePixelTests(buildProductionPatchRouteContext);
 registerDetectReceivedTests(buildProductionPatchRouteContext);
 registerSharedWireCatalogTests(createIsolatedPatchTestSchema);
 registerRealtimeAuthAdapterTests(createIsolatedPatchTestSchema);
-registerPdfPhotoTests(buildProductionPatchRouteContext);
+registerPdfPhotoTests(() => buildProductionPatchRouteContext(
+  false,
+  false,
+  (req, ownerId) => typeof req.headers["x-test-identity"] === "string"
+    ? req.headers["x-test-identity"] as string
+    : ownerId,
+));
 
 type ConfigurablePoolOptions = {
   max?: number;
