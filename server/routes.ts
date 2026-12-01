@@ -5036,8 +5036,11 @@ export async function registerRoutes(
               deferFailedEntries(item.entries);
               continue;
             }
-            ensureSpace(Math.max(compactMinH, photoCaptionBlockHeight(pl, Math.min(pageWidth * 0.35, 200), 180, item.entries)));
-            const availH = Math.min(maxY - currentY, 180);
+            ensureSpace(Math.max(
+              compactMinH,
+              photoCaptionBlockHeight(pl, Math.min(pageWidth * 0.35, 200), photoContentMaxH, item.entries),
+            ));
+            const availH = maxY - currentY;
             const result = renderCompactPhotoWithEntries(pl, item.entries, tableLeft, currentY, pageWidth, availH);
             currentY += result.renderedH + gap;
             renderedParentIds.add(item.photoMeta.id);

@@ -394,6 +394,143 @@ export function registerPdfPhotoTests(build: () => Promise<Context>) {
       "the following flagged item must continue after the long caption's page");
   });
 
+  test("PDF photos: long receiving captions stay clear of reel details and later sections", async t => {
+    const f = await fixture(t);
+    await db.delete(pins).where(eq(pins.photoId, f.detail.id));
+    await db.delete(pins).where(eq(pins.photoId, f.flagged.id));
+    await db.delete(photos).where(eq(photos.id, f.detail.id));
+    await db.delete(photos).where(eq(photos.id, f.flagged.id));
+
+    const filename = `receiving long caption ${Array.from(
+      { length: 38 },
+      (_, i) => `receiving-caption-part-${String(i + 1).padStart(2, "0")}`,
+    ).join(" ")}.jpg`;
+    const receivingImage = await sharp({
+      create: { width: 73, height: 41, channels: 3, background: "gold" },
+    }).jpeg().toBuffer();
+    const laterImage = await sharp({
+      create: { width: 61, height: 31, channels: 3, background: "purple" },
+    }).jpeg().toBuffer();
+    const laterKey = `${f.userId}-later-section.jpg`;
+    const receivingCreatedAt = new Date("2024-01-04T00:00:00.000Z");
+    await db.update(photos).set({
+      aisle: "Receiving", section: "1", originalFilename: filename,
+      rotation: 0, createdAt: receivingCreatedAt,
+    }).where(eq(photos.id, f.parent.id));
+    await db.update(entries).set({
+      aisle: "Receiving", section: "1", reelTag: "RECEIVING REEL DETAILS",
+      reelCount: 3, footage: 450, manufacturer: "Receiving Vendor",
+    }).where(eq(entries.id, f.entryId));
+    f.images.set(path.basename(f.parent.objectStorageKey), receivingImage);
+
+    const [laterPhoto] = await db.insert(photos).values({
+      sessionId: f.sessionId, userId: f.userId,
+      objectStorageKey: `/uploads/${laterKey}`,
+      aisle: "Z-later", section: "2", originalFilename: "Later content photo",
+      rotation: 0, createdAt: new Date("2024-01-05T00:00:00.000Z"),
+    }).returning();
+    const [laterEntry] = await db.insert(entries).values({
+      sessionId: f.sessionId, userId: f.userId, photoId: laterPhoto.id,
+      aisle: "Z-later", section: "2", reelTag: "LATER SECTION REEL",
+      reelCount: 1, footage: 90,
+    }).returning();
+    await db.insert(pins).values({
+      photoId: laterPhoto.id, entryId: laterEntry.id,
+      xPercent: 50, yPercent: 50, label: "1",
+    });
+    f.images.set(laterKey, laterImage);
+    t.mock.method(pdfCloudPhotos, "open", async (_bucket: string, key: string) => {
+      const image = f.images.get(path.basename(key));
+      assert.ok(image, "only the layout fixture photos should be read");
+      return Readable.from([image]);
+    });
+
+    const response = await fetchPdf(`${f.baseUrl}/api/sessions/${f.sessionId}/export/pdf?quality=standard`);
+    assert.equal(response.status, 200, await response.clone().text());
+    const pdf = drawnImages(Buffer.from(await response.arrayBuffer()));
+    const expectedReceiving = await sharp(receivingImage).resize(1600, 1200, {
+      fit: "inside", withoutEnlargement: true,
+    }).jpeg({ quality: 82 }).toBuffer();
+    const targetPhoto = pdf.drawn.find(image => image.hash === digest(expectedReceiving));
+    assert.ok(targetPhoto, "the long-caption receiving photo must be drawn");
+    const expectedLater = await sharp(laterImage).resize(1600, 1200, {
+      fit: "inside", withoutEnlargement: true,
+    }).jpeg({ quality: 82 }).toBuffer();
+    const laterDrawnPhoto = pdf.drawn.find(image => image.hash === digest(expectedLater));
+    assert.ok(laterDrawnPhoto, "later section content must be drawn");
+    assert.ok(laterDrawnPhoto.page > targetPhoto.page
+      || (laterDrawnPhoto.page === targetPhoto.page && laterDrawnPhoto.y > targetPhoto.y),
+    "the later section must follow the receiving photo");
+
+    const pageHeight = 612;
+    const photoBottom = targetPhoto.y + targetPhoto.heightPoints;
+    const captionRuns = pdf.textRuns
+      .filter(run => run.page === targetPhoto.page
+        && run.fontSize === 5.5
+        && run.x >= targetPhoto.x - 1
+        && run.x < targetPhoto.x + targetPhoto.widthPoints
+        && run.y >= photoBottom - 1
+        && run.y < pageHeight - 36)
+      .sort((a, b) => a.y - b.y);
+    assert.ok(captionRuns.length >= 2, "the long receiving filename must wrap onto multiple lines");
+    const normalizedCaption = captionRuns.map(run => run.text).join(" ")
+      .replace(/-\s+/g, "-").replace(/\s+/g, " ").trim();
+    assert.ok(normalizedCaption.includes(filename),
+      "all filename words must remain in the receiving caption");
+    assert.ok(normalizedCaption.includes("3 reels"), "the caption must retain its reel count");
+    assert.ok(normalizedCaption.includes("2024"), "the caption must retain its photo date");
+
+    const lineY = [...new Set(captionRuns.map(run => Math.round(run.y * 10) / 10))];
+    assert.ok(lineY.length >= 2, "wrapped caption lines must have distinct baselines");
+    for (let i = 1; i < lineY.length; i++) {
+      assert.ok(lineY[i] - lineY[i - 1] >= 5, "caption baselines must not collide");
+    }
+
+    const geometryDoc = new PDFDocument({ autoFirstPage: false });
+    const widthOf = (run: typeof captionRuns[number]) => {
+      geometryDoc.font("Helvetica").fontSize(run.fontSize);
+      return geometryDoc.widthOfString(run.text);
+    };
+    const captionBoxes = captionRuns.map(run => ({
+      left: run.x, right: run.x + widthOf(run),
+      top: run.y - run.fontSize + 1, bottom: run.y + 1,
+    }));
+    const receivingReelDetails = pdf.textRuns.filter(run => run.page === targetPhoto.page
+      && /RECEIVING REEL DETAILS|Reels: 3|Footage: 450|Receiving Vendor/.test(run.text));
+    assert.ok(receivingReelDetails.some(run => run.text.includes("RECEIVING REEL DETAILS")),
+      "the receiving reel details must render beside the photo");
+    assert.ok(receivingReelDetails.some(run => run.text.includes("Reels: 3")),
+      "the reel count must render beside the photo");
+    const laterSectionHeader = pdf.textRuns.find(run => run.page >= targetPhoto.page && run.text.includes("Aisle Z-later"));
+    assert.ok(laterSectionHeader,
+      "the later section must render after the receiving content");
+    assert.ok(laterSectionHeader.page > targetPhoto.page
+      || laterSectionHeader.y - laterSectionHeader.fontSize >= Math.max(...captionBoxes.map(box => box.bottom)),
+    "later section text must begin after the receiving caption");
+
+    for (const box of captionBoxes) {
+      assert.ok(box.left >= targetPhoto.x - 1, "caption must stay within its photo column on the left");
+      assert.ok(box.right <= targetPhoto.x + targetPhoto.widthPoints + 1,
+        "caption must stay within its photo column on the right");
+      assert.ok(box.top >= photoBottom - 2, "caption must stay below the receiving image");
+
+      for (const photo of pdf.drawn.filter(image => image.page === targetPhoto.page)) {
+        const photoRight = photo.x + photo.widthPoints;
+        const photoImageBottom = photo.y + photo.heightPoints;
+        assert.ok(box.right <= photo.x || box.left >= photoRight
+          || box.bottom <= photo.y || box.top >= photoImageBottom,
+        "caption text must not intersect a photo");
+      }
+      for (const run of pdf.textRuns.filter(run => run.page === targetPhoto.page && !captionRuns.includes(run))) {
+        const otherRight = run.x + widthOf(run);
+        const otherTop = run.y - run.fontSize;
+        const otherBottom = run.y + 1;
+        assert.ok(box.right <= run.x || box.left >= otherRight || box.bottom <= otherTop || box.top >= otherBottom,
+          `caption text must not overlap reel details or later report text: ${run.text}`);
+      }
+    }
+  });
+
   test("PDF photos: canonical and legacy aliases draw the same legitimate local photo", async t => {
     const f = await fixture(t);
     // One photo isolates fallback and makes exact image comparison possible.
