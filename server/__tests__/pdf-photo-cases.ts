@@ -307,7 +307,7 @@ export function registerPdfPhotoTests(build: () => Promise<Context>) {
   });
 
   for (const failure of ["missing", "corrupt", "stalled"] as const) {
-    test(`PDF photos: mixed readable/${failure} photos fail direct and background exports explicitly`, { timeout: 35_000 }, async t => {
+    test(`PDF photos: mixed readable/${failure} photos fail direct and background exports explicitly`, { timeout: 45_000 }, async t => {
       const f = await fixture(t);
       const streams: Readable[] = [];
       t.mock.method(pdfCloudPhotos, "open", async (_bucket: string, key: string) => {
@@ -326,22 +326,34 @@ export function registerPdfPhotoTests(build: () => Promise<Context>) {
       assert.match(message, new RegExp(`report photo ${f.detail.id}`));
       assert.match(message, /Retry.*replace or remove/);
       assert.doesNotMatch(message, /private storage|uploads/);
-      const start = await fetchPdf(`${url}/start`, { method: "POST" });
-      assert.equal(start.status, 200);
-      const { jobId } = await start.json();
-      assert.equal((await fetchPdf(`${url}?jobId=${jobId}`)).status, 200);
-      let job: any;
-      const deadline = Date.now() + 15_000;
-      do {
-        job = await (await fetchPdf(`${url}/progress/${jobId}`)).json();
-        if (!job.complete) await new Promise(resolve => setTimeout(resolve, 20));
-      } while (!job.complete && Date.now() < deadline);
-      assert.equal(job.complete, true);
-      assert.equal(job.error, message);
-      const download = await fetchPdf(`${url}/download/${jobId}`);
-      assert.equal(download.status, 500);
-      assert.equal((await download.json()).error, message);
-      assert.ok(Date.now() - started < 2 * PDF_PHOTO_READ_TIMEOUT_MS + 6_000);
+      const assertSafePhotoError = (error: string) => {
+        assert.match(error, new RegExp(`report photo ${f.detail.id}`));
+        assert.match(error, /Retry.*replace or remove/);
+        assert.doesNotMatch(error, /private storage|uploads|objects/i);
+        assert.ok(!error.includes(f.detail.objectStorageKey), "private storage key must not be returned");
+      };
+      assertSafePhotoError(message);
+      for (const quality of ["standard", "full"] as const) {
+        const start = await fetchPdf(`${url}/start`, { method: "POST" });
+        assert.equal(start.status, 200);
+        const { jobId } = await start.json();
+        assert.equal((await fetchPdf(`${url}?jobId=${jobId}&quality=${quality}`)).status, 200);
+        let progress: any;
+        const deadline = Date.now() + 15_000;
+        do {
+          progress = await (await fetchPdf(`${url}/progress/${jobId}`)).json();
+          if (!progress.complete) await new Promise(resolve => setTimeout(resolve, 20));
+        } while (!progress.complete && Date.now() < deadline);
+        assert.equal(progress.complete, true);
+        assert.equal(progress.error, message);
+        assertSafePhotoError(progress.error);
+        const download = await fetchPdf(`${url}/download/${jobId}`);
+        assert.equal(download.status, 500);
+        const downloadError = (await download.json()).error;
+        assert.equal(downloadError, progress.error, `${quality} progress and download errors must agree`);
+        assertSafePhotoError(downloadError);
+      }
+      assert.ok(Date.now() - started < 3 * PDF_PHOTO_READ_TIMEOUT_MS + 6_000);
       assert.ok(streams.every(stream => stream.destroyed), "all reads must settle and release before failure");
     });
   }
