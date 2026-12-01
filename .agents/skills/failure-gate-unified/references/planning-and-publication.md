@@ -38,7 +38,7 @@ sequence.
    ## Pre-existing failures to ignore
    None known at plan time. Treat every failure as a potential regression.
 
-   **Flaky-test rule:** A passing retry establishes intermittency, not pre-existing provenance.
+   **Flaky-test rule:** A passing retry establishes intermittency, not pre-existing provenance. A single intermittent failure follows the core Single intermittent failure rule.
    ```
 
    Replace the default statement with the exact known issues and their required

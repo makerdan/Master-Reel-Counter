@@ -8,7 +8,10 @@ const legacyNormativeFiles = [
 export const normativeFiles = [
   ...legacyNormativeFiles, "references/resumable-validation.md",
 ].sort();
-const standingRecoveryContract = "93b7acdb815b3a486751ee9999db60e0b50204982ba2ebcee0af24f793b9f525";
+const packageContracts = new Set([
+  "93b7acdb815b3a486751ee9999db60e0b50204982ba2ebcee0af24f793b9f525",
+  "adf23227add37a8fe513f7907baacfbe63cc9c5cf1eb1bed1b6aaa27401657b5",
+]);
 const sha = (bytes) => createHash("sha256").update(bytes).digest("hex");
 
 // The expected digest comes from the external project pin, never the package's
@@ -16,7 +19,7 @@ const sha = (bytes) => createHash("sha256").update(bytes).digest("hex");
 export function verifyContract(root, directory, expected, safePath) {
   // Contract closure is selected by the external pin, not an editable manifest.
   // Historical tasks retain the exact three-file closure they were sealed under.
-  const files = expected === standingRecoveryContract ? normativeFiles : legacyNormativeFiles;
+  const files = packageContracts.has(expected) ? normativeFiles : legacyNormativeFiles;
   const rows = files.map((name) => {
     const bytes = readFileSync(safePath(root, join(directory, name)));
     return { name, hash: sha(bytes) };

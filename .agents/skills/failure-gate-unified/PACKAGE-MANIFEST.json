@@ -1,15 +1,15 @@
 {
   "schemaVersion": 1,
   "skill": "failure-gate-unified",
-  "revision": "standing-lock-recovery",
-  "canonicalSkillSha256": "783c8b6bbb6ebaac019fd194d4f98da0f0ade72a6995c4288862491f22a5d3f4",
+  "revision": "single-intermittent-failure",
+  "canonicalSkillSha256": "9a6c7e6ed047aa80143ebcdfe896e113849ebf64e5b2a5ec254c4f4c0acf11d4",
   "normativeFiles": [
     "SKILL.md",
     "references/gate-maintenance.md",
     "references/planning-and-publication.md",
     "references/resumable-validation.md"
   ],
-  "normativeContractSha256": "93b7acdb815b3a486751ee9999db60e0b50204982ba2ebcee0af24f793b9f525",
+  "normativeContractSha256": "adf23227add37a8fe513f7907baacfbe63cc9c5cf1eb1bed1b6aaa27401657b5",
   "normativeContractEncoding": "UTF-8; sorted relative path + NUL + lowercase file SHA-256 + LF per normative file",
   "files": [
     {
@@ -21,14 +21,14 @@
     {
       "path": "REVISION-NOTES.md",
       "role": "explanatory",
-      "bytes": 1227,
-      "sha256": "0d79c8aea5635634a65bc81d7e5523ec3df99b5efd3ccb473452aa93e7397fd4"
+      "bytes": 2357,
+      "sha256": "c06fc93d86bd7209a9d8992c1a48fb61380a6f069f5a352023b257093b48be81"
     },
     {
       "path": "SKILL.md",
       "role": "normative",
-      "bytes": 28048,
-      "sha256": "783c8b6bbb6ebaac019fd194d4f98da0f0ade72a6995c4288862491f22a5d3f4"
+      "bytes": 29839,
+      "sha256": "9a6c7e6ed047aa80143ebcdfe896e113849ebf64e5b2a5ec254c4f4c0acf11d4"
     },
     {
       "path": "references/gate-maintenance.md",
@@ -39,8 +39,8 @@
     {
       "path": "references/planning-and-publication.md",
       "role": "normative",
-      "bytes": 6296,
-      "sha256": "4fcc07ee9d8ace731bd0ef095fde5475fe24c52093c684a43c014cbbc5fa43e5"
+      "bytes": 6377,
+      "sha256": "526f42b25b952f44a72c20145b605a61f21058d77a20e0a124e29c6ab0adade2"
     },
     {
       "path": "references/resumable-validation.md",
@@ -49,5 +49,5 @@
       "sha256": "9df7ece9ee93dffd3b0ed03e69ce4e32ba6c410ad86462424a5e985bb3c268ff"
     }
   ],
-  "previousNormativeContractSha256": "245b83ec2337539cf64a702f29c79886f70c60431910172090e7be94007f995f"
+  "previousNormativeContractSha256": "72de1ae11bf1c8c4fdb1e936a754e3765a675c8daeaabc88b1187dd1418cae15"
 }

@@ -177,7 +177,12 @@ Main-workspace repairs do not prove an already-running isolated task received
 them. Check the execution environment's complete runner, selected contract,
 policy and required dependency outputs before admission. A readiness Boolean
 alone or native dependency status is insufficient. Use supported synchronization
-where available; never invent a main-to-task refresh operation.
+where available; never invent a main-to-task refresh operation. Git or SSH
+against main or its `subrepl-*` remotes (pull, fetch, merge) is not supported
+synchronization: those remotes are platform-only and reject agent connections,
+and owner authorization cannot change that. Without a platform update-from-main
+operation, finish the task and let it be applied from its card, or use the
+handoff below.
 
 If synchronization is unavailable, an owner-authorized handoff may execute the
 same approved scope in a current supported environment. Establish one executor:
@@ -403,11 +408,36 @@ For every self-classified unlisted failure, emit a classification log:
 Do not use an isolated pass on retry as the evidence in this log. Preserve the
 distinction between an observed fact and an inference.
 
+### Single intermittent failure
+
+When exactly one unlisted test fails in an otherwise complete run of the
+bound tier, and its isolated retry under rule 3 passes:
+
+- **Untouched by the task:** If the task's diff does not change the test, its
+  file or suite, or source it directly exercises, classify it as intermittent
+  and do not rerun the tier. The untouched diff is the evidence; the retry only
+  shows the failure does not reproduce. Emit
+  `[INTERMITTENT] <suite or test> — failed in run, passed on isolated retry; diff untouched`
+  and record it in the task's validation evidence. Where the baseline catalog
+  supports a non-ignored watch or note status, record it there too; never add it
+  as an ignored record under this rule.
+- **Touched by the task:** Rerun only the test file or suite containing it
+  through the supported route, preserving tier controls. If that passes, classify
+  it as intermittent as above; the other results of the run still stand. If it
+  fails, treat it as a regression under rule 5.
+- **Not eligible:** Two or more failures in one run, a test already recorded as
+  intermittent in earlier evidence or a watch record, or a retry that cannot run
+  through a supported route. Apply rules 4 and 5 instead.
+
+A run whose only failure is classified intermittent under this rule counts
+toward PASS. Report the classification with the result.
+
 ## Completion and closure
 
 Conclude every task in exactly one of these states:
 
-- **PASS:** All required checks succeed, and any owned repairs are fulfilled.
+- **PASS:** All required checks succeed, apart from at most one failure classified
+  under Single intermittent failure, and any owned repairs are fulfilled.
 - **FAIL:** A required product check or owned repair failed.
 - **BLOCKED:** Required environment, tools, permissions, or enforcement
   machinery are unavailable.
