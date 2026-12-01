@@ -750,6 +750,7 @@ import
 ;
 import { eq } from "drizzle-orm";
 import { permanentlyDeleteFolderData, storage } from "../storage.js";
+import { PdfPhotoError } from "../lib/pdfPhoto.js";
 import { cleanupSupersededProfileImage, retryProfileImageCleanup } from "../lib/profileImageCleanup.js";
 import { getPoeProvider } from "../providers/poe.js";
 import { objectStorageClient } from "../replit_integrations/object_storage/objectStorageClient.mjs";
@@ -3486,6 +3487,83 @@ async function buildProductionPatchRouteContext(
     throw error;
   }
 }
+
+test("PDF job progress and download responses expose only allowlisted failure details", { timeout: 30_000 }, async (t) => {
+  const context = await buildProductionPatchRouteContext(false, false, (req) =>
+    typeof req.headers["x-test-identity"] === "string" ? req.headers["x-test-identity"] : null,
+  );
+  t.after(() => context.cleanup());
+
+  const sessionId = (await storage.getPhoto(context.photoId))!.sessionId;
+  const sentinel = "/private/reports/export-secret.pem api_key=PDF_PRIVATE_SENTINEL_7f8c";
+  let thrownError: Error = new Error(`Unable to read ${sentinel}`);
+  t.mock.method(storage, "getSessionEntries", async () => {
+    throw thrownError;
+  });
+  t.mock.method(storage, "getSessionPhotos", async () => {
+    throw thrownError;
+  });
+
+  const headers = { "x-test-identity": context.userId };
+  const runFailedJob = async (
+    expectedFailure: { code: string; message: string; photoId?: number },
+    layout: "standard" | "exploded",
+  ) => {
+    const exportPath = layout === "exploded" ? "pdf/exploded" : "pdf";
+    const start = await fetch(`${context.baseUrl}/api/sessions/${sessionId}/export/${exportPath}/start`, {
+      method: "POST",
+      headers,
+      signal: AbortSignal.timeout(5_000),
+    });
+    assert.equal(start.status, 200);
+    const { jobId } = await start.json() as { jobId: string };
+
+    const generation = await fetch(
+      `${context.baseUrl}/api/sessions/${sessionId}/export/${exportPath}?jobId=${encodeURIComponent(jobId)}&quality=standard`,
+      { headers, signal: AbortSignal.timeout(5_000) },
+    );
+    assert.equal(generation.status, 200);
+
+    let progressBody: any;
+    for (let attempt = 0; attempt < 100; attempt++) {
+      const progress = await fetch(
+        `${context.baseUrl}/api/sessions/${sessionId}/export/pdf/progress/${jobId}`,
+        { headers, signal: AbortSignal.timeout(5_000) },
+      );
+      assert.equal(progress.status, 200);
+      progressBody = await progress.json();
+      if (progressBody.complete) break;
+      await new Promise(resolve => setTimeout(resolve, 10));
+    }
+    assert.equal(progressBody.complete, true, "failed generation must settle its background job");
+    assert.deepEqual(progressBody.failure, expectedFailure);
+    assert.equal(JSON.stringify(progressBody).includes(sentinel), false);
+
+    const download = await fetch(
+      `${context.baseUrl}/api/sessions/${sessionId}/export/pdf/download/${jobId}`,
+      { headers, signal: AbortSignal.timeout(5_000) },
+    );
+    assert.equal(download.status, 500);
+    const downloadBody = await download.json();
+    assert.deepEqual(downloadBody.failure, expectedFailure);
+    assert.equal(JSON.stringify(downloadBody).includes(sentinel), false);
+  };
+
+  for (const layout of ["standard", "exploded"] as const) {
+    thrownError = new Error(`Unable to read ${sentinel}`);
+    await runFailedJob({
+      code: "PDF_EXPORT_FAILED",
+      message: "PDF export failed. Please try again. If the problem persists, contact support.",
+    }, layout);
+
+    thrownError = new PdfPhotoError(987654321);
+    await runFailedJob({
+      code: "PHOTO_UNAVAILABLE",
+      message: "Could not load report photo 987654321. Retry the export; if it still fails, replace or remove that photo before exporting.",
+      photoId: 987654321,
+    }, layout);
+  }
+});
 
 test("mounted uploaded-photo route enforces per-user image access", { timeout: 30_000 }, async (t) => {
   const context = await buildProductionPatchRouteContext(false, false, (req) =>

@@ -872,7 +872,10 @@ export function registerPdfPhotoTests(build: () => Promise<Context>) {
       const started = Date.now();
       const direct = await fetchPdf(url, { signal: AbortSignal.timeout(25_000) });
       assert.equal(direct.status, 500);
-      const message = (await direct.json()).message;
+      const directFailure = (await direct.json()).failure;
+      assert.equal(directFailure.code, "PHOTO_UNAVAILABLE");
+      assert.equal(directFailure.photoId, f.detail.id);
+      const message = directFailure.message;
       assert.match(message, new RegExp(`report photo ${f.detail.id}`));
       assert.match(message, /Retry.*replace or remove/);
       assert.doesNotMatch(message, /private storage|uploads/);
@@ -895,13 +898,13 @@ export function registerPdfPhotoTests(build: () => Promise<Context>) {
           if (!progress.complete) await new Promise(resolve => setTimeout(resolve, 20));
         } while (!progress.complete && Date.now() < deadline);
         assert.equal(progress.complete, true);
-        assert.equal(progress.error, message);
-        assertSafePhotoError(progress.error);
+        assert.deepEqual(progress.failure, directFailure);
+        assertSafePhotoError(progress.failure.message);
         const download = await fetchPdf(`${url}/download/${jobId}`);
         assert.equal(download.status, 500);
-        const downloadError = (await download.json()).error;
-        assert.equal(downloadError, progress.error, `${quality} progress and download errors must agree`);
-        assertSafePhotoError(downloadError);
+        const downloadFailure = (await download.json()).failure;
+        assert.deepEqual(downloadFailure, progress.failure, `${quality} progress and download failures must agree`);
+        assertSafePhotoError(downloadFailure.message);
       }
       assert.ok(Date.now() - started < 3 * PDF_PHOTO_READ_TIMEOUT_MS + 6_000);
       assert.ok(streams.every(stream => stream.destroyed), "all reads must settle and release before failure");

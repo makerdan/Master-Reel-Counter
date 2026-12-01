@@ -38,6 +38,7 @@ import { ThemeToggle } from "@/components/theme-toggle";
 import { apiRequest, queryClient, parseApiErrorPayload } from "@/lib/queryClient";
 import { useToast } from "@/hooks/use-toast";
 import { ToastAction } from "@/components/ui/toast";
+import { getPdfExportFailure } from "@shared/pdf-export-errors";
 import type { Session, Entry, Photo, Pin } from "@shared/schema";
 import PhotoMode from "./session/PhotoMode";
 import { ErrorBoundary } from "@/components/error-boundary";
@@ -62,6 +63,8 @@ import { useAuth } from "@/hooks/use-auth";
 
 type PdfExportQuality = "full" | "standard";
 type PdfExportLayout = "standard" | "exploded";
+type PdfPollFailure = { kind: "failed"; code: unknown; photoId?: unknown };
+type PdfPollResult = Blob | null | "job_missing" | PdfPollFailure;
 
 function readPdfExportQuality(): PdfExportQuality {
   return readKey(PDF_EXPORT_QUALITY_KEY) === "standard" ? "standard" : "full";
@@ -632,7 +635,7 @@ function SessionWorkspace({
     jobId: string,
     signal: AbortSignal,
     onProgress: (p: {done: number, total: number}) => void
-  ): Promise<Blob | null | "job_missing"> => {
+  ): Promise<PdfPollResult> => {
     while (!signal.aborted) {
       await new Promise<void>(r => setTimeout(r, 800));
       if (signal.aborted) return null;
@@ -643,13 +646,16 @@ function SessionWorkspace({
         if (res.status === 404) return "job_missing";
         if (!res.ok) return null;
         const prog = await res.json();
-        if (prog.error) return null;
+        if (prog.failure) return { kind: "failed", code: prog.failure.code, photoId: prog.failure.photoId };
         if (prog.total > 0) onProgress({ done: prog.done, total: prog.total });
         if (prog.complete) {
           const dlRes = await fetch(`/api/sessions/${sessionId}/export/pdf/download/${jobId}`, {
             credentials: "include", signal,
           });
-          if (!dlRes.ok) return null;
+          if (!dlRes.ok) {
+            const payload = await dlRes.json().catch(() => null);
+            return { kind: "failed", code: payload?.failure?.code, photoId: payload?.failure?.photoId };
+          }
           return await dlRes.blob();
         }
       } catch {
@@ -705,7 +711,7 @@ function SessionWorkspace({
           title: "PDF Export Failed",
           description: "Export failed — Try again in a moment.",
           variant: "destructive",
-          action: <ToastAction altText="Try again" onClick={() => doExportPdf(pdfExportLayout)}>Try Again</ToastAction>,
+          action: <ToastAction altText="Try again" onClick={() => openQualityDialogDirect(pdfExportLayout)}>Try Again</ToastAction>,
         });
         return;
       }
@@ -725,16 +731,25 @@ function SessionWorkspace({
         title: "PDF Export Interrupted",
         description: "PDF generation was interrupted — the server may have restarted. Please try again.",
         variant: "destructive",
-        action: <ToastAction altText="Try again" onClick={() => doExportPdf(pdfExportLayout)}>Try Again</ToastAction>,
+        action: <ToastAction altText="Try again" onClick={() => openQualityDialogDirect(pdfExportLayout)}>Try Again</ToastAction>,
+      });
+      return;
+    }
+    if (blob && !(blob instanceof Blob)) {
+      toast({
+        title: "PDF Export Failed",
+        description: getPdfExportFailure(blob.code, blob.photoId).message,
+        variant: "destructive",
+        action: <ToastAction altText="Try again" onClick={() => openQualityDialogDirect(pdfExportLayout)}>Try Again</ToastAction>,
       });
       return;
     }
     if (!blob || blob.size < 500) {
       toast({
         title: "PDF Export Failed",
-        description: "Export failed — Try again in a moment.",
+        description: getPdfExportFailure(undefined).message,
         variant: "destructive",
-        action: <ToastAction altText="Try again" onClick={() => doExportPdf(pdfExportLayout)}>Try Again</ToastAction>,
+        action: <ToastAction altText="Try again" onClick={() => openQualityDialogDirect(pdfExportLayout)}>Try Again</ToastAction>,
       });
       return;
     }
@@ -784,6 +799,19 @@ function SessionWorkspace({
         });
         return;
       }
+      if (blob && !(blob instanceof Blob)) {
+        toast({
+          title: "PDF Export Failed",
+          description: getPdfExportFailure(blob.code, blob.photoId).message,
+          variant: "destructive",
+          action: (
+            <ToastAction altText="Try again" onClick={() => doExportPdf(layout)}>
+              Try Again
+            </ToastAction>
+          ),
+        });
+        return;
+      }
       if (!blob || blob.size < 500) throw new Error("The PDF was generated but appears to be empty.");
       const url = URL.createObjectURL(blob);
       const a = document.createElement("a");
@@ -794,31 +822,17 @@ function SessionWorkspace({
       );
       a.click();
       URL.revokeObjectURL(url);
-    } catch (err) {
+    } catch {
       if (ctrl.signal.aborted) return;
-      const msg = err instanceof Error ? err.message : "PDF export failed";
-      const isNetworkError = /offline|fetch|network|failed to fetch/i.test(msg);
-      let recommendation: string;
-      if (isNetworkError) {
-        recommendation = "Check your internet connection and try again.";
-      } else if (/not found|404/i.test(msg)) {
-        recommendation = "Try refreshing the page. If the session no longer appears, it may have been deleted.";
-      } else if (/empty/i.test(msg)) {
-        recommendation = "Try exporting again. If this keeps happening, submit a bug report from Settings > Contact & Feedback.";
-      } else {
-        recommendation = "Try again in a moment. If the problem persists, submit a bug report from Settings > Contact & Feedback.";
-      }
       toast({
         title: "PDF Export Failed",
-        description: `${msg} — ${recommendation}`,
+        description: getPdfExportFailure(undefined).message,
         variant: "destructive",
-        ...(!isNetworkError && {
-          action: (
-            <ToastAction altText="Try again" onClick={() => doExportPdf(layout)}>
-              Try Again
-            </ToastAction>
-          ),
-        }),
+        action: (
+          <ToastAction altText="Try again" onClick={() => doExportPdf(layout)}>
+            Try Again
+          </ToastAction>
+        ),
       });
     } finally {
       setIsPdfExporting(false);

@@ -5,9 +5,12 @@ export const PDF_PHOTO_READ_TIMEOUT_MS = 10_000;
 const MAX_PHOTO_BYTES = 64 * 1024 * 1024;
 
 export class PdfPhotoError extends Error {
+  readonly photoId: number;
+
   constructor(photoId: number) {
     super(`Could not load report photo ${photoId}. Retry the export; if it still fails, replace or remove that photo before exporting.`);
     this.name = "PdfPhotoError";
+    this.photoId = photoId;
   }
 }
 

@@ -638,4 +638,106 @@ test.describe("export checks @export", () => {
     const { statSync } = await import("fs");
     expect(statSync(path!).size).toBeGreaterThan(0);
   });
+
+  test("session PDF failures show allowlisted reasons and retry with a fresh job", async ({
+    page,
+    request,
+    cleanupIds,
+  }) => {
+    const session = await createSessionViaApi(request, `PDF safe failures ${Date.now()}`);
+    cleanupIds.push(session.id);
+    const startCounts = { full: 0, standard: 0 };
+    const sentinel = "/private/reports/export-secret.pem api_key=PDF_PRIVATE_SENTINEL_7f8c";
+    const startUrl = new RegExp(`/api/sessions/${session.id}/export/pdf/start\\?.*`);
+    const generateUrl = new RegExp(`/api/sessions/${session.id}/export/pdf\\?.*`);
+    const progressUrl = new RegExp(`/api/sessions/${session.id}/export/pdf/progress/.*`);
+    const downloadUrl = new RegExp(`/api/sessions/${session.id}/export/pdf/download/.*`);
+
+    await page.addInitScript(() => localStorage.setItem("pdfExportQuality", "full"));
+    await page.route(startUrl, async (route) => {
+      const quality = new URL(route.request().url()).searchParams.get("quality") as "full" | "standard";
+      startCounts[quality] += 1;
+      await route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify({ jobId: `session-safe-${quality}-${startCounts[quality]}` }),
+      });
+    });
+    await page.route(generateUrl, async (route) => {
+      await route.fulfill({ status: 200, body: "" });
+    });
+    await page.route(progressUrl, async (route) => {
+      const jobId = new URL(route.request().url()).pathname.split("/").at(-1)!;
+      if (jobId === "session-safe-full-1") {
+        await route.fulfill({
+          status: 200,
+          contentType: "application/json",
+          body: JSON.stringify({
+            done: 1,
+            total: 1,
+            complete: true,
+            failure: { code: "UNRECOGNIZED_PRIVATE_FAILURE", message: sentinel },
+          }),
+        });
+        return;
+      }
+      if (jobId === "session-safe-full-2") {
+        await route.fulfill({
+          status: 200,
+          contentType: "application/json",
+          body: JSON.stringify({
+            done: 1,
+            total: 1,
+            complete: true,
+            failure: { code: "PHOTO_UNAVAILABLE", message: sentinel, photoId: 2718 },
+          }),
+        });
+        return;
+      }
+      await route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify({ done: 1, total: 1, complete: true, failure: null }),
+      });
+    });
+    await page.route(downloadUrl, async (route) => {
+      expect(new URL(route.request().url()).pathname).toContain("session-safe-full-3");
+      await route.fulfill({
+        status: 200,
+        contentType: "application/pdf",
+        body: "x".repeat(600),
+      });
+    });
+
+    await page.goto(`/session/${session.id}`);
+    await page.getByTestId("button-export").click();
+    await page.getByTestId("button-export-pdf").click();
+    await page.getByTestId("button-pdf-quality-confirm").click();
+
+    await expect(page.getByText("PDF Export Failed", { exact: true })).toBeVisible();
+    await expect(page.getByText(
+      "PDF export failed. Please try again. If the problem persists, contact support.",
+      { exact: true },
+    )).toBeVisible();
+    await expect(page.locator("body")).not.toContainText(sentinel);
+    await page.getByRole("button", { name: "Try Again" }).click();
+    await expect(page.getByTestId("button-pdf-quality-confirm")).toBeVisible();
+    await expect.poll(() => startCounts.full).toBe(2);
+    await page.getByTestId("button-pdf-quality-confirm").click();
+
+    await expect(page.getByText(
+      "Could not load report photo 2718. Retry the export; if it still fails, replace or remove that photo before exporting.",
+      { exact: true },
+    )).toBeVisible();
+    await expect(page.locator("body")).not.toContainText(sentinel);
+    await page.getByRole("button", { name: "Try Again" }).click();
+    await expect(page.getByTestId("button-pdf-quality-confirm")).toBeVisible();
+    await expect.poll(() => startCounts.full).toBe(3);
+
+    const downloadPromise = page.waitForEvent("download");
+    await page.getByTestId("button-pdf-quality-confirm").click();
+    expect((await downloadPromise).suggestedFilename()).toMatch(/\.pdf$/i);
+    expect(startCounts.full).toBe(3);
+    await expect(page.locator("body")).not.toContainText(sentinel);
+  });
 });

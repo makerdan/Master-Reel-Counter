@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { PDF_EXPORT_QUALITY_KEY } from "@/lib/storageKeys";
 import { useToast } from "@/hooks/use-toast";
+import { getPdfExportFailure } from "@shared/pdf-export-errors";
 import { buildExportFilename } from "@/pages/session/utils";
 import type { SessionWithStats } from "../types";
 import { createDashboardExportRetryAction } from "../components/DashboardExportRetryAction";
@@ -12,6 +13,8 @@ type ExportSettings = {
 
 type PdfProgress = { done: number; total: number };
 type PdfExportLayout = "standard" | "exploded";
+type PdfPollFailure = { kind: "failed"; code: unknown; photoId?: unknown };
+type PdfPollResult = Blob | null | "job_missing" | PdfPollFailure;
 
 export function useDashboardExports(userSettings?: ExportSettings) {
   const { toast } = useToast();
@@ -84,7 +87,7 @@ export function useDashboardExports(userSettings?: ExportSettings) {
     jobId: string,
     signal: AbortSignal,
     onProgress: (progress: PdfProgress) => void,
-  ): Promise<Blob | null | "job_missing"> => {
+  ): Promise<PdfPollResult> => {
     while (!signal.aborted) {
       await new Promise<void>((resolve) => setTimeout(resolve, 800));
       if (signal.aborted) return null;
@@ -95,13 +98,24 @@ export function useDashboardExports(userSettings?: ExportSettings) {
         if (res.status === 404) return "job_missing";
         if (!res.ok) return null;
         const progress = await res.json();
-        if (progress.error) return null;
+        if (progress.failure) return {
+          kind: "failed",
+          code: progress.failure.code,
+          photoId: progress.failure.photoId,
+        };
         if (progress.total > 0) onProgress({ done: progress.done, total: progress.total });
         if (progress.complete) {
           const download = await fetch(`/api/sessions/${sessionId}/export/pdf/download/${jobId}`, {
             credentials: "include", signal,
           });
-          if (!download.ok) return null;
+          if (!download.ok) {
+            const payload = await download.json().catch(() => null);
+            return {
+              kind: "failed",
+              code: payload?.failure?.code,
+              photoId: payload?.failure?.photoId,
+            };
+          }
           return await download.blob();
         }
       } catch {
@@ -145,6 +159,7 @@ export function useDashboardExports(userSettings?: ExportSettings) {
   const confirmPdfQualityExport = async () => {
     if (!exportSessionTarget) return;
     const layout = pdfExportLayout;
+    const session = exportSessionTarget;
     localStorage.setItem(PDF_EXPORT_QUALITY_KEY, pdfQualityChoice);
     const jobId = pdfQualityChoice === "full" ? fullJobRef.current : stdJobRef.current;
     if (!jobId) {
@@ -153,7 +168,12 @@ export function useDashboardExports(userSettings?: ExportSettings) {
       const retryJobId = pdfQualityChoice === "full" ? fullJobRef.current : stdJobRef.current;
       if (!retryJobId) {
         setPdfDialogWaiting(false);
-        toast({ title: "PDF Export Failed", description: "Export failed — Try again in a moment.", variant: "destructive" });
+        toast({
+          title: "PDF Export Failed",
+          description: getPdfExportFailure(undefined).message,
+          variant: "destructive",
+          action: createDashboardExportRetryAction(() => layout === "exploded" ? handleExportExplodedPdf(session) : handleExportPdf(session)),
+        });
         return;
       }
     }
@@ -163,10 +183,9 @@ export function useDashboardExports(userSettings?: ExportSettings) {
     setPdfProgress(null);
     const controller = new AbortController();
     pdfPollAbortRef.current = controller;
-    const blob = await pollPdfJob(exportSessionTarget.id, finalJobId, controller.signal, setPdfProgress);
+    const blob = await pollPdfJob(session.id, finalJobId, controller.signal, setPdfProgress);
     setPdfDialogWaiting(false);
     setPdfQualityOpen(false);
-    const session = exportSessionTarget;
     setExportSessionTarget(null);
     abortPdfFetches();
     if (blob === "job_missing") {
@@ -180,8 +199,22 @@ export function useDashboardExports(userSettings?: ExportSettings) {
       });
       return;
     }
+    if (blob && !(blob instanceof Blob)) {
+      toast({
+        title: "PDF Export Failed",
+        description: getPdfExportFailure(blob.code, blob.photoId).message,
+        variant: "destructive",
+        action: session ? createDashboardExportRetryAction(() => layout === "exploded" ? handleExportExplodedPdf(session) : handleExportPdf(session)) : undefined,
+      });
+      return;
+    }
     if (!blob || blob.size < 500) {
-      toast({ title: "PDF Export Failed", description: "Export failed — Try again in a moment.", variant: "destructive" });
+      toast({
+        title: "PDF Export Failed",
+        description: getPdfExportFailure(undefined).message,
+        variant: "destructive",
+        action: session ? createDashboardExportRetryAction(() => layout === "exploded" ? handleExportExplodedPdf(session) : handleExportPdf(session)) : undefined,
+      });
       return;
     }
     const url = URL.createObjectURL(blob);

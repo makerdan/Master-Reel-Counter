@@ -63,6 +63,11 @@ import {
 } from "./lib/imageUpload";
 import PDFDocument from "pdfkit";
 import { loadPdfPhoto, PdfPhotoError } from "./lib/pdfPhoto";
+import {
+  getPdfExportFailure,
+  PDF_EXPORT_FAILURE_CODES,
+  type PdfExportFailure,
+} from "@shared/pdf-export-errors";
 import { pdfCloudPhotos } from "./lib/pdfCloudPhoto";
 import { toDisplayUnit, unitLabel, type UnitType } from "./unit-conversion";
 import sharp from "sharp";
@@ -144,7 +149,7 @@ export type PdfExportJob = {
   done: number;
   total: number;
   complete: boolean;
-  error?: string;
+  failure?: PdfExportFailure;
   buffer?: Buffer;
   filename?: string;
   createdAt: number;
@@ -187,8 +192,15 @@ export function invalidatePdfJobsForUser(
 export type PdfJobDownloadResult =
   | { kind: "not_found" }
   | { kind: "not_ready" }
-  | { kind: "failed"; error: string }
+  | { kind: "failed"; failure: PdfExportFailure }
   | { kind: "ready"; buffer: Buffer; filename: string };
+
+function safePdfFailureForError(error: unknown): PdfExportFailure {
+  if (error instanceof PdfPhotoError) {
+    return getPdfExportFailure(PDF_EXPORT_FAILURE_CODES.PHOTO_UNAVAILABLE, error.photoId);
+  }
+  return getPdfExportFailure(PDF_EXPORT_FAILURE_CODES.PDF_EXPORT_FAILED);
+}
 
 export async function resolvePdfJobDownload(
   jobs: Map<string, PdfExportJob>,
@@ -214,8 +226,12 @@ export async function resolvePdfJobDownload(
     return { kind: "not_found" };
   }
   if (!job.complete) return { kind: "not_ready" };
-  if (job.error) return { kind: "failed", error: job.error };
-  if (!job.buffer) return { kind: "failed", error: "No buffer" };
+  if (job.failure) {
+    return { kind: "failed", failure: job.failure };
+  }
+  if (!job.buffer) {
+    return { kind: "failed", failure: getPdfExportFailure(undefined) };
+  }
   return {
     kind: "ready",
     buffer: job.buffer,
@@ -3850,7 +3866,12 @@ export async function registerRoutes(
       }
       return res.status(404).json({ error: "Job not found" });
     }
-    res.json({ done: job.done, total: job.total, complete: job.complete, error: job.error });
+    res.json({
+      done: job.done,
+      total: job.total,
+      complete: job.complete,
+      failure: job.failure ?? null,
+    });
   });
 
   // GET /api/sessions/:id/export/pdf/download/:jobId — retrieve completed PDF buffer
@@ -3868,7 +3889,7 @@ export async function registerRoutes(
       return res.status(404).json({ error: "Job not found" });
     }
     if (result.kind === "not_ready") return res.status(202).json({ message: "Not ready" });
-    if (result.kind === "failed") return res.status(500).json({ error: result.error });
+    if (result.kind === "failed") return res.status(500).json({ failure: result.failure });
     pdfJobs.delete(req.params.jobId);
     await streamPdfDownload(res, result.buffer, result.filename);
   });
@@ -4078,7 +4099,7 @@ export async function registerRoutes(
       pdfDoc?.destroy();
       pdfOutput?.destroy();
       console.error("Error generating exploded photo PDF:", error);
-      job.error = error instanceof Error ? error.message : "Failed to generate exploded photo report";
+      job.failure = safePdfFailureForError(error);
       job.complete = true;
       job.completedAt = Date.now();
     } finally {
@@ -6016,11 +6037,11 @@ export async function registerRoutes(
       pdfOutput?.destroy();
       console.error("Error generating PDF:", error);
       if (job) {
-        job.error = error instanceof Error ? error.message : "Failed to generate PDF";
+        job.failure = safePdfFailureForError(error);
         job.complete = true;
         job.completedAt = Date.now();
       } else if (!res.headersSent) {
-        res.status(500).json({ message: error instanceof PdfPhotoError ? error.message : "Failed to generate report" });
+        res.status(500).json({ failure: safePdfFailureForError(error) });
       }
     } finally {
       taskTracker.decrement();

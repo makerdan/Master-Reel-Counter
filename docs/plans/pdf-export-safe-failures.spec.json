@@ -1,0 +1,33 @@
+{
+  "claim": "replit-task-1324-pdf-export-safe-failures",
+  "title": "Give users a safe reason when PDF export fails",
+  "scope": "Implement only the assigned PDF export failure-contract change. Replace raw PDF job errors in progress and download failure responses with an allowlisted safe failure code/message; map known safe failure reasons to actionable text in both the session page and Dashboard Full Quality export flow; show generic text for unknown errors; and ensure retry creates a fresh job. Add API and browser regression cases using private-path and credential-like sentinels, asserting that raw exception text never appears in responses or rendered UI. Do not change export quality, photo processing, layout, storage reads, concurrency, production data, or deployment, and do not guess at or fix the unverified Full Quality generation cause. First execution action: use the supported gate:new provisioner for this stable claim, bind one adequate tier, seal and run gate:guard before implementation or validation.",
+  "tier": "test-heavy",
+  "why": "Both the server PDF failure contract and the session and Dashboard browser flows must be covered.",
+  "coverage": "docs/validation/manifest.json test-heavy includes unit-tests (npm run test:unit, including server/__tests__/routes.test.ts) and browser-tests (scripts/run-browser-tests.mjs, including tests/export.spec.ts and tests/dashboard-actions.spec.ts). The complete bound workload is required; supported invocation is gate:run with the generated TASK_ID and TASK_PLAN_FILE.",
+  "approval": {
+    "reference": "Active Replit task assignment 1324",
+    "direction": "Implement the assigned safe PDF export failure contract and its regression coverage.",
+    "applicability": "Only the scope and exclusions stated in the assigned task; no production data changes or deployment."
+  },
+  "ignoredBaselines": [],
+  "ownedBaselines": [],
+  "assertions": [
+    {
+      "requirement": "R1 Keep API failure responses safe and actionable",
+      "check": "A PDF job containing private-path, credential-like, or arbitrary exception sentinels never returns them from progress or download failures; a known allowlisted photo-failure reason returns its safe actionable code/message."
+    },
+    {
+      "requirement": "R2 Show safe failure feedback and preserve fresh retries",
+      "check": "Session-page and Dashboard Full Quality flows display approved safe text for known reasons and generic text for unknown reasons, never render raw sentinels, and retry by starting a new job."
+    }
+  ],
+  "regression": {
+    "form": "normal",
+    "material": true,
+    "rationale": "This changes an existing server response contract and user-visible error behavior, with a security/privacy requirement that internal exceptions remain private.",
+    "covers": "PDF job failures containing internal paths, credential-like values, or arbitrary exception text must not leak through progress/download APIs or either export UI, while approved reasons remain useful and retries use fresh jobs.",
+    "testLocation": "server/__tests__/routes.test.ts PDF progress/download failure contract case; tests/export.spec.ts and tests/dashboard-actions.spec.ts known, unknown, sentinel, and retry cases",
+    "assertion": "Inject private-path and credential-like sentinels into a failing job and assert their absence from both API responses and rendered session/Dashboard UI; verify allowlisted known copy, generic unknown copy, and a distinct job ID after retry."
+  }
+}
