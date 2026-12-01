@@ -7,6 +7,7 @@
  */
 import sharp from "sharp";
 import { observeUploadAttempts } from "./helpers/upload-attempts";
+import { traceMobileUploads } from "./mobile-upload-trace";
 import { clerk as clerkTesting, setupClerkTestingToken } from "@clerk/testing/playwright";
 import { parsePublishableKey } from "@clerk/shared/keys";
 import type { APIRequestContext, BrowserContext, Page, Response } from "@playwright/test";
@@ -282,6 +283,7 @@ test("two collaborators overlap Mobile Flow uploads and preserve shared photo an
   const session = await createSessionViaApi(ownerRequest, `Concurrent Photos ${Date.now()}`);
   let collaboratorId: number | undefined;
   let secondContext: BrowserContext | undefined;
+  const uploadTraces: Awaited<ReturnType<typeof traceMobileUploads>>[] = [];
   let releaseUploads!: () => void;
   const bothUploadRequestsReleased = new Promise<void>(resolve => { releaseUploads = resolve; });
   // Bodies of accepted (200) direct uploads. The server admits one image
@@ -378,13 +380,24 @@ test("two collaborators overlap Mobile Flow uploads and preserve shared photo an
       },
     ] as const;
 
-    for (const { page: clientPage } of photoSpecs) {
+    for (const [actorIndex, { page: clientPage }] of photoSpecs.entries()) {
       uploadEvidence.push(observeUploadAttempts(
         clientPage.context(), clientPage === ownerPage ? "owner" : "editor", testInfo,
       ));
+      uploadTraces.push(await traceMobileUploads(
+        clientPage.context(), session.id, actorIndex === 0 ? "owner" : "editor",
+      ));
+      // Install the queue observer in the already-open document too. No captures
+      // exist yet; reloading here preserves auth and starts the same real view.
+      await clientPage.reload();
+      await enterMobileFlow(clientPage);
       clientPage.on("response", response => {
-        if (isResponseFor(response, "/api/uploads/direct", "POST") && response.ok()) {
-          successfulUploads.set(clientPage, (successfulUploads.get(clientPage) ?? 0) + 1);
+        if (isResponseFor(response, "/api/uploads/direct", "POST")) {
+          uploadStatuses.push(response.status());
+          if (response.status() === 200) {
+            uploadBodies.push(response.request().postDataBuffer() ?? Buffer.alloc(0));
+            successfulUploads.set(clientPage, (successfulUploads.get(clientPage) ?? 0) + 1);
+          }
         }
       });
       await clientPage.route("**/api/uploads/direct", async route => {
@@ -395,13 +408,8 @@ test("two collaborators overlap Mobile Flow uploads and preserve shared photo an
         const body = route.request().postDataBuffer() ?? Buffer.alloc(0);
         rawUploadBodies.push(body);
         uploadActors.add(clientPage);
-        if (uploadActors.size === 2) releaseUploads();
         await bothUploadRequestsReleased;
         await route.continue();
-        const upstream = await route.request().response();
-        const status = upstream?.status() ?? 0;
-        uploadStatuses.push(status);
-        if (status === 200) uploadBodies.push(body);
       });
     }
     const photoRegistrationPath = `/api/sessions/${session.id}/photos`;
@@ -413,12 +421,22 @@ test("two collaborators overlap Mobile Flow uploads and preserve shared photo an
       message: "both distinct clients must reach the direct-upload overlap barrier",
       timeout: 30_000,
     }).toBe(2);
+    const captures = await Promise.all(photoSpecs.map(({ page: clientPage }, index) =>
+      uploadTraces[index].snapshot(clientPage)));
+    expect(captures.map(items => items.length), "one claimed capture in each held context").toEqual([1, 1]);
+    expect(captures.flat().every(item => item.inFlight)).toBe(true);
     releaseUploads();
     await captureActions;
     const registeredResponses = await Promise.all(registrationResponses);
     for (const response of registeredResponses) {
       expect(response.ok(), `photo registration returned ${response.status()}: ${await response.text()}`).toBe(true);
     }
+    // Response listeners finish on the browser's real request identity. Do not
+    // read async route-continuation tails before they have settled.
+    for (const [index, trace] of uploadTraces.entries()) {
+      await trace.assertComplete(captures[index], [photoSpecs[index].page]);
+    }
+    expect(uploadStatuses).toHaveLength(rawUploadBodies.length);
     expect(uploadBodies).toHaveLength(2);
     expect(
       uploadStatuses.filter(status => status !== 200),
@@ -426,7 +444,6 @@ test("two collaborators overlap Mobile Flow uploads and preserve shared photo an
     ).toEqual(uploadStatuses.filter(status => status === 503 || status === 429));
     expect(uploadBodies.every(body => body.length > 0)).toBe(true);
     expect(rawUploadBodies.every(body => body.length > 0)).toBe(true);
-    expect(uploadStatuses).toHaveLength(rawUploadBodies.length);
     for (const evidence of uploadEvidence) {
       expect(evidence.records.filter(record => record.outcome === "successful")).toHaveLength(1);
       expect(evidence.registrations).toHaveLength(1);
@@ -444,7 +461,8 @@ test("two collaborators overlap Mobile Flow uploads and preserve shared photo an
       }
     }
     expect(uploadEvidence.flatMap(evidence => evidence.records)).toHaveLength(rawUploadBodies.length);
-    // Failed/authentication retry requests may repeat; successful writes may not.
+    // Only the per-capture proven busy retries above may repeat; successful
+    // writes and registrations may not.
     expect(photoSpecs.map(({ page: clientPage }) => successfulUploads.get(clientPage) ?? 0))
       .toEqual([1, 1]);
 
@@ -452,6 +470,8 @@ test("two collaborators overlap Mobile Flow uploads and preserve shared photo an
     const collaboratorPhotoIds = await readAndSortPhotos(secondContext.request, session.id);
     expect(collaboratorPhotoIds).toEqual(ownerPhotoIds);
     expect(ownerPhotoIds).toHaveLength(2);
+    expect(new Set(ownerPhotoIds.map(photo => photo.id)))
+      .toEqual(new Set(uploadTraces.flatMap(trace => trace.registrations.map(item => item.photoId))));
     expect(new Set(ownerPhotoIds.map(photo => photo.id)).size).toBe(2);
     expect(new Set(ownerPhotoIds.map(photo => photo.objectStorageKey)).size).toBe(2);
     const ownerPhoto = ownerPhotoIds.find(photo => photo.aisle === "A-OWNER");
@@ -879,6 +899,10 @@ test("two collaborators overlap Mobile Flow uploads and preserve shared photo an
   } finally {
     for (const evidence of uploadEvidence) evidence.finish();
     releaseUploads();
+    for (const trace of uploadTraces) {
+      await trace.attach(testInfo).catch(() => {});
+      trace.dispose();
+    }
     if (secondContext) await secondContext.close().catch(() => {});
     if (collaboratorId !== undefined) {
       const removed = await ownerRequest.delete(

@@ -18,7 +18,7 @@ import { emptyRegistry, readRegistry, taskState, pins, hash, TIERS, compareRegis
 import { V2_DIRECTORY, validateV2Store } from "../lib/unified-gate/registry-v2.mjs";
 import { provision, amend, guard, restorePlan, cancel, classifyFailure, prepareDraft,
   baselineWarnings } from "../lib/unified-gate/plans.mjs";
-import { run, classificationLog, proveDead, processesStartedSince } from "../lib/unified-gate/execution.mjs";
+import { run, target, classificationLog, proveDead, processesStartedSince } from "../lib/unified-gate/execution.mjs";
 import { summaryHistory, eligibility } from "../lib/unified-gate/summaries.mjs";
 import { SCALE, populateScale, taskDirectory, identityFile } from "./fixtures/registry-scale.mjs";
 
@@ -30,6 +30,158 @@ test("gate Git reads retain complete registries larger than four megabytes", (t)
   git(root, ["add", "large-registry.json"]);
   git(root, ["commit", "-qm", "large registry fixture"]);
   assert.equal(git(root, ["show", "HEAD:large-registry.json"]).stdout, content);
+});
+
+test("source snapshot recovers one failed inventory read without trusting partial output", (t) => {
+  const root = fixture(t);
+  const expected = target(root);
+  const original = childProcess.spawnSync;
+  const retries = [];
+  let inventories = 0;
+  childProcess.spawnSync = (command, args, options) => {
+    if (command === "git" && args[0] === "ls-files" && args[1] === "--cached") {
+      inventories++;
+      if (inventories === 1) return { status: null, signal: "SIGTERM",
+        error: { code: "ETIMEDOUT" }, stdout: "untrusted-partial-path\0",
+        stderr: "DO_NOT_REPORT_RAW_STDERR" };
+    }
+    return original(command, args, options);
+  };
+  syncBuiltinESMExports();
+  try {
+    assert.deepEqual(target(root, { onGitRetry: (record) => retries.push(record) }), expected);
+    assert.equal(inventories, 2);
+    assert.equal(retries.length, 1);
+    assert.equal(retries[0].errorCode, "ETIMEDOUT");
+    assert.equal(retries[0].signal, "SIGTERM");
+    assert.equal(JSON.stringify(retries).includes("DO_NOT_REPORT_RAW_STDERR"), false);
+  } finally {
+    childProcess.spawnSync = original;
+    syncBuiltinESMExports();
+  }
+});
+
+function mockSnapshotGit(t, intercept) {
+  const original = childProcess.spawnSync;
+  childProcess.spawnSync = (command, args, options) => intercept(command, args, options, original);
+  syncBuiltinESMExports();
+  t.after(() => {
+    childProcess.spawnSync = original;
+    syncBuiltinESMExports();
+  });
+}
+function snapshotClock(t) {
+  let now = 0;
+  const descriptor = Object.getOwnPropertyDescriptor(performance, "now");
+  Object.defineProperty(performance, "now", { configurable: true, value: () => now });
+  t.after(() => {
+    if (descriptor) Object.defineProperty(performance, "now", descriptor);
+    else delete performance.now;
+  });
+  return { advance(ms) { now += ms; } };
+}
+
+test("source snapshot keeps the existing per-read caps and total read allowance", (t) => {
+  const root = fixture(t);
+  const expected = target(root);
+  const clock = snapshotClock(t);
+  const timeouts = [];
+  let inventories = 0;
+  mockSnapshotGit(t, (command, args, options, original) => {
+    if (command === "git") {
+      timeouts.push(options.timeout);
+      if (args[0] === "ls-files" && inventories++ === 0) {
+        clock.advance(3000);
+        return { status: null, signal: "SIGTERM", error: { code: "ETIMEDOUT" }, stdout: "" };
+      }
+      clock.advance(5);
+    }
+    return original(command, args, options);
+  });
+  assert.deepEqual(target(root), expected);
+  assert.deepEqual(timeouts, [3000, 3000, 2995, 2990]);
+});
+
+test("source snapshot blocks after a second inventory failure and reports safe process details", (t) => {
+  const root = fixture(t);
+  let inventories = 0;
+  mockSnapshotGit(t, (command, args, options, original) => {
+    if (command === "git" && args[0] === "ls-files") {
+      inventories++;
+      return { status: 128, signal: null, stdout: "partial\0", stderr: "DO_NOT_REPORT_RAW_STDERR" };
+    }
+    return original(command, args, options);
+  });
+  assert.throws(() => target(root), (error) => {
+    assert.match(error.message, /git prerequisite failed: ls-files \(status=128, signal=none, error=none\)/);
+    assert.equal(error.message.includes("DO_NOT_REPORT_RAW_STDERR"), false);
+    return true;
+  });
+  assert.equal(inventories, 2);
+});
+
+test("source snapshot never extends an exhausted read budget", (t) => {
+  const root = fixture(t);
+  const clock = snapshotClock(t);
+  let inventories = 0;
+  mockSnapshotGit(t, (command, args, options, original) => {
+    if (command === "git") {
+      clock.advance(3000);
+      if (args[0] === "ls-files") {
+        inventories++;
+        return { status: null, signal: "SIGTERM", error: { code: "ETIMEDOUT" }, stdout: "" };
+      }
+    }
+    return original(command, args, options);
+  });
+  assert.throws(() => target(root), /git source snapshot read budget exhausted/);
+  assert.equal(inventories, 1, "no child is dispatched once the original aggregate allowance is exhausted");
+});
+
+test("source snapshot rejects successful commands that finish outside the aggregate budget", (t) => {
+  const root = fixture(t);
+  const clock = snapshotClock(t);
+  mockSnapshotGit(t, (command, args, options, original) => {
+    if (command === "git") clock.advance(args[0] === "rev-parse" ? 3000 : 3001);
+    return original(command, args, options);
+  });
+  assert.throws(() => target(root), /git source snapshot read budget exhausted/);
+});
+
+test("source snapshot rejects a HEAD change during a recovered inventory read", (t) => {
+  const root = fixture(t);
+  let heads = 0;
+  let inventories = 0;
+  mockSnapshotGit(t, (command, args, options, original) => {
+    if (command === "git" && args[0] === "rev-parse" && ++heads === 2)
+      return { status: 0, signal: null, stdout: "0".repeat(40) + "\n" };
+    if (command === "git" && args[0] === "ls-files" && ++inventories === 1)
+      return { status: 1, signal: null, stdout: "" };
+    return original(command, args, options);
+  });
+  assert.throws(() => target(root), /git HEAD changed during source snapshot retry/);
+});
+
+test("source snapshot retry finalizes a disposable bound run and retains after-read diagnostics", async (t) => {
+  const root = fixture(t);
+  const state = await provision(root, spec());
+  let inventories = 0;
+  mockSnapshotGit(t, (command, args, options, original) => {
+    if (command === "git" && args[0] === "ls-files" && args[1] === "--cached" && ++inventories === 2)
+      return { status: null, signal: "SIGTERM", error: { code: "ETIMEDOUT" }, stdout: "partial\0" };
+    return original(command, args, options);
+  });
+  const result = await run(root, ctx(state));
+  assert.equal(result.state, "PASS");
+  assert.equal(result.cleanupConfirmed, true);
+  assert.deepEqual(result.targetAfter, result.target);
+  assert.equal(inventories, 3);
+  assert.deepEqual(result.gitSnapshotRetries, [
+    { phase: "after", command: "ls-files", attempt: 1, status: null, signal: "SIGTERM", errorCode: "ETIMEDOUT" },
+  ]);
+  const recorded = taskState(readRegistry(root).tasks[state.id]).runs.at(-1);
+  assert.deepEqual(recorded.gitSnapshotRetries, result.gitSnapshotRetries);
+  assert.equal(recorded.state, "PASS");
 });
 
 function write(root, path, content) {

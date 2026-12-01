@@ -3,7 +3,10 @@
  * Guards Mobile Flow's browser image preparation and durable queue lifecycle.
  */
 import sharp from "sharp";
+import { mkdir, writeFile } from "node:fs/promises";
+import { dirname } from "node:path";
 import { observeUploadAttempts } from "./helpers/upload-attempts";
+import { traceMobileUploads } from "./mobile-upload-trace";
 import {
   test,
   expect,
@@ -320,9 +323,10 @@ test.describe("Mobile Flow photo queue @mobile-photo-upload", () => {
     cleanupIds.push(session.id);
     let allowRecovery = false;
     const attempts: number[] = [];
+    const uploadStatuses: number[] = [];
     const registrations: string[] = [];
     await context.route("**/api/uploads/direct", async route => {
-      attempts.push(Date.now());
+      attempts.push(await page.evaluate(() => Date.now()));
       if (allowRecovery) return route.continue();
       await route.fulfill({
         status: 429,
@@ -343,6 +347,12 @@ test.describe("Mobile Flow photo queue @mobile-photo-upload", () => {
         registrations.push(outgoing.postDataJSON().registrationKey);
       }
     });
+    context.on("response", response => {
+      if (response.request().method() === "POST"
+        && new URL(response.url()).pathname === "/api/uploads/direct") {
+        uploadStatuses.push(response.status());
+      }
+    });
     const snapshot = () => page.evaluate(async () => {
       const moduleUrl = "/src/lib/offlineQueue.ts";
       const { getQueuedPhotos } = await import(/* @vite-ignore */ moduleUrl);
@@ -354,6 +364,18 @@ test.describe("Mobile Flow photo queue @mobile-photo-upload", () => {
         uploadedObjectPath: item.uploadedObjectPath ?? null,
       })));
     });
+    const waitState = () => page.evaluate(async () => {
+      const moduleUrl = "/src/lib/offlineQueue.ts";
+      const { getQueuedPhotos } = await import(/* @vite-ignore */ moduleUrl);
+      const [item] = await getQueuedPhotos();
+      return item ? {
+        id: item.id,
+        inFlight: item.inFlight ?? false,
+        retryNotBefore: item.retryNotBefore,
+        uploadWaitCount: item.uploadWaitCount,
+      } : null;
+    });
+    await page.clock.install();
     await page.goto(`/session/${session.id}`);
     await enterMobileFlow(page);
     await context.setOffline(true);
@@ -367,28 +389,57 @@ test.describe("Mobile Flow photo queue @mobile-photo-upload", () => {
     const before = await snapshot();
     expect(before[0].bytes.length).toBeGreaterThan(0);
     await context.setOffline(false);
-    await expect.poll(() => attempts.length, { timeout: 20_000 }).toBeGreaterThanOrEqual(2);
-    const elapsed = attempts[1] - attempts[0];
-    expect(elapsed).toBeLessThan(120_000);
+    await expect.poll(async () => (await waitState())?.uploadWaitCount, { timeout: 20_000 }).toBe(1);
+    const waiting = await waitState();
+    expect(waiting).toMatchObject({ id: before[0].id, inFlight: false });
+    const deadline = waiting!.retryNotBefore as number;
+    expect(deadline).toBeGreaterThanOrEqual(attempts[0] + 120_000);
+    expect(uploadStatuses).toEqual([429]);
+    expect(attempts).toHaveLength(1);
+
+    // Exercise scheduled consumers up to the actual persisted deadline, including
+    // positive jitter, without sleeping 120 seconds or changing queue metadata.
+    const browserNow = await page.evaluate(() => Date.now());
+    await page.clock.pauseAt(new Date(browserNow + 1_000));
+    const remaining = deadline - await page.evaluate(() => Date.now());
+    expect(remaining).toBeGreaterThan(0);
+    await page.clock.runFor(remaining - 1);
+    expect(await page.evaluate(() => Date.now())).toBe(deadline - 1);
+    expect(await waitState()).toEqual(waiting);
+    expect(attempts).toHaveLength(1);
     expect(registrations).toEqual([]);
     expect(await snapshot()).toEqual(before);
-    await testInfo.attach("controlled-429-observation", {
-      contentType: "application/json",
-      body: JSON.stringify({
-        injectedRetryAfterSeconds: 120, elapsedBetweenFirstAttemptsMs: elapsed,
-        attemptsBeforeRecovery: attempts.length, queueBytesAndIdentityRetained: true,
-        registrationBeforeUpload: false,
-      }),
-    });
     allowRecovery = true;
-    // A reconnect is an explicit isolated-fixture recovery trigger, not a
-    // production retry or an assertion that automatic cooldown handling exists.
-    await page.evaluate(() => window.dispatchEvent(new Event("online")));
+    await page.clock.runFor(1);
+    await page.clock.resume();
     await expect.poll(() => queuedPhotoCount(page), { timeout: 20_000 }).toBe(0);
-    expect(new Set(registrations)).toEqual(new Set([before[0].registrationKey]));
+    expect(attempts.length).toBeGreaterThanOrEqual(2);
+    expect(attempts.slice(1).every(at => at >= deadline)).toBe(true);
+    expect(uploadStatuses.filter(status => status === 200)).toHaveLength(1);
+    expect(uploadStatuses.every(status => [200, 429, 503].includes(status))).toBe(true);
+    expect(registrations).toEqual([before[0].registrationKey]);
     const photos = await request.get(`/api/sessions/${session.id}/photos`);
     expect(photos.ok()).toBe(true);
-    expect(await photos.json()).toHaveLength(1);
+    const photoRows = await photos.json();
+    expect(photoRows).toHaveLength(1);
+    expect(photoRows[0].registrationKey).toBe(before[0].registrationKey);
+    const observationPath = testInfo.outputPath("controlled-429-observation.json");
+    await mkdir(dirname(observationPath), { recursive: true });
+    await writeFile(observationPath, JSON.stringify({
+      injectedRetryAfterSeconds: 120,
+      retryNotBefore: deadline,
+      attempts,
+      uploadStatuses,
+      elapsedBetweenFirstAttemptsMs: attempts[1] - attempts[0],
+      queueRegistrationKey: before[0].registrationKey,
+      queueBytesAndIdentityRetained: true,
+      registrationBeforeUpload: false,
+      registrationCount: registrations.length,
+      queueCleared: true,
+    }, null, 2));
+    await testInfo.attach("controlled-429-observation", {
+      contentType: "application/json", path: observationPath,
+    });
   });
   test("rejects failed session readiness without toggling and recovers through Retry @mobile-image-orientation", async ({
     page,
@@ -823,14 +874,31 @@ test.describe("Mobile Flow photo queue @mobile-photo-upload", () => {
   test("reconciles both queue stores atomically and only recovers current-owner claims", async ({
     page,
   }) => {
-    await page.goto("/");
+    // This is a queue-module fixture, not an app-startup test. No incidental
+    // React/auth queue consumer may create its schema or race its synthetic owner.
+    await page.route("**/__offline-queue-fixture", route => route.fulfill({
+      contentType: "text/html",
+      body: "<!doctype html><title>Offline queue fixture</title>",
+    }));
+    await page.goto("/__offline-queue-fixture");
     const state = await page.evaluate(async () => {
+      await new Promise<void>((resolve, reject) => {
+        const deletion = indexedDB.deleteDatabase("reel-counter-offline");
+        deletion.onsuccess = () => resolve();
+        deletion.onerror = () => reject(deletion.error);
+        deletion.onblocked = () => reject(new Error("Queue fixture database reset was blocked"));
+      });
       const canonical = "canonical-account";
       const alias = "verified-previous-account";
       const foreign = "different-account";
+      const moduleUrl = "/src/lib/offlineQueue.ts";
+      const queue = await import(/* @vite-ignore */ moduleUrl);
+      // Use the production schema initializer before this fixture opens v2.
+      // This runs before seeding and cannot remove any fixture records.
+      await queue.clearLegacyQueueItems();
       const request = indexedDB.open("reel-counter-offline", 2);
       await new Promise<void>((resolve, reject) => {
-        request.onsuccess = () => {
+        const seed = () => {
           const db = request.result;
           const tx = db.transaction(["photo-queue", "entry-queue"], "readwrite");
           tx.objectStore("photo-queue").put({
@@ -895,12 +963,19 @@ test.describe("Mobile Flow photo queue @mobile-photo-upload", () => {
           });
           tx.oncomplete = () => resolve();
           tx.onerror = () => reject(tx.error);
+          tx.onabort = () => reject(tx.error ?? new Error("Queue fixture seed transaction aborted"));
+        };
+        request.onsuccess = () => {
+          try { seed(); }
+          catch (error) {
+            request.result.close();
+            reject(error);
+          }
         };
         request.onerror = () => reject(request.error);
+        request.onblocked = () => reject(new Error("Queue fixture database open was blocked"));
       });
 
-      const moduleUrl = "/src/lib/offlineQueue.ts";
-      const queue = await import(/* @vite-ignore */ moduleUrl);
       const reconciliation = await queue.initializeOfflineQueueIdentity(canonical, [alias]);
       await queue.clearStaleInFlight(canonical);
 
@@ -915,6 +990,7 @@ test.describe("Mobile Flow photo queue @mobile-photo-upload", () => {
         readStore("photo-queue"),
         readStore("entry-queue"),
       ]);
+      db.close();
       return {
         reconciliation,
         photos: photos.map(({ id, userId, inFlight, claimedAt }) => ({
@@ -1112,6 +1188,7 @@ test.describe("Mobile Flow photo queue @mobile-photo-upload", () => {
       onFloorPhotoQuality: number;
     };
     const uploadEvidence = observeUploadAttempts(context, "restored-queue", testInfo);
+    const trace = await traceMobileUploads(context, session.id, "restored-owner");
 
     try {
       const settingsResponse = await request.patch("/api/settings", {
@@ -1155,11 +1232,9 @@ test.describe("Mobile Flow photo queue @mobile-photo-upload", () => {
         registrationPayloads.push(outgoing.postDataJSON());
       }
     });
-    // The foreground queue and background drainer can claim distinct restored
-    // photos concurrently; the server's single image slot then answers one
-    // busy (503). Atomic claims still exclude duplicate work on the same photo.
-    // Authentication/retry requests are not additional successful writes.
-    // Count completed writes as well as asserting persisted identities below.
+    // The foreground and background consumers can claim different restored
+    // photos concurrently. A busy response may therefore precede a valid retry.
+    // The per-capture trace below rejects repeats without that actual outcome.
     context.on("response", response => {
       if (response.request().method() !== "POST") return;
       if (response.url().endsWith("/api/uploads/direct")) {
@@ -1218,6 +1293,9 @@ test.describe("Mobile Flow photo queue @mobile-photo-upload", () => {
     // Simulate an upload-owning page disappearing while its claims are still
     // fresh. The replacement page must retry after expiry without another reload.
     await ageQueuedPhotoClaims(page, 0);
+    const restoredCaptures = await trace.snapshot(page);
+    expect(restoredCaptures).toHaveLength(2);
+    expect(restoredCaptures.every(item => item.inFlight && item.claimedAt)).toBe(true);
     await page.close();
     await context.setOffline(false);
     const restoredPage = await context.newPage();
@@ -1306,8 +1384,13 @@ test.describe("Mobile Flow photo queue @mobile-photo-upload", () => {
       expect.objectContaining({ originalFilename: "mobile-source.png", width: 37, height: 23, registrationKey: expect.any(String) }),
       expect.objectContaining({ originalFilename: "mobile-source.jpg", width: 19, height: 31, registrationKey: expect.any(String) }),
     ]));
+    await trace.assertComplete(restoredCaptures, [restoredPage]);
+    expect(new Set(photos.map((photo: any) => photo.registrationKey)))
+      .toEqual(new Set(restoredCaptures.map(item => item.registrationKey)));
     } finally {
       uploadEvidence.finish();
+      await trace.attach(testInfo);
+      trace.dispose();
       const restoreResponse = await request.patch("/api/settings", {
         data: {
           photoQuality: originalSettings.photoQuality,

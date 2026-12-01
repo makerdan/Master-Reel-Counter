@@ -1,0 +1,49 @@
+{
+  "claim": "trace-mobile-upload-attempts-1292",
+  "title": "Trace Mobile Upload Attempts",
+  "scope": "Assigned Task 1292: independently trace the named durable-queue and collaborator-overlap failures. Coordinate using docs/validation/photo-upload-rate-limits-handoff.md; do not repeat production analysis. Attribute attempts to context/capture/queue identity, response, persisted path, registration key/POST, completion and listener/barrier behavior. Repair only confirmed Mobile Flow or fixture/counting causes. Guard legitimate retry triggers, one registration per capture, distinct collaborators and cleared queues. Prior owner amendments allow only stale manifest-hash assertion reconciliation in scripts/workspace-skill-sync.test.mjs after workload-history proof, and correction of the controlled-429 probe to enforce the existing 120-second wait with controlled browser time, retained bytes/key, no premature registration and one registered photo plus cleared queue. The latest owner direction, Authorize queue-fixture investigation, additionally permits investigating the named reconciles both queue stores atomically and only recovers current-owner claims case. Reproduce the suspected fresh-database initialization/error-propagation failure before repair. If confirmed, repair only fixture initialization/error reporting, isolate it from incidental app startup and preserve every original ownership/atomicity assertion. A deliberately fresh fixture and negative control must detect recurrence. No product or upload-policy change is authorized. Demonstrate the focused fix before another full run. Preserve previous failures and use no baseline ignore. Do not change retry/cooldown/Retry-After policy, authentication, rate limits, server upload policy, production, deployment, unrelated flows, catalog Task 1269, validation workload/timeouts/manifest/CI, or simply expect three requests. Preserve task context and verify the current workload before every run; stop for amendment if binding changes or excluded work is needed. Keep the revision-bound R1-R6 handoff outside the seal. The separately authorized gate maintenance remains outside task admission and is not admitted by this plan. Historical supplied diagnostic artifacts remain user-reported only. Assignment and amendments remain current; no cancellation or supersession was supplied.",
+  "tier": "test-heavy",
+  "why": "Only the complete heavy tier includes the real Playwright browser queue and two-context collaborator cases.",
+  "coverage": "docs/validation/manifest.json tiers.test-heavy currently binds 2040000 ms and browser-tests command node scripts/run-browser-tests.mjs, alongside all other registered heavy steps. Supported focused diagnostics: npm run gate:run -- --tier test-heavy --step browser-tests --file tests/mobile-photo-upload.spec.ts --pattern 'converts, uploads, registers once, and clears the durable queue', and independently tests/multi-user-photo-concurrency.spec.ts with pattern 'two collaborators overlap Mobile Flow uploads and preserve shared photo and pin state'. Both retain generated TASK_ID and TASK_PLAN_FILE. Full required command: npm run gate:run -- --tier test-heavy, no filters.",
+  "approval": {
+    "reference": "Task 1292 assignment; prior Approve the narrow amendment and Approve test-only amendment replies; latest Authorize queue-fixture investigation reply to How should I handle the remaining queue-fixture failure?",
+    "direction": "Retain the original upload tracing and prior approved corrections. Investigate the separate queue fixture and repair only confirmed initialization/error propagation, without changing product behavior or assertions. Demonstrate the fix before another full unchanged heavy run.",
+    "applicability": "Original upload scope, prior two test-only corrections and the named reconciliation fixture investigation/confirmed fixture-only repair. No product, retry policy, server, production, catalog, manifest, workload, timeout or CI changes; gate maintenance retains its separate owner-directed exception."
+  },
+  "ignoredBaselines": [],
+  "ownedBaselines": [],
+  "assertions": [
+    {
+      "requirement": "R1 Durable restoration attempts",
+      "check": "In tests/mobile-photo-upload.spec.ts case converts, uploads, registers once, and clears the durable queue, correlate attempts with restored queue IDs, claims, prepared bytes, response status, persisted object path and registration key; assert every repeat has an allowed preceding trigger, exactly one accepted upload and registration per capture, and queue cleanup."
+    },
+    {
+      "requirement": "R2 Independent collaborator overlap",
+      "check": "In tests/multi-user-photo-concurrency.spec.ts named overlap case, correlate each context and capture, route-body observation, barrier arrival/release, upload outcome and registration; verify every repeat follows an allowed trigger with preserved identity, each capture registers once, shared records remain distinct and both queues clear."
+    },
+    {
+      "requirement": "R3 Complete bounded evidence",
+      "check": "Record exact supervised commands, attempts, registration outcomes, failures and cleanup for both focused selectors and the full unchanged test-heavy tier in docs/validation/trace-mobile-upload-attempts-handoff.md, bound to admitted revision and delivered target. Focused passing retries do not replace full-tier evidence or prove baseline provenance."
+    },
+    {
+      "requirement": "R4 Owner-approved preservation assertion reconciliation",
+      "check": "Read-only history comparison must establish unchanged parsed manifest workload and budget before updating only its stale expected byte hash in scripts/workspace-skill-sync.test.mjs case all unrelated scripts, validation order/budgets and private-state ignore bytes are preserved. Retain exact preservation checks and independently run that case through the bound diagnostic, then the full unchanged heavy tier. No manifest, workload, budget, timeout or CI edit is authorized."
+    },
+    {
+      "requirement": "R5 Owner-approved controlled-429 test correction",
+      "check": "In tests/mobile-photo-upload.spec.ts case records controlled 429 timing and retained photo identity, inject the existing Retry-After=120 response. With controlled browser time assert no further upload or registration before the persisted deadline, unchanged bytes/queue key, and one registered photo plus empty queue after permitted recovery. Do not edit product time/retry behavior or budgets. Run the exact focused browser selector, then full unchanged heavy tier."
+    },
+    {
+      "requirement": "R6 Owner-approved reconciliation fixture investigation",
+      "check": "In tests/mobile-photo-upload.spec.ts case reconciles both queue stores atomically and only recovers current-owner claims, deliberately start with a fresh test-owned IndexedDB and isolate fixture setup from incidental app consumers. First demonstrate whether missing schema or lost asynchronous setup errors reproduce the failure. Repair only a confirmed fixture cause using real queue schema initialization and rejection of setup errors, preserving every original alias/foreign/ownerless and cross-store recovery assertion. A negative control must fail on the old setup; the fixed exact case must pass before another full unchanged bound heavy run. No skipped assertions, baseline ignores, product edits or timeout changes."
+    }
+  ],
+  "regression": {
+    "form": "normal",
+    "material": true,
+    "rationale": "Authorized repair may affect existing Mobile Flow upload concurrency, durable identity and recovery. Test-only diagnosis does not waive coverage for any product behavior changed.",
+    "covers": "Two restored queued photos or two overlapping collaborator captures must never generate an unexplained extra upload or duplicate registration; counting and overlap barriers must correctly distinguish valid retries.",
+    "testLocation": "tests/mobile-photo-upload.spec.ts cases converts, uploads, registers once, and clears the durable queue and reconciles both queue stores atomically and only recovers current-owner claims; tests/multi-user-photo-concurrency.spec.ts case two collaborators overlap Mobile Flow uploads and preserve shared photo and pin state",
+    "assertion": "Attribute each attempt and registration to context/capture identity; reject repeats without a contractually permitted preceding outcome, preserve key and object identity, require one registered photo per capture and empty completed durable queues."
+  }
+}

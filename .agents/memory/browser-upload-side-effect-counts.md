@@ -1,18 +1,31 @@
 ---
 name: Browser upload side-effect counts
-description: Distinguish successful byte uploads and durable registrations from authentication-related HTTP requests.
+description: Attribute browser upload attempts before inferring duplicate writes or network failure.
 ---
 
-When testing retry idempotency through the real authentication path, count
-successful upload responses and assert persisted registration identity, rather
-than equating raw browser request events with completed storage writes.
+Attribute every upload attempt to its context and capture, then distinguish
+successful writes from failed/wait outcomes. Successful-response counts alone
+cannot justify an extra attempt: require that capture's preceding observed
+retry trigger and preserved durable identity.
 
-**Why:** Real authenticated browser journeys emitted extra upload request events
-while still producing exactly the intended successful uploads and durable photos.
-Raw request counters incorrectly reported duplicate bytes; the successful-response
-counter plus API reread established the actual side effects.
+**Why:** Independent browser traces reproduced extra requests as busy retries,
+not extra writes. Two distinct sources can have the same prepared filename;
+only their bytes and queue identity disambiguate them. Authentication must not
+be blamed without request-specific evidence.
 
-**How to apply:** Retain assertions for stable registration key/object reference,
-one durable photo, and no extra successful byte upload after a lost registration
-response. Do not use this distinction to ignore multiple successful writes or
-substitute fabricated success metadata for real storage/registration.
+**How to apply:** Pair each request with its actual browser response, file digest,
+queue key and registration. Verify persisted state and eventual queue deletion.
+Reject unexplained repeats even when final photo counts are correct.
+
+Chromium may emit `requestfailed: net::ERR_ABORTED` after a received busy response
+when the client cancels its unused response body. That event is not another
+request and does not erase the observed HTTP status.
+
+**Why:** A valid busy retry completed while its earlier response body's
+`response.finished()` remained unresolved until teardown, causing an observer
+that awaited all bodies to time out.
+
+**How to apply:** Use the response headers/status as the busy retry trigger;
+record later body cancellation separately. Await consumed success JSON and
+durable transitions, not unused busy bodies. Retain trace files explicitly when
+a diagnostic reporter does not serialize in-memory attachments.

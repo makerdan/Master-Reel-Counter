@@ -95,7 +95,8 @@
 - [Photo upload busy waits](photo-upload-busy-waits.md) — two upload consumers race for the single image slot; count accepted uploads, treat 503/429 as persisted waits.
 - [Synthetic touch event fidelity](synthetic-touch-event-fidelity.md) — dispatched touch events do not populate changedTouches automatically; preserve the real event shape.
 - [Radix multiple dialog triggers](radix-multiple-dialog-triggers.md) — shared thumbnail dialogs need explicit focus return to the opened trigger, not the last mounted control.
-- [Browser upload side-effect counts](browser-upload-side-effect-counts.md) — count successful uploads and durable registrations, not raw authentication-path request events.
+- [Browser upload side-effect counts](browser-upload-side-effect-counts.md) — correlate each retry with its capture and response; late busy-body cancellation does not imply another request.
 - [Isolated browser evidence](isolated-browser-evidence.md) — guarded browser reporters can omit both stdout and attachments; retain identity-safe test-owned artifacts outside next-run cleanup.
 - [Large production downloads can 5xx at the edge](autoscale-large-download-5xx.md) — app logs 200 but endpoint metrics show 5xx for ~30 MB fixed-length responses; check metrics first.
 - [PDFKit coordinate transforms](pdfkit-coordinate-transforms.md) — text baselines and image transforms use different y conversions in compressed page streams.
+- [Semantic merge context](semantic-merge-context.md) — check code outside conflict markers; automated merging can duplicate a preamble or leave an import inside a loop.

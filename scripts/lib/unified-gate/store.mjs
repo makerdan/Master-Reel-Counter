@@ -240,10 +240,53 @@ export function compareRegistry(base, candidate) {
       `committed task history rewritten: ${id}`);
   }
 }
-export function git(root, args, allowedFailure = false, maxBuffer = 32_000_000) {
-  const result = spawnSync("git", args, { cwd: root, encoding: "utf8", timeout: 3000, maxBuffer });
-  if (!allowedFailure) invariant(result.status === 0, `git prerequisite failed: ${args[0]}`);
+const GIT_TIMEOUT_MS = 3000;
+const GIT_MAX_BUFFER = 32_000_000;
+function gitFailure(args, result) {
+  // Keep process outcomes, not raw stderr (which can contain private paths or URLs).
+  return `git prerequisite failed: ${args[0]} (status=${result.status ?? "none"}, ` +
+    `signal=${result.signal ?? "none"}, error=${result.error?.code ?? "none"})`;
+}
+export function git(root, args, allowedFailure = false, maxBuffer = GIT_MAX_BUFFER) {
+  const result = spawnSync("git", args, { cwd: root, encoding: "utf8", timeout: GIT_TIMEOUT_MS, maxBuffer });
+  if (!allowedFailure) invariant(result.status === 0, gitFailure(args, result));
   return result;
+}
+
+export function gitSourceSnapshot(root, { onGitRetry } = {}) {
+  // The original snapshot made two Git reads, each capped at 3 seconds. A
+  // retry may borrow unused time from that same 6-second aggregate allowance;
+  // it never increases the per-command cap or the aggregate read budget.
+  const deadline = performance.now() + 2 * GIT_TIMEOUT_MS;
+  const read = (args) => {
+    const remaining = Math.floor(deadline - performance.now());
+    invariant(remaining > 0, "git source snapshot read budget exhausted");
+    const result = spawnSync("git", args, { cwd: root, encoding: "utf8",
+      timeout: Math.min(GIT_TIMEOUT_MS, remaining), maxBuffer: GIT_MAX_BUFFER });
+    invariant(performance.now() <= deadline, "git source snapshot read budget exhausted");
+    return result;
+  };
+  const succeeded = (result) => result.status === 0 && !result.signal && !result.error;
+  const headResult = read(["rev-parse", "HEAD"]);
+  invariant(succeeded(headResult), gitFailure(["rev-parse"], headResult));
+  const head = headResult.stdout.trim();
+  const args = ["ls-files", "--cached", "--others", "--exclude-standard", "-z"];
+  let inventory = read(args);
+  if (!succeeded(inventory)) {
+    invariant(Math.floor(deadline - performance.now()) > 0, "git source snapshot read budget exhausted");
+    const failure = { command: "ls-files", attempt: 1, status: inventory.status ?? null,
+      signal: inventory.signal ?? null, errorCode: inventory.error?.code ?? null };
+    onGitRetry?.(failure);
+    console.warn("[gate Git snapshot] retrying inventory within existing read budget", JSON.stringify(failure));
+    // Only read-only snapshot collection retries, never an arbitrary Git
+    // command or a test. Discard every byte of the failed inventory.
+    inventory = read(args);
+    invariant(succeeded(inventory), gitFailure(args, inventory));
+    const checkedHead = read(["rev-parse", "HEAD"]);
+    invariant(succeeded(checkedHead), gitFailure(["rev-parse"], checkedHead));
+    invariant(checkedHead.stdout.trim() === head, "git HEAD changed during source snapshot retry");
+  }
+  return { head, paths: inventory.stdout.split("\0").filter(Boolean) };
 }
 function resolveLfsRegistryPointer(root, pointer) {
   if (!pointer.startsWith("version https://git-lfs.github.com/spec/v1")) return pointer;

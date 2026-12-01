@@ -8,3 +8,13 @@ Do not rely on test stdout or attachments alone to retain observations from a gu
 **Why:** A successful upload reproduction emitted request evidence through test stdout, but the supervised output contained no observations.
 
 **How to apply:** Write identity-safe, test-owned observations into an ignored generated-artifact directory outside Playwright's next-run cleanup, and associate those artifacts with the supervised run in the delivery handoff. Do not alter the gate reporter or claim that a passing case supplies omitted request details.
+
+The default full-suite Playwright JSON may remain from an earlier run when an
+isolated diagnostic replaces that reporter.
+
+**Why:** a new failed diagnostic had fresh run-specific evidence and a fresh error
+context, while the default report still showed the preceding full suite's totals.
+
+**How to apply:** use the diagnostic's unique evidence path for outcome and the
+fresh failure artifact for detail. Check report provenance before copying it;
+an existing default JSON file is not evidence that this diagnostic produced it.

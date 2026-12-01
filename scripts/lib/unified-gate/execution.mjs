@@ -5,21 +5,19 @@ import { dirname, resolve } from "node:path";
 import { platform } from "node:os";
 import { runOwnedProcessGroup } from "../owned-process-group.mjs";
 import { guard, baselineWarnings, classifyFailure } from "./plans.mjs";
-import { invariant, digest, hash, git, tierDefinition, safePath, taskState,
+import { invariant, digest, hash, git, gitSourceSnapshot, tierDefinition, safePath, taskState,
   append, saveRegistry, withWriter } from "./store.mjs";
 import { retryOptions, retryAdapter, retryCommand, readRetryEvidence } from "./retry.mjs";
 import { reportingContext, reportRun } from "./summaries.mjs";
 
 // Hash source bytes/changes, not host identity. Exclude only gate-owned evidence
 // and environment-local outputs. Ignored build/test outputs do not change it.
-export function target(root) {
-  const head = git(root, ["rev-parse", "HEAD"]).stdout.trim();
+export function target(root, options) {
+  const { head, paths: inventory } = gitSourceSnapshot(root, options);
   const registryPath = (path) => path === "docs/validation/unified-registry.json" ||
     path === "docs/validation/unified-registry.json.v1.json" ||
     path.startsWith("docs/validation/unified-registry-v2/");
-  const paths = [...new Set(git(root,
-    ["ls-files", "--cached", "--others", "--exclude-standard", "-z"]).stdout.split("\0")
-    .filter(Boolean).filter((p) => !registryPath(p)))].sort();
+  const paths = [...new Set(inventory.filter((p) => !registryPath(p)))].sort();
   const files = paths.map((path) => {
     const file = safePath(root, path);
     return { path, hash: existsSync(file) ? hash(readFileSync(file)) : "deleted" };
@@ -389,7 +387,11 @@ export async function run(root, context, options = {}) {
     const supervisionFd = openSync(supervisionFile,
       constants.O_CREAT | constants.O_EXCL | constants.O_WRONLY | constants.O_NOFOLLOW, 0o600);
     try { fsyncSync(supervisionFd); } finally { closeSync(supervisionFd); }
-    const before = target(root);
+    const gitSnapshotRetries = [];
+    const snapshot = (phase) => target(root, {
+      onGitRetry: (failure) => gitSnapshotRetries.push({ phase, ...failure }),
+    });
+    const before = snapshot("before");
     let currentReporting;
     try { currentReporting = reportingContext(root, definition); } catch { /* resume decision records unavailable applicability */ }
     const resume = source ? resumeCheckpoints(root, state, source, definition, before, currentReporting) : undefined;
@@ -469,7 +471,7 @@ export async function run(root, context, options = {}) {
       }
       const names = new Set(entry.observations.map((r) => r.name));
       entry.notReached = steps.filter((s) => !names.has(s.name)).map((s) => s.name);
-      const after = target(root);
+      const after = snapshot("after");
       guard(root, context, registry, { allowUnresolvedRun: true });
       const changed = before.filesHash !== after.filesHash || before.head !== after.head;
       const incomplete = changed || controller.signal.aborted || entry.notReached.length > 0 ||
@@ -491,6 +493,7 @@ export async function run(root, context, options = {}) {
     } catch (error) {
       final = "BLOCKED"; entry.reason = error.message;
     } finally {
+      if (gitSnapshotRetries.length > 0) entry.gitSnapshotRetries = gitSnapshotRetries;
       process.removeListener("SIGTERM", onSignal); process.removeListener("SIGINT", onSignal);
     }
     if (entry.resume) {
