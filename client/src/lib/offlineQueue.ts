@@ -1,7 +1,8 @@
 const DB_NAME = "reel-counter-offline";
-const DB_VERSION = 2;
+const DB_VERSION = 3;
 const PHOTO_STORE = "photo-queue";
 const ENTRY_STORE = "entry-queue";
+const PHOTO_COOLDOWN_STORE = "photo-upload-cooldowns";
 
 const QUEUE_CHANGE_EVENT = "offline-queue-change";
 
@@ -59,6 +60,12 @@ export interface QueuedEntry {
   failureReason?: string;
 }
 
+interface PhotoUploadCooldown {
+  ownerId: string;
+  retryNotBefore: number;
+  updatedAt: number;
+}
+
 export function dispatchEntrySynced(
   placeholderId: number,
   realId: number,
@@ -82,6 +89,9 @@ function openDB(): Promise<IDBDatabase> {
       }
       if (!db.objectStoreNames.contains(ENTRY_STORE)) {
         db.createObjectStore(ENTRY_STORE, { keyPath: "id" });
+      }
+      if (!db.objectStoreNames.contains(PHOTO_COOLDOWN_STORE)) {
+        db.createObjectStore(PHOTO_COOLDOWN_STORE, { keyPath: "ownerId" });
       }
     };
     req.onsuccess = () => resolve(req.result);
@@ -280,8 +290,9 @@ export async function reconcileQueueOwnership(
   if (aliases.size === 0) return result;
 
   const db = await openDB();
+  let cooldownReassigned = false;
   await new Promise<void>((resolve, reject) => {
-    const tx = db.transaction([PHOTO_STORE, ENTRY_STORE], "readwrite");
+    const tx = db.transaction([PHOTO_STORE, ENTRY_STORE, PHOTO_COOLDOWN_STORE], "readwrite");
     const reconcileStore = (
       storeName: string,
       reassignedKey: "reassignedPhotos" | "reassignedEntries",
@@ -302,11 +313,36 @@ export async function reconcileQueueOwnership(
     };
     reconcileStore(PHOTO_STORE, "reassignedPhotos", "ownerlessPhotos");
     reconcileStore(ENTRY_STORE, "reassignedEntries", "ownerlessEntries");
+    const cooldownStore = tx.objectStore(PHOTO_COOLDOWN_STORE);
+    const cooldownRequest = cooldownStore.getAll();
+    cooldownRequest.onsuccess = () => {
+      const now = Date.now();
+      const cooldowns = cooldownRequest.result as PhotoUploadCooldown[];
+      const ownerCooldowns = cooldowns.filter(item => item.ownerId === canonicalUserId);
+      const aliasCooldowns = cooldowns.filter(item => aliases.has(item.ownerId));
+      if (aliasCooldowns.length === 0) return;
+      let retryNotBefore = Math.max(
+        ...ownerCooldowns
+          .filter(item => isPhotoWaiting({ retryNotBefore: item.retryNotBefore }, now))
+          .map(item => item.retryNotBefore),
+        now,
+      );
+      for (const cooldown of aliasCooldowns) {
+        if (isPhotoWaiting({ retryNotBefore: cooldown.retryNotBefore }, now)) {
+          retryNotBefore = Math.max(retryNotBefore, cooldown.retryNotBefore);
+        }
+        cooldownStore.delete(cooldown.ownerId);
+      }
+      if (retryNotBefore > now) {
+        cooldownStore.put({ ownerId: canonicalUserId, retryNotBefore, updatedAt: now });
+      }
+      cooldownReassigned = true;
+    };
     tx.oncomplete = () => resolve();
     tx.onerror = () => reject(tx.error);
     tx.onabort = () => reject(tx.error);
   });
-  if (result.reassignedPhotos > 0 || result.reassignedEntries > 0) {
+  if (result.reassignedPhotos > 0 || result.reassignedEntries > 0 || cooldownReassigned) {
     notifyQueueChange();
   }
   return result;
@@ -366,18 +402,31 @@ export async function clearAllQueuedPhotos(userId?: string): Promise<void> {
 export async function claimPhotoInFlight(id: string, expectedOwner?: string): Promise<boolean> {
   const db = await openDB();
   return new Promise((resolve, reject) => {
-    const tx = db.transaction(PHOTO_STORE, "readwrite");
+    const tx = db.transaction([PHOTO_STORE, PHOTO_COOLDOWN_STORE], "readwrite");
     const store = tx.objectStore(PHOTO_STORE);
+    const cooldownStore = tx.objectStore(PHOTO_COOLDOWN_STORE);
     const req = store.get(id);
     let claimed = false;
     req.onsuccess = () => {
       const item = req.result as QueuedPhoto | undefined;
       if (!item || item.inFlight || (expectedOwner && item.userId !== expectedOwner)) return;
-      // A photo waiting out a busy/429 reply is not eligible until its wait ends.
       const now = Date.now();
       if (isPhotoWaiting(item, now)) return;
-      store.put({ ...item, inFlight: true, claimedAt: now });
-      claimed = true;
+      const ownerId = expectedOwner ?? item.userId;
+      if (!ownerId) {
+        store.put({ ...item, inFlight: true, claimedAt: now });
+        claimed = true;
+        return;
+      }
+      const cooldownReq = cooldownStore.get(ownerId);
+      cooldownReq.onsuccess = () => {
+        const cooldown = cooldownReq.result as PhotoUploadCooldown | undefined;
+        // Check the durable owner-wide deadline in the same transaction as the
+        // claim, so foreground/background tabs cannot race past a 429.
+        if (cooldown && isPhotoWaiting({ retryNotBefore: cooldown.retryNotBefore }, now)) return;
+        store.put({ ...item, inFlight: true, claimedAt: now });
+        claimed = true;
+      };
     };
     tx.oncomplete = () => resolve(claimed);
     tx.onerror = () => reject(tx.error);
@@ -448,8 +497,57 @@ export async function deferPhotoUpload(
   retryNotBefore: number,
   uploadWaitCount: number,
   expectedOwner?: string,
-): Promise<void> {
-  return patchPhotoRecord(id, { inFlight: false, claimedAt: undefined, retryNotBefore, uploadWaitCount }, expectedOwner);
+): Promise<number> {
+  if (!Number.isFinite(retryNotBefore) || !Number.isFinite(uploadWaitCount) || uploadWaitCount < 0) {
+    throw new Error("Cannot defer a photo upload without a valid deadline");
+  }
+  const db = await openDB();
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction([PHOTO_STORE, PHOTO_COOLDOWN_STORE], "readwrite");
+    const photos = tx.objectStore(PHOTO_STORE);
+    const cooldowns = tx.objectStore(PHOTO_COOLDOWN_STORE);
+    const photoReq = photos.get(id);
+    let durableDeadline: number | undefined;
+    photoReq.onsuccess = () => {
+      const item = photoReq.result as QueuedPhoto | undefined;
+      const ownerId = expectedOwner ?? item?.userId;
+      if (!item || !ownerId || item.userId !== ownerId) {
+        tx.abort();
+        return;
+      }
+      const cooldownReq = cooldowns.get(ownerId);
+      cooldownReq.onsuccess = () => {
+        const now = Date.now();
+        const existing = cooldownReq.result as PhotoUploadCooldown | undefined;
+        const existingDeadline = existing
+          && isPhotoWaiting({ retryNotBefore: existing.retryNotBefore }, now)
+          ? existing.retryNotBefore
+          : now;
+        durableDeadline = Math.min(
+          Math.max(now, retryNotBefore, existingDeadline),
+          now + PHOTO_WAIT_MAX_HORIZON_MS,
+        );
+        cooldowns.put({ ownerId, retryNotBefore: durableDeadline, updatedAt: now });
+        photos.put({
+          ...item,
+          inFlight: false,
+          claimedAt: undefined,
+          retryNotBefore: durableDeadline,
+          uploadWaitCount,
+        });
+      };
+    };
+    tx.oncomplete = () => {
+      if (durableDeadline === undefined) {
+        reject(new Error("Photo upload cooldown was not saved"));
+        return;
+      }
+      notifyQueueChange();
+      resolve(durableDeadline);
+    };
+    tx.onerror = () => reject(tx.error);
+    tx.onabort = () => reject(tx.error ?? new Error("Photo upload cooldown was not saved"));
+  });
 }
 
 // Any persisted wait further out than this (for example after the device clock
@@ -462,6 +560,25 @@ export function isPhotoWaiting(item: Pick<QueuedPhoto, "retryNotBefore">, now = 
     && Number.isFinite(item.retryNotBefore)
     && item.retryNotBefore > now
     && item.retryNotBefore - now <= PHOTO_WAIT_MAX_HORIZON_MS;
+}
+
+/** Returns the current owner's shared cooldown, if it has not expired. */
+export async function getPhotoUploadCooldown(ownerId: string, now = Date.now()): Promise<number | undefined> {
+  if (!ownerId) return undefined;
+  const db = await openDB();
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction(PHOTO_COOLDOWN_STORE, "readonly");
+    const req = tx.objectStore(PHOTO_COOLDOWN_STORE).get(ownerId);
+    let deadline: number | undefined;
+    req.onsuccess = () => {
+      const cooldown = req.result as PhotoUploadCooldown | undefined;
+      if (cooldown && isPhotoWaiting({ retryNotBefore: cooldown.retryNotBefore }, now)) {
+        deadline = cooldown.retryNotBefore;
+      }
+    };
+    tx.oncomplete = () => resolve(deadline);
+    tx.onerror = () => reject(tx.error);
+  });
 }
 
 export async function clearEntryInFlight(id: string, expectedOwner?: string): Promise<void> {

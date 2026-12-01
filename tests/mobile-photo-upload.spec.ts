@@ -84,7 +84,7 @@ for (const fixtureCase of orientedJpegFixtureCases) {
 
 async function queuedPhotoCount(page: import("@playwright/test").Page): Promise<number> {
   return page.evaluate(() => new Promise<number>((resolve, reject) => {
-    const request = indexedDB.open("reel-counter-offline", 2);
+    const request = indexedDB.open("reel-counter-offline", 3);
     request.onsuccess = () => {
       const db = request.result;
       if (!db.objectStoreNames.contains("photo-queue")) {
@@ -117,7 +117,7 @@ async function queuedPhotoSnapshot(page: import("@playwright/test").Page) {
 
 async function queuedPhotoNotes(page: import("@playwright/test").Page): Promise<string[]> {
   return page.evaluate(() => new Promise<string[]>((resolve, reject) => {
-    const request = indexedDB.open("reel-counter-offline", 2);
+    const request = indexedDB.open("reel-counter-offline", 3);
     request.onsuccess = () => {
       const transaction = request.result.transaction("photo-queue", "readonly");
       const getAll = transaction.objectStore("photo-queue").getAll();
@@ -130,7 +130,7 @@ async function queuedPhotoNotes(page: import("@playwright/test").Page): Promise<
 
 async function queuedUploadFilenames(page: import("@playwright/test").Page): Promise<string[]> {
   return page.evaluate(() => new Promise<string[]>((resolve, reject) => {
-    const request = indexedDB.open("reel-counter-offline", 2);
+    const request = indexedDB.open("reel-counter-offline", 3);
     request.onsuccess = () => {
       const transaction = request.result.transaction("photo-queue", "readonly");
       const getAll = transaction.objectStore("photo-queue").getAll();
@@ -143,7 +143,7 @@ async function queuedUploadFilenames(page: import("@playwright/test").Page): Pro
 
 async function queuedRegistrationKeys(page: import("@playwright/test").Page): Promise<string[]> {
   return page.evaluate(() => new Promise<string[]>((resolve, reject) => {
-    const request = indexedDB.open("reel-counter-offline", 2);
+    const request = indexedDB.open("reel-counter-offline", 3);
     request.onsuccess = () => {
       const transaction = request.result.transaction("photo-queue", "readonly");
       const getAll = transaction.objectStore("photo-queue").getAll();
@@ -156,7 +156,7 @@ async function queuedRegistrationKeys(page: import("@playwright/test").Page): Pr
 
 async function queuedUploadedObjectPaths(page: import("@playwright/test").Page): Promise<string[]> {
   return page.evaluate(() => new Promise<string[]>((resolve, reject) => {
-    const request = indexedDB.open("reel-counter-offline", 2);
+    const request = indexedDB.open("reel-counter-offline", 3);
     request.onsuccess = () => {
       const transaction = request.result.transaction("photo-queue", "readonly");
       const getAll = transaction.objectStore("photo-queue").getAll();
@@ -174,7 +174,7 @@ async function ageQueuedPhotoClaims(
   ageMs: number,
 ): Promise<void> {
   await page.evaluate((claimAge) => new Promise<void>((resolve, reject) => {
-    const request = indexedDB.open("reel-counter-offline", 2);
+    const request = indexedDB.open("reel-counter-offline", 3);
     request.onsuccess = () => {
       const transaction = request.result.transaction("photo-queue", "readwrite");
       const store = transaction.objectStore("photo-queue");
@@ -210,7 +210,7 @@ async function seedQueuedPhoto(
   },
 ): Promise<void> {
   await page.evaluate((item) => new Promise<void>((resolve, reject) => {
-    const request = indexedDB.open("reel-counter-offline", 2);
+    const request = indexedDB.open("reel-counter-offline", 3);
     request.onsuccess = () => {
       const transaction = request.result.transaction("photo-queue", "readwrite");
       transaction.objectStore("photo-queue").put({
@@ -242,7 +242,7 @@ async function queuedPhotoOwners(
   page: import("@playwright/test").Page,
 ): Promise<Array<{ id: string; userId: string | null }>> {
   return page.evaluate(() => new Promise((resolve, reject) => {
-    const request = indexedDB.open("reel-counter-offline", 2);
+    const request = indexedDB.open("reel-counter-offline", 3);
     request.onsuccess = () => {
       const transaction = request.result.transaction("photo-queue", "readonly");
       const getAll = transaction.objectStore("photo-queue").getAll();
@@ -316,15 +316,16 @@ test.describe("Mobile Flow photo queue @mobile-photo-upload", () => {
     expect(await queuedPhotoNotes(page)).toEqual([editedNote]);
   });
 
-  test("records controlled 429 timing and retained photo identity @mobile-image-orientation", async ({
+  test("shares a durable 429 cooldown across both photo consumers and reload @mobile-image-orientation", async ({
     page, context, request, cleanupIds,
   }, testInfo) => {
-    const session = await createSessionViaApi(request, `Upload throttle diagnostic ${Date.now()}`);
+    const session = await createSessionViaApi(request, `Upload cooldown guard ${Date.now()}`);
     cleanupIds.push(session.id);
     let allowRecovery = false;
     const attempts: number[] = [];
     const uploadStatuses: number[] = [];
     const registrations: string[] = [];
+    await page.clock.install();
     await context.route("**/api/uploads/direct", async route => {
       attempts.push(await page.evaluate(() => Date.now()));
       if (allowRecovery) return route.continue();
@@ -355,14 +356,20 @@ test.describe("Mobile Flow photo queue @mobile-photo-upload", () => {
     });
     const snapshot = () => page.evaluate(async () => {
       const moduleUrl = "/src/lib/offlineQueue.ts";
-      const { getQueuedPhotos } = await import(/* @vite-ignore */ moduleUrl);
+      const { getQueuedPhotos, getPhotoUploadCooldown } = await import(/* @vite-ignore */ moduleUrl);
       const items = await getQueuedPhotos();
-      return Promise.all(items.map(async (item: { id: string; registrationKey: string; blob: Blob; uploadedObjectPath?: string }) => ({
+      const ownerId = items[0]?.userId;
+      const cooldown = ownerId ? await getPhotoUploadCooldown(ownerId) : undefined;
+      return {
+        cooldown,
+        items: await Promise.all(items.map(async (item: { id: string; userId?: string; registrationKey: string; blob: Blob; uploadedObjectPath?: string }) => ({
         id: item.id,
+        userId: item.userId,
         registrationKey: item.registrationKey,
         bytes: Array.from(new Uint8Array(await item.blob.arrayBuffer())),
         uploadedObjectPath: item.uploadedObjectPath ?? null,
-      })));
+        }))),
+      };
     });
     const waitState = () => page.evaluate(async () => {
       const moduleUrl = "/src/lib/offlineQueue.ts";
@@ -375,7 +382,6 @@ test.describe("Mobile Flow photo queue @mobile-photo-upload", () => {
         uploadWaitCount: item.uploadWaitCount,
       } : null;
     });
-    await page.clock.install();
     await page.goto(`/session/${session.id}`);
     await enterMobileFlow(page);
     await context.setOffline(true);
@@ -386,8 +392,7 @@ test.describe("Mobile Flow photo queue @mobile-photo-upload", () => {
       name: "throttle-diagnostic.jpg", mimeType: "image/jpeg", buffer: jpeg,
     });
     await expect.poll(() => queuedPhotoCount(page)).toBe(1);
-    const before = await snapshot();
-    expect(before[0].bytes.length).toBeGreaterThan(0);
+    const before = (await snapshot()).items;
     await context.setOffline(false);
     await expect.poll(async () => (await waitState())?.uploadWaitCount, { timeout: 20_000 }).toBe(1);
     const waiting = await waitState();
@@ -395,20 +400,73 @@ test.describe("Mobile Flow photo queue @mobile-photo-upload", () => {
     const deadline = waiting!.retryNotBefore as number;
     expect(deadline).toBeGreaterThanOrEqual(attempts[0] + 120_000);
     expect(uploadStatuses).toEqual([429]);
-    expect(attempts).toHaveLength(1);
-
-    // Exercise scheduled consumers up to the actual persisted deadline, including
-    // positive jitter, without sleeping 120 seconds or changing queue metadata.
-    const browserNow = await page.evaluate(() => Date.now());
-    await page.clock.pauseAt(new Date(browserNow + 1_000));
-    const remaining = deadline - await page.evaluate(() => Date.now());
-    expect(remaining).toBeGreaterThan(0);
-    await page.clock.runFor(remaining - 1);
-    expect(await page.evaluate(() => Date.now())).toBe(deadline - 1);
-    expect(await waitState()).toEqual(waiting);
-    expect(attempts).toHaveLength(1);
+    await expect.poll(() => attempts.length, { timeout: 20_000 }).toBe(1);
+    await expect(page.getByTestId("upload-waiting-status")).toBeVisible();
+    await expect(page.getByTestId("upload-waiting-status")).toContainText("saved photo");
+    const retained = await snapshot();
+    expect(retained.items).toHaveLength(1);
+    expect(retained.items[0].bytes.length).toBeGreaterThan(0);
+    expect(retained.cooldown).toBeGreaterThan(Date.now());
     expect(registrations).toEqual([]);
-    expect(await snapshot()).toEqual(before);
+    const claimIsolation = await page.evaluate(async sessionId => {
+      const moduleUrl = "/src/lib/offlineQueue.ts";
+      const queue = await import(/* @vite-ignore */ moduleUrl);
+      const ownerId = (await queue.getQueuedPhotos(sessionId))[0]?.userId;
+      if (!ownerId) throw new Error("The retained photo has no verified queue owner");
+      const saveProbe = async (id: string, userId: string) => queue.saveToQueue({
+        id,
+        registrationKey: id,
+        sessionId,
+        userId,
+        blob: new Blob(["probe"], { type: "image/jpeg" }),
+        originalFilename: "probe.jpg",
+        uploadFilename: "probe.jpg",
+        aisle: "A",
+        section: "1",
+        notes: "",
+        isReceiving: false,
+        isOnFloor: false,
+        createdAt: Date.now(),
+      });
+      const sameOwnerId = "same-owner-cooldown-claim-probe";
+      await saveProbe(sameOwnerId, ownerId);
+      const sameOwnerClaimed = await queue.claimPhotoInFlight(sameOwnerId, ownerId);
+      await queue.removeFromQueue(sameOwnerId, ownerId);
+
+      const otherOwnerId = "other-owner-cooldown-claim-probe";
+      await saveProbe(otherOwnerId, "different-account");
+      const otherOwnerClaimed = await queue.claimPhotoInFlight(otherOwnerId, "different-account");
+      if (otherOwnerClaimed) await queue.clearPhotoInFlight(otherOwnerId, "different-account");
+      await queue.removeFromQueue(otherOwnerId, "different-account");
+      return { sameOwnerClaimed, otherOwnerClaimed };
+    }, session.id);
+    expect(claimIsolation).toEqual({
+      sameOwnerClaimed: false,
+      otherOwnerClaimed: true,
+    });
+    await page.reload();
+    await enterMobileFlow(page);
+    await expect(page.getByTestId("upload-waiting-status")).toBeVisible();
+    await page.evaluate(() => window.dispatchEvent(new Event("online")));
+    const stateAtReload = await snapshot();
+    expect(stateAtReload).toEqual(retained);
+
+    const clock = await page.evaluate(async () => {
+      const moduleUrl = "/src/lib/offlineQueue.ts";
+      const { getQueuedPhotos, getPhotoUploadCooldown } = await import(/* @vite-ignore */ moduleUrl);
+      const queued = await getQueuedPhotos();
+      const ownerId = queued[0]?.userId;
+      return {
+        now: Date.now(),
+        deadline: ownerId ? await getPhotoUploadCooldown(ownerId) : undefined,
+      };
+    });
+    expect(clock.deadline).toBeGreaterThan(clock.now);
+    expect(clock.deadline).toBe(deadline);
+    await page.clock.runFor(clock.deadline! - clock.now - 1);
+    expect(attempts, "neither the foreground flow nor the background sweep retries early").toHaveLength(1);
+    expect(registrations).toEqual([]);
+    expect((await snapshot()).items).toEqual(retained.items);
     allowRecovery = true;
     await page.clock.runFor(1);
     await page.clock.resume();
@@ -417,7 +475,7 @@ test.describe("Mobile Flow photo queue @mobile-photo-upload", () => {
     expect(attempts.slice(1).every(at => at >= deadline)).toBe(true);
     expect(uploadStatuses.filter(status => status === 200)).toHaveLength(1);
     expect(uploadStatuses.every(status => [200, 429, 503].includes(status))).toBe(true);
-    expect(registrations).toEqual([before[0].registrationKey]);
+    expect(registrations).toEqual([retained.items[0].registrationKey]);
     const photos = await request.get(`/api/sessions/${session.id}/photos`);
     expect(photos.ok()).toBe(true);
     const photoRows = await photos.json();
@@ -893,10 +951,10 @@ test.describe("Mobile Flow photo queue @mobile-photo-upload", () => {
       const foreign = "different-account";
       const moduleUrl = "/src/lib/offlineQueue.ts";
       const queue = await import(/* @vite-ignore */ moduleUrl);
-      // Use the production schema initializer before this fixture opens v2.
+      // Use the production schema initializer before this fixture opens v3.
       // This runs before seeding and cannot remove any fixture records.
       await queue.clearLegacyQueueItems();
-      const request = indexedDB.open("reel-counter-offline", 2);
+      const request = indexedDB.open("reel-counter-offline", 3);
       await new Promise<void>((resolve, reject) => {
         const seed = () => {
           const db = request.result;

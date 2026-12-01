@@ -576,7 +576,7 @@ test.describe("mobile layout parity @mobile", () => {
     });
     await page.evaluate(({ sid, currentUserId }) => {
       return new Promise<void>((resolve, reject) => {
-        const req = indexedDB.open("reel-counter-offline", 2);
+        const req = indexedDB.open("reel-counter-offline", 3);
         req.onsuccess = () => {
           const db = req.result;
           const tx = db.transaction("entry-queue", "readwrite");
@@ -615,7 +615,7 @@ test.describe("mobile layout parity @mobile", () => {
     await page.context().setOffline(false);
     await page.evaluate(() => {
       return new Promise<void>((resolve, reject) => {
-        const req = indexedDB.open("reel-counter-offline", 2);
+        const req = indexedDB.open("reel-counter-offline", 3);
         req.onsuccess = () => {
           const db = req.result;
           const tx = db.transaction("entry-queue", "readwrite");

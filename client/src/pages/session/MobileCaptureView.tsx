@@ -24,7 +24,21 @@ import {
 import { apiRequest, queryClient } from "@/lib/queryClient";
 import { useToast } from "@/hooks/use-toast";
 import { useAuth } from "@/hooks/use-auth";
-import { saveToQueue, removeFromQueue, getQueuedPhotos, clearAllQueuedPhotos, claimPhotoInFlight, clearPhotoInFlight, ensurePhotoRegistrationKey, persistPhotoUploadedObjectPath, onQueueChange, initializeOfflineQueueIdentity, deferPhotoUpload, isPhotoWaiting } from "@/lib/offlineQueue";
+import {
+  saveToQueue,
+  removeFromQueue,
+  getQueuedPhotos,
+  getPhotoUploadCooldown,
+  clearAllQueuedPhotos,
+  claimPhotoInFlight,
+  clearPhotoInFlight,
+  ensurePhotoRegistrationKey,
+  persistPhotoUploadedObjectPath,
+  onQueueChange,
+  initializeOfflineQueueIdentity,
+  deferPhotoUpload,
+  isPhotoWaiting,
+} from "@/lib/offlineQueue";
 import { UploadWaitError, computeUploadWaitMs, isUploadWaitStatus } from "@/lib/uploadBackoff";
 import { MobileImageFormatError, prepareMobileImage } from "@/lib/prepareMobileImage";
 import SingleEntryMode from "./SingleEntryMode";
@@ -260,6 +274,7 @@ function MobileCaptureView({ sessionId, photos, initialAisle, initialSection, de
   const activeIdentityRef = useRef(identityId);
   const discardedIdsRef = useRef<Set<string>>(new Set());
   const [isOnline, setIsOnline] = useState(navigator.onLine);
+  const [clockNow, setClockNow] = useState(Date.now());
 
   const prevOnFloorTextRef = useRef("");
   const floorNoteManuallyEditedRef = useRef(false);
@@ -531,8 +546,15 @@ function MobileCaptureView({ sessionId, photos, initialAisle, initialSection, de
             URL.revokeObjectURL(nextItem.blobUrl);
             blobUrlsRef.current.delete(nextItem.blobUrl);
             setUploadQueue(prev => prev.filter(item => item.queueId !== nextItem.queueId));
-          } else if (!persisted.inFlight && isPhotoWaiting(persisted)) {
-            scheduleWaitingRetry(nextItem.queueId, persisted.retryNotBefore!);
+          } else if (!persisted.inFlight) {
+            const ownerCooldown = await getPhotoUploadCooldown(identityId ?? "");
+            const retryNotBefore = Math.max(
+              persisted.retryNotBefore ?? 0,
+              ownerCooldown ?? 0,
+            );
+            if (isPhotoWaiting({ retryNotBefore })) {
+              scheduleWaitingRetry(nextItem.queueId, retryNotBefore);
+            }
           }
           return;
         }
@@ -661,11 +683,17 @@ function MobileCaptureView({ sessionId, photos, initialAisle, initialSection, de
             await clearPhotoInFlight(nextItem.queueId, uploadIdentity).catch(() => {});
             return;
           }
-          const waitUntil = Date.now() + err.waitMs;
+          const requestedWaitUntil = Date.now() + err.waitMs;
           const persisted = (await getQueuedPhotos(sessionId, uploadIdentity).catch(() => []))
             .find(item => item.id === nextItem.queueId);
+          let waitUntil = requestedWaitUntil;
           try {
-            await deferPhotoUpload(nextItem.queueId, waitUntil, (persisted?.uploadWaitCount ?? 0) + 1, uploadIdentity);
+            waitUntil = await deferPhotoUpload(
+              nextItem.queueId,
+              requestedWaitUntil,
+              (persisted?.uploadWaitCount ?? 0) + 1,
+              uploadIdentity,
+            );
           } catch {
             await clearPhotoInFlight(nextItem.queueId, uploadIdentity).catch(() => {});
           }
@@ -885,6 +913,14 @@ function MobileCaptureView({ sessionId, photos, initialAisle, initialSection, de
   );
   const permanentlyFailedItems = uploadQueue.filter(q => q.status === "terminal" || (q.status === "failed" && q.retries >= MAX_AUTO_RETRIES));
   const waitingItems = uploadQueue.filter(q => q.status === "waiting");
+  useEffect(() => {
+    if (waitingItems.length === 0) return;
+    const timer = setInterval(() => setClockNow(Date.now()), 1_000);
+    return () => clearInterval(timer);
+  }, [waitingItems.length]);
+  const waitingSeconds = waitingItems.length > 0
+    ? Math.max(0, Math.ceil((Math.min(...waitingItems.map(item => item.waitUntil ?? clockNow)) - clockNow) / 1_000))
+    : 0;
 
   const handleOnFloorToggle = useCallback((checked: boolean) => {
     setOnFloorChecked(checked);
@@ -1246,7 +1282,10 @@ function MobileCaptureView({ sessionId, photos, initialAisle, initialSection, de
               {waitingItems.length > 0 && (
                 <div className="flex items-center gap-2 text-sm text-muted-foreground" data-testid="upload-waiting-status">
                   <Loader2 className="h-4 w-4 animate-spin" />
-                  <span>Server busy — {waitingItems.length} photo{waitingItems.length > 1 ? "s" : ""} waiting to upload...</span>
+                  <span>
+                    Server asked us to wait. {waitingItems.length} saved photo{waitingItems.length > 1 ? "s" : ""} will retry automatically
+                    {waitingSeconds > 0 ? ` in ${waitingSeconds} second${waitingSeconds === 1 ? "" : "s"}` : " now"}.
+                  </span>
                 </div>
               )}
               {retryingItems.length > 0 && (

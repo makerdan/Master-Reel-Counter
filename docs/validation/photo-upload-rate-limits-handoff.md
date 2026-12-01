@@ -410,3 +410,50 @@ results above remain unchanged. No failure is waived or reclassified.
 The independently reviewable repair draft will own diagnosis and repair of
 both failing upload cases and its own admission, fixtures, regression guards
 and validation; it must not depend on this investigation or another task.
+
+## Task 1271 — Shared photo upload cooldown repair
+
+This revision-bound delivery is separate from the closed investigation above.
+The investigation's no-repair direction applied to that task; this repair was
+authorized and admitted independently.
+
+- **Local admission:** task `73fa2f91-9b4a-4b96-a057-88c0e5cb7a97`, revision 1.
+- **Sealed plan hash:** `b6020eb2d437fbf0dd867df382fe57b41c6f5ffe64a6b5cc5d69dae816721289`.
+- **Regression Guard pin:** `1e19c766f4eb453d7a123df93a10ea43925dc520a10f6fa078b9143d1d2bf4a3`.
+- **Implementation target:** owner-scoped cooldown persistence and atomic photo claims in
+  `client/src/lib/offlineQueue.ts`; foreground handling and waiting guidance in
+  `client/src/pages/session/MobileCaptureView.tsx`; background retries continue
+  through `client/src/hooks/use-network-status.ts` and the shared queue claim.
+- **R1 case:** `tests/mobile-photo-upload.spec.ts` — “shares a durable 429 cooldown
+  across both photo consumers and reload.” A controlled 429 with
+  `Retry-After: 120` is followed by a reload, reconnect event and controlled
+  background sweeps; same-owner claims and direct requests remain blocked up to
+  the stored deadline, while another owner's claim is not blocked.
+- **R2 case:** the same browser case checks retained queue bytes, registration
+  key and uploaded-object-path field, visible saved-photo waiting guidance, and
+  exactly one eventual photo registration using the original key.
+- **Header parsing/fallback coverage:** `client/src/lib/__tests__/uploadBackoff.test.ts`
+  exercises delta seconds, HTTP dates, invalid/missing guidance and bounded waits.
+- **Focused diagnostic:** `fc316186-c779-4e91-bbda-7ff684d8a7ea` passed the selected
+  browser case; as a filtered run it is **INCOMPLETE**, not full-tier evidence.
+  Earlier diagnostic `9168c91e-c399-498a-9aa0-e1eb3cd48fea` failed because the
+  test expected an expired cooldown value to remain active at the deadline.
+  The assertion was corrected to compare retained photo identity at that point;
+  no product behavior was waived or classified as pre-existing.
+- **Full bound `test-heavy`: PASS.** Run `a1b77698-5d4f-404b-9e9e-d6fdb86163ae`
+  finished on 2026-12-01 at 01:50:39 UTC after 1,699,763 ms. All 19 registered
+  steps passed, including the cooldown guard; browser results were 234 passed
+  and 2 skipped. Local Chromium and mobile Chromium ran; WebKit remains CI-only,
+  so this is not a full browser-matrix claim.
+- **Exact command:** `env -u REPLIT_DEV_DOMAIN TASK_ID=73fa2f91-9b4a-4b96-a057-88c0e5cb7a97 TASK_PLAN_FILE=.local/tasks/73fa2f91-9b4a-4b96-a057-88c0e5cb7a97.md npm run gate:run -- --tier test-heavy`.
+- **Tested target:** base HEAD `b2a889c1162d4ec60d94be88f3e688e75a25109d`,
+  with implementation changes captured by files hash
+  `199e22b31f37e02e9aecf6914b691668c83a5c765a4d83e5911db78dc17ef845`.
+  The ending target matched exactly and cleanup was confirmed.
+- **Durable result:** `docs/validation/unified-registry-v2/objects/5e/5ec0df46538c94c0371ea61110e9fef48d452a1f3e22b2129cf99c43b23b6daf.json`.
+  This result paragraph is a documentation-only addition after validation; its
+  bytes were not part of the tested fingerprint. No executable inputs changed.
+- **Independent verification:** not selected.
+
+No server limit, proxy/auth behavior, production upload, original device queue,
+Test 003 recovery or entry-recovery timer was changed.

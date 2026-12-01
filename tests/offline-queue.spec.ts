@@ -454,7 +454,7 @@ async function installServiceWorker(page: import("@playwright/test").Page) {
 
 async function seedOfflineQueueRecord(page: import("@playwright/test").Page) {
   await page.evaluate(() => new Promise<void>((resolve, reject) => {
-    const request = indexedDB.open("reel-counter-offline", 2);
+    const request = indexedDB.open("reel-counter-offline", 3);
     request.onupgradeneeded = () => {
       if (!request.result.objectStoreNames.contains("entry-queue")) {
         request.result.createObjectStore("entry-queue", { keyPath: "id" });
@@ -560,7 +560,7 @@ async function putLegacyProtectedCache(
 async function clearOfflineQueue(page: import("@playwright/test").Page) {
   await page.evaluate(() => {
     return new Promise<void>((resolve, reject) => {
-      const req = indexedDB.open("reel-counter-offline", 2);
+      const req = indexedDB.open("reel-counter-offline", 3);
       req.onsuccess = () => {
         const db = req.result;
         if (!db.objectStoreNames.contains("entry-queue")) { resolve(); return; }
@@ -654,7 +654,7 @@ test.describe("offline queue warning @offline-queue", () => {
       expect(rejected.authCached).toBe(false);
 
       expect(await page.evaluate(() => new Promise<boolean>((resolve, reject) => {
-        const request = indexedDB.open("reel-counter-offline", 2);
+        const request = indexedDB.open("reel-counter-offline", 3);
         request.onsuccess = () => {
           const transaction = request.result.transaction("entry-queue", "readonly");
           const getRequest = transaction.objectStore("entry-queue").get("worker-upgrade-preservation");
@@ -876,7 +876,7 @@ test.describe("offline queue warning @offline-queue", () => {
     // Plant a queued entry in IndexedDB (works on any page; IndexedDB is browser-wide)
     await page.evaluate(({ sid, currentUserId }) => {
       return new Promise<void>((resolve, reject) => {
-        const req = indexedDB.open("reel-counter-offline", 2);
+        const req = indexedDB.open("reel-counter-offline", 3);
         req.onsuccess = () => {
           const db = req.result;
           const tx = db.transaction("entry-queue", "readwrite");
