@@ -1,4 +1,4 @@
-import type { APIRequestContext } from "@playwright/test";
+import type { APIRequestContext, Locator } from "@playwright/test";
 import pg from "pg";
 import { randomUUID } from "node:crypto";
 import { test, expect, createSessionViaApi, uploadTestPhoto } from "./fixtures";
@@ -177,4 +177,178 @@ test("failed shared reads leave personal-first and built-in lookup usable", asyn
   await dialog.getByTestId("input-reel-tag").fill("4TRIPLEX1500");
   await dialog.getByTestId("suggestion-4TRIPLEX1500").click();
   await expect(dialog.getByTestId("input-footage")).toHaveValue("3000");
+});
+
+const yellowReels = ["THHN20YL500", "THHN20YL1000", "THHN20YL2500", "THHN20YL5000"];
+const supplementalReels = [
+  { id: 90001, catalog: "SORTREELZ", vendor: "COP", reelLength: 250 },
+  { id: 90002, catalog: "SORTREELA", vendor: "ALU", reelLength: 750 },
+  { id: 90003, catalog: "SORTREELB", vendor: "PRI", reelLength: 750 },
+  { id: 90004, catalog: "SORTREEL500", vendor: "COR", reelLength: null },
+];
+
+async function expectCatalogOrder(list: Locator, catalogs: string[]) {
+  await expect(list.getByRole("button").locator("span.font-mono").first()).toBeVisible();
+  await expect(list.getByRole("button").locator("span.font-mono")).toHaveText(catalogs);
+}
+
+test("Reel IDs draft and committed suggestions sort by length on typing and focus without changing selection", async ({ page, request }) => {
+  test.setTimeout(90000);
+  // Keep the photo preview and draft row visible together: the existing editor
+  // intentionally dismisses its floating dropdown whenever the window scrolls.
+  await page.setViewportSize({ width: 1280, height: 2000 });
+  const settings = await (await request.get("/api/settings")).json();
+  expect((await request.patch("/api/settings", { data: { defaultUnit: "feet" } })).ok()).toBe(true);
+  const session = await createSessionViaApi(request);
+  const entry = await createLinkedFootageEntry(request, session.id);
+  const { pin } = await readFootagePair(request, session.id, entry.id);
+  const draft = await request.post(`/api/photos/${pin.photoId}/pins`, {
+    data: { label: "2", xPercent: 25, yPercent: 25, reelCount: 1, isDraft: true },
+  });
+  expect(draft.ok(), await draft.text()).toBe(true);
+  // Personal metadata wins over the same shared identity. No shared catalog data is changed.
+  await page.route("**/api/wire-catalogs", route => route.fulfill({ json: supplementalReels }));
+  await page.route("**/api/shared-wire-catalogs", route => route.fulfill({
+    json: [{ ...supplementalReels[1], reelLength: 9999 }],
+  }));
+  try {
+    await page.goto(`/session/${session.id}?tab=photo`);
+    await dismissWelcome(page);
+    const field = page.getByTestId("input-wire-details-0");
+    const suggestions = page.getByTestId("suggestions-0");
+    await field.focus();
+    await expect(page.getByRole("button", { name: "Close preview", exact: true })).toBeVisible();
+    // Selecting the row opens the crop preview and smoothly centers it. Wait for
+    // that existing layout/scroll behavior before testing the floating dropdown.
+    await field.evaluate(element => new Promise<void>((resolve, reject) => {
+      let previous = element.getBoundingClientRect().top;
+      let stableFrames = 0;
+      let frames = 0;
+      const settle = () => {
+        frames++;
+        const top = element.getBoundingClientRect().top;
+        stableFrames = top === previous ? stableFrames + 1 : 0;
+        previous = top;
+        if (stableFrames >= 10) resolve();
+        else if (frames >= 120) reject(new Error("Draft row did not settle after selecting its preview"));
+        else requestAnimationFrame(settle);
+      };
+      requestAnimationFrame(settle);
+    }));
+    await field.fill("THHN20YL");
+    await expectCatalogOrder(suggestions, yellowReels);
+    await page.getByTestId("input-footage-0").focus();
+    await expect(suggestions).toBeHidden();
+    await field.focus();
+    await expectCatalogOrder(suggestions, yellowReels);
+    await field.fill("THHN20YL5");
+    await expectCatalogOrder(suggestions, [yellowReels[0], yellowReels[3]]);
+    await field.fill("THHN20YL");
+    await expectCatalogOrder(suggestions, yellowReels);
+    await field.press("ArrowDown");
+    await field.press("ArrowDown");
+    await expect(suggestions.getByRole("button").nth(1)).toHaveClass(/bg-primary/);
+    await field.press("Enter");
+    await expect(field).toHaveValue("THHN20YL1000");
+    await expect(page.getByTestId("select-vendor-code-0")).toHaveValue("COP");
+    await expect(page.getByTestId("input-footage-0")).toHaveValue("1,000");
+    await field.fill("SORTREEL");
+    const fixtureOrder = ["SORTREELZ", "SORTREELA", "SORTREELB", "SORTREEL500"];
+    await expectCatalogOrder(suggestions, fixtureOrder);
+    await page.getByTestId("input-footage-0").focus();
+    await expect(suggestions).toBeHidden();
+    await field.focus();
+    await expectCatalogOrder(suggestions, fixtureOrder);
+    await suggestions.getByTestId("suggestion-SORTREELA").click();
+    await expect(field).toHaveValue("SORTREELA");
+    await expect(page.getByTestId("select-vendor-code-0")).toHaveValue("ALU");
+    await expect(page.getByTestId("input-footage-0")).toHaveValue("750");
+
+    await page.getByTestId(`button-relabel-committed-committed-${pin.id}`).click();
+    const sheet = page.getByTestId("committed-pin-edit-sheet");
+    const committed = sheet.getByTestId("input-committed-catalog");
+    const committedSuggestions = sheet.getByTestId("committed-catalog-suggestions");
+    await committed.fill("THHN20YL");
+    await expectCatalogOrder(committedSuggestions, yellowReels);
+    await sheet.getByTestId("input-committed-footage").focus();
+    await expect(committedSuggestions).toBeHidden();
+    await committed.focus();
+    await expectCatalogOrder(committedSuggestions, yellowReels);
+    await committed.fill("THHN20YL5");
+    await expectCatalogOrder(committedSuggestions, [yellowReels[0], yellowReels[3]]);
+    await committed.fill("THHN20YL");
+    await committedSuggestions.getByTestId("committed-suggestion-THHN20YL2500").click();
+    await expect(committed).toHaveValue("THHN20YL2500");
+    await expect(sheet.getByTestId("input-committed-vendor")).toHaveValue("COP");
+    await expect(sheet.getByTestId("input-committed-footage")).toHaveValue("2500");
+    await committed.fill("SORTREEL");
+    await expectCatalogOrder(committedSuggestions, fixtureOrder);
+    await sheet.getByTestId("input-committed-footage").focus();
+    await expect(committedSuggestions).toBeHidden();
+    await committed.focus();
+    await expectCatalogOrder(committedSuggestions, fixtureOrder);
+    await committedSuggestions.getByTestId("committed-suggestion-SORTREELA").click();
+    await expect(committed).toHaveValue("SORTREELA");
+    await expect(sheet.getByTestId("input-committed-vendor")).toHaveValue("ALU");
+    await expect(sheet.getByTestId("input-committed-footage")).toHaveValue("750");
+    await sheet.getByTestId("button-cancel-committed-edit").click();
+  } finally {
+    expect((await request.patch("/api/settings", { data: { defaultUnit: settings.defaultUnit } })).ok()).toBe(true);
+  }
+});
+
+test("Reel IDs opt-in ordering precedes limits and preserves default lookup, exact matches and aliases", async ({ page }) => {
+  await page.goto("/");
+  const result = await page.evaluate(async () => {
+    const modulePath = "/src/lib/wireReference.ts";
+    const { lookupCatalog } = await import(/* @vite-ignore */ modulePath) as typeof import("../client/src/lib/wireReference");
+    const fixtures = Array.from({ length: 20 }, (_, index) => ({
+      catalog: `LIMITREEL${String(index).padStart(2, "0")}`, vendor: "COP", description: "Controlled length",
+      footage: 2000 - index * 50,
+    }));
+    const edgeCases = [
+      { catalog: "EDGEREEL20", vendor: "COP", description: "Gauge 20 without reel footage" },
+      { catalog: "EDGEREELA", vendor: "ALU", description: "Equal length", footage: 500 },
+      { catalog: "EDGEREELB", vendor: "PRI", description: "Equal length", footage: 500 },
+      { catalog: "EDGEREELC", vendor: "COR", description: "Invalid length", footage: 0 },
+      { catalog: "EDGEREELD", vendor: "COP", description: "Invalid length", footage: -1 },
+      { catalog: "EDGEREELE", vendor: "COP", description: "Invalid length", footage: NaN },
+      { catalog: "EDGEREELF", vendor: "COP", description: "Invalid length", footage: Infinity },
+      { catalog: "EDGEREELZ", vendor: "COP", description: "Shortest", footage: 250 },
+      { catalog: "EDGEREELA", vendor: "ALU", description: "Shadowed duplicate", footage: 1 },
+      { catalog: "EDGEREELA", vendor: "COP", description: "Separate vendor", footage: 1000 },
+    ];
+    const names = (entries: ReturnType<typeof lookupCatalog>) => entries.map(e => e.catalog);
+    const sorted = lookupCatalog("EDGEREEL", edgeCases, "footage-ascending");
+    const exact = lookupCatalog("THHN20YL500");
+    const alias = lookupCatalog("25001XHHWALOR");
+    return {
+      defaultFamily: names(lookupCatalog("THHN20YL")),
+      defaultLimit: names(lookupCatalog("LIMITREEL", fixtures)),
+      sortedLimit: names(lookupCatalog("LIMITREEL", fixtures, "footage-ascending")),
+      edges: sorted.map(e => [e.catalog, e.vendor]),
+      contains: names(lookupCatalog("DGEREEL", edgeCases, "footage-ascending")),
+      exactUnchanged: JSON.stringify(exact) === JSON.stringify(lookupCatalog("THHN20YL500", [], "footage-ascending")),
+      aliasUnchanged: JSON.stringify(alias) === JSON.stringify(lookupCatalog("25001XHHWALOR", [], "footage-ascending")),
+      alias: alias.map(e => [e.catalog, e.vendor, e.aliasLabel]),
+      empty: lookupCatalog("", fixtures, "footage-ascending"),
+      short: lookupCatalog("L", fixtures, "footage-ascending"),
+    };
+  });
+  expect(result.defaultFamily).toEqual(["THHN20YL1000", "THHN20YL2500", "THHN20YL500", "THHN20YL5000"]);
+  expect(result.defaultLimit).toEqual(Array.from({ length: 15 }, (_, i) => `LIMITREEL${String(i).padStart(2, "0")}`));
+  expect(result.sortedLimit).toEqual(Array.from({ length: 15 }, (_, i) => `LIMITREEL${String(19 - i).padStart(2, "0")}`));
+  expect(result.edges).toEqual([
+    ["EDGEREELZ", "COP"], ["EDGEREELA", "ALU"], ["EDGEREELB", "PRI"], ["EDGEREELA", "COP"],
+    ["EDGEREEL20", "COP"], ["EDGEREELC", "COR"], ["EDGEREELD", "COP"], ["EDGEREELE", "COP"], ["EDGEREELF", "COP"],
+  ]);
+  expect(result.contains).toEqual([
+    "EDGEREELZ", "EDGEREELA", "EDGEREELB", "EDGEREELA",
+    "EDGEREELC", "EDGEREELD", "EDGEREELE", "EDGEREELF", "EDGEREEL20",
+  ]);
+  expect(result.exactUnchanged).toBe(true);
+  expect(result.aliasUnchanged).toBe(true);
+  expect(result.alias).toContainEqual(["XHHW250OR1000", "ALU", "25001XHHWALOR"]);
+  expect(result.empty).toEqual([]);
+  expect(result.short).toEqual([]);
 });

@@ -1209,6 +1209,31 @@ test("previous-boot Gate owners recover without a cleanup row only to INCOMPLETE
   assert.equal(current(root, state.id).runs.at(-1).state, "INCOMPLETE");
 });
 
+test("a matching prior-boot owner and supervisor can recover a missing cleanup record", async (t) => {
+  const currentIdentity = hostProcessIdentity();
+  if (!currentIdentity.bootId) return t.skip("host does not expose a boot ID");
+  const root = fixture(t), state = await provision(root, spec());
+  const previousBootOwner = { ...currentIdentity, bootId: "00000000-0000-0000-0000-000000000000" };
+  const { id } = await addInterruptedRun(root, state, {
+    owner: previousBootOwner, supervisor: previousBootOwner, cleanup: false,
+  });
+  const recovered = await run(root, ctx(state), { recoverOnly: true });
+  assert.equal(recovered.id, id);
+  assert.equal(recovered.state, "INCOMPLETE");
+  assert.equal(recovered.recovery.cleanupConfirmed, true);
+  assert.match(recovered.recovery.method, /matching run owner and supervisor are from a prior boot/);
+  assert.equal(current(root, state.id).runs.at(-1).state, "INCOMPLETE");
+
+  const mismatchRoot = fixture(t), mismatchState = await provision(mismatchRoot, spec());
+  const otherPriorBootOwner = { ...previousBootOwner,
+    bootId: "11111111-1111-1111-1111-111111111111" };
+  await addInterruptedRun(mismatchRoot, mismatchState, {
+    owner: otherPriorBootOwner, supervisor: previousBootOwner, cleanup: false,
+  });
+  await assert.rejects(run(mismatchRoot, ctx(mismatchState), { recoverOnly: true }), /cleanup is uncertain/);
+  assert.equal(current(mismatchRoot, mismatchState.id).runs.at(-1).state, "RUNNING");
+});
+
 test("same-boot live Gate run owner blocks recovery", async (t) => {
   const currentIdentity = hostProcessIdentity();
   const root = fixture(t), state = await provision(root, spec());

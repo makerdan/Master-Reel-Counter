@@ -1116,7 +1116,11 @@ function sortContains(entries: ParsedCatalogEntry[], upper: string): ParsedCatal
   });
 }
 
-export function lookupCatalog(query: string, userCatalog?: ParsedCatalogEntry[]): ParsedCatalogEntry[] {
+export function lookupCatalog(
+  query: string,
+  userCatalog?: ParsedCatalogEntry[],
+  suggestionOrder?: "footage-ascending",
+): ParsedCatalogEntry[] {
   if (!query || query.length < 2) return [];
   const upper = query.toUpperCase().replace(/[^A-Z0-9]/g, "");
 
@@ -1154,14 +1158,28 @@ export function lookupCatalog(query: string, userCatalog?: ParsedCatalogEntry[])
   const exact = combined.filter(e => e.catalog === upper);
   if (exact.length > 0) return dedup([...aliasEntries, ...exact]);
 
+  const suggestions = (entries: ParsedCatalogEntry[]) => {
+    const matches = dedup(entries);
+    if (suggestionOrder === "footage-ascending") {
+      const length = (entry: ParsedCatalogEntry) =>
+        Number.isFinite(entry.footage) && entry.footage! > 0 ? entry.footage! : Infinity;
+      // Stable sort retains the existing match order for ties and unknown lengths.
+      matches.sort((a, b) => {
+        const left = length(a), right = length(b);
+        return left === right ? 0 : left < right ? -1 : 1;
+      });
+    }
+    return matches.slice(0, 15);
+  };
+
   const prefix = sortPrefix(combined.filter(e => e.catalog.startsWith(upper)), upper);
-  if (prefix.length > 0) return dedup([...aliasEntries, ...prefix]).slice(0, 15);
+  if (prefix.length > 0) return suggestions([...aliasEntries, ...prefix]);
 
   const contains = sortContains(
     combined.filter(e => e.catalog.includes(upper) || e.description.toUpperCase().includes(upper)),
     upper,
   );
-  return dedup([...aliasEntries, ...contains]).slice(0, 15);
+  return suggestions([...aliasEntries, ...contains]);
 }
 
 export function effectiveCatalog(supplemental: ParsedCatalogEntry[] = []): ParsedCatalogEntry[] {

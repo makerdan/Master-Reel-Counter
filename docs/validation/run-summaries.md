@@ -131,9 +131,13 @@ Abrupt termination can leave the authoritative run visibly `RUNNING` with **no
 terminal summary**. The existing `--recover` route waits for its bounded cleanup
 deadline, verifies each dispatched step's durable cleanup record and confirms its
 supervisor process has stopped before committing `INCOMPLETE`; only then is a
-recovered summary attempted. Missing, malformed or uncertain supervision evidence
-leaves the run unresolved rather than inferring cleanup from elapsed time alone.
-Uncommitted step observations remain unknown/not reached even if raw logs exist.
+recovered summary attempted. A missing cleanup record is accepted only when the
+recorded run owner and step supervisor have the same non-empty boot ID, and that
+boot ID differs from the current system boot ID. That reboot boundary proves the
+old process group cannot still be running; elapsed time, a missing PID, or
+unmatched identities alone do not. Malformed or otherwise uncertain supervision
+evidence leaves the run unresolved. Uncommitted step observations remain
+unknown/not reached even if raw logs exist.
 Older historical records without applicability metadata are not reconstructed:
 recovery may warn that their summary is unavailable. No historical logs are
 imported and no old outcomes rewritten.
@@ -149,7 +153,8 @@ Resume is a separate, operator-selected attempt. A run still recorded as
 `RUNNING` must first be terminalized with the existing recovery command. Recovery
 refuses to proceed until the recorded deadline and bounded cleanup allowance have
 elapsed, every dispatched step has one complete cleanup record, and each recorded
-supervisor process is confirmed stopped:
+supervisor process is confirmed stopped. A missing cleanup record can be resolved
+only by the matching prior-boot identity rule above:
 
 ```sh
 export TASK_ID=<task-id>

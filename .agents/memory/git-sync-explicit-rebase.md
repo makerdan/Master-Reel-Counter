@@ -19,3 +19,15 @@ continuation callback reported that no reconciliation was active.
 platform-managed reconciliation. For a normal Git merge with no active platform
 reconciliation, preserve both sides, resolve conflicts, and finish the normal
 merge; do not invent a platform reconciliation or start a rebase.
+
+In a task checkout, first inspect the platform-supplied local Main snapshot before
+trying to fetch it again over SSH.
+
+**Why:** A supplied `main-repl/main` local branch contained the requested Main
+updates even though a direct SSH fetch prompted for credentials unavailable to
+the task worker.
+
+**How to apply:** Verify the supplied snapshot's reflog, relevant changes and
+relationship to the task branch. Merge that known snapshot without discarding
+task commits; do not claim it is newer than the supplied snapshot or request
+credentials merely to repeat an already-completed platform fetch.

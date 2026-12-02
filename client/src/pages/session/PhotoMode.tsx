@@ -1470,6 +1470,7 @@ export default function PhotoMode({ sessionId, photos, navigateToPhotoId, naviga
     if (match.footage != null) committedEditedFeet.current = match.footage;
     setCommittedEditState(s => {
       const updates: Partial<typeof s> = { wireDetails: match.catalog };
+      if (match.vendor) updates.vendorCode = match.vendor;
       if (match.footage != null) {
         updates.footage = String(toDisplayUnit(match.footage, currentUnit));
       }
@@ -2985,7 +2986,7 @@ export default function PhotoMode({ sessionId, photos, navigateToPhotoId, naviga
                             onChange={(e) => {
                               const val = e.target.value.toUpperCase();
                               updatePinField(pin.id, "wireDetails", val);
-                              const matches = lookupCatalog(val, userParsedCatalog);
+                              const matches = lookupCatalog(val, userParsedCatalog, "footage-ascending");
                               setSuggestions(matches);
                               setSuggestionIndex(-1);
                               if (matches.length > 0) {
@@ -3002,7 +3003,7 @@ export default function PhotoMode({ sessionId, photos, navigateToPhotoId, naviga
                               setSuggestionIndex(-1);
                               scrollInputIntoView(e.currentTarget);
                               if (pin.wireDetails) {
-                                const matches = lookupCatalog(pin.wireDetails, userParsedCatalog);
+                                const matches = lookupCatalog(pin.wireDetails, userParsedCatalog, "footage-ascending");
                                 setSuggestions(matches);
                                 if (matches.length > 0) {
                                   const rect = e.currentTarget.getBoundingClientRect();
@@ -3571,7 +3572,7 @@ export default function PhotoMode({ sessionId, photos, navigateToPhotoId, naviga
                   const val = e.target.value.toUpperCase();
                   setCommittedEditState(s => ({ ...s, wireDetails: val }));
                   if (val.length >= 2) {
-                    const matches = lookupCatalog(val, userParsedCatalog);
+                    const matches = lookupCatalog(val, userParsedCatalog, "footage-ascending");
                     setCommittedCatalogSuggestions(matches);
                     setShowCommittedCatalogSuggestions(matches.length > 0);
                   } else {
@@ -3581,7 +3582,7 @@ export default function PhotoMode({ sessionId, photos, navigateToPhotoId, naviga
                 }}
                 onFocus={() => {
                   if (committedEditState.wireDetails.length >= 2) {
-                    const matches = lookupCatalog(committedEditState.wireDetails, userParsedCatalog);
+                    const matches = lookupCatalog(committedEditState.wireDetails, userParsedCatalog, "footage-ascending");
                     setCommittedCatalogSuggestions(matches);
                     setShowCommittedCatalogSuggestions(matches.length > 0);
                   }
