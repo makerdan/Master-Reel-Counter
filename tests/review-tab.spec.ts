@@ -77,6 +77,100 @@ test.describe("review tab persistence @review", () => {
 test.describe("Review linked evidence @review", () => {
   test.setTimeout(120_000);
 
+  test("R1 zoomed linked preview survives portrait landscape portrait resizing", async ({ page, request }) => {
+    const fixture = await createReviewEvidence(request);
+    const portrait = { width: 390, height: 844 };
+    const landscape = { width: 844, height: 390 };
+    await page.setViewportSize(portrait);
+    await page.clock.install();
+    await openReview(page, fixture.session.id);
+    await page.clock.fastForward(61_000);
+    await expectOverviewCrop(page, fixture.overview);
+    await page.getByTestId("button-approve").click();
+    const verdict = page.getByTestId("text-existing-verdict");
+    await expect(verdict).toContainText("Approved");
+    await expect(page.getByTestId(`card-review-entry-${fixture.entry.id}`)).toBeVisible();
+    const counter = page.getByTestId("text-review-entry-counter");
+    const counterBefore = await counter.textContent();
+    const verdictBefore = await verdict.textContent();
+
+    const canvas = page.getByTestId("canvas-review-thumbnail");
+    const readMainTransform = () => canvas.evaluate(element => ({
+      zoom: element.getAttribute("data-zoom"),
+      panX: element.getAttribute("data-pan-x"),
+      panY: element.getAttribute("data-pan-y"),
+    }));
+    const initialTransform = await readMainTransform();
+    await page.getByTestId("btn-review-zoom-in").click();
+    await expect.poll(async () => (await readMainTransform()).zoom).not.toBe(initialTransform.zoom);
+    await canvas.scrollIntoViewIfNeeded();
+    const bounds = (await canvas.boundingBox())!;
+    await page.mouse.move(bounds.x + 130, bounds.y + 130);
+    await page.mouse.down();
+    await page.mouse.move(bounds.x + 145, bounds.y + 135, { steps: 3 });
+    await page.mouse.up();
+    const mainBefore = await readMainTransform();
+    expect(Number(mainBefore.panX)).not.toBe(0);
+    expect(Number(mainBefore.panY)).not.toBe(0);
+
+    // A non-first photo catches a reset to the first thumbnail during resize.
+    const selected = fixture.expected[1];
+    const thumbnail = page.getByTestId(`button-review-linked-photo-${selected.id}`);
+    await thumbnail.focus();
+    await page.keyboard.press("Enter");
+    const dialog = page.getByTestId("dialog-review-linked-photo");
+    const preview = page.getByTestId("img-review-linked-preview");
+    await expect(dialog).toBeVisible();
+    await expect(preview).toHaveAttribute("src", selected.objectStorageKey);
+    await expect.poll(() => preview.evaluate((image: HTMLImageElement) => image.naturalWidth)).toBe(160);
+    await dialog.evaluate(element => Promise.all(
+      element.getAnimations({ subtree: true }).map(animation => animation.finished),
+    ));
+    const initialWidth = (await preview.boundingBox())!.width;
+    await page.getByTestId("button-review-linked-zoom-in").click();
+    await expect.poll(async () => (await preview.boundingBox())!.width).toBeGreaterThan(initialWidth);
+    const zoomedTransform = preview.locator("..");
+    await expect(zoomedTransform).toHaveAttribute("data-zoom", "1.5");
+
+    for (const viewport of [portrait, landscape, portrait]) {
+      await page.setViewportSize(viewport);
+      await expect(dialog).toBeVisible();
+      await expect(dialog).toHaveAttribute("role", "dialog");
+      await expect(dialog).toContainText(`Entry ${fixture.entry.id}`);
+      await expect(preview).toHaveAttribute("src", selected.objectStorageKey);
+      await expect(zoomedTransform).toHaveAttribute("data-zoom", "1.5");
+      // Visibility alone allows off-screen controls. Check full viewport bounds
+      // before any action that could scroll a clipped Close into view.
+      for (const control of [dialog, ...await dialog.getByRole("button", { name: "Close", exact: true }).all()]) {
+        await expect(control).toBeVisible();
+        await expect(control).toBeInViewport({ ratio: 1 });
+        await expect.poll(() => control.evaluate(element => {
+          const rect = element.getBoundingClientRect();
+          return rect.left >= 0 && rect.top >= 0 &&
+            rect.right <= window.innerWidth && rect.bottom <= window.innerHeight;
+        })).toBe(true);
+      }
+      const close = dialog.getByRole("button", { name: "Close", exact: true }).last();
+      await expect(close).toBeEnabled();
+      // Trial performs real hit-target checks without closing the preview.
+      await close.click({ trial: true });
+      expect(await dialog.evaluate(element => element.contains(document.activeElement))).toBe(true);
+    }
+
+    await page.keyboard.press("Escape");
+    await expect(dialog).toBeHidden();
+    await expect(thumbnail).toBeFocused();
+    await expect(page.getByTestId(`card-review-entry-${fixture.entry.id}`)).toBeVisible();
+    await expect(counter).toHaveText(counterBefore!);
+    await expect(verdict).toHaveText(verdictBefore!);
+    expect(await readMainTransform()).toEqual(mainBefore);
+    const persisted = await request.get(`/api/sessions/${fixture.session.id}/review-responses`);
+    expect(persisted.ok(), await persisted.text()).toBe(true);
+    expect(await persisted.json()).toEqual(expect.arrayContaining([
+      expect.objectContaining({ entryId: fixture.entry.id, verdict: "approved" }),
+    ]));
+  });
+
   test("R1 R2 exact linked evidence keeps overview and accessible independent previews", async ({ page, request }) => {
     const fixture = await createReviewEvidence(request);
     await page.clock.install();

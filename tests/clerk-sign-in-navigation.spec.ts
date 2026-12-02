@@ -2,6 +2,7 @@ import { expect, test, type Browser, type BrowserContext } from "@playwright/tes
 import { parsePublishableKey } from "@clerk/shared/keys";
 import { clerk as clerkTesting, setupClerkTestingToken } from "@clerk/testing/playwright";
 import { buildSignInPath, getReturnPathFromSearch } from "../shared/auth-routing";
+import { observeSignInFailure, type SignInStage } from "./helpers/browser-failure-diagnostics";
 
 async function signedOutContext(browser: Browser, baseURL: string): Promise<BrowserContext> {
   const frontendApiUrl = parsePublishableKey(
@@ -32,17 +33,23 @@ async function activateTestSession(page: import("@playwright/test").Page) {
   );
 }
 
-async function submitSignInForm(page: import("@playwright/test").Page) {
+async function submitSignInForm(
+  page: import("@playwright/test").Page,
+  stage: (value: SignInStage) => void,
+) {
   const emailAddress = process.env.E2E_CLERK_EMAIL;
   const password = process.env.E2E_CLERK_PASSWORD;
   if (!emailAddress || !password) {
     throw new Error("Browser fixture did not provide disposable Clerk sign-in details");
   }
+  stage("email");
   await page.getByLabel("Email address").fill(emailAddress);
   await page.getByRole("button", { name: "Continue", exact: true }).click();
+  stage("password");
   await page.getByLabel("Password", { exact: true }).fill(password);
   await page.getByRole("button", { name: "Continue", exact: true }).click();
 
+  stage("verification");
   const verificationCode = page.getByRole("textbox", { name: "Enter verification code" });
   if (await verificationCode.waitFor({ state: "visible", timeout: 12_000 }).then(() => true, () => false)) {
     // Clerk submits this challenge automatically after the sixth digit.
@@ -53,21 +60,25 @@ async function submitSignInForm(page: import("@playwright/test").Page) {
 test("signed-out Settings entry returns to protected Settings after form sign-in", async ({
   browser,
   baseURL,
-}) => {
+}, testInfo) => {
   test.setTimeout(90_000);
   if (!baseURL) throw new Error("Browser test requires an app origin");
   const context = await signedOutContext(browser, baseURL);
+  let diagnostics: ReturnType<typeof observeSignInFailure> | undefined;
   try {
     const page = await context.newPage();
+    diagnostics = observeSignInFailure(page, testInfo);
     await page.goto("/settings");
     await expect(page.getByTestId("button-login")).toBeVisible();
     await expect(page.getByTestId("text-settings-title")).toHaveCount(0);
+    diagnostics.stage("open-sign-in");
     await page.getByTestId("button-login").click();
     await expect(page).toHaveURL(/\/sign-in(?:\?|$)/);
     expect(new URL(page.url()).searchParams.get("redirect_url")).toBe("/settings");
     await expect(page.locator(".cl-signIn-root")).toBeVisible();
 
-    await submitSignInForm(page);
+    await submitSignInForm(page, diagnostics.stage);
+    diagnostics.stage("await-session");
     await page.waitForFunction(
       () => Boolean((window as typeof window & {
         Clerk?: { loaded?: boolean; session?: { id?: string } | null };
@@ -77,13 +88,21 @@ test("signed-out Settings entry returns to protected Settings after form sign-in
       undefined,
       { timeout: 30_000 },
     );
+    diagnostics.stage("await-settings");
     await expect(page).toHaveURL(new URL("/settings", baseURL).href, { timeout: 30_000 });
     await expect(page.getByTestId("text-settings-title")).toBeVisible();
+    diagnostics.stage("check-api");
     const response = await page.evaluate(async () =>
       (await fetch("/api/auth/user", { credentials: "same-origin" })).status,
     );
     expect(response).toBe(200);
+  } catch (error) {
+    await diagnostics?.capture().catch(() => {
+      console.warn("Safe sign-in failure diagnostics could not be saved");
+    });
+    throw error;
   } finally {
+    diagnostics?.stop();
     await context.close();
   }
 });

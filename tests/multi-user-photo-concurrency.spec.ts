@@ -7,6 +7,7 @@
  */
 import sharp from "sharp";
 import { observeUploadAttempts } from "./helpers/upload-attempts";
+import { retainUploadFailure } from "./helpers/browser-failure-diagnostics";
 import { traceMobileUploads } from "./mobile-upload-trace";
 import { clerk as clerkTesting, setupClerkTestingToken } from "@clerk/testing/playwright";
 import { parsePublishableKey } from "@clerk/shared/keys";
@@ -271,6 +272,11 @@ test("two collaborators overlap Mobile Flow uploads and preserve shared photo an
   request: ownerRequest,
   secondApprovedIdentity,
 }, testInfo) => {
+  // Two clients share one upload slot. Signing, PUT and local fallback have
+  // their own deadlines, and busy replies add a persisted retry wait. The
+  // default 10s action timeout must not truncate legitimate registration.
+  const registrationTimeoutMs = 90_000;
+  test.setTimeout(180_000);
   const observations: Record<string, unknown> = {
     scope: "isolated local browser run; no production writes or capacity claim",
     reproduction: [
@@ -414,7 +420,13 @@ test("two collaborators overlap Mobile Flow uploads and preserve shared photo an
     }
     const photoRegistrationPath = `/api/sessions/${session.id}/photos`;
     const registrationResponses = photoSpecs.map(({ page: clientPage }) =>
-      clientPage.waitForResponse(response => isResponseFor(response, photoRegistrationPath, "POST")));
+      clientPage.waitForResponse(
+        response => isResponseFor(response, photoRegistrationPath, "POST"),
+        { timeout: registrationTimeoutMs },
+      ));
+    // Attach rejection handlers immediately: capture/barrier assertions may
+    // fail before these waits are awaited. Still rethrow through Promise.all.
+    for (const response of registrationResponses) void response.catch(() => {});
     const captureActions = Promise.all(photoSpecs.map(async ({ page: clientPage, ...input }) =>
       captureMobilePhoto(clientPage, input)));
     await expect.poll(() => uploadActors.size, {
@@ -894,6 +906,9 @@ test("two collaborators overlap Mobile Flow uploads and preserve shared photo an
       contentType: "application/json",
     });
   } catch (error) {
+    await retainUploadFailure(testInfo, uploadEvidence, registrationTimeoutMs).catch(() => {
+      console.warn("Safe upload failure diagnostics could not be saved");
+    });
     observations.failure = error instanceof Error ? error.message : String(error);
     throw error;
   } finally {

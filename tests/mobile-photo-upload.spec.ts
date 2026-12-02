@@ -322,12 +322,13 @@ test.describe("Mobile Flow photo queue @mobile-photo-upload", () => {
     const session = await createSessionViaApi(request, `Upload cooldown guard ${Date.now()}`);
     cleanupIds.push(session.id);
     let allowRecovery = false;
-    const retryAfterSeconds = 3;
+    const retryAfterSeconds = 120;
     const attempts: number[] = [];
     const uploadStatuses: number[] = [];
     const registrations: string[] = [];
     await page.clock.install();
     await context.route("**/api/uploads/direct", async route => {
+      // Use the browser clock so advancing the persisted cooldown is observable.
       attempts.push(await page.evaluate(() => Date.now()));
       if (allowRecovery) return route.continue();
       await route.fulfill({
