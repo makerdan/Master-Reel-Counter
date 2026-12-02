@@ -19,6 +19,8 @@ import {
   getFailedQueuedEntries,
   clearLegacyQueueItems,
   initializeOfflineQueueIdentity,
+  isQueuedPhotoDiscardRequested,
+  trackQueuedPhotoConsumer,
   deferPhotoUpload,
   isPhotoWaiting,
 } from "@/lib/offlineQueue";
@@ -242,6 +244,7 @@ export function useNetworkStatus(currentUserId?: string, identityAliases: readon
       const photos = await getQueuedPhotos(undefined, currentUserId);
       for (const photo of photos) {
         if (currentUserRef.current !== currentUserId) break;
+        if (isQueuedPhotoDiscardRequested(photo.id)) continue;
         // Fast path: snapshot already shows this item as in-flight.
         if (photo.inFlight) continue;
         // Waiting out a busy/429 reply; the periodic sweep retries it later.
@@ -256,10 +259,15 @@ export function useNetworkStatus(currentUserId?: string, identityAliases: readon
           break;
         }
 
+        const releasePhotoConsumer = trackQueuedPhotoConsumer(photo.id);
         try {
           const claimedPhoto = (await getQueuedPhotos(photo.sessionId, currentUserId))
             .find(item => item.id === photo.id);
           if (!claimedPhoto) continue;
+          if (isQueuedPhotoDiscardRequested(photo.id)) {
+            await clearPhotoInFlight(photo.id, currentUserId);
+            continue;
+          }
           setIsSyncing(true);
           const registrationKey = await ensurePhotoRegistrationKey(claimedPhoto);
           let uploadedObjectPath = claimedPhoto.uploadedObjectPath;
@@ -301,6 +309,10 @@ export function useNetworkStatus(currentUserId?: string, identityAliases: readon
             await persistPhotoUploadedObjectPath(photo.id, uploadData.objectPath, currentUserId);
           }
           if (!uploadedObjectPath) throw new Error("Uploaded object path is unavailable");
+          if (isQueuedPhotoDiscardRequested(photo.id)) {
+            await clearPhotoInFlight(photo.id, currentUserId);
+            continue;
+          }
 
           const photoRes = await fetch(`/api/sessions/${photo.sessionId}/photos`, {
             method: "POST",
@@ -343,6 +355,8 @@ export function useNetworkStatus(currentUserId?: string, identityAliases: readon
           // True network failure — release claim and wait for next online event.
           await clearPhotoInFlight(photo.id, currentUserId);
           break;
+        } finally {
+          releasePhotoConsumer();
         }
       }
       if (currentUserRef.current === currentUserId) setQueueRecoveryError(false);

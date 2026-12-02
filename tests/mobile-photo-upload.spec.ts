@@ -322,6 +322,7 @@ test.describe("Mobile Flow photo queue @mobile-photo-upload", () => {
     const session = await createSessionViaApi(request, `Upload cooldown guard ${Date.now()}`);
     cleanupIds.push(session.id);
     let allowRecovery = false;
+    const retryAfterSeconds = 3;
     const attempts: number[] = [];
     const uploadStatuses: number[] = [];
     const registrations: string[] = [];
@@ -333,10 +334,10 @@ test.describe("Mobile Flow photo queue @mobile-photo-upload", () => {
         status: 429,
         contentType: "application/json",
         headers: {
-          "Retry-After": "120",
+          "Retry-After": String(retryAfterSeconds),
           "RateLimit-Limit": "30",
           "RateLimit-Remaining": "0",
-          "RateLimit-Reset": "120",
+          "RateLimit-Reset": String(retryAfterSeconds),
           "RateLimit-Policy": "30;w=900",
         },
         body: JSON.stringify({ message: "Too many requests, please try again later." }),
@@ -398,7 +399,7 @@ test.describe("Mobile Flow photo queue @mobile-photo-upload", () => {
     const waiting = await waitState();
     expect(waiting).toMatchObject({ id: before[0].id, inFlight: false });
     const deadline = waiting!.retryNotBefore as number;
-    expect(deadline).toBeGreaterThanOrEqual(attempts[0] + 120_000);
+    expect(deadline).toBeGreaterThanOrEqual(attempts[0] + retryAfterSeconds * 1_000);
     expect(uploadStatuses).toEqual([429]);
     await expect.poll(() => attempts.length, { timeout: 20_000 }).toBe(1);
     await expect(page.getByTestId("upload-waiting-status")).toBeVisible();
@@ -484,7 +485,7 @@ test.describe("Mobile Flow photo queue @mobile-photo-upload", () => {
     const observationPath = testInfo.outputPath("controlled-429-observation.json");
     await mkdir(dirname(observationPath), { recursive: true });
     await writeFile(observationPath, JSON.stringify({
-      injectedRetryAfterSeconds: 120,
+      injectedRetryAfterSeconds: retryAfterSeconds,
       retryNotBefore: deadline,
       attempts,
       uploadStatuses,
@@ -1906,7 +1907,7 @@ test.describe("Mobile Flow photo queue @mobile-photo-upload", () => {
       });
       await expect.poll(() => queuedPhotoCount(page)).toBe(1);
 
-      const discard = page.getByRole("button", { name: "Discard all queued photos", exact: true });
+      const discard = page.getByRole("button", { name: "Discard queued photos for this session", exact: true });
       await expect(discard).toBeVisible();
       await expect(discard).toHaveAttribute("data-testid", "button-discard-all-queued");
       expect((await discard.innerText()).trim()).toBe("");
@@ -1917,12 +1918,298 @@ test.describe("Mobile Flow photo queue @mobile-photo-upload", () => {
 
       await discard.click();
       const dialog = page.getByRole("alertdialog");
-      await expect(dialog.getByText("Discard all queued photos?", { exact: true })).toBeVisible();
+      await expect(dialog.getByText("Discard queued photos from this session?", { exact: true })).toBeVisible();
       await page.locator('[data-testid="button-discard-cancel"]').click();
       await expect(dialog).toBeHidden();
       expect(await queuedPhotoCount(page)).toBe(1);
       await expect(discard).toBeVisible();
     } finally {
+      await context.setOffline(false);
+    }
+  });
+
+  test("discards only the confirmed session and owner photos and preserves them after reload", async ({
+    page,
+    context,
+    request,
+    cleanupIds,
+  }) => {
+    const sessionA = await createSessionViaApi(request, `Discard scope A ${Date.now()}`);
+    const sessionB = await createSessionViaApi(request, `Discard scope B ${Date.now()}`);
+    cleanupIds.push(sessionA.id, sessionB.id);
+    await page.goto(`/session/${sessionA.id}`);
+    await enterMobileFlow(page);
+    await context.setOffline(true);
+    const jpeg = await sharp({
+      create: { width: 17, height: 11, channels: 3, background: { r: 32, g: 128, b: 224 } },
+    }).jpeg().toBuffer();
+
+    try {
+      await page.getByTestId("input-mobile-file").setInputFiles({
+        name: "discard-session-a.jpg",
+        mimeType: "image/jpeg",
+        buffer: jpeg,
+      });
+      await expect.poll(() => queuedPhotoCount(page)).toBe(1);
+      const sessionAItem = (await queuedPhotoSnapshot(page))
+        .find(item => item.sessionId === sessionA.id);
+      expect(sessionAItem?.userId).toBeTruthy();
+      if (!sessionAItem?.userId) throw new Error("The current queue owner was not persisted");
+
+      await seedQueuedPhoto(page, {
+        id: "discard-session-b-sentinel",
+        sessionId: sessionB.id,
+        owner: sessionAItem.userId,
+        registrationKey: "discard-session-b-registration",
+      });
+      await seedQueuedPhoto(page, {
+        id: "discard-foreign-owner-sentinel",
+        sessionId: sessionA.id,
+        owner: "another-account-sentinel",
+        registrationKey: "discard-foreign-registration",
+      });
+      const before = await queuedPhotoSnapshot(page);
+      expect(before).toHaveLength(3);
+
+      await page.getByTestId("button-discard-all-queued").click();
+      const dialog = page.getByRole("alertdialog");
+      await expect(dialog.getByText("Discard queued photos from this session?", { exact: true })).toBeVisible();
+      await expect(dialog.getByText(/permanently delete 1 queued photo from this session/)).toBeVisible();
+      await page.getByTestId("button-discard-confirm").click();
+      await expect(dialog).toBeHidden();
+
+      const retainedBefore = before.filter(item => item.id !== sessionAItem.id)
+        .sort((a, b) => a.id.localeCompare(b.id));
+      const afterDiscard = (await queuedPhotoSnapshot(page))
+        .sort((a, b) => a.id.localeCompare(b.id));
+      expect(afterDiscard).toEqual(retainedBefore);
+
+      await context.route("**/api/uploads/direct", route => route.abort());
+      await context.setOffline(false);
+      await page.reload();
+      await enterMobileFlow(page);
+      await expect(page.getByTestId("button-discard-all-queued")).toHaveCount(0);
+      expect((await queuedPhotoSnapshot(page)).sort((a, b) => a.id.localeCompare(b.id)))
+        .toEqual(retainedBefore);
+    } finally {
+      await context.setOffline(false);
+    }
+  });
+
+  test("keeps failed discard visible and retryable until IndexedDB deletion succeeds", async ({
+    page,
+    context,
+    request,
+    cleanupIds,
+  }) => {
+    const session = await createSessionViaApi(request, `Discard cleanup retry ${Date.now()}`);
+    cleanupIds.push(session.id);
+    await page.goto(`/session/${session.id}`);
+    await enterMobileFlow(page);
+    await context.setOffline(true);
+    const jpeg = await sharp({
+      create: { width: 19, height: 13, channels: 3, background: { r: 220, g: 96, b: 44 } },
+    }).jpeg().toBuffer();
+
+    try {
+      await page.getByTestId("input-mobile-file").setInputFiles({
+        name: "discard-retry.jpg",
+        mimeType: "image/jpeg",
+        buffer: jpeg,
+      });
+      await expect.poll(() => queuedPhotoCount(page)).toBe(1);
+      const before = await queuedPhotoSnapshot(page);
+
+      await page.evaluate(() => {
+        const target = window as any;
+        if (!target.__photoQueueAbortHookInstalled) {
+          const prototype = IDBDatabase.prototype as any;
+          const originalTransaction = prototype.transaction;
+          prototype.transaction = function(
+            storeNames: string | string[],
+            mode?: IDBTransactionMode,
+            options?: IDBTransactionOptions,
+          ) {
+            const transaction = originalTransaction.call(this, storeNames, mode, options) as IDBTransaction;
+            const names = typeof storeNames === "string" ? [storeNames] : Array.from(storeNames);
+            if (
+              target.__abortNextPhotoQueueWrite
+              && mode === "readwrite"
+              && names.includes("photo-queue")
+            ) {
+              target.__abortNextPhotoQueueWrite = false;
+              queueMicrotask(() => {
+                try { transaction.abort(); } catch {}
+              });
+            }
+            return transaction;
+          };
+          target.__photoQueueAbortHookInstalled = true;
+        }
+        target.__abortNextPhotoQueueWrite = true;
+      });
+
+      await page.getByTestId("button-discard-all-queued").click();
+      const dialog = page.getByRole("alertdialog");
+      await page.getByTestId("button-discard-confirm").click();
+      await expect(dialog.getByTestId("text-discard-error")).toBeVisible();
+      await expect(dialog.getByTestId("button-discard-confirm")).toBeEnabled();
+      await expect.poll(() => queuedPhotoCount(page)).toBe(1);
+      expect(await queuedPhotoSnapshot(page)).toEqual(before);
+      await expect(page.getByTestId("button-discard-all-queued")).toBeVisible();
+
+      await dialog.getByTestId("button-discard-confirm").click();
+      await expect(dialog).toBeHidden();
+      await expect.poll(() => queuedPhotoCount(page)).toBe(0);
+      await context.setOffline(false);
+      await page.reload();
+      await enterMobileFlow(page);
+      expect(await queuedPhotoSnapshot(page)).toEqual([]);
+      await expect(page.getByTestId("button-discard-all-queued")).toHaveCount(0);
+    } finally {
+      await context.setOffline(false);
+    }
+  });
+
+  test("does not discard a capture still preparing across the confirmation snapshot", async ({
+    page,
+    context,
+    request,
+    cleanupIds,
+  }) => {
+    const session = await createSessionViaApi(request, `Discard snapshot race ${Date.now()}`);
+    cleanupIds.push(session.id);
+    await page.addInitScript(() => {
+      const target = window as any;
+      const originalCreateImageBitmap = target.createImageBitmap.bind(window);
+      target.__holdNextMobilePreparation = false;
+      target.createImageBitmap = async (...args: unknown[]) => {
+        if (target.__holdNextMobilePreparation) {
+          target.__holdNextMobilePreparation = false;
+          target.__mobilePreparationStarted = true;
+          await new Promise<void>(resolve => {
+            target.__releaseMobilePreparation = resolve;
+          });
+        }
+        return originalCreateImageBitmap(...args);
+      };
+    });
+    await page.goto(`/session/${session.id}`);
+    await enterMobileFlow(page);
+    await context.setOffline(true);
+    const firstJpeg = await sharp({
+      create: { width: 15, height: 9, channels: 3, background: { r: 20, g: 160, b: 90 } },
+    }).jpeg().toBuffer();
+    const secondJpeg = await sharp({
+      create: { width: 21, height: 15, channels: 3, background: { r: 88, g: 48, b: 200 } },
+    }).jpeg().toBuffer();
+
+    try {
+      await page.getByTestId("input-mobile-file").setInputFiles({
+        name: "snapshot-original.jpg",
+        mimeType: "image/jpeg",
+        buffer: firstJpeg,
+      });
+      await expect.poll(() => queuedPhotoCount(page)).toBe(1);
+      const original = (await queuedPhotoSnapshot(page))[0];
+
+      await page.getByTestId("button-discard-all-queued").click();
+      const dialog = page.getByRole("alertdialog");
+      await expect(dialog.getByText(/permanently delete 1 queued photo from this session/)).toBeVisible();
+      await page.evaluate(() => { (window as any).__holdNextMobilePreparation = true; });
+      await page.getByTestId("input-mobile-file").setInputFiles({
+        name: "snapshot-later.jpg",
+        mimeType: "image/jpeg",
+        buffer: secondJpeg,
+      });
+      await expect.poll(() => page.evaluate(() =>
+        Boolean((window as any).__mobilePreparationStarted))).toBe(true);
+      await expect(dialog.getByText(/permanently delete 1 queued photo from this session/)).toBeVisible();
+
+      await dialog.getByTestId("button-discard-confirm").click();
+      await expect(dialog).toBeHidden();
+      await expect.poll(() => queuedPhotoCount(page)).toBe(0);
+      expect(await queuedPhotoSnapshot(page)).toEqual([]);
+
+      await page.evaluate(() => (window as any).__releaseMobilePreparation?.());
+      await expect.poll(() => queuedPhotoCount(page)).toBe(1);
+      const retained = await queuedPhotoSnapshot(page);
+      expect(retained).toHaveLength(1);
+      expect(retained[0].id).not.toBe(original.id);
+      expect(retained[0].sessionId).toBe(session.id);
+
+      await context.route("**/api/uploads/direct", route => route.abort());
+      await context.setOffline(false);
+      await page.reload();
+      await enterMobileFlow(page);
+      expect(await queuedPhotoSnapshot(page)).toEqual(retained);
+    } finally {
+      await page.evaluate(() => (window as any).__releaseMobilePreparation?.()).catch(() => {});
+      await context.setOffline(false);
+    }
+  });
+
+  test("stops an active local upload before it can register a discarded photo", async ({
+    page,
+    context,
+    request,
+    cleanupIds,
+  }) => {
+    const session = await createSessionViaApi(request, `Discard active upload ${Date.now()}`);
+    cleanupIds.push(session.id);
+    let releaseUpload!: () => void;
+    let signalUploadStarted!: () => void;
+    const uploadGate = new Promise<void>(resolve => { releaseUpload = resolve; });
+    const uploadStarted = new Promise<void>(resolve => { signalUploadStarted = resolve; });
+    let registrations = 0;
+    await context.route("**/api/uploads/direct", async route => {
+      signalUploadStarted();
+      await uploadGate;
+      try {
+        await route.fulfill({
+          status: 200,
+          contentType: "application/json",
+          body: JSON.stringify({ objectPath: "discarded-upload-test-object" }),
+        });
+      } catch {
+        // The browser should cancel this local upload when discard is confirmed.
+      }
+    });
+    context.on("request", outgoing => {
+      if (
+        outgoing.method() === "POST"
+        && new URL(outgoing.url()).pathname === `/api/sessions/${session.id}/photos`
+      ) {
+        registrations++;
+      }
+    });
+
+    await page.goto(`/session/${session.id}`);
+    await enterMobileFlow(page);
+    const jpeg = await sharp({
+      create: { width: 17, height: 13, channels: 3, background: { r: 32, g: 112, b: 196 } },
+    }).jpeg().toBuffer();
+    try {
+      await page.getByTestId("input-mobile-file").setInputFiles({
+        name: "active-discard.jpg",
+        mimeType: "image/jpeg",
+        buffer: jpeg,
+      });
+      await expect.poll(() => queuedPhotoCount(page)).toBe(1);
+      await uploadStarted;
+      await page.getByTestId("button-discard-all-queued").click();
+      const dialog = page.getByRole("alertdialog");
+      await dialog.getByTestId("button-discard-confirm").click();
+      await expect(dialog).toBeHidden();
+      await expect.poll(() => queuedPhotoCount(page)).toBe(0);
+
+      releaseUpload();
+      await expect.poll(() => registrations).toBe(0);
+      const photos = await request.get(`/api/sessions/${session.id}/photos`);
+      expect(photos.ok()).toBe(true);
+      expect(await photos.json()).toHaveLength(0);
+    } finally {
+      releaseUpload();
       await context.setOffline(false);
     }
   });

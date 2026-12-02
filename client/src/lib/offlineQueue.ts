@@ -6,6 +6,51 @@ const PHOTO_COOLDOWN_STORE = "photo-upload-cooldowns";
 
 const QUEUE_CHANGE_EVENT = "offline-queue-change";
 
+const photosBeingDiscarded = new Set<string>();
+const discardedPhotosWithActiveConsumers = new Set<string>();
+const activePhotoConsumerCounts = new Map<string, number>();
+
+export function beginQueuedPhotoDiscard(ids: readonly string[]): void {
+  for (const id of ids) photosBeingDiscarded.add(id);
+}
+
+export function completeQueuedPhotoDiscard(ids: readonly string[]): void {
+  for (const id of ids) {
+    photosBeingDiscarded.delete(id);
+    if ((activePhotoConsumerCounts.get(id) ?? 0) > 0) {
+      discardedPhotosWithActiveConsumers.add(id);
+    }
+  }
+}
+
+export function cancelQueuedPhotoDiscard(ids: readonly string[]): void {
+  for (const id of ids) {
+    photosBeingDiscarded.delete(id);
+    discardedPhotosWithActiveConsumers.delete(id);
+  }
+}
+
+export function isQueuedPhotoDiscardRequested(id: string): boolean {
+  return photosBeingDiscarded.has(id) || discardedPhotosWithActiveConsumers.has(id);
+}
+
+/** Keeps a successful discard fence alive until this local queue consumer exits. */
+export function trackQueuedPhotoConsumer(id: string): () => void {
+  activePhotoConsumerCounts.set(id, (activePhotoConsumerCounts.get(id) ?? 0) + 1);
+  let released = false;
+  return () => {
+    if (released) return;
+    released = true;
+    const remaining = (activePhotoConsumerCounts.get(id) ?? 1) - 1;
+    if (remaining > 0) {
+      activePhotoConsumerCounts.set(id, remaining);
+      return;
+    }
+    activePhotoConsumerCounts.delete(id);
+    discardedPhotosWithActiveConsumers.delete(id);
+  };
+}
+
 function notifyQueueChange() {
   window.dispatchEvent(new Event(QUEUE_CHANGE_EVENT));
 }
@@ -186,6 +231,48 @@ export async function clearQueue(sessionId?: number, userId?: string): Promise<v
     tx.objectStore(PHOTO_STORE).clear();
     tx.oncomplete = () => { resolve(); notifyQueueChange(); };
     tx.onerror = () => reject(tx.error);
+  });
+}
+
+/**
+ * Atomically deletes only the requested photo IDs that still belong to the
+ * expected session and authenticated owner.
+ */
+export async function clearQueuedPhotos(
+  ids: readonly string[],
+  sessionId: number,
+  userId: string,
+): Promise<void> {
+  if (!userId) {
+    throw new Error("Cannot discard queued photos without an authenticated application identity");
+  }
+  const uniqueIds = Array.from(new Set(ids));
+  if (uniqueIds.length === 0) return;
+
+  const db = await openDB();
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction(PHOTO_STORE, "readwrite");
+    const store = tx.objectStore(PHOTO_STORE);
+    let scopeMismatch = false;
+    for (const id of uniqueIds) {
+      const request = store.get(id);
+      request.onsuccess = () => {
+        const item = request.result as QueuedPhoto | undefined;
+        if (item && item.sessionId === sessionId && item.userId === userId) {
+          store.delete(id);
+        } else if (item) {
+          scopeMismatch = true;
+          tx.abort();
+        }
+      };
+    }
+    tx.oncomplete = () => { resolve(); notifyQueueChange(); };
+    tx.onerror = () => {};
+    tx.onabort = () => reject(
+      scopeMismatch
+        ? new Error("A queued photo no longer matches the confirmed session and owner")
+        : tx.error ?? new Error("Could not discard queued photos"),
+    );
   });
 }
 

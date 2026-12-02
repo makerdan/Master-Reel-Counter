@@ -29,7 +29,11 @@ import {
   removeFromQueue,
   getQueuedPhotos,
   getPhotoUploadCooldown,
-  clearAllQueuedPhotos,
+  clearQueuedPhotos,
+  beginQueuedPhotoDiscard,
+  completeQueuedPhotoDiscard,
+  cancelQueuedPhotoDiscard,
+  isQueuedPhotoDiscardRequested,
   claimPhotoInFlight,
   clearPhotoInFlight,
   ensurePhotoRegistrationKey,
@@ -79,6 +83,12 @@ type UploadQueueItem = {
   retries: number;
   waitUntil?: number;
   uploadedObjectPath?: string;
+};
+
+type DiscardSnapshot = {
+  ids: string[];
+  sessionId: number;
+  identityId: string;
 };
 
 type MobileCaptureLocation = {
@@ -266,12 +276,18 @@ function MobileCaptureView({ sessionId, photos, initialAisle, initialSection, de
   const [showQuickEntry, setShowQuickEntry] = useState(false);
   const [uploadQueue, setUploadQueue] = useState<UploadQueueItem[]>([]);
   const [showDiscardDialog, setShowDiscardDialog] = useState(false);
+  const [discardSnapshot, setDiscardSnapshot] = useState<DiscardSnapshot | null>(null);
+  const [isDiscarding, setIsDiscarding] = useState(false);
+  const [discardError, setDiscardError] = useState<string | null>(null);
   const processingRef = useRef(false);
   const mountedRef = useRef(true);
   const blobUrlsRef = useRef<Set<string>>(new Set());
   const retryTimersRef = useRef<Map<string, ReturnType<typeof setTimeout>>>(new Map());
   const activeUploadAbortRef = useRef<AbortController | null>(null);
+  const activeUploadQueueIdRef = useRef<string | null>(null);
+  const activeUploadPromiseRef = useRef<Promise<void> | null>(null);
   const activeIdentityRef = useRef(identityId);
+  const discardingIdsRef = useRef<Set<string>>(new Set());
   const discardedIdsRef = useRef<Set<string>>(new Set());
   const [isOnline, setIsOnline] = useState(navigator.onLine);
   const [clockNow, setClockNow] = useState(Date.now());
@@ -448,7 +464,9 @@ function MobileCaptureView({ sessionId, photos, initialAisle, initialSection, de
       for (const r of restored) blobUrlsRef.current.add(r.blobUrl);
       setUploadQueue(prev => {
         const existingIds = new Set(prev.map(q => q.queueId));
-        return [...prev, ...restored.filter(r => !existingIds.has(r.queueId))];
+        return [...prev, ...restored.filter(r =>
+          !existingIds.has(r.queueId) && !discardedIdsRef.current.has(r.queueId),
+        )];
       });
     }).catch(err => {
       if (cancelled) return;
@@ -462,6 +480,7 @@ function MobileCaptureView({ sessionId, photos, initialAisle, initialSection, de
     getQueuedPhotos(sessionId, identityId).then(items => {
       const persistedById = new Map(items.map(item => [item.id, item]));
       setUploadQueue(prev => prev.flatMap(item => {
+        if (discardedIdsRef.current.has(item.queueId)) return [];
         if (item.status === "terminal") return [item];
         const persisted = persistedById.get(item.queueId);
         if (!persisted) {
@@ -513,14 +532,20 @@ function MobileCaptureView({ sessionId, photos, initialAisle, initialSection, de
     if (!isOnline || processingRef.current) return;
     const nextItem = uploadQueue.find(q => q.status === "pending");
     if (!nextItem) return;
+    if (
+      isQueuedPhotoDiscardRequested(nextItem.queueId)
+      || discardingIdsRef.current.has(nextItem.queueId)
+      || discardedIdsRef.current.has(nextItem.queueId)
+    ) return;
     processingRef.current = true;
+    activeUploadQueueIdRef.current = nextItem.queueId;
     setUploadQueue(prev =>
       prev.map(q =>
         q.queueId === nextItem.queueId ? { ...q, status: "uploading" as const } : q,
       ),
     );
 
-    (async () => {
+    const uploadTask = (async () => {
       const uploadIdentity = identityId;
       const abortController = new AbortController();
       activeUploadAbortRef.current = abortController;
@@ -591,7 +616,12 @@ function MobileCaptureView({ sessionId, photos, initialAisle, initialSection, de
         if (!uploadedObjectPath) throw new Error("Uploaded object path is unavailable");
         assertIdentityUnchanged();
 
-        if (discardedIdsRef.current.has(nextItem.queueId)) {
+        if (
+          isQueuedPhotoDiscardRequested(nextItem.queueId)
+          || discardingIdsRef.current.has(nextItem.queueId)
+          || discardedIdsRef.current.has(nextItem.queueId)
+        ) {
+          await clearPhotoInFlight(nextItem.queueId, uploadIdentity).catch(() => {});
           processingRef.current = false;
           return;
         }
@@ -616,11 +646,6 @@ function MobileCaptureView({ sessionId, photos, initialAisle, initialSection, de
         const res = await apiRequest("POST", `/api/sessions/${sessionId}/photos`, photoPayload, { signal: abortController.signal });
         const savedPhoto = await res.json();
         assertIdentityUnchanged();
-
-        if (discardedIdsRef.current.has(nextItem.queueId)) {
-          processingRef.current = false;
-          return;
-        }
 
         // A recovered capture must not acquire another pin's review callback.
         // Reopening an interrupted review is a separate recovery workflow.
@@ -697,7 +722,11 @@ function MobileCaptureView({ sessionId, photos, initialAisle, initialSection, de
           } catch {
             await clearPhotoInFlight(nextItem.queueId, uploadIdentity).catch(() => {});
           }
-          if (mountedRef.current && !discardedIdsRef.current.has(nextItem.queueId)) {
+          if (
+            mountedRef.current
+            && !discardingIdsRef.current.has(nextItem.queueId)
+            && !discardedIdsRef.current.has(nextItem.queueId)
+          ) {
             scheduleWaitingRetry(nextItem.queueId, waitUntil);
           }
           return;
@@ -731,9 +760,19 @@ function MobileCaptureView({ sessionId, photos, initialAisle, initialSection, de
         if (activeUploadAbortRef.current === abortController) {
           activeUploadAbortRef.current = null;
         }
+        if (activeUploadQueueIdRef.current === nextItem.queueId) {
+          activeUploadQueueIdRef.current = null;
+        }
         processingRef.current = false;
       }
     })();
+    activeUploadPromiseRef.current = uploadTask;
+    const clearActivePromise = () => {
+      if (activeUploadPromiseRef.current === uploadTask) {
+        activeUploadPromiseRef.current = null;
+      }
+    };
+    void uploadTask.then(clearActivePromise, clearActivePromise);
   }, [uploadQueue, sessionId, identityId, toast, isOnline, scheduleWaitingRetry, detailFlagContext]);
 
   const retryUpload = useCallback((queueId: string) => {
@@ -762,23 +801,74 @@ function MobileCaptureView({ sessionId, photos, initialAisle, initialSection, de
     });
   }, [toast]);
 
-  const handleDiscardAll = useCallback(() => {
-    activeUploadAbortRef.current?.abort();
-    activeUploadAbortRef.current = null;
-    for (const [, timer] of retryTimersRef.current) {
-      clearTimeout(timer);
+  const openDiscardDialog = useCallback(() => {
+    const ids = Array.from(new Set(uploadQueue.map(item => item.queueId)));
+    if (ids.length === 0 || !identityId) return;
+    setDiscardSnapshot({ ids, sessionId, identityId });
+    setDiscardError(null);
+    setShowDiscardDialog(true);
+  }, [identityId, sessionId, uploadQueue]);
+
+  const handleDiscardAll = useCallback(async () => {
+    const snapshot = discardSnapshot;
+    if (!snapshot || snapshot.ids.length === 0) return;
+    if (snapshot.sessionId !== sessionId || snapshot.identityId !== identityId) {
+      setDiscardError("Your session or account changed. Close this dialog and reopen it before discarding photos.");
+      return;
     }
-    retryTimersRef.current.clear();
-    setUploadQueue(prev => {
-      for (const item of prev) {
-        discardedIdsRef.current.add(item.queueId);
-        URL.revokeObjectURL(item.blobUrl);
-        blobUrlsRef.current.delete(item.blobUrl);
+
+    setIsDiscarding(true);
+    setDiscardError(null);
+    beginQueuedPhotoDiscard(snapshot.ids);
+    for (const id of snapshot.ids) discardingIdsRef.current.add(id);
+    if (activeUploadQueueIdRef.current && snapshot.ids.includes(activeUploadQueueIdRef.current)) {
+      activeUploadAbortRef.current?.abort();
+      await activeUploadPromiseRef.current?.catch(() => {});
+    }
+
+    try {
+      await clearQueuedPhotos(snapshot.ids, snapshot.sessionId, snapshot.identityId);
+      completeQueuedPhotoDiscard(snapshot.ids);
+      for (const id of snapshot.ids) {
+        discardingIdsRef.current.delete(id);
+        discardedIdsRef.current.add(id);
       }
-      return [];
-    });
-    clearAllQueuedPhotos(identityId).catch(() => {});
-  }, [identityId]);
+      for (const id of snapshot.ids) {
+        const timer = retryTimersRef.current.get(id);
+        if (timer !== undefined) {
+          clearTimeout(timer);
+          retryTimersRef.current.delete(id);
+        }
+      }
+      setUploadQueue(prev => {
+        for (const item of prev) {
+          if (!snapshot.ids.includes(item.queueId)) continue;
+          URL.revokeObjectURL(item.blobUrl);
+          blobUrlsRef.current.delete(item.blobUrl);
+        }
+        return prev.filter(item => !snapshot.ids.includes(item.queueId));
+      });
+      void queryClient.invalidateQueries({
+        queryKey: ["/api/sessions", snapshot.sessionId.toString(), "photos"],
+      });
+      setShowDiscardDialog(false);
+      setDiscardSnapshot(null);
+      toast({ title: `Discarded ${snapshot.ids.length} queued photo${snapshot.ids.length === 1 ? "" : "s"}` });
+    } catch {
+      cancelQueuedPhotoDiscard(snapshot.ids);
+      for (const id of snapshot.ids) discardingIdsRef.current.delete(id);
+      setUploadQueue(prev => prev.map(item =>
+        snapshot.ids.includes(item.queueId) && item.status === "uploading"
+          ? { ...item, status: "pending" as const }
+          : item,
+      ));
+      const message = "Could not discard these photos. They are still queued; try again or cancel to keep them.";
+      setDiscardError(message);
+      toast({ title: "Could not discard queued photos", variant: "destructive" });
+    } finally {
+      setIsDiscarding(false);
+    }
+  }, [discardSnapshot, identityId, sessionId, toast]);
 
   const getNextReceivingSection = useCallback(() => {
     const allReceivingPhotos = [
@@ -1335,9 +1425,9 @@ function MobileCaptureView({ sessionId, photos, initialAisle, initialSection, de
             variant="destructive"
             size="icon"
             className="h-11 w-11 min-h-11 min-w-11 rounded-full shadow-lg opacity-90 hover:opacity-100"
-            onClick={() => setShowDiscardDialog(true)}
-            aria-label="Discard all queued photos"
-            title="Discard all queued photos"
+            onClick={openDiscardDialog}
+            aria-label="Discard queued photos for this session"
+            title="Discard queued photos for this session"
             data-testid="button-discard-all-queued"
           >
             <Trash2 className="h-5 w-5" aria-hidden="true" />
@@ -1345,25 +1435,41 @@ function MobileCaptureView({ sessionId, photos, initialAisle, initialSection, de
         </div>
       )}
 
-      <AlertDialog open={showDiscardDialog} onOpenChange={setShowDiscardDialog}>
+      <AlertDialog
+        open={showDiscardDialog}
+        onOpenChange={open => {
+          if (!open && isDiscarding) return;
+          setShowDiscardDialog(open);
+          if (!open) {
+            setDiscardSnapshot(null);
+            setDiscardError(null);
+          }
+        }}
+      >
         <AlertDialogContent>
           <AlertDialogHeader>
-            <AlertDialogTitle>Discard all queued photos?</AlertDialogTitle>
+            <AlertDialogTitle>Discard queued photos from this session?</AlertDialogTitle>
             <AlertDialogDescription>
-              This will permanently delete all {uploadQueue.length} queued photo{uploadQueue.length !== 1 ? "s" : ""} — including any that are uploading, waiting to retry, or have failed. This cannot be undone.
+              This will permanently delete {discardSnapshot?.ids.length ?? 0} queued photo{discardSnapshot?.ids.length === 1 ? "" : "s"} from this session, including any that are uploading, waiting to retry, or have failed. Captures still preparing and captures added after this confirmation opens are not included. Photos already registered are not deleted.
             </AlertDialogDescription>
+            {discardError && (
+              <p className="text-sm text-destructive" role="alert" data-testid="text-discard-error">
+                {discardError}
+              </p>
+            )}
           </AlertDialogHeader>
           <AlertDialogFooter>
-            <AlertDialogCancel data-testid="button-discard-cancel">Cancel</AlertDialogCancel>
+            <AlertDialogCancel data-testid="button-discard-cancel" disabled={isDiscarding}>Cancel</AlertDialogCancel>
             <AlertDialogAction
               className="bg-destructive text-destructive-foreground hover:bg-destructive/90"
-              onClick={() => {
-                handleDiscardAll();
-                setShowDiscardDialog(false);
+              disabled={isDiscarding || !discardSnapshot?.ids.length}
+              onClick={event => {
+                event.preventDefault();
+                void handleDiscardAll();
               }}
               data-testid="button-discard-confirm"
             >
-              Discard all
+              {isDiscarding ? "Discarding…" : "Discard selected"}
             </AlertDialogAction>
           </AlertDialogFooter>
         </AlertDialogContent>
