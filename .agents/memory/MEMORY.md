@@ -95,6 +95,7 @@
 - [Photo upload busy waits](photo-upload-busy-waits.md) — two upload consumers race for the single image slot; count accepted uploads, treat 503/429 as persisted waits.
 - [Synthetic touch event fidelity](synthetic-touch-event-fidelity.md) — dispatched touch events do not populate changedTouches automatically; preserve the real event shape.
 - [Radix multiple dialog triggers](radix-multiple-dialog-triggers.md) — shared thumbnail dialogs need explicit focus return to the opened trigger, not the last mounted control.
+- [Radix menu-to-dialog transitions](radix-menu-dialog-transitions.md) — open a modal after the dropdown releases focus/body locks, or closing it can leave the page unclickable.
 - [Browser upload side-effect counts](browser-upload-side-effect-counts.md) — correlate each retry with its capture and response; late busy-body cancellation does not imply another request.
 - [Isolated browser evidence](isolated-browser-evidence.md) — guarded browser reporters can omit both stdout and attachments; retain identity-safe test-owned artifacts outside next-run cleanup.
 - [Large production downloads can 5xx at the edge](autoscale-large-download-5xx.md) — app logs 200 but endpoint metrics show 5xx for ~30 MB fixed-length responses; check metrics first.

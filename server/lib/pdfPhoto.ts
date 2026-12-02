@@ -21,6 +21,7 @@ export type PdfPhotoSource = (signal: AbortSignal) => Readable | Promise<Readabl
 export async function readPdfPhoto(
   open: PdfPhotoSource,
   timeoutMs = PDF_PHOTO_READ_TIMEOUT_MS,
+  signal?: AbortSignal,
 ): Promise<Buffer> {
   const controller = new AbortController();
   let stream: Readable | undefined;
@@ -32,6 +33,7 @@ export async function readPdfPhoto(
       if (settled) return;
       settled = true;
       clearTimeout(timer);
+      signal?.removeEventListener("abort", onAbort);
       stream?.removeListener("data", onData);
       stream?.removeListener("end", onEnd);
       // Keep the error handler until close: cancelling a web body can emit a
@@ -40,6 +42,7 @@ export async function readPdfPhoto(
       controller.abort();
       if (error) reject(error);
       else resolve(Buffer.concat(chunks));
+      chunks.length = 0;
     };
     const onData = (chunk: Buffer) => {
       bytes += chunk.length;
@@ -53,7 +56,13 @@ export async function readPdfPhoto(
       stream?.removeListener("error", onError);
     };
     const timer = setTimeout(() => finish(new Error("Photo read timed out")), timeoutMs);
-    Promise.resolve().then(() => open(controller.signal)).then(opened => {
+    const onAbort = () => finish(new Error("PDF export cancelled"));
+    signal?.addEventListener("abort", onAbort, { once: true });
+    if (signal?.aborted) { onAbort(); return; }
+    Promise.resolve().then(() => {
+      controller.signal.throwIfAborted();
+      return open(controller.signal);
+    }).then(opened => {
       if (settled) {
         opened.on("error", () => {});
         opened.destroy();
@@ -73,14 +82,18 @@ export async function loadPdfPhoto(
   quality: "standard" | "full",
   cloud: PdfPhotoSource,
   local: PdfPhotoSource,
+  signal?: AbortSignal,
 ) {
   try {
+    signal?.throwIfAborted();
     let raw: Buffer;
     try {
-      raw = await readPdfPhoto(cloud);
+      raw = await readPdfPhoto(cloud, undefined, signal);
     } catch {
-      raw = await readPdfPhoto(local);
+      signal?.throwIfAborted();
+      raw = await readPdfPhoto(local, undefined, signal);
     }
+    signal?.throwIfAborted();
     // Normalize to a PDFKit-supported encoding even for legacy WebP uploads.
     let image = sharp(raw).rotate();
     if (quality === "standard") {
@@ -90,9 +103,20 @@ export async function loadPdfPhoto(
     }
     const rotation = (photo.rotation ?? 0) % 360;
     if (rotation) image = image.rotate(rotation);
-    const { data, info } = await image.timeout({ seconds: 10 }).toBuffer({ resolveWithObject: true });
-    return { photo, buffer: data, imgW: info.width, imgH: info.height, origW: info.width, origH: info.height };
+    // Sharp's buffer conversion is native work; destroy the stream without
+    // emitting an unhandled error, and fence the result after it settles.
+    const onAbort = () => { image.destroy(); };
+    signal?.addEventListener("abort", onAbort, { once: true });
+    try {
+      signal?.throwIfAborted();
+      const { data, info } = await image.timeout({ seconds: 10 }).toBuffer({ resolveWithObject: true });
+      signal?.throwIfAborted();
+      return { photo, buffer: data, imgW: info.width, imgH: info.height, origW: info.width, origH: info.height };
+    } finally {
+      signal?.removeEventListener("abort", onAbort);
+    }
   } catch {
+    signal?.throwIfAborted();
     throw new PdfPhotoError(photo.id);
   }
 }

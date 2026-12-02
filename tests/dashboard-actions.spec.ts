@@ -1,4 +1,10 @@
 import { test, expect, createSessionViaApi } from "./fixtures";
+import { checkPdfCancelReopen } from "./pdf-cancellation-helpers";
+
+test("Dashboard PDF cancellation fences late starts and progress after reopening", async ({ page, request }) => {
+  const session = await createSessionViaApi(request, `Cancel PDF dashboard ${Date.now()}`);
+  await checkPdfCancelReopen(page, session.id, "dashboard");
+});
 
 test.describe("dashboard session actions", () => {
   test("shows session validation beside fields but keeps service failures generic", async ({

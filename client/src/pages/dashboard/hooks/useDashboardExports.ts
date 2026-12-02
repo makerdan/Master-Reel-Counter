@@ -5,6 +5,8 @@ import { getPdfExportFailure } from "@shared/pdf-export-errors";
 import { buildExportFilename } from "@/pages/session/utils";
 import type { SessionWithStats } from "../types";
 import { createDashboardExportRetryAction } from "../components/DashboardExportRetryAction";
+import { useAuth } from "@/hooks/use-auth";
+import { usePdfExportLifecycle, type PdfExportAttempt } from "@/hooks/use-pdf-export-lifecycle";
 
 type ExportSettings = {
   companyName?: string | null;
@@ -18,6 +20,8 @@ type PdfPollResult = Blob | null | "job_missing" | PdfPollFailure;
 
 export function useDashboardExports(userSettings?: ExportSettings) {
   const { toast } = useToast();
+  const { identityId } = useAuth();
+  const pdfLifecycle = usePdfExportLifecycle(identityId);
   const [pdfQualityOpen, setPdfQualityOpen] = useState(false);
   const [pdfQualityChoice, setPdfQualityChoice] = useState<"full" | "standard">(
     () => (localStorage.getItem(PDF_EXPORT_QUALITY_KEY) as "full" | "standard") ?? "full",
@@ -31,16 +35,20 @@ export function useDashboardExports(userSettings?: ExportSettings) {
   const pdfPollAbortRef = useRef<AbortController | null>(null);
 
   const abortPdfFetches = () => {
+    pdfLifecycle.cancel();
     fullJobRef.current = null;
     stdJobRef.current = null;
     pdfPollAbortRef.current?.abort();
     pdfPollAbortRef.current = null;
     setPdfProgress(null);
+    setPdfDialogWaiting(false);
   };
 
   useEffect(() => {
+    setPdfQualityOpen(false);
+    setExportSessionTarget(null);
     return () => { abortPdfFetches(); };
-  }, []);
+  }, [identityId]);
 
   const handleExportExcel = async (session: SessionWithStats) => {
     toast({ title: "Exporting Excel…", description: session.name });
@@ -72,14 +80,14 @@ export function useDashboardExports(userSettings?: ExportSettings) {
     return `/api/sessions/${sessionId}/export/${path}?${params}`;
   };
 
-  const triggerPdfGeneration = (sessionId: number, quality: "full" | "standard", jobId: string, layout: PdfExportLayout) => {
+  const triggerPdfGeneration = (sessionId: number, quality: "full" | "standard", jobId: string, layout: PdfExportLayout, signal: AbortSignal) => {
     const params = new URLSearchParams();
     if (userSettings?.companyName) params.set("companyName", userSettings.companyName);
     if (userSettings?.exportFooterText) params.set("footerText", userSettings.exportFooterText);
     params.set("quality", quality);
     params.set("jobId", jobId);
     const path = layout === "exploded" ? "pdf/exploded" : "pdf";
-    fetch(`/api/sessions/${sessionId}/export/${path}?${params}`, { credentials: "include" }).catch(() => null);
+    fetch(`/api/sessions/${sessionId}/export/${path}?${params}`, { credentials: "include", signal }).catch(() => null);
   };
 
   const pollPdfJob = async (
@@ -98,6 +106,7 @@ export function useDashboardExports(userSettings?: ExportSettings) {
         if (res.status === 404) return "job_missing";
         if (!res.ok) return null;
         const progress = await res.json();
+        if (signal.aborted) return null;
         if (progress.failure) return {
           kind: "failed",
           code: progress.failure.code,
@@ -125,15 +134,16 @@ export function useDashboardExports(userSettings?: ExportSettings) {
     return null;
   };
 
-  const startPdfJob = (sessionId: number, quality: "full" | "standard", layout: PdfExportLayout) => {
+  const startPdfJob = (sessionId: number, quality: "full" | "standard", layout: PdfExportLayout, attempt: PdfExportAttempt) => {
     fetch(buildPdfStartUrl(sessionId, quality, layout), { method: "POST", credentials: "include" })
       .then((res) => res.ok ? res.json() : null)
       .then((data) => {
         if (!data?.jobId) return;
         const jobId = data.jobId;
+        if (!pdfLifecycle.track(attempt, sessionId, jobId)) return;
         if (quality === "full") fullJobRef.current = jobId;
         else stdJobRef.current = jobId;
-        triggerPdfGeneration(sessionId, quality, jobId, layout);
+        triggerPdfGeneration(sessionId, quality, jobId, layout, attempt.controller.signal);
       })
       .catch(() => null);
   };
@@ -143,8 +153,9 @@ export function useDashboardExports(userSettings?: ExportSettings) {
     setPdfExportLayout("standard");
     abortPdfFetches();
     setPdfQualityOpen(true);
-    startPdfJob(session.id, "full", "standard");
-    startPdfJob(session.id, "standard", "standard");
+    const attempt = pdfLifecycle.begin();
+    startPdfJob(session.id, "full", "standard", attempt);
+    startPdfJob(session.id, "standard", "standard", attempt);
   };
 
   const handleExportExplodedPdf = (session: SessionWithStats) => {
@@ -152,12 +163,15 @@ export function useDashboardExports(userSettings?: ExportSettings) {
     setPdfExportLayout("exploded");
     abortPdfFetches();
     setPdfQualityOpen(true);
-    startPdfJob(session.id, "full", "exploded");
-    startPdfJob(session.id, "standard", "exploded");
+    const attempt = pdfLifecycle.begin();
+    startPdfJob(session.id, "full", "exploded", attempt);
+    startPdfJob(session.id, "standard", "exploded", attempt);
   };
 
   const confirmPdfQualityExport = async () => {
     if (!exportSessionTarget) return;
+    const attempt = pdfLifecycle.current.current;
+    if (!pdfLifecycle.isCurrent(attempt)) return;
     const layout = pdfExportLayout;
     const session = exportSessionTarget;
     localStorage.setItem(PDF_EXPORT_QUALITY_KEY, pdfQualityChoice);
@@ -165,6 +179,7 @@ export function useDashboardExports(userSettings?: ExportSettings) {
     if (!jobId) {
       setPdfDialogWaiting(true);
       await new Promise((resolve) => setTimeout(resolve, 1500));
+      if (!pdfLifecycle.isCurrent(attempt)) return;
       const retryJobId = pdfQualityChoice === "full" ? fullJobRef.current : stdJobRef.current;
       if (!retryJobId) {
         setPdfDialogWaiting(false);
@@ -181,9 +196,10 @@ export function useDashboardExports(userSettings?: ExportSettings) {
     if (!finalJobId) return;
     setPdfDialogWaiting(true);
     setPdfProgress(null);
-    const controller = new AbortController();
+    const controller = attempt.controller;
     pdfPollAbortRef.current = controller;
     const blob = await pollPdfJob(session.id, finalJobId, controller.signal, setPdfProgress);
+    if (!pdfLifecycle.isCurrent(attempt)) return;
     setPdfDialogWaiting(false);
     setPdfQualityOpen(false);
     setExportSessionTarget(null);

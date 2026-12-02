@@ -60,6 +60,7 @@ import { formatSessionTimeWithTz, formatSessionTimeMobile, formatTimestamp } fro
 import { useUndoRedo } from "@/hooks/use-undo";
 import { useSessionWebSocket } from "@/hooks/use-websocket";
 import { useAuth } from "@/hooks/use-auth";
+import { usePdfExportLifecycle, type PdfExportAttempt } from "@/hooks/use-pdf-export-lifecycle";
 
 type PdfExportQuality = "full" | "standard";
 type PdfExportLayout = "standard" | "exploded";
@@ -567,6 +568,7 @@ function SessionWorkspace({
   const fullJobRef = useRef<string | null>(null);
   const stdJobRef  = useRef<string | null>(null);
   const pdfPollAbortRef = useRef<AbortController | null>(null);
+  const pdfLifecycle = usePdfExportLifecycle(identityId, String(sessionId));
   const unpinnedEntries = entries.filter(e => !pinByEntryId.has(e.id));
 
   const flushBeforeExport = async (): Promise<boolean> => {
@@ -621,14 +623,14 @@ function SessionWorkspace({
     return `/api/sessions/${sessionId}/export/${path}?${params}`;
   };
 
-  const triggerPdfGeneration = (quality: "full" | "standard", jobId: string, layout: PdfExportLayout) => {
+  const triggerPdfGeneration = (quality: "full" | "standard", jobId: string, layout: PdfExportLayout, signal: AbortSignal) => {
     const params = new URLSearchParams();
     if (userSettings?.companyName) params.set("companyName", userSettings.companyName);
     if (userSettings?.exportFooterText) params.set("footerText", userSettings.exportFooterText);
     params.set("quality", quality);
     params.set("jobId", jobId);
     const path = layout === "exploded" ? "pdf/exploded" : "pdf";
-    fetch(`/api/sessions/${sessionId}/export/${path}?${params}`, { credentials: "include" }).catch(() => null);
+    fetch(`/api/sessions/${sessionId}/export/${path}?${params}`, { credentials: "include", signal }).catch(() => null);
   };
 
   const pollPdfJob = async (
@@ -646,6 +648,7 @@ function SessionWorkspace({
         if (res.status === 404) return "job_missing";
         if (!res.ok) return null;
         const prog = await res.json();
+        if (signal.aborted) return null;
         if (prog.failure) return { kind: "failed", code: prog.failure.code, photoId: prog.failure.photoId };
         if (prog.total > 0) onProgress({ done: prog.done, total: prog.total });
         if (prog.complete) {
@@ -665,45 +668,61 @@ function SessionWorkspace({
     return null;
   };
 
-  const startPdfJob = (quality: "full" | "standard", layout: PdfExportLayout) => {
+  const startPdfJob = (quality: "full" | "standard", layout: PdfExportLayout, attempt: PdfExportAttempt) => {
     fetch(buildPdfStartUrl(quality, layout), { method: "POST", credentials: "include" })
       .then(r => r.ok ? r.json() : null)
       .then((data) => {
         if (!data?.jobId) return;
         const jobId = data.jobId;
+        if (!pdfLifecycle.track(attempt, Number(sessionId), jobId)) return;
         if (quality === "full") fullJobRef.current = jobId;
         else stdJobRef.current = jobId;
         // Fire-and-forget: trigger actual PDF generation with this job ID
-        triggerPdfGeneration(quality, jobId, layout);
+        triggerPdfGeneration(quality, jobId, layout, attempt.controller.signal);
       })
       .catch(() => null);
   };
 
   const abortPdfFetches = () => {
+    pdfLifecycle.cancel();
     fullJobRef.current = null;
     stdJobRef.current  = null;
     pdfPollAbortRef.current?.abort();
     pdfPollAbortRef.current = null;
     setPdfProgress(null);
+    setPdfDialogWaiting(false);
   };
 
+  useEffect(() => {
+    fullJobRef.current = null;
+    stdJobRef.current = null;
+    setPdfQualityOpen(false);
+    setPdfDialogWaiting(false);
+    setIsPdfExporting(false);
+    setPdfProgress(null);
+  }, [identityId, sessionId]);
+
   const openQualityDialogDirect = async (layout: PdfExportLayout = "standard") => {
-    const canProceed = await flushBeforeExport();
-    if (!canProceed) return;
     abortPdfFetches();
+    const attempt = pdfLifecycle.begin();
+    const canProceed = await flushBeforeExport();
+    if (!canProceed || !pdfLifecycle.isCurrent(attempt)) return;
     setPdfExportLayout(layout);
     setPdfQualityOpen(true);
-    startPdfJob("full", layout);
-    startPdfJob("standard", layout);
+    startPdfJob("full", layout, attempt);
+    startPdfJob("standard", layout, attempt);
   };
 
   const confirmQualityExport = async () => {
+    const attempt = pdfLifecycle.current.current;
+    if (!pdfLifecycle.isCurrent(attempt)) return;
     writeKey(PDF_EXPORT_QUALITY_KEY, pdfQualityChoice);
     const jobId = pdfQualityChoice === "full" ? fullJobRef.current : stdJobRef.current;
     if (!jobId) {
       // Job ID not yet returned — wait briefly then try once more
       setPdfDialogWaiting(true);
       await new Promise(r => setTimeout(r, 1500));
+      if (!pdfLifecycle.isCurrent(attempt)) return;
       const retryJobId = pdfQualityChoice === "full" ? fullJobRef.current : stdJobRef.current;
       if (!retryJobId) {
         setPdfDialogWaiting(false);
@@ -711,7 +730,7 @@ function SessionWorkspace({
           title: "PDF Export Failed",
           description: "Export failed — Try again in a moment.",
           variant: "destructive",
-          action: <ToastAction altText="Try again" onClick={() => openQualityDialogDirect(pdfExportLayout)}>Try Again</ToastAction>,
+          action: <ToastAction altText="Try again" onClick={() => exportPdf(pdfExportLayout)}>Try Again</ToastAction>,
         });
         return;
       }
@@ -720,9 +739,10 @@ function SessionWorkspace({
     if (!finalJobId) return;
     setPdfDialogWaiting(true);
     setPdfProgress(null);
-    const ctrl = new AbortController();
+    const ctrl = attempt.controller;
     pdfPollAbortRef.current = ctrl;
     const blob = await pollPdfJob(finalJobId, ctrl.signal, setPdfProgress);
+    if (!pdfLifecycle.isCurrent(attempt)) return;
     setPdfDialogWaiting(false);
     setPdfQualityOpen(false);
     abortPdfFetches();
@@ -731,7 +751,7 @@ function SessionWorkspace({
         title: "PDF Export Interrupted",
         description: "PDF generation was interrupted — the server may have restarted. Please try again.",
         variant: "destructive",
-        action: <ToastAction altText="Try again" onClick={() => openQualityDialogDirect(pdfExportLayout)}>Try Again</ToastAction>,
+        action: <ToastAction altText="Try again" onClick={() => exportPdf(pdfExportLayout)}>Try Again</ToastAction>,
       });
       return;
     }
@@ -740,7 +760,7 @@ function SessionWorkspace({
         title: "PDF Export Failed",
         description: getPdfExportFailure(blob.code, blob.photoId).message,
         variant: "destructive",
-        action: <ToastAction altText="Try again" onClick={() => openQualityDialogDirect(pdfExportLayout)}>Try Again</ToastAction>,
+        action: <ToastAction altText="Try again" onClick={() => exportPdf(pdfExportLayout)}>Try Again</ToastAction>,
       });
       return;
     }
@@ -749,7 +769,7 @@ function SessionWorkspace({
         title: "PDF Export Failed",
         description: getPdfExportFailure(undefined).message,
         variant: "destructive",
-        action: <ToastAction altText="Try again" onClick={() => openQualityDialogDirect(pdfExportLayout)}>Try Again</ToastAction>,
+        action: <ToastAction altText="Try again" onClick={() => exportPdf(pdfExportLayout)}>Try Again</ToastAction>,
       });
       return;
     }
@@ -773,21 +793,24 @@ function SessionWorkspace({
   };
 
   const doExportPdf = async (layout: PdfExportLayout = "standard") => {
+    abortPdfFetches();
+    const attempt = pdfLifecycle.begin();
     const quality = readPdfExportQuality();
     const canProceed = await flushBeforeExport();
-    if (!canProceed) return;
+    if (!canProceed || !pdfLifecycle.isCurrent(attempt)) return;
     setIsPdfExporting(true);
     setPdfProgress(null);
-    const ctrl = new AbortController();
+    const ctrl = attempt.controller;
     pdfPollAbortRef.current = ctrl;
     try {
       const startRes = await fetch(buildPdfStartUrl(quality, layout), {
-        method: "POST", credentials: "include", signal: ctrl.signal,
+        method: "POST", credentials: "include",
       });
       if (!startRes.ok) throw new Error("Failed to start PDF export");
       const { jobId } = await startRes.json();
+      if (!pdfLifecycle.track(attempt, Number(sessionId), jobId)) return;
       // Fire-and-forget: trigger actual PDF generation with this job ID
-      triggerPdfGeneration(quality, jobId, layout);
+      triggerPdfGeneration(quality, jobId, layout, ctrl.signal);
       const blob = await pollPdfJob(jobId, ctrl.signal, setPdfProgress);
       if (ctrl.signal.aborted) return;
       if (blob === "job_missing") {
@@ -835,9 +858,10 @@ function SessionWorkspace({
         ),
       });
     } finally {
-      setIsPdfExporting(false);
-      setPdfProgress(null);
-      pdfPollAbortRef.current = null;
+      if (pdfLifecycle.isCurrent(attempt)) {
+        abortPdfFetches();
+        setIsPdfExporting(false);
+      }
     }
   };
 

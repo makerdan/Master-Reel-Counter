@@ -1,3 +1,4 @@
+import { useEffect, useRef } from "react";
 import {
   CheckCircle2,
   Copy,
@@ -68,6 +69,8 @@ export function DashboardSessionActionsMenu({
   onDelete,
 }: DashboardSessionActionsMenuProps) {
   const availableFolders = folders.filter((folder) => folder.id !== session.folderId);
+  const pendingPdfExport = useRef<(() => void) | null>(null);
+  useEffect(() => () => { pendingPdfExport.current = null; }, []);
 
   return (
     <DropdownMenu>
@@ -82,7 +85,19 @@ export function DashboardSessionActionsMenu({
           <MoreVertical className="h-4 w-4" />
         </Button>
       </DropdownMenuTrigger>
-      <DropdownMenuContent align="start" collisionPadding={8} onClick={(event) => event.stopPropagation()}>
+      <DropdownMenuContent
+        align="start"
+        collisionPadding={8}
+        onClick={(event) => event.stopPropagation()}
+        onCloseAutoFocus={(event) => {
+          const openExport = pendingPdfExport.current;
+          if (!openExport) return;
+          event.preventDefault();
+          pendingPdfExport.current = null;
+          // Open the dialog only after the menu releases its modal/focus locks.
+          openExport();
+        }}
+      >
         <DropdownMenuItem
           onClick={(event) => {
             event.stopPropagation();
@@ -192,7 +207,7 @@ export function DashboardSessionActionsMenu({
                 <DropdownMenuItem
                   onClick={(event) => {
                     event.stopPropagation();
-                    onExportPdf(session);
+                    pendingPdfExport.current = () => onExportPdf(session);
                   }}
                   data-testid={`menu-export-pdf-${session.id}`}
                 >
@@ -204,7 +219,7 @@ export function DashboardSessionActionsMenu({
                 <DropdownMenuItem
                   onClick={(event) => {
                     event.stopPropagation();
-                    onExportPdf(session);
+                    pendingPdfExport.current = () => onExportPdf(session);
                   }}
                   data-testid={`menu-export-pdf-${session.id}`}
                 >
@@ -224,7 +239,7 @@ export function DashboardSessionActionsMenu({
             <DropdownMenuItem
               onClick={(event) => {
                 event.stopPropagation();
-                onExportExplodedPdf(session);
+                pendingPdfExport.current = () => onExportExplodedPdf(session);
               }}
               data-testid={`menu-export-pdf-exploded-${session.id}`}
             >

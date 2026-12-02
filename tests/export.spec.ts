@@ -19,6 +19,12 @@ import {
 import type { APIRequestContext } from "@playwright/test";
 import { createLinkedFootageEntry, readFootagePair, dismissWelcome } from "./footage-helpers";
 import { inflateSync } from "node:zlib";
+import { checkPdfCancelReopen } from "./pdf-cancellation-helpers";
+
+test("Session PDF cancellation fences late starts and progress after reopening", async ({ page, request }) => {
+  const session = await createSessionViaApi(request, `Cancel PDF session ${Date.now()}`);
+  await checkPdfCancelReopen(page, session.id, "session");
+});
 
 function readPdfInternalLinks(buffer: Buffer) {
   const source = buffer.toString("latin1");

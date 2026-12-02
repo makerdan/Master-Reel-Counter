@@ -55,3 +55,12 @@ reporter output, so the last printed case would have been a false hang diagnosis
 **How to apply:** On a timeout, record the incomplete result without attributing
 it to the last printed test. Use the owned process tree and final TAP summary, if
 available, to identify actual execution progress.
+
+A failed Node case recorded as `executed: false` can be a teardown-hook failure,
+not evidence that the test body never ran.
+
+**Why:** The filtered reporter omits hook error details; a successful route-test
+body followed by cleanup against an already-disposed schema produced this form.
+
+**How to apply:** Inspect setup and cleanup ordering as well as body assertions.
+Temporary body-only error capture cannot catch failures raised by `after` hooks.

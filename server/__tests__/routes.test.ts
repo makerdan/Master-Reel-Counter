@@ -9,6 +9,7 @@ import assert from "node:assert/strict"
 ;
 import fsPromises from "node:fs/promises";
 import sharp from "sharp";
+import PDFDocument from "pdfkit";
 import { deflateSync } from "node:zlib";
 import {
   createImageUpload,
@@ -111,6 +112,8 @@ import { registerDetectReceivedTests } from "./detect-received-cases";
 import { registerSharedWireCatalogTests } from "./shared-wire-catalog-cases";
 import { registerRealtimeAuthAdapterTests } from "./realtime-auth-adapter-cases";
 import { registerPdfPhotoTests } from "./pdf-photo-cases";
+import { pdfCloudPhotos } from "../lib/pdfCloudPhoto";
+import { taskTracker } from "../lib/taskTracker";
 import { authorizeLabelScanPins } from "../lib/labelScanAuthorization";
 
 test("label scan identifiers reject malformed and duplicate inputs before lookups", async () => {
@@ -3487,6 +3490,98 @@ async function buildProductionPatchRouteContext(
     throw error;
   }
 }
+
+test("PDF cancellation stops owned reads, releases work and rejects foreign users and sessions", { timeout: 30_000 }, async (t) => {
+  const context = await buildProductionPatchRouteContext(false, false, (req) =>
+    typeof req.headers["x-test-identity"] === "string" ? req.headers["x-test-identity"] : null,
+  );
+  t.after(async () => {
+    t.mock.restoreAll();
+    await context.cleanup();
+  });
+  const sessionId = (await storage.getPhoto(context.photoId))!.sessionId;
+  const headers = { "x-test-identity": context.userId, "x-replit-e2e": "1" };
+  const foreignUserId = `pdf-collaborator-${randomUUID()}`;
+  const foreignUser = {
+    id: foreignUserId, approved: true, rejected: false, role: "User",
+    capabilities: { exports: true },
+  };
+  const getUser = authStorage.getUser.bind(authStorage);
+  const getClerkUser = authStorage.getUserByClerkUserId.bind(authStorage);
+  t.mock.method(authStorage, "getUser", async (id: string) => id === foreignUserId ? foreignUser as any : getUser(id));
+  t.mock.method(authStorage, "getUserByClerkUserId", async (id: string) => id === foreignUserId ? foreignUser as any : getClerkUser(id));
+  await db.insert(databaseSchema.sessionCollaborators).values({ sessionId, userId: foreignUserId, role: "viewer" });
+  const base = `${context.baseUrl}/api/sessions/${sessionId}/export`;
+  const activeBefore = taskTracker.count();
+  const originalDestroy = PDFDocument.prototype.destroy;
+  let destroyedDocuments = 0;
+  t.mock.method(PDFDocument.prototype, "destroy", function (this: InstanceType<typeof PDFDocument>, ...args: Parameters<typeof originalDestroy>) {
+    destroyedDocuments++;
+    return originalDestroy.apply(this, args);
+  });
+  const held: { stream: Readable; signal: AbortSignal }[] = [];
+  t.mock.method(pdfCloudPhotos, "open", async (_bucket: string, _key: string, signal: AbortSignal) => {
+    const stream = new Readable({ read() {} });
+    held.push({ stream, signal });
+    return stream;
+  });
+  const waitFor = async (predicate: () => boolean) => {
+    for (let i = 0; i < 400 && !predicate(); i++) await new Promise(r => setTimeout(r, 10));
+    assert.ok(predicate(), "cancellation lifecycle settled within its bound");
+  };
+  const foreignSession = await storage.createSession({
+    name: "PDF cancellation foreign route", userId: context.userId,
+  });
+  for (const layout of ["pdf", "pdf/exploded"]) {
+    const create = async () => {
+      const start = await fetch(`${base}/${layout}/start`, { method: "POST", headers });
+      assert.equal(start.status, 200);
+      return (await start.json() as {jobId: string}).jobId;
+    };
+    const jobId = await create();
+    const otherJob = await create();
+    const foreignHeaders = { ...headers, "x-test-identity": foreignUserId };
+    const foreignStart = await fetch(`${base}/${layout}/start`, { method: "POST", headers: foreignHeaders });
+    assert.equal(foreignStart.status, 200);
+    const { jobId: foreignJobId } = await foreignStart.json() as {jobId: string};
+    assert.equal((await fetch(`${base}/pdf/${foreignJobId}`, { method: "DELETE", headers })).status, 404);
+    for (const [routeSession, identity] of [
+      [sessionId, foreignUserId],
+      [foreignSession.id, context.userId],
+    ] as const) {
+      const response = await fetch(`${context.baseUrl}/api/sessions/${routeSession}/export/pdf/${jobId}`, {
+        method: "DELETE", headers: { ...headers, "x-test-identity": identity },
+      });
+      assert.equal(response.status, 404);
+      assert.deepEqual(await response.json(), { error: "Job not found" });
+    }
+    const before = held.length;
+    const destroyedBefore = destroyedDocuments;
+    const generated = await fetch(`${base}/${layout}?jobId=${jobId}&quality=standard`, { headers });
+    assert.equal(generated.status, 200);
+    await generated.arrayBuffer();
+    await waitFor(() => held.length > before);
+    const cancelled = await fetch(`${base}/pdf/${jobId}`, { method: "DELETE", headers });
+    assert.equal(cancelled.status, 204);
+    await waitFor(() => held.slice(before).every(read => read.signal.aborted && read.stream.destroyed) &&
+      taskTracker.count() === activeBefore);
+    assert.ok(destroyedDocuments > destroyedBefore, "cancellation destroys the real PDF renderer");
+    assert.equal(taskTracker.getSessionTasks(sessionId).pdf, false);
+    // A late source completion cannot publish a result or revive this ID.
+    for (const read of held.slice(before)) read.stream.push(null);
+    for (const suffix of [`pdf/progress/${jobId}`, `pdf/download/${jobId}`, `${layout}?jobId=${jobId}`]) {
+      const response = await fetch(`${base}/${suffix}`, { headers });
+      assert.equal(response.status, 404);
+      await response.arrayBuffer();
+    }
+    const untouched = await fetch(`${base}/pdf/progress/${otherJob}`, { headers });
+    assert.equal(untouched.status, 200);
+    assert.equal((await untouched.json() as {complete: boolean}).complete, false);
+    assert.equal((await fetch(`${base}/pdf/${otherJob}`, { method: "DELETE", headers })).status, 204);
+    assert.equal((await fetch(`${base}/pdf/progress/${foreignJobId}`, { headers: foreignHeaders })).status, 200);
+    assert.equal((await fetch(`${base}/pdf/${foreignJobId}`, { method: "DELETE", headers: foreignHeaders })).status, 204);
+  }
+});
 
 test("PDF job progress and download responses expose only allowlisted failure details", { timeout: 30_000 }, async (t) => {
   const context = await buildProductionPatchRouteContext(false, false, (req) =>
