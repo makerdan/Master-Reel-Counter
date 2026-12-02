@@ -668,15 +668,28 @@ function SessionWorkspace({
     return null;
   };
 
+  const pdfStartErrorsRef = useRef<Partial<Record<"full" | "standard", unknown>>>({});
+  const pdfStartEpochRef = useRef(0);
   const startPdfJob = (quality: "full" | "standard", layout: PdfExportLayout, attempt: PdfExportAttempt) => {
+    const epoch = pdfStartEpochRef.current;
     fetch(buildPdfStartUrl(quality, layout), { method: "POST", credentials: "include" })
-      .then(r => r.ok ? r.json() : null)
+      .then(async (r) => {
+        const data = await r.json().catch(() => null);
+        if (epoch !== pdfStartEpochRef.current) return r.ok ? data : null;
+        if (!r.ok) {
+          pdfStartErrorsRef.current[quality] = getPdfExportFailure(data?.failure?.code).code;
+          return null;
+        }
+        return data;
+      })
       .then((data) => {
         if (!data?.jobId) return;
         const jobId = data.jobId;
         if (!pdfLifecycle.track(attempt, Number(sessionId), jobId)) return;
-        if (quality === "full") fullJobRef.current = jobId;
-        else stdJobRef.current = jobId;
+        if (epoch === pdfStartEpochRef.current) {
+          if (quality === "full") fullJobRef.current = jobId;
+          else stdJobRef.current = jobId;
+        }
         // Fire-and-forget: trigger actual PDF generation with this job ID
         triggerPdfGeneration(quality, jobId, layout, attempt.controller.signal);
       })
@@ -685,6 +698,8 @@ function SessionWorkspace({
 
   const abortPdfFetches = () => {
     pdfLifecycle.cancel();
+    pdfStartEpochRef.current++;
+    pdfStartErrorsRef.current = {};
     fullJobRef.current = null;
     stdJobRef.current  = null;
     pdfPollAbortRef.current?.abort();
@@ -726,9 +741,10 @@ function SessionWorkspace({
       const retryJobId = pdfQualityChoice === "full" ? fullJobRef.current : stdJobRef.current;
       if (!retryJobId) {
         setPdfDialogWaiting(false);
+        setPdfQualityOpen(false);
         toast({
           title: "PDF Export Failed",
-          description: "Export failed — Try again in a moment.",
+          description: getPdfExportFailure(pdfStartErrorsRef.current[pdfQualityChoice]).message,
           variant: "destructive",
           action: <ToastAction altText="Try again" onClick={() => exportPdf(pdfExportLayout)}>Try Again</ToastAction>,
         });
@@ -806,7 +822,16 @@ function SessionWorkspace({
       const startRes = await fetch(buildPdfStartUrl(quality, layout), {
         method: "POST", credentials: "include",
       });
-      if (!startRes.ok) throw new Error("Failed to start PDF export");
+      if (!startRes.ok) {
+        const payload = await startRes.json().catch(() => null);
+        toast({
+          title: "PDF Export Failed",
+          description: getPdfExportFailure(payload?.failure?.code).message,
+          variant: "destructive",
+          action: <ToastAction altText="Try again" onClick={() => doExportPdf(layout)}>Try Again</ToastAction>,
+        });
+        return;
+      }
       const { jobId } = await startRes.json();
       if (!pdfLifecycle.track(attempt, Number(sessionId), jobId)) return;
       // Fire-and-forget: trigger actual PDF generation with this job ID

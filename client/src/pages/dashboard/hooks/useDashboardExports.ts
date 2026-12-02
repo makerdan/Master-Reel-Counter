@@ -33,9 +33,13 @@ export function useDashboardExports(userSettings?: ExportSettings) {
   const fullJobRef = useRef<string | null>(null);
   const stdJobRef = useRef<string | null>(null);
   const pdfPollAbortRef = useRef<AbortController | null>(null);
+  const pdfStartErrorsRef = useRef<Partial<Record<"full" | "standard", unknown>>>({});
+  const pdfStartEpochRef = useRef(0);
 
   const abortPdfFetches = () => {
     pdfLifecycle.cancel();
+    pdfStartEpochRef.current++;
+    pdfStartErrorsRef.current = {};
     fullJobRef.current = null;
     stdJobRef.current = null;
     pdfPollAbortRef.current?.abort();
@@ -135,14 +139,25 @@ export function useDashboardExports(userSettings?: ExportSettings) {
   };
 
   const startPdfJob = (sessionId: number, quality: "full" | "standard", layout: PdfExportLayout, attempt: PdfExportAttempt) => {
+    const epoch = pdfStartEpochRef.current;
     fetch(buildPdfStartUrl(sessionId, quality, layout), { method: "POST", credentials: "include" })
-      .then((res) => res.ok ? res.json() : null)
+      .then(async (res) => {
+        const data = await res.json().catch(() => null);
+        if (epoch !== pdfStartEpochRef.current) return res.ok ? data : null;
+        if (!res.ok) {
+          pdfStartErrorsRef.current[quality] = getPdfExportFailure(data?.failure?.code).code;
+          return null;
+        }
+        return data;
+      })
       .then((data) => {
         if (!data?.jobId) return;
         const jobId = data.jobId;
         if (!pdfLifecycle.track(attempt, sessionId, jobId)) return;
-        if (quality === "full") fullJobRef.current = jobId;
-        else stdJobRef.current = jobId;
+        if (epoch === pdfStartEpochRef.current) {
+          if (quality === "full") fullJobRef.current = jobId;
+          else stdJobRef.current = jobId;
+        }
         triggerPdfGeneration(sessionId, quality, jobId, layout, attempt.controller.signal);
       })
       .catch(() => null);
@@ -183,9 +198,10 @@ export function useDashboardExports(userSettings?: ExportSettings) {
       const retryJobId = pdfQualityChoice === "full" ? fullJobRef.current : stdJobRef.current;
       if (!retryJobId) {
         setPdfDialogWaiting(false);
+        setPdfQualityOpen(false);
         toast({
           title: "PDF Export Failed",
-          description: getPdfExportFailure(undefined).message,
+          description: getPdfExportFailure(pdfStartErrorsRef.current[pdfQualityChoice]).message,
           variant: "destructive",
           action: createDashboardExportRetryAction(() => layout === "exploded" ? handleExportExplodedPdf(session) : handleExportPdf(session)),
         });

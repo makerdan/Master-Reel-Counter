@@ -1,5 +1,13 @@
 import { test, expect, createSessionViaApi } from "./fixtures";
 import { checkPdfCancelReopen } from "./pdf-cancellation-helpers";
+import { exercisePdfBusyRetry } from "./pdf-capacity-helpers";
+
+for (const exploded of [false, true]) {
+  test(`Dashboard PDF capacity busy retry preserves paired qualities (${exploded ? "exploded" : "standard"})`, async ({ page, request }) => {
+    const session = await createSessionViaApi(request, `Dashboard PDF busy retry ${Date.now()}`);
+    await exercisePdfBusyRetry(page, session.id, true, exploded);
+  });
+}
 
 test("Dashboard PDF cancellation fences late starts and progress after reopening", async ({ page, request }) => {
   const session = await createSessionViaApi(request, `Cancel PDF dashboard ${Date.now()}`);

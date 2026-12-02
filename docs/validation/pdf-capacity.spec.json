@@ -1,0 +1,27 @@
+{
+  "claim": "native-1349-pdf-export-capacity",
+  "title": "Prevent repeated PDF exports from exhausting server memory",
+  "scope": "Add finite server-owned active-generation and retained-output budgets with per-account admission across PDF routes. Preserve one normal paired Full/Standard export. Reject excess work before allocation with an allowlisted busy reason and show retry guidance in session and Dashboard. Release capacity on completion, failure, expiry, download and authorized invalidation without releasing a still-running generator early. Do not change image quality, layout, production data, deployment or owner-only job-control authorization.",
+  "tier": "test-heavy",
+  "why": "Resource admission and both existing browser error/retry flows require backend lifecycle coverage and browser coverage. Recheck the previously observed mobile-photo-upload cooldown mismatch; no ignored baseline is authorized.",
+  "coverage": "docs/validation/manifest.json test-heavy has a 2040000ms bound and includes typecheck, unit-tests running server/__tests__/routes.test.ts and browser-tests running tests/export.spec.ts and tests/dashboard-actions.spec.ts. Use gate:run with generated TASK_ID and TASK_PLAN_FILE.",
+  "approval": {
+    "reference": "Assigned task 1349 in active conversation",
+    "direction": "Implement the assigned PDF memory capacity scope and its regression guards.",
+    "applicability": "The existing task assignment authorizes this scope; no additional approval or independent verification is selected."
+  },
+  "ignoredBaselines": [],
+  "ownedBaselines": [],
+  "assertions": [
+    {"requirement": "R1 Bound resource use while keeping normal exports available", "check": "Hold generation pending, reach finite account/global limits and reject before generation/allocation; settle, fail, expire, download and invalidate jobs; assert exactly-once release of slots and bytes, no duplicate generation, and preserved paired export."},
+    {"requirement": "R2 Show safe busy guidance and recover", "check": "tests/export.spec.ts and tests/dashboard-actions.spec.ts preserve paired quality options, show allowlisted busy guidance without counters or paths, and create fresh jobs successfully after capacity returns."}
+  ],
+  "regression": {
+    "form": "normal",
+    "material": true,
+    "rationale": "Material reliability and existing error-path changes need recurrence protection.",
+    "covers": "Repeated export requests must not create unbounded active jobs or retained PDF buffers, nor strand capacity after settlement.",
+    "testLocation": "server/__tests__/routes.test.ts PDF capacity lifecycle cases; tests/export.spec.ts and tests/dashboard-actions.spec.ts busy/retry cases",
+    "assertion": "Assert finite generation/allocation counts at the limit, exactly-once release on each terminal path, safe UI copy and successful fresh retry."
+  }
+}

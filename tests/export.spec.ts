@@ -20,6 +20,14 @@ import type { APIRequestContext } from "@playwright/test";
 import { createLinkedFootageEntry, readFootagePair, dismissWelcome } from "./footage-helpers";
 import { inflateSync } from "node:zlib";
 import { checkPdfCancelReopen } from "./pdf-cancellation-helpers";
+import { exercisePdfBusyRetry } from "./pdf-capacity-helpers";
+
+for (const exploded of [false, true]) {
+  test(`session PDF capacity busy retry preserves paired qualities (${exploded ? "exploded" : "standard"})`, async ({ page, request }) => {
+    const session = await createSessionViaApi(request, `PDF busy retry ${Date.now()}`);
+    await exercisePdfBusyRetry(page, session.id, false, exploded);
+  });
+}
 
 test("Session PDF cancellation fences late starts and progress after reopening", async ({ page, request }) => {
   const session = await createSessionViaApi(request, `Cancel PDF session ${Date.now()}`);

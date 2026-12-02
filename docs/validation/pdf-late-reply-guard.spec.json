@@ -1,0 +1,13 @@
+{
+  "claim": "pdf-capacity-late-chooser-reply-guard",
+  "title": "Catch late PDF replies replacing a newer export",
+  "scope": "Add supplemental browser tests only for the existing session and Dashboard PDF chooser generation fence. Delay the first pair of start responses, cancel or replace that chooser, start a fresh pair (including a layout switch), then deliver the old responses. Confirm only the current selected job is polled/downloaded and old busy responses cannot override the current choice. Preserve existing background generation and bounded admission behavior. Do not change application code, quality, layout, authorization, production data or deployment. Report discovered product defects instead of expanding this test-only scope. Maintain a requirement-to-delivery handoff alongside docs/validation/pdf-capacity-delivery.md.",
+  "tier": "test-heavy",
+  "why": "Both browser chooser implementations and their delayed asynchronous callbacks require real browser execution and compiler checks.",
+  "coverage": "docs/validation/manifest.json test-heavy includes typecheck, unit-tests and browser-tests running tests/export.spec.ts and tests/dashboard-actions.spec.ts, bounded at 2040000ms. After local admission execute only gate:run with generated task context.",
+  "approval": {"reference": "Unadmitted follow-up suggestion, not approval", "direction": "Propose supplemental delayed-response browser regression coverage", "applicability": "Implementation requires ordinary authorization and local execution admission"},
+  "ignoredBaselines": [],
+  "ownedBaselines": [],
+  "assertions": [{"requirement": "R1 Current chooser owns selection", "check": "tests/export.spec.ts and tests/dashboard-actions.spec.ts: delay old successful/busy starts across cancel/reopen and layout switch, release out of order, choose Standard or Full in the newer chooser and assert only its current job ID is polled/downloaded; safe busy guidance must reflect the current attempt."}],
+  "regression": {"form": "self", "material": false, "rationale": "The entire scope is supplemental browser timing coverage for unchanged chooser behavior.", "testLocation": "tests/export.spec.ts and tests/dashboard-actions.spec.ts — old PDF start responses after chooser replacement", "assertion": "Late successful and busy replies cannot replace current job references or the current attempt's safe failure state; the selected new job downloads normally."}
+}

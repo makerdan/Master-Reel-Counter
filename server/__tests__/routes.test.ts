@@ -22,6 +22,7 @@ import {
 } from "../lib/imageUpload";
 import { committedPinFootagePatch } from "../../shared/committed-pin-footage";
 import { diagnosePhotoStorageTimeouts } from "./photo-storage-timeout-diagnosis.test";
+import { registerPdfCapacityTests } from "./pdf-capacity-cases";
 
 test("photo storage timeout diagnosis with isolated route and internal reads", { timeout: 45000 },
   diagnosePhotoStorageTimeouts);
@@ -3238,6 +3239,9 @@ type PatchRouteTestContext = {
 };
 
 registerBoundedResourceTests(buildProductionPatchRouteContext);
+registerPdfCapacityTests(() => buildProductionPatchRouteContext(false, false, (req, ownerId) =>
+  typeof req.headers["x-test-identity"] === "string" ? req.headers["x-test-identity"] : ownerId,
+));
 registerSamplePixelTests(buildProductionPatchRouteContext);
 registerDetectReceivedTests(buildProductionPatchRouteContext);
 registerSharedWireCatalogTests(createIsolatedPatchTestSchema);

@@ -145,6 +145,8 @@ import {
 import { isApprovedPoeModelId } from "./providers/approved-models";
 import { streamHelpChat } from "./providers/help-chat";
 import { replitTextProvider, type ReplitTextProvider } from "./providers/replit-text";
+import { PdfExportJobStore, PdfExportBusyError } from "./lib/pdfExportCapacity";
+
 export type PdfExportJob = {
   done: number;
   total: number;
@@ -161,7 +163,7 @@ export type PdfExportJob = {
   running?: boolean;
 };
 
-const pdfJobs = new Map<string, PdfExportJob>();
+const pdfJobs = new PdfExportJobStore<PdfExportJob>();
 
 function removePdfJobs<T extends PdfExportJob>(
   jobs: Map<string, T>,
@@ -200,6 +202,9 @@ export type PdfJobDownloadResult =
   | { kind: "ready"; buffer: Buffer; filename: string };
 
 function safePdfFailureForError(error: unknown): PdfExportFailure {
+  if (error instanceof PdfExportBusyError) {
+    return getPdfExportFailure(PDF_EXPORT_FAILURE_CODES.PDF_EXPORT_BUSY);
+  }
   if (error instanceof PdfPhotoError) {
     return getPdfExportFailure(PDF_EXPORT_FAILURE_CODES.PHOTO_UNAVAILABLE, error.photoId);
   }
@@ -245,16 +250,7 @@ export async function resolvePdfJobDownload(
 }
 
 const pdfCleanupTimer = setInterval(() => {
-  const now = Date.now();
-  const staleCutoff = now - 15 * 60 * 1000;      // 15 min for in-progress jobs
-  const completedCutoff = now - 2 * 60 * 1000;   // 2 min for completed-but-undownloaded
-  for (const [k, v] of pdfJobs) {
-    if (v.completedAt !== undefined ? v.completedAt < completedCutoff : v.createdAt < staleCutoff) {
-      v.controller?.abort();
-      v.buffer = undefined;
-      pdfJobs.delete(k);
-    }
-  }
+  pdfJobs.expire();
 }, 60 * 1000); // run every minute so completed-job TTL (2 min) is honoured promptly
 pdfCleanupTimer.unref();
 
@@ -3826,7 +3822,7 @@ export async function registerRoutes(
       const access = await verifySessionAccess(sessionId, userId, getTesterOwner(req as AuthenticatedRequest));
       if (!access) return res.status(404).json({ message: "Session not found" });
       const jobId = randomUUID();
-      pdfJobs.set(jobId, {
+      const admitted = pdfJobs.admit(jobId, {
         done: 0,
         total: 0,
         complete: false,
@@ -3835,6 +3831,10 @@ export async function registerRoutes(
         sessionId,
         layout: "exploded",
       });
+      if (!admitted) {
+        res.setHeader("Retry-After", "5");
+        return res.status(503).json({ failure: getPdfExportFailure(PDF_EXPORT_FAILURE_CODES.PDF_EXPORT_BUSY) });
+      }
       res.json({ jobId });
     } catch {
       res.status(500).json({ message: "Failed to create exploded photo PDF job" });
@@ -3849,7 +3849,10 @@ export async function registerRoutes(
       if (!access) return res.status(404).json({ message: "Session not found" });
       const jobId = randomUUID();
       const sessionId = parseInt(req.params.id);
-      pdfJobs.set(jobId, { done: 0, total: 0, complete: false, createdAt: Date.now(), userId, sessionId });
+      if (!pdfJobs.admit(jobId, { done: 0, total: 0, complete: false, createdAt: Date.now(), userId, sessionId })) {
+        res.setHeader("Retry-After", "5");
+        return res.status(503).json({ failure: getPdfExportFailure(PDF_EXPORT_FAILURE_CODES.PDF_EXPORT_BUSY) });
+      }
       res.json({ jobId });
     } catch {
       res.status(500).json({ message: "Failed to create PDF job" });
@@ -3918,8 +3921,14 @@ export async function registerRoutes(
     }
     if (result.kind === "not_ready") return res.status(202).json({ message: "Not ready" });
     if (result.kind === "failed") return res.status(500).json({ failure: result.failure });
+    const job = pdfJobs.get(req.params.jobId);
+    if (!job || !pdfJobs.holdDownload(job)) return res.status(404).json({ error: "Job not found" });
     pdfJobs.delete(req.params.jobId);
-    await streamPdfDownload(res, result.buffer, result.filename);
+    try {
+      await streamPdfDownload(res, result.buffer, result.filename);
+    } finally {
+      pdfJobs.settle(job);
+    }
   });
 
   app.get("/api/sessions/:id/export/pdf/exploded", isAuthenticated, resourceRateLimiter, async (req: any, res) => {
@@ -3934,8 +3943,14 @@ export async function registerRoutes(
     let pdfDoc: InstanceType<typeof PDFDocument> | undefined;
     let pdfOutput: PassThrough | undefined;
     let sessionTaskStarted = false;
+    let generationStarted = false;
     let stopWork: (() => void) | undefined;
     const chunks: Buffer[] = [];
+    let controller: AbortController | undefined;
+    const checkpoint = async () => {
+      await new Promise<void>(resolve => setImmediate(resolve));
+      controller?.signal.throwIfAborted();
+    };
     try {
       const userId = resolveUserId(req as AuthenticatedRequest);
       const access = await verifySessionAccess(sessionId, userId, getTesterOwner(req as AuthenticatedRequest));
@@ -3943,20 +3958,18 @@ export async function registerRoutes(
         return res.status(404).json({ message: "Session not found" });
       }
       if (pdfJobs.get(jobId) !== job) return res.status(404).json({ error: "Job not found" });
-      if (job.running || job.complete) return res.json({ started: true });
+      if (job.running || job.complete || !pdfJobs.begin(job)) return res.json({ started: true });
+      generationStarted = true;
       job.running = true;
-      const controller = job.controller = new AbortController();
-      const checkpoint = async () => {
-        await new Promise<void>(resolve => setImmediate(resolve));
-        controller.signal.throwIfAborted();
-      };
+      const jobController = job.controller = new AbortController();
+      controller = jobController;
       stopWork = () => {
         pdfDoc?.unpipe();
         pdfDoc?.destroy();
         pdfOutput?.destroy(new Error("PDF export cancelled"));
         chunks.length = 0;
       };
-      controller.signal.addEventListener("abort", stopWork, { once: true });
+      jobController.signal.addEventListener("abort", stopWork, { once: true });
 
       taskTracker.startSession(sessionId, "pdf");
       sessionTaskStarted = true;
@@ -4003,17 +4016,21 @@ export async function registerRoutes(
       job.done = 0;
 
       const quality = req.query.quality === "full" ? "full" : "standard";
-      const loadExplodedPhoto = (photo: typeof sessionPhotos[number]) => loadPdfPhoto(
-        photo,
-        quality,
-        (signal) => pdfCloudPhotos.open(BUCKET_NAME, toStorageObjectName(photo.objectStorageKey), signal),
-        () => {
-          const localPath = resolveLocalUploadPath(UPLOADS_DIR, photo.objectStorageKey);
-          if (!localPath) throw new Error("No legitimate local photo path");
-          return createReadStream(localPath.path);
-        },
-        controller.signal,
-      );
+      const loadExplodedPhoto = async (photo: typeof sessionPhotos[number]) => {
+        if (streamError) throw streamError;
+        pdfJobs.assertOutput(job, 0);
+        return loadPdfPhoto(
+          photo,
+          quality,
+          (signal) => pdfCloudPhotos.open(BUCKET_NAME, toStorageObjectName(photo.objectStorageKey), signal),
+          () => {
+            const localPath = resolveLocalUploadPath(UPLOADS_DIR, photo.objectStorageKey);
+            if (!localPath) throw new Error("No legitimate local photo path");
+            return createReadStream(localPath.path);
+          },
+          controller!.signal,
+        );
+      };
       const toExplodedPhoto = (
         photo: typeof sessionPhotos[number],
         loaded?: Awaited<ReturnType<typeof loadExplodedPhoto>>,
@@ -4059,7 +4076,19 @@ export async function registerRoutes(
         output.destroy(error);
       });
       output.on("error", (error) => { streamError = error; });
-      output.on("data", (chunk: Buffer) => chunks.push(chunk));
+      let outputBytes = 0;
+      output.on("data", (chunk: Buffer) => {
+        try {
+          pdfJobs.assertOutput(job, outputBytes + chunk.length);
+          outputBytes += chunk.length;
+          chunks.push(chunk);
+        } catch (error) {
+          streamError = error as Error;
+          chunks.length = 0;
+          output.destroy(error as Error);
+          doc.destroy();
+        }
+      });
       doc.pipe(output);
       const finished = new Promise<void>((resolve, reject) => {
         output.once("finish", resolve);
@@ -4144,7 +4173,7 @@ export async function registerRoutes(
 
       const safeName = session.name.replace(/[^a-zA-Z0-9 _-]/g, "").replace(/\s+/g, " ").trim().replace(/ /g, "_") || "session";
       const filename = `${safeName}_Exploded_Photo_Report.pdf`;
-      job.buffer = Buffer.concat(chunks);
+      pdfJobs.retain(job, Buffer.concat(chunks));
       job.filename = filename;
       job.complete = true;
       job.completedAt = Date.now();
@@ -4153,15 +4182,19 @@ export async function registerRoutes(
       pdfDoc?.unpipe();
       pdfDoc?.destroy();
       pdfOutput?.destroy();
-      if (!job.controller?.signal.aborted && pdfJobs.get(jobId) === job) {
+      if (!controller?.signal.aborted && pdfJobs.get(jobId) === job) {
         console.error("Error generating exploded photo PDF:", error);
         job.failure = safePdfFailureForError(error);
         job.complete = true;
         job.completedAt = Date.now();
       }
     } finally {
-      if (stopWork) job.controller?.signal.removeEventListener("abort", stopWork);
+      if (stopWork) controller?.signal.removeEventListener("abort", stopWork);
       chunks.length = 0;
+      if (generationStarted) {
+        job.running = false;
+        pdfJobs.settle(job);
+      }
       taskTracker.decrement();
       if (sessionTaskStarted) taskTracker.endSession(sessionId, "pdf");
     }
@@ -4179,6 +4212,9 @@ export async function registerRoutes(
     let sessionTaskStarted = false;
     const pdfChunks: Buffer[] = [];
     const controller = new AbortController();
+    let generation: PdfExportJob | undefined;
+    let directJobId: string | undefined;
+    let generationStarted = false;
     const checkpoint = async () => {
       await new Promise<void>(resolve => setImmediate(resolve));
       controller.signal.throwIfAborted();
@@ -4189,8 +4225,29 @@ export async function registerRoutes(
       if (!access) return res.status(404).json({ message: "Session not found" });
       if (jobId && (!job || job.layout === "exploded" || job.userId !== userId ||
         job.sessionId !== _sid || pdfJobs.get(jobId) !== job)) return res.status(404).json({ error: "Job not found" });
-      if (job?.running || job?.complete) return res.json({ started: true });
-      if (job) { job.running = true; job.controller = controller; }
+      if (job && (job.running || job.complete || !pdfJobs.begin(job))) return res.json({ started: true });
+      if (job) {
+        generation = job;
+      } else {
+        directJobId = randomUUID();
+        const directJob: PdfExportJob = {
+          done: 0, total: 0, complete: false, createdAt: Date.now(), userId, sessionId: _sid,
+        };
+        if (!pdfJobs.admit(directJobId, directJob)) {
+          res.setHeader("Retry-After", "5");
+          return res.status(503).json({ failure: getPdfExportFailure(PDF_EXPORT_FAILURE_CODES.PDF_EXPORT_BUSY) });
+        }
+        if (!pdfJobs.begin(directJob)) {
+          pdfJobs.delete(directJobId);
+          directJobId = undefined;
+          res.setHeader("Retry-After", "5");
+          return res.status(503).json({ failure: getPdfExportFailure(PDF_EXPORT_FAILURE_CODES.PDF_EXPORT_BUSY) });
+        }
+        generation = directJob;
+      }
+      generationStarted = true;
+      generation.controller = controller;
+      generation.running = true;
       stopWork = () => {
         pdfDoc?.unpipe();
         pdfDoc?.destroy();
@@ -4305,8 +4362,25 @@ export async function registerRoutes(
       let streamError: Error | undefined;
       doc.on("error", error => { streamError = error; bufferStream.destroy(error); });
       bufferStream.on("error", error => { streamError = error; });
-      bufferStream.on("data", (chunk: Buffer) => pdfChunks.push(chunk));
+      let outputBytes = 0;
+      bufferStream.on("data", (chunk: Buffer) => {
+        try {
+          pdfJobs.assertOutput(generation!, outputBytes + chunk.length);
+          outputBytes += chunk.length;
+          pdfChunks.push(chunk);
+        } catch (error) {
+          streamError = error as Error;
+          pdfChunks.length = 0;
+          bufferStream.destroy(error as Error);
+          doc.destroy();
+        }
+      });
       doc.pipe(bufferStream);
+      const finished = new Promise<void>((resolve, reject) => {
+        bufferStream.once("finish", resolve);
+        bufferStream.once("error", reject);
+      });
+      void finished.catch(() => {});
 
       const companyName = typeof req.query.companyName === "string" ? req.query.companyName : null;
       const footerText = typeof req.query.footerText === "string" ? req.query.footerText : null;
@@ -4802,17 +4876,21 @@ export async function registerRoutes(
       };
 
       type PhotoLayout = { photo: any; buffer: Buffer; imgW: number; imgH: number; origW: number; origH: number };
-      const loadPhoto = (photo: any): Promise<PhotoLayout> => loadPdfPhoto(
-        photo,
-        exportQuality,
-        signal => pdfCloudPhotos.open(BUCKET_NAME, toStorageObjectName(photo.objectStorageKey), signal),
-        () => {
-          const localPath = resolveLocalUploadPath(UPLOADS_DIR, photo.objectStorageKey);
-          if (!localPath) throw new Error("No legitimate local photo path");
-          return createReadStream(localPath.path);
-        },
-        controller.signal,
-      );
+      const loadPhoto = async (photo: any): Promise<PhotoLayout> => {
+        if (streamError) throw streamError;
+        pdfJobs.assertOutput(generation!, 0);
+        return loadPdfPhoto(
+          photo,
+          exportQuality,
+          signal => pdfCloudPhotos.open(BUCKET_NAME, toStorageObjectName(photo.objectStorageKey), signal),
+          () => {
+            const localPath = resolveLocalUploadPath(UPLOADS_DIR, photo.objectStorageKey);
+            if (!localPath) throw new Error("No legitimate local photo path");
+            return createReadStream(localPath.path);
+          },
+          controller.signal,
+        );
+      };
 
       const measureCaption = (text: string, width: number, font: string, fontSize: number) => {
         doc.font(font).fontSize(fontSize);
@@ -6111,26 +6189,21 @@ export async function registerRoutes(
       console.log(`[pdf] layout+render done in ${Date.now() - t0}ms`);
       if (streamError) throw streamError;
       await checkpoint();
-      await new Promise<void>((resolve, reject) => {
-        bufferStream.once("finish", resolve);
-        bufferStream.once("error", reject);
-        doc.end();
-      });
+      doc.end();
+      await finished;
       controller.signal.throwIfAborted();
-      if (jobId && pdfJobs.get(jobId) !== job) return;
+      const activeJobId = jobId ?? directJobId;
+      if (!activeJobId || pdfJobs.get(activeJobId) !== generation) return;
 
       const pdfBuffer = Buffer.concat(pdfChunks);
       logActivity(session.id, userId, (req as AuthenticatedRequest).user?.claims?.username, "exported_pdf", "session", session.id);
       if (job) {
-        job.buffer = pdfBuffer;
+        pdfJobs.retain(job, pdfBuffer);
         job.filename = filename;
         job.complete = true;
         job.completedAt = Date.now();
       } else {
-        res.setHeader("Content-Type", "application/pdf");
-        res.setHeader("Content-Disposition", `attachment; filename="${filename}"`);
-        res.setHeader("Content-Length", pdfBuffer.length);
-        res.send(pdfBuffer);
+        await streamPdfDownload(res, pdfBuffer, filename);
       }
     } catch (error) {
       pdfDoc?.unpipe();
@@ -6148,6 +6221,11 @@ export async function registerRoutes(
     } finally {
       if (stopWork) controller.signal.removeEventListener("abort", stopWork);
       pdfChunks.length = 0;
+      if (generationStarted && generation) {
+        generation.running = false;
+        pdfJobs.settle(generation);
+      }
+      if (directJobId) pdfJobs.delete(directJobId);
       taskTracker.decrement();
       if (sessionTaskStarted) taskTracker.endSession(_sid, "pdf");
     }

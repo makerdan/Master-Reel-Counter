@@ -1,0 +1,13 @@
+{
+  "claim": "pdf-capacity-socket-disconnect-guard",
+  "title": "Catch cancelled PDF downloads stranding export capacity",
+  "scope": "Add supplemental tests only for the existing bounded PDF download lifecycle. Exercise the real download HTTP handler with a slow socket reader and client disconnect after headers/body start. Confirm the stream holds capacity while live, releases it on close, and permits a later export without leaking buffers or unhandled rejections. Do not change application behavior, budgets, authorization, quality, layout, production data or deployment. If a product defect is discovered, report it rather than expanding this test-only scope. Maintain a requirement-to-delivery handoff alongside docs/validation/pdf-capacity-delivery.md.",
+  "tier": "test-heavy",
+  "why": "Real HTTP transport cancellation and the existing export suite need complete compiler, unit and browser checks.",
+  "coverage": "docs/validation/manifest.json test-heavy includes unit-tests running server/__tests__/routes.test.ts and server/__tests__/pdf-authorization.test.ts plus browser-tests; bounded at 2040000ms. Execute only via gate:run after local admission.",
+  "approval": {"reference": "Unadmitted follow-up suggestion, not approval", "direction": "Propose supplemental transport regression coverage", "applicability": "Implementation requires ordinary authorization and local execution admission"},
+  "ignoredBaselines": [],
+  "ownedBaselines": [],
+  "assertions": [{"requirement": "R1 Real socket-close cleanup", "check": "server/__tests__/pdf-authorization.test.ts or pdf-capacity-cases.ts imported by routes.test.ts: start a real download, hold the reader, disconnect after streaming begins, assert bounded stream settlement and successful new admission; successful and refused controls distinguish early release from proper cleanup."}],
+  "regression": {"form": "self", "material": false, "rationale": "The entire scope is supplemental tests for unchanged PDF transport and admission behavior.", "testLocation": "server/__tests__/pdf-authorization.test.ts and server/__tests__/pdf-capacity-cases.ts — real slow-reader and post-header disconnect cases", "assertion": "Capacity remains charged while the transport is active and is reusable after bounded stream rejection/closure, with no late output or unhandled rejection."}
+}
