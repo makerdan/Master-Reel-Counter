@@ -43,6 +43,7 @@ function drawnImages(pdf: Buffer) {
   }
   const drawn: { width: number; height: number; hash: string; page: number; x: number; y: number; widthPoints: number; heightPoints: number }[] = [];
   const textRuns: { page: number; text: string; x: number; y: number; fontSize: number }[] = [];
+  const paths: { page: number; stroke: string; dashed: boolean; paint: string; ops: { command: string; values: number[] }[] }[] = [];
   let text = "";
   const pages = [...objects.entries()]
     .filter(([, page]) => /\/Type\s*\/Page\b/.test(page))
@@ -51,6 +52,24 @@ function drawnImages(pdf: Buffer) {
     if (!/\/Type\s*\/Page\b/.test(page)) continue;
     const content = objects.get(Number(/\/Contents\s+(\d+) 0 R/.exec(page)![1]))!;
     const ops = inflateSync(stream(content)).toString("latin1");
+    let stroke = "";
+    let dashed = false;
+    const stack: { stroke: string; dashed: boolean }[] = [];
+    let current: typeof paths[number]["ops"] = [];
+    for (const line of ops.split("\n")) {
+      if (line === "q") stack.push({ stroke, dashed });
+      else if (line === "Q") ({ stroke, dashed } = stack.pop()!);
+      else if (line.endsWith(" SCN")) stroke = line;
+      else if (/ d$/.test(line)) dashed = !/^\[\s*\]/.test(line);
+      else {
+        const operation = /^([-\d. ]+)\s([mlc])$/.exec(line);
+        if (operation) current.push({ command: operation[2], values: operation[1].trim().split(/\s+/).map(Number) });
+        else if (/^[SfBn](?:\*)?$/.test(line)) {
+          if (current.length) paths.push({ page: pageIndex + 1, stroke, dashed, paint: line, ops: current });
+          current = [];
+        }
+      }
+    }
     const pageHeight = Number(/\/MediaBox\s+\[\s*[-\d.]+\s+[-\d.]+\s+[-\d.]+\s+([-\d.]+)/.exec(page)?.[1] || 792);
     text += [...ops.matchAll(/<([0-9a-f]+)>/gi)].map(m => Buffer.from(m[1], "hex").toString("latin1")).join("");
     for (const [, block] of ops.matchAll(/BT([\s\S]*?)ET/g)) {
@@ -86,7 +105,43 @@ function drawnImages(pdf: Buffer) {
       });
     }
   }
-  return { drawn, text, textRuns, source: pdf.toString("latin1") };
+  return { drawn, text, textRuns, paths, source: pdf.toString("latin1") };
+}
+
+type ParsedPdf = ReturnType<typeof drawnImages>;
+// PDFKit emits normalized color components without rounding them.
+const ORANGE_STROKE = `${[234 / 255, 88 / 255, 12 / 255].join(" ")} SCN`;
+
+function assertPinAt(pdf: ParsedPdf, image: ParsedPdf["drawn"][number], label: string, x: number, y: number) {
+  const centerX = image.x + x * image.widthPoints;
+  const centerY = image.y + y * image.heightPoints;
+  const marker = pdf.paths.find(p => p.page === image.page && p.paint === "f"
+    && p.ops.length === 5 && p.ops[0].command === "m"
+    && p.ops.slice(1).every(op => op.command === "c")
+    // PDFKit circles begin at centerX-radius, centerY.
+    && Math.abs(p.ops[0].values[1] - centerY) < 0.01
+    && Math.abs((p.ops[0].values[0] + p.ops[2].values[4]) / 2 - centerX) < 0.01);
+  assert.ok(marker, `${label} marker must be centered on its displayed photo (${centerX}, ${centerY})`);
+  const measure = new PDFDocument({ autoFirstPage: false });
+  measure.font("Helvetica-Bold").fontSize(7);
+  const labelWidth = measure.widthOfString(label);
+  assert.ok(pdf.textRuns.some(run => run.page === image.page && run.text === label && run.fontSize === 7
+    && Math.abs(run.x + labelWidth / 2 - centerX) < 0.02
+    && Math.abs(run.y - centerY) < 4), `${label} must be legible and centered on its marker`);
+}
+
+function assertConnectors(pdf: ParsedPdf, expected: { page: number; x: number; y: number; endY: number }[]) {
+  const connectors = pdf.paths.filter(p => p.paint === "S" && p.stroke === ORANGE_STROKE);
+  assert.equal(connectors.length, expected.length, "one solid orange stroke per detail, not separated segments");
+  for (const [i, want] of expected.entries()) {
+    const path = connectors[i];
+    assert.equal(path.page, want.page);
+    assert.equal(path.dashed, false);
+    assert.deepEqual(path.ops.map(op => op.command), ["m", "c"], "connector must be one continuous cubic path");
+    assert.ok(Math.abs(path.ops[0].values[0] - want.x) < 0.01, "connector must start at the resolved parent pin x");
+    assert.ok(Math.abs(path.ops[0].values[1] - want.y) < 0.01, "connector must start at the resolved parent pin y");
+    assert.deepEqual(path.ops[1].values.slice(4), [380, want.endY], "connector must reach its detail card");
+  }
 }
 
 export function registerPdfPhotoTests(build: () => Promise<Context>) {
@@ -164,7 +219,9 @@ export function registerPdfPhotoTests(build: () => Promise<Context>) {
     });
   }
 
-  test("exploded PDF: groups linked details, repeats parents on continuation pages, and labels unresolved pins", { timeout: 30_000 }, async t => {
+  for (const quality of ["standard", "full"] as const) {
+  test(`exploded PDF: ${quality} preserves all photo pins, local references, rotation and solid orange paths`, { timeout: 30_000 }, async t => {
+    try {
     const f = await fixture(t);
     const extraDetails = await db.insert(photos).values([
       {
@@ -186,6 +243,18 @@ export function registerPdfPhotoTests(build: () => Promise<Context>) {
         linkedPinLabel: "1", linkReason: "Cable jacket",
       },
     ]).returning();
+    await db.update(pins).set({ xPercent: 20, yPercent: 30, label: "0001" }).where(eq(pins.id, f.pinId));
+    await db.update(photos).set({ linkedPinLabel: "0001", rotation: 180 }).where(eq(photos.id, f.detail.id));
+    await db.update(photos).set({ linkedPinLabel: "0001", rotation: 270 }).where(eq(photos.id, extraDetails[2].id));
+    await db.insert(pins).values([
+      { photoId: f.parent.id, label: "007", xPercent: 70, yPercent: 60 },
+      { photoId: f.detail.id, label: "0001d2", xPercent: 25, yPercent: 35 },
+      { photoId: extraDetails[0].id, label: "008d", xPercent: 40, yPercent: 60 },
+      { photoId: extraDetails[2].id, label: "0001d3", xPercent: 20, yPercent: 40 },
+      { photoId: f.flagged.id, label: "0001", xPercent: 80, yPercent: 20 },
+      { photoId: f.flagged.id, label: "99", xPercent: 10, yPercent: 70 },
+    ]);
+    const savedPins = await db.select().from(pins).where(eq(pins.photoId, f.parent.id));
     for (const [photo, width, height, background] of [
       [extraDetails[0], 59, 31, "yellow"],
       [extraDetails[1], 57, 33, "purple"],
@@ -205,14 +274,14 @@ export function registerPdfPhotoTests(build: () => Promise<Context>) {
     });
 
     const base = `${f.baseUrl}/api/sessions/${f.sessionId}/export/pdf`;
-    const start = await fetchPdf(`${base}/exploded/start?quality=standard`, { method: "POST" });
+    const start = await fetchPdf(`${base}/exploded/start?quality=${quality}`, { method: "POST" });
     assert.equal(start.status, 200);
     const { jobId } = await start.json();
 
     const wrongRenderer = await fetchPdf(`${base}?jobId=${jobId}&quality=standard`);
     assert.equal(wrongRenderer.status, 404, "an exploded job cannot enter the standard PDF renderer");
 
-    const triggered = await fetchPdf(`${base}/exploded?jobId=${jobId}&quality=standard`);
+    const triggered = await fetchPdf(`${base}/exploded?jobId=${jobId}&quality=${quality}`);
     assert.equal(triggered.status, 200);
     assert.deepEqual(await triggered.json(), { started: true });
 
@@ -236,14 +305,14 @@ export function registerPdfPhotoTests(build: () => Promise<Context>) {
     assert.equal(pdf.drawn.filter(image => image.width === 67).length, 1);
     assert.equal(pdf.drawn.filter(image => image.width === 59).length, 1);
     assert.equal(pdf.drawn.filter(image => image.width === 57).length, 1);
-    assert.equal(pdf.drawn.filter(image => image.width === 53).length, 1);
+    assert.equal(pdf.drawn.filter(image => image.width === 29 && image.height === 53).length, 1);
     assert.equal(pdf.drawn.filter(image => image.width === 61).length, 1,
       "the unrelated standalone photo remains included as its own parent page");
     assert.ok(pdf.drawn.some(image => image.width === 67 && image.page === 1));
-    assert.ok(pdf.drawn.some(image => image.width === 53 && image.page === 2));
+    assert.ok(pdf.drawn.some(image => image.width === 29 && image.page === 2));
     assert.ok(pdf.drawn.some(image => image.width === 61 && image.page === 3));
     for (const label of [
-      "PARENT PIN P001",
+      "PARENT PIN P0001",
       "PIN REF UNAVAILABLE",
       "P099 NOT FOUND",
       "No pin reference was saved.",
@@ -252,8 +321,47 @@ export function registerPdfPhotoTests(build: () => Promise<Context>) {
       "PAGE 2 OF 3",
       "PAGE 3 OF 3",
     ]) assert.ok(pdf.text.includes(label), `report should contain ${label}`);
+    const parentImages = pdf.drawn.filter(image => image.width === 41);
+    for (const image of parentImages) {
+      assertPinAt(pdf, image, "P0001", 0.7, 0.2); // parent rotation 90
+      assertPinAt(pdf, image, "P007", 0.4, 0.7); // unreferenced, repeated on continuation
+    }
+    assertPinAt(pdf, pdf.drawn.find(image => image.width === 67)!, "P0001d2", 0.75, 0.65); // 180
+    assertPinAt(pdf, pdf.drawn.find(image => image.width === 59)!, "P008d", 0.4, 0.6); // 0
+    assertPinAt(pdf, pdf.drawn.find(image => image.width === 29)!, "P0001d3", 0.4, 0.8); // 270
+    const standalone = pdf.drawn.find(image => image.width === 61)!;
+    assertPinAt(pdf, standalone, "P002", 0.5, 0.5);
+    assertPinAt(pdf, standalone, "P0001", 0.8, 0.2); // same label on another parent
+    assertPinAt(pdf, standalone, "P099", 0.1, 0.7); // cannot resolve first parent's missing reference
+    const expected = [
+      { page: 1, x: parentImages[0].x + parentImages[0].widthPoints * 0.7, y: parentImages[0].y + parentImages[0].heightPoints * 0.2, endY: 204 },
+      { page: 1, x: parentImages[0].x + parentImages[0].widthPoints, y: 330, endY: 341 },
+      { page: 1, x: parentImages[0].x + parentImages[0].widthPoints, y: 330, endY: 478 },
+      { page: 2, x: parentImages[1].x + parentImages[1].widthPoints * 0.7, y: parentImages[1].y + parentImages[1].heightPoints * 0.2, endY: 204 },
+    ];
+    assertConnectors(pdf, expected);
+    // Isolated old-behavior controls: omission, wrong photo origin, segmented or dashed paths must fail.
+    assert.throws(() => assertPinAt({ ...pdf, paths: [] }, standalone, "P0001", 0.8, 0.2), /marker/);
+    assert.throws(() => assertPinAt({ ...pdf, textRuns: [] }, standalone, "P0001", 0.8, 0.2), /legible/);
+    assert.throws(() => assertConnectors(pdf, [{ ...expected[0], x: standalone.x }, ...expected.slice(1)]), /start/);
+    assert.throws(() => assertConnectors({ ...pdf, paths: pdf.paths.map(p => ({
+      ...p, ops: p.ops.map(op => op.command === "c" ? { command: "l", values: op.values.slice(4) } : op),
+    })) }, expected), /continuous/);
+    assert.throws(() => assertConnectors({ ...pdf, paths: pdf.paths.map(p => ({ ...p, dashed: true })) }, expected));
+    assert.throws(() => assertConnectors({ ...pdf, paths: pdf.paths.filter(p => p.stroke !== ORANGE_STROKE) }, expected));
+    assert.deepEqual(await db.select().from(pins).where(eq(pins.photoId, f.parent.id)), savedPins,
+      "export does not rewrite stored coordinates or labels");
     assert.equal(reads.length, 6, "the parent image is loaded once and only the six session photos are read");
+    } catch (error) {
+      // The guarded retry reporter can omit imported-case assertion details.
+      // Keep a fixture-only diagnostic, with no user content or credentials.
+      await fs.mkdir(".local/pdf-test-evidence", { recursive: true });
+      await fs.writeFile(`.local/pdf-test-evidence/exploded-${quality}.json`,
+        JSON.stringify(error, Object.getOwnPropertyNames(error as Error), 2));
+      throw error;
+    }
   });
+  }
 
   test("exploded PDF: rejects users without session access before reading photos", { timeout: 30_000 }, async t => {
     const f = await fixture(t);

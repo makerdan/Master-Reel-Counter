@@ -9,6 +9,8 @@ export type ExplodedPdfPhoto = {
   buffer?: Buffer;
   width?: number;
   height?: number;
+  rotation?: number | null;
+  pins?: ExplodedPdfPin[];
 };
 
 export type ExplodedPdfPin = {
@@ -101,39 +103,47 @@ function connector(
   startY: number,
   endX: number,
   endY: number,
-  color: string,
 ): void {
   const controlOneX = startX + Math.max(18, (endX - startX) * 0.42);
   const controlTwoX = endX - Math.max(14, (endX - startX) * 0.3);
-  const pointAt = (t: number) => {
-    const inverse = 1 - t;
-    return {
-      x: inverse ** 3 * startX
-        + 3 * inverse ** 2 * t * controlOneX
-        + 3 * inverse * t ** 2 * controlTwoX
-        + t ** 3 * endX,
-      y: inverse ** 3 * startY
-        + 3 * inverse ** 2 * t * startY
-        + 3 * inverse * t ** 2 * endY
-        + t ** 3 * endY,
-    };
-  };
-  doc.save().lineWidth(1).strokeColor(color);
-  for (let i = 0; i < 18; i += 2) {
-    const from = pointAt(i / 18);
-    const to = pointAt((i + 1) / 18);
-    doc.moveTo(from.x, from.y).lineTo(to.x, to.y).stroke();
-  }
+  doc.save().lineWidth(1).strokeColor("#ea580c").undash();
+  doc.moveTo(startX, startY)
+    .bezierCurveTo(controlOneX, startY, controlTwoX, endY, endX, endY).stroke();
   doc.restore();
 }
 
 function pinMarker(doc: PDFKit.PDFDocument, x: number, y: number, label: string): void {
   const text = pinLabel(label);
   doc.save();
-  doc.circle(x, y, 8).fill(TEAL);
-  doc.font("Helvetica-Bold").fontSize(5.5).fillColor("#ffffff")
-    .text(text, x - 12, y - 2.6, { width: 24, align: "center", lineBreak: false });
+  doc.font("Helvetica-Bold").fontSize(7);
+  const radius = Math.max(9, doc.widthOfString(text) / 2 + 3);
+  doc.circle(x, y, radius).fill(TEAL);
+  doc.fillColor("#ffffff")
+    .text(text, x - radius, y - 3.3, { width: radius * 2, align: "center", lineBreak: false });
   doc.restore();
+}
+
+type ImageBox = { x: number; y: number; width: number; height: number };
+
+function pinPosition(photo: ExplodedPdfPhoto, pin: ExplodedPdfPin, box: ImageBox) {
+  // PhotoMode saves coordinates in the unrotated image space. The loader has
+  // already rotated the pixels; transform only the coordinates, not the image.
+  let x = pin.xPercent / 100;
+  let y = pin.yPercent / 100;
+  switch (((photo.rotation ?? 0) % 360 + 360) % 360) {
+    case 90: [x, y] = [1 - y, x]; break;
+    case 180: [x, y] = [1 - x, 1 - y]; break;
+    case 270: [x, y] = [y, 1 - x]; break;
+  }
+  return { x: box.x + x * box.width, y: box.y + y * box.height };
+}
+
+function drawPins(doc: PDFKit.PDFDocument, photo: ExplodedPdfPhoto, pins: ExplodedPdfPin[], box: ImageBox) {
+  for (const pin of pins) {
+    if (pin.label == null || !pin.label.trim()) continue;
+    const position = pinPosition(photo, pin, box);
+    pinMarker(doc, position.x, position.y, pin.label);
+  }
 }
 
 function drawPageHeader(doc: PDFKit.PDFDocument, input: ExplodedPdfPageInput): void {
@@ -174,7 +184,7 @@ function drawParent(
   parent: ExplodedPdfPhoto | null,
   details: ExplodedPdfDetail[],
   parentPins: ExplodedPdfPin[],
-): { imageBox: { x: number; y: number; width: number; height: number } | null; matchingPins: Map<string, ExplodedPdfPin> } {
+): void {
   doc.font("Helvetica-Bold").fontSize(8).fillColor(INK)
     .text("PARENT PHOTOGRAPH", LEFT_X, 119, { lineBreak: false });
   if (!parent) {
@@ -186,7 +196,7 @@ function drawParent(
         width: LEFT_WIDTH - 40,
         align: "center",
       });
-    return { imageBox: null, matchingPins: new Map() };
+    return;
   }
 
   doc.rect(LEFT_X, IMAGE_TOP, LEFT_WIDTH, IMAGE_HEIGHT).fill("#e5e6dc").strokeColor(BORDER).stroke();
@@ -201,36 +211,19 @@ function drawParent(
       });
     doc.restore();
   }
-  const matchingPins = new Map<string, ExplodedPdfPin>();
-  for (const pin of parentPins) {
-    if (pin.label != null && String(pin.label).trim()) matchingPins.set(String(pin.label), pin);
-  }
-  if (!imageBox) return { imageBox: null, matchingPins };
+  if (!imageBox) return;
 
   for (const detail of details) {
-    const label = detail.pinReference;
-    const pin = label ? matchingPins.get(label) : null;
+    const pin = detail.pin;
     const rowIndex = details.indexOf(detail);
     const rowY = DETAIL_TOP + rowIndex * (DETAIL_CARD_HEIGHT + DETAIL_GAP);
     const rowCenterY = rowY + DETAIL_CARD_HEIGHT / 2;
-    const pinX = pin ? imageBox.x + (pin.xPercent / 100) * imageBox.width : imageBox.x + imageBox.width;
-    const pinY = pin ? imageBox.y + (pin.yPercent / 100) * imageBox.height : IMAGE_TOP + IMAGE_HEIGHT / 2;
-    const color = pin ? TEAL : AMBER;
-    connector(doc, pinX, pinY, RIGHT_X, rowCenterY, color);
+    const start = pin ? pinPosition(parent, pin, imageBox)
+      : { x: imageBox.x + imageBox.width, y: IMAGE_TOP + IMAGE_HEIGHT / 2 };
+    connector(doc, start.x, start.y, RIGHT_X, rowCenterY);
   }
 
-  for (const detail of details) {
-    const label = detail.pinReference;
-    const pin = label ? matchingPins.get(label) : null;
-    if (!pin) continue;
-    pinMarker(
-      doc,
-      imageBox.x + (pin.xPercent / 100) * imageBox.width,
-      imageBox.y + (pin.yPercent / 100) * imageBox.height,
-      label!,
-    );
-  }
-  return { imageBox, matchingPins };
+  drawPins(doc, parent, parentPins, imageBox);
 }
 
 function drawDetailCard(
@@ -238,7 +231,6 @@ function drawDetailCard(
   detail: ExplodedPdfDetail,
   rowIndex: number,
   detailNumber: number,
-  matchingPins: Map<string, ExplodedPdfPin>,
 ): void {
   const x = RIGHT_X;
   const y = DETAIL_TOP + rowIndex * (DETAIL_CARD_HEIGHT + DETAIL_GAP);
@@ -248,17 +240,18 @@ function drawDetailCard(
   const imageY = y + 12;
   doc.rect(imageX, imageY, DETAIL_IMAGE_WIDTH, DETAIL_IMAGE_HEIGHT).fill("#e6e6da").strokeColor(BORDER).stroke();
   const photo = detail.photo;
-  fittedImage(doc, photo, imageX + 1, imageY + 1, DETAIL_IMAGE_WIDTH - 2, DETAIL_IMAGE_HEIGHT - 2);
+  const imageBox = fittedImage(doc, photo, imageX + 1, imageY + 1, DETAIL_IMAGE_WIDTH - 2, DETAIL_IMAGE_HEIGHT - 2);
   doc.rect(imageX + 4, imageY + DETAIL_IMAGE_HEIGHT - 14, DETAIL_IMAGE_WIDTH - 8, 10).fillOpacity(0.68).fill("#172522").fillOpacity(1);
   doc.font("Helvetica-Bold").fontSize(5).fillColor("#ffffff")
     .text(`DETAIL ${String(detailNumber).padStart(2, "0")}`, imageX + 8, imageY + DETAIL_IMAGE_HEIGHT - 11, {
       width: DETAIL_IMAGE_WIDTH - 16,
       lineBreak: false,
     });
+  if (imageBox) drawPins(doc, photo, photo.pins || [], imageBox);
 
   const textX = imageX + DETAIL_IMAGE_WIDTH + 12;
   const textWidth = RIGHT_X + RIGHT_WIDTH - 10 - textX;
-  const matchedPin = detail.pinReference ? matchingPins.has(detail.pinReference) : false;
+  const matchedPin = detail.pin;
   const reference = matchedPin
     ? `PARENT PIN ${pinLabel(detail.pinReference!)}`
     : detail.pinReference
@@ -285,7 +278,7 @@ function drawDetailCard(
 export function drawExplodedPhotoPage(doc: PDFKit.PDFDocument, input: ExplodedPdfPageInput): void {
   doc.addPage({ size: "LETTER", layout: "landscape", margin: 0 });
   drawPageHeader(doc, input);
-  const { matchingPins } = drawParent(doc, input.parent, input.details, input.parentPins);
+  drawParent(doc, input.parent, input.details, input.parentPins);
 
   if (!input.parent) {
     doc.font("Helvetica-Bold").fontSize(8).fillColor(INK)
@@ -310,7 +303,7 @@ export function drawExplodedPhotoPage(doc: PDFKit.PDFDocument, input: ExplodedPd
     doc.font("Helvetica-Bold").fontSize(8).fillColor(INK)
       .text(`DETAIL PHOTOGRAPHS  ${start}-${end} OF ${input.totalDetails}`, RIGHT_X, 119, { lineBreak: false });
     input.details.forEach((detail, index) => {
-      drawDetailCard(doc, detail, index, input.detailOffset + index + 1, matchingPins);
+      drawDetailCard(doc, detail, index, input.detailOffset + index + 1);
     });
   }
 

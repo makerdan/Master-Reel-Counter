@@ -4042,6 +4042,8 @@ export async function registerRoutes(
         notes: photo.notes,
         linkReason: photo.linkReason,
         linkedPinLabel: photo.linkedPinLabel,
+        pins: pinsByPhotoId.get(photo.id) || [],
+        rotation: photo.rotation,
         buffer: loaded?.buffer,
         width: loaded?.imgW,
         height: loaded?.imgH,

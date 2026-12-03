@@ -3,6 +3,19 @@ name: Validation document fingerprints
 description: Prepare delivery records before starting an admitted validation run.
 ---
 
+Tracked generated files can drift during build-contract tests even when every
+workload step passes. Settle their generated state within authorized scope before
+the final source-bound run.
+
+**Why:** The nested Sandbox build regenerated its component map in a different
+import order, making an otherwise passing tier INCOMPLETE. The owner's approval
+to retain that generated-only change was needed because Sandbox edits were
+explicitly excluded.
+
+**How to apply:** Inspect the actual diff after a source-fingerprint mismatch,
+distinguish generated ordering from behavior, and obtain a narrow amendment when
+the task excludes that file. Do not discard the mismatch or call it PASS.
+
 Stop unrelated preview services before a final source-bound tier when those
 services cause automatic `.replit` port exposure updates.
 
