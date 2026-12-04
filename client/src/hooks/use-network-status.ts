@@ -1,4 +1,4 @@
-import { useState, useEffect, useCallback, useRef } from "react";
+import { useState, useEffect, useLayoutEffect, useMemo, useCallback, useRef } from "react";
 import {
   getQueuedPhotos,
   getQueuedEntries,
@@ -67,44 +67,57 @@ export function useNetworkStatus(currentUserId?: string, identityAliases: readon
   const syncingRef = useRef(false);
   const identityReadyRef = useRef(false);
   const onlineRef = useRef(navigator.onLine);
-  const currentUserRef = useRef(currentUserId);
+  // A token, rather than just the owner string, also fences A -> B -> A and
+  // unmount/remount. Layout cleanup invalidates publications before paint.
+  const identityToken = useMemo(() => ({ owner: currentUserId }), [currentUserId]);
+  const activeIdentityRef = useRef<typeof identityToken | null>(null);
+  const isCurrentIdentity = useCallback(
+    () => activeIdentityRef.current === identityToken && !!currentUserId,
+    [identityToken, currentUserId],
+  );
   const activeAbortControllerRef = useRef<AbortController | null>(null);
   const entryRetryCountsRef = useRef<Map<string, number>>(new Map());
   const permanentlyFailedRef = useRef<Set<string>>(new Set());
   const failedEntriesRef = useRef<Map<string, FailedEntryInfo>>(new Map());
   const entryRetryTimersRef = useRef<Map<string, ReturnType<typeof setTimeout>>>(new Map());
 
-  useEffect(() => {
-    if (currentUserRef.current !== currentUserId) {
-      identityReadyRef.current = false;
+  useLayoutEffect(() => {
+    activeIdentityRef.current = identityToken;
+    identityReadyRef.current = false;
+    activeAbortControllerRef.current?.abort();
+    activeAbortControllerRef.current = null;
+    syncingRef.current = false;
+    entryRetryCountsRef.current.clear();
+    permanentlyFailedRef.current.clear();
+    failedEntriesRef.current.clear();
+    setEntryRetryAttempt(null);
+    setPermanentlyFailedCount(0);
+    setFailedEntries([]);
+    setQueueRecoveryError(false);
+    setPendingCount(0);
+    setIsSyncing(false);
+    for (const timer of entryRetryTimersRef.current.values()) clearTimeout(timer);
+    entryRetryTimersRef.current.clear();
+    return () => {
+      activeIdentityRef.current = null;
       activeAbortControllerRef.current?.abort();
-      entryRetryCountsRef.current.clear();
-      permanentlyFailedRef.current.clear();
-      failedEntriesRef.current.clear();
-      setEntryRetryAttempt(null);
-      setPermanentlyFailedCount(0);
-      setFailedEntries([]);
-      setQueueRecoveryError(false);
       for (const timer of entryRetryTimersRef.current.values()) clearTimeout(timer);
       entryRetryTimersRef.current.clear();
-    }
-    currentUserRef.current = currentUserId;
-    return () => {
-      activeAbortControllerRef.current?.abort();
     };
-  }, [currentUserId]);
+  }, [identityToken]);
 
   const refreshPendingCount = useCallback(async () => {
+    if (!isCurrentIdentity() || !identityReadyRef.current) return;
     try {
       const count = await getPendingCount(currentUserId);
-      setPendingCount(count);
+      if (isCurrentIdentity()) setPendingCount(count);
     } catch {}
-  }, [currentUserId]);
+  }, [currentUserId, isCurrentIdentity]);
 
   const syncQueue = useCallback(async () => {
     // Never drain without a confirmed user identity — would risk submitting
     // another user's queued items under the current auth cookie.
-    if (!currentUserId || !identityReadyRef.current) return;
+    if (!currentUserId || !isCurrentIdentity() || !identityReadyRef.current) return;
     if (syncingRef.current || !onlineRef.current) return;
     // The ref excludes concurrent maintenance/drains. Visible activity starts
     // only once this drainer owns eligible work, not while reading empty queues
@@ -116,7 +129,7 @@ export function useNetworkStatus(currentUserId?: string, identityAliases: readon
     try {
       const entries = await getQueuedEntries(undefined, currentUserId);
       for (const entry of entries) {
-        if (currentUserRef.current !== currentUserId) break;
+        if (!isCurrentIdentity()) break;
         // Fast path: skip items the snapshot already shows as in-flight.
         if (entry.inFlight) continue;
         // Check both the in-memory ref and the IDB-persisted flag so that
@@ -133,7 +146,7 @@ export function useNetworkStatus(currentUserId?: string, identityAliases: readon
         // false, so it skips the item without double-submitting.
         const claimed = await claimEntryInFlight(entry.id, currentUserId);
         if (!claimed) continue;
-        if (currentUserRef.current !== currentUserId) {
+        if (!isCurrentIdentity()) {
           await clearEntryInFlight(entry.id, currentUserId);
           break;
         }
@@ -154,9 +167,17 @@ export function useNetworkStatus(currentUserId?: string, identityAliases: readon
             credentials: "include",
             signal: abortController.signal,
           });
+          if (!isCurrentIdentity() || abortController.signal.aborted) {
+            await clearEntryInFlight(entry.id, currentUserId);
+            break;
+          }
 
           if (res.ok) {
             const created = await res.json().catch(() => null);
+            if (!isCurrentIdentity()) {
+              await clearEntryInFlight(entry.id, currentUserId);
+              break;
+            }
             entryRetryCountsRef.current.delete(entry.id);
             const existingTimer = entryRetryTimersRef.current.get(entry.id);
             if (existingTimer !== undefined) {
@@ -165,6 +186,7 @@ export function useNetworkStatus(currentUserId?: string, identityAliases: readon
             }
             // Item deleted from IDB — the inFlight flag goes with it.
             await removeEntryFromQueue(entry.id, currentUserId);
+            if (!isCurrentIdentity()) break;
             if (entry.placeholderId != null && created?.id != null) {
               dispatchEntrySynced(
                 entry.placeholderId,
@@ -188,10 +210,12 @@ export function useNetworkStatus(currentUserId?: string, identityAliases: readon
             // Session expired — retrying won't help. Force re-auth and keep
             // the item in the queue for the next authenticated session.
             await clearEntryInFlight(entry.id, currentUserId);
+            if (!isCurrentIdentity()) break;
             queryClient.invalidateQueries({ queryKey: ["/api/auth/user"] });
             fetchFailed = true;
           } else {
             await clearEntryInFlight(entry.id, currentUserId);
+            if (!isCurrentIdentity()) break;
             const nextRetries = currentRetries + 1;
             entryRetryCountsRef.current.set(entry.id, nextRetries);
             if (nextRetries >= MAX_ENTRY_RETRIES) {
@@ -215,7 +239,7 @@ export function useNetworkStatus(currentUserId?: string, identityAliases: readon
         } catch (error) {
           await clearEntryInFlight(entry.id, currentUserId);
           fetchFailed = true;
-          if (abortController.signal.aborted || currentUserRef.current !== currentUserId) {
+          if (abortController.signal.aborted || !isCurrentIdentity()) {
             break;
           }
           const nextRetries = currentRetries + 1;
@@ -242,9 +266,10 @@ export function useNetworkStatus(currentUserId?: string, identityAliases: readon
         if (fetchFailed) break;
       }
 
+      if (!isCurrentIdentity()) return;
       const photos = await getQueuedPhotos(undefined, currentUserId);
       for (const photo of photos) {
-        if (currentUserRef.current !== currentUserId) break;
+        if (!isCurrentIdentity()) break;
         if (isQueuedPhotoDiscardRequested(photo.id)) continue;
         // Fast path: snapshot already shows this item as in-flight.
         if (photo.inFlight) continue;
@@ -255,7 +280,7 @@ export function useNetworkStatus(currentUserId?: string, identityAliases: readon
         // Atomically claim the photo item before submitting.
         const claimed = await claimPhotoInFlight(photo.id, currentUserId);
         if (!claimed) continue;
-        if (currentUserRef.current !== currentUserId) {
+        if (!isCurrentIdentity()) {
           await clearPhotoInFlight(photo.id, currentUserId);
           break;
         }
@@ -265,12 +290,20 @@ export function useNetworkStatus(currentUserId?: string, identityAliases: readon
           const claimedPhoto = (await getQueuedPhotos(photo.sessionId, currentUserId))
             .find(item => item.id === photo.id);
           if (!claimedPhoto) continue;
+          if (!isCurrentIdentity()) {
+            await clearPhotoInFlight(photo.id, currentUserId);
+            break;
+          }
           if (isQueuedPhotoDiscardRequested(photo.id)) {
             await clearPhotoInFlight(photo.id, currentUserId);
             continue;
           }
           setIsSyncing(true);
           const registrationKey = await ensurePhotoRegistrationKey(claimedPhoto);
+          if (!isCurrentIdentity()) {
+            await clearPhotoInFlight(photo.id, currentUserId);
+            break;
+          }
           let uploadedObjectPath = claimedPhoto.uploadedObjectPath;
           if (!uploadedObjectPath) {
             const formData = new FormData();
@@ -282,6 +315,10 @@ export function useNetworkStatus(currentUserId?: string, identityAliases: readon
               credentials: "include",
               signal: abortController.signal,
             });
+            if (!isCurrentIdentity() || abortController.signal.aborted) {
+              await clearPhotoInFlight(photo.id, currentUserId);
+              break;
+            }
 
             if (uploadRes.status === 401) {
               await clearPhotoInFlight(photo.id, currentUserId);
@@ -316,7 +353,7 @@ export function useNetworkStatus(currentUserId?: string, identityAliases: readon
           }
 
           const photoRes = await registerQueuedPhoto({ ...claimedPhoto, registrationKey }, () => {
-            if (currentUserRef.current !== currentUserId || abortController.signal.aborted) {
+            if (!isCurrentIdentity() || abortController.signal.aborted) {
               throw new Error("Queued photo registration was cancelled");
             }
             return fetch(`/api/sessions/${photo.sessionId}/photos`, {
@@ -342,6 +379,10 @@ export function useNetworkStatus(currentUserId?: string, identityAliases: readon
             });
           });
           if (!photoRes) continue;
+          if (!isCurrentIdentity() || abortController.signal.aborted) {
+            await clearPhotoInFlight(photo.id, currentUserId);
+            break;
+          }
 
           if (photoRes.status === 401) {
             await clearPhotoInFlight(photo.id, currentUserId);
@@ -351,6 +392,7 @@ export function useNetworkStatus(currentUserId?: string, identityAliases: readon
           if (photoRes.ok) {
             // Item deleted — inFlight flag goes with it.
             await removeFromQueue(photo.id, currentUserId);
+            if (!isCurrentIdentity()) break;
             queryClient.invalidateQueries({
               queryKey: ["/api/sessions", photo.sessionId.toString(), "photos"],
             });
@@ -366,34 +408,39 @@ export function useNetworkStatus(currentUserId?: string, identityAliases: readon
           releasePhotoConsumer();
         }
       }
-      if (currentUserRef.current === currentUserId) setQueueRecoveryError(false);
+      if (isCurrentIdentity()) setQueueRecoveryError(false);
     } catch {
-      if (currentUserRef.current === currentUserId) {
+      if (isCurrentIdentity()) {
         console.warn("[offline-queue] queued work could not be read for sync");
         setQueueRecoveryError(true);
       }
     } finally {
       if (activeAbortControllerRef.current === abortController) {
         activeAbortControllerRef.current = null;
+        syncingRef.current = false;
       }
-      syncingRef.current = false;
-      setIsSyncing(false);
-      setEntryRetryAttempt(null);
-      await refreshPendingCount();
+      if (isCurrentIdentity()) {
+        setIsSyncing(false);
+        setEntryRetryAttempt(null);
+        await refreshPendingCount();
+      }
     }
-  }, [refreshPendingCount, currentUserId]);
+  }, [refreshPendingCount, currentUserId, isCurrentIdentity]);
 
   const discardFailedEntry = useCallback(async (id: string) => {
+    if (!isCurrentIdentity() || !identityReadyRef.current) return;
     try {
-      await removeEntryFromQueue(id);
+      await removeEntryFromQueue(id, currentUserId);
     } catch {}
+    if (!isCurrentIdentity()) return;
     permanentlyFailedRef.current.delete(id);
     failedEntriesRef.current.delete(id);
     setPermanentlyFailedCount(permanentlyFailedRef.current.size);
     setFailedEntries(Array.from(failedEntriesRef.current.values()));
-  }, []);
+  }, [currentUserId, isCurrentIdentity]);
 
   const retryAllFailedEntries = useCallback(async () => {
+    if (!isCurrentIdentity() || !identityReadyRef.current) return;
     for (const timer of entryRetryTimersRef.current.values()) {
       clearTimeout(timer);
     }
@@ -407,20 +454,23 @@ export function useNetworkStatus(currentUserId?: string, identityAliases: readon
     // after the next reload; IDB remove (on success) makes this self-healing.
     await Promise.all(
       Array.from(permanentlyFailedRef.current).map(id =>
-        clearEntryPermanentlyFailed(id).catch(err => {
+        clearEntryPermanentlyFailed(id, currentUserId).catch(err => {
           console.warn("[offline] Failed to clear permanentlyFailed flag for entry", id, err);
         }),
       ),
     );
+    if (!isCurrentIdentity()) return;
     permanentlyFailedRef.current.clear();
     entryRetryCountsRef.current.clear();
     failedEntriesRef.current.clear();
     setPermanentlyFailedCount(0);
     setFailedEntries([]);
     syncQueue();
-  }, [syncQueue]);
+  }, [syncQueue, currentUserId, isCurrentIdentity]);
 
   useEffect(() => {
+    let cancelled = false;
+    const isActive = () => !cancelled && isCurrentIdentity();
     const handleOnline = () => {
       onlineRef.current = true;
       setIsOnline(true);
@@ -438,7 +488,7 @@ export function useNetworkStatus(currentUserId?: string, identityAliases: readon
       activeAbortControllerRef.current?.abort();
       if (!currentUserId) return;
       void initializeOfflineQueueIdentity(currentUserId, identityAliases)
-        .then(() => refreshPendingCount())
+        .then(() => { if (isActive()) return refreshPendingCount(); })
         .catch(() => {});
     };
 
@@ -446,16 +496,16 @@ export function useNetworkStatus(currentUserId?: string, identityAliases: readon
     window.addEventListener("offline", handleOffline);
 
     const recoverExpiredClaims = () => {
-      if (!currentUserId || !identityReadyRef.current) return;
+      if (!currentUserId || !isActive() || !identityReadyRef.current) return;
       clearStaleInFlight(currentUserId)
         .then(() => {
-          if (currentUserRef.current !== currentUserId) return;
+          if (!isActive()) return;
           setQueueRecoveryError(false);
           void refreshPendingCount();
           if (onlineRef.current) void syncQueue();
         })
         .catch(() => {
-          if (currentUserRef.current !== currentUserId) return;
+          if (!isActive()) return;
           console.warn("[offline-queue] expired claim recovery failed");
           setQueueRecoveryError(true);
         });
@@ -471,7 +521,7 @@ export function useNetworkStatus(currentUserId?: string, identityAliases: readon
       // settling. Chain the count refresh behind that same barrier rather than
       // dropping the event and leaving the offline badge stale.
       void initializeOfflineQueueIdentity(currentUserId, identityAliases)
-        .then(() => refreshPendingCount())
+        .then(() => { if (isActive()) return refreshPendingCount(); })
         .catch(() => {});
     });
 
@@ -488,6 +538,7 @@ export function useNetworkStatus(currentUserId?: string, identityAliases: readon
     // cycle exhausts its attempts again.
     if (!currentUserId) {
       return () => {
+        cancelled = true;
         window.removeEventListener("online", handleOnline);
         window.removeEventListener("offline", handleOffline);
         clearInterval(interval);
@@ -498,8 +549,10 @@ export function useNetworkStatus(currentUserId?: string, identityAliases: readon
       let result;
       try {
         result = await initializeOfflineQueueIdentity(currentUserId, identityAliases);
+        if (!isActive()) return;
         setQueueRecoveryError(false);
       } catch {
+        if (!isActive()) return;
         console.warn("[offline-queue] account queue reconciliation could not be completed");
         setQueueRecoveryError(true);
         return;
@@ -518,19 +571,22 @@ export function useNetworkStatus(currentUserId?: string, identityAliases: readon
           });
         }
         await ensureLegacyQueueCleanup();
+        if (!isActive()) return;
         await clearStaleInFlight(currentUserId);
-        if (currentUserRef.current !== currentUserId) return;
+        if (!isActive()) return;
         identityReadyRef.current = true;
         await refreshPendingCount();
+        if (!isActive()) return;
         try {
           const failed = await getFailedQueuedEntries(currentUserId);
+          if (!isActive()) return;
           const TTL_MS = 30 * 24 * 60 * 60 * 1000; // 30 days
           const now = Date.now();
           for (const entry of failed) {
             const age = typeof entry.createdAt === "number" ? now - entry.createdAt : 0;
             if (age > TTL_MS) {
               // Silently remove expired entries — no need to surface them.
-              removeEntryFromQueue(entry.id).catch(() => {});
+              removeEntryFromQueue(entry.id, currentUserId).catch(() => {});
               continue;
             }
             permanentlyFailedRef.current.add(entry.id);
@@ -554,6 +610,7 @@ export function useNetworkStatus(currentUserId?: string, identityAliases: readon
           const TTL_MS = 30 * 24 * 60 * 60 * 1000;
           const now = Date.now();
           const photos = await getQueuedPhotos(undefined, currentUserId);
+          if (!isActive()) return;
           const staleIds = photos
             .filter(p => {
               const age = typeof p.createdAt === "number" ? now - p.createdAt : 0;
@@ -561,19 +618,21 @@ export function useNetworkStatus(currentUserId?: string, identityAliases: readon
             })
             .map(p => p.id);
           if (staleIds.length > 0) {
-            await Promise.allSettled(staleIds.map(id => removeFromQueue(id)));
+            await Promise.allSettled(staleIds.map(id => removeFromQueue(id, currentUserId)));
             console.debug(`[offline-queue] auto-purged ${staleIds.length} stale queued photo${staleIds.length === 1 ? "" : "s"} (>30 days old)`);
           }
         } catch {}
 
-        if (onlineRef.current) syncQueue();
+        if (isActive() && onlineRef.current) syncQueue();
       } catch {
+        if (!isActive()) return;
         console.warn("[offline-queue] queued work could not be prepared for recovery");
         setQueueRecoveryError(true);
       }
     })();
 
     return () => {
+      cancelled = true;
       window.removeEventListener("online", handleOnline);
       window.removeEventListener("offline", handleOffline);
       clearInterval(interval);
@@ -582,21 +641,22 @@ export function useNetworkStatus(currentUserId?: string, identityAliases: readon
         clearTimeout(timer);
       }
     };
-  }, [syncQueue, refreshPendingCount, currentUserId, identityAliases]);
+  }, [syncQueue, refreshPendingCount, currentUserId, identityAliases, isCurrentIdentity]);
 
   // Show the browser's native "Leave site?" dialog whenever there are items
   // waiting to be synced. Registered/removed as pendingCount crosses zero so
   // the listener is never attached unnecessarily.
   useEffect(() => {
-    if (pendingCount === 0) return;
+    if (!currentUserId || pendingCount === 0) return;
     const handleBeforeUnload = (e: BeforeUnloadEvent) => {
+      if (!isCurrentIdentity()) return;
       e.preventDefault();
       e.returnValue = "You have unsynced items that have not been uploaded yet. Are you sure you want to leave?";
       return e.returnValue;
     };
     window.addEventListener("beforeunload", handleBeforeUnload);
     return () => window.removeEventListener("beforeunload", handleBeforeUnload);
-  }, [pendingCount]);
+  }, [pendingCount, currentUserId, isCurrentIdentity]);
 
   return {
     isOnline,

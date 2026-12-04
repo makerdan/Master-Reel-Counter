@@ -8,6 +8,7 @@ import { mkdir, writeFile } from "node:fs/promises";
 import { dirname } from "node:path";
 import { observeUploadAttempts } from "./helpers/upload-attempts";
 import { traceMobileUploads } from "./mobile-upload-trace";
+import { mountIdentityQueue } from "./helpers/queue-identity-harness";
 import {
   test,
   expect,
@@ -275,6 +276,44 @@ async function enterMobileFlow(page: import("@playwright/test").Page): Promise<v
 }
 
 test.describe("Mobile Flow photo queue @mobile-photo-upload", () => {
+  test("account-wide pending entries and other-session photos have no current-session trash control", async ({ page }) => {
+    await mountIdentityQueue(page, { mobile: true, photoSession: 99 });
+    await expect(page.getByTestId("text-pending-count")).toHaveText("2");
+    await expect(page.getByTestId("input-mobile-aisle")).toBeVisible();
+    await expect(page.getByTestId("button-discard-all-queued")).toHaveCount(0);
+    const original = await page.evaluate(() => window.queueIdentity.snapshot("owner-A"));
+    await page.evaluate(async () => {
+      const path = "/src/lib/offlineQueue.ts";
+      const queue = await import(path);
+      const [other] = await queue.getQueuedPhotos(99, "owner-A");
+      await queue.saveToQueue({ ...other, id: "current-photo", registrationKey: "current-photo", sessionId: 41,
+        inFlight: true, claimedAt: Date.now() });
+      window.queueIdentity.remountCapture();
+    });
+    await expect(page.getByTestId("text-pending-count")).toHaveText("3");
+    const discard = page.getByRole("button", { name: "Discard queued photos for this session", exact: true });
+    await expect(discard).toBeVisible();
+    const box = await discard.boundingBox();
+    expect(box).not.toBeNull();
+    expect(box!.x).toBeGreaterThanOrEqual(0);
+    expect(box!.x + box!.width).toBeLessThanOrEqual(390);
+    expect(box!.y + box!.height).toBeLessThanOrEqual(844);
+    await discard.click();
+    await page.getByTestId("button-discard-confirm").click();
+    await expect(discard).toHaveCount(0);
+    await expect(page.getByTestId("text-pending-count")).toHaveText("2");
+    expect(await page.evaluate(() => window.queueIdentity.snapshot("owner-A"))).toEqual(original);
+    // An entry alone still contributes to the total, but never photo trash.
+    await page.evaluate(async () => {
+      const path = "/src/lib/offlineQueue.ts";
+      const queue = await import(path);
+      await queue.removeFromQueue("A-photo", "owner-A");
+    });
+    await expect(page.getByTestId("text-pending-count")).toHaveText("1");
+    await expect(discard).toHaveCount(0);
+    expect(await page.evaluate(() => window.queueIdentity.submitted)).toEqual([]);
+  });
+
   test("keeps edited floor notes through aisle changes and saves them with the photo", async ({
     page,
     request,
@@ -406,6 +445,7 @@ test.describe("Mobile Flow photo queue @mobile-photo-upload", () => {
     expect(uploadStatuses).toEqual([429]);
     await expect.poll(() => attempts.length, { timeout: 20_000 }).toBe(1);
     await expect(page.getByTestId("upload-waiting-status")).toBeVisible();
+    await expect(page.getByTestId("button-discard-all-queued")).toBeVisible();
     await expect(page.getByTestId("upload-waiting-status")).toContainText("saved photo");
     const retained = await snapshot();
     expect(retained.items).toHaveLength(1);

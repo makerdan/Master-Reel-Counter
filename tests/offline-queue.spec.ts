@@ -9,6 +9,165 @@ import { parsePublishableKey } from "@clerk/shared/keys";
 import { BASE_URL, test, expect, createSessionViaApi, uploadTestPhoto } from "./fixtures";
 import type { Page } from "@playwright/test";
 import sharp from "sharp";
+import { mountIdentityQueue } from "./helpers/queue-identity-harness";
+
+async function unloadIsBlocked(page: Page) {
+  return page.evaluate(() => !window.dispatchEvent(new Event("beforeunload", { cancelable: true })));
+}
+
+test.describe("queue identity transitions @offline-queue", () => {
+  test("logout and replacement fence delayed counts, retain originals and recover once", async ({ page }) => {
+    await mountIdentityQueue(page);
+    await expect(page.getByTestId("text-pending-count")).toHaveText("2");
+    await expect(page.getByText("private A failure")).toBeVisible();
+    const original = await page.evaluate(() => window.queueIdentity.snapshot("owner-A"));
+    expect(await unloadIsBlocked(page)).toBe(true);
+    await page.evaluate(() => {
+      window.queueIdentity.hold = "getPendingCount:owner-A";
+      window.queueIdentity.refresh();
+    });
+    await expect.poll(() => page.evaluate(() => window.queueIdentity.held.length)).toBeGreaterThan(0);
+    await page.evaluate(() => window.queueIdentity.setOwner(undefined));
+    await expect(page.getByTestId("text-pending-count")).toHaveCount(0);
+    await expect(page.getByTestId("text-entry-sync-failed")).toHaveCount(0);
+    await expect(page.getByTestId("panel-sync-failures")).toHaveCount(0);
+    expect(await unloadIsBlocked(page)).toBe(false);
+    await page.evaluate(() => window.queueIdentity.releaseReads());
+    await expect.poll(() => page.evaluate(() => window.queueIdentity.completed.length)).toBeGreaterThan(0);
+    await expect(page.getByTestId("text-pending-count")).toHaveCount(0);
+    await expect(page.getByTestId("text-offline-status")).toBeVisible();
+    await page.evaluate(() => window.queueIdentity.setOwner("owner-B"));
+    await expect(page.getByTestId("text-pending-count")).toHaveText("1");
+    await expect(page.getByText("private A failure")).toHaveCount(0);
+    expect(await page.evaluate(() => window.queueIdentity.counts.every(Boolean))).toBe(true);
+    expect(await page.evaluate(() => window.queueIdentity.submitted)).toEqual([]);
+    expect(await page.evaluate(() => window.queueIdentity.snapshot("owner-A"))).toEqual(original);
+    await page.evaluate(() => window.queueIdentity.setOwner("owner-A"));
+    await expect(page.getByTestId("text-pending-count")).toHaveText("2");
+    // Recovery uses the real failed-entry retry and both durable original records.
+    await page.evaluate(() => window.queueIdentity.online(true));
+    await expect(page.getByTestId("button-retry-all-failed")).toBeVisible();
+    await page.getByTestId("button-retry-all-failed").click();
+    await expect(page.getByTestId("network-status-indicator")).toHaveCount(0);
+    const recovered = await page.evaluate(() => ({
+      submitted: window.queueIdentity.submitted,
+      accepted: window.queueIdentity.accepted,
+    }));
+    expect(recovered.submitted.every(item => item.owner === "owner-A")).toBe(true);
+    expect(recovered.submitted.filter(item => item.key === "A-photo")).toHaveLength(1);
+    expect(recovered.submitted.filter(item => item.key === "A-failed")).toHaveLength(1);
+    expect(recovered.accepted).toContain("A-photo");
+    expect(await page.evaluate(() => window.queueIdentity.snapshot("owner-A"))).toEqual({ photos: [], entries: [] });
+    expect(await page.evaluate(() => window.queueIdentity.snapshot("owner-B"))).toMatchObject({
+      entries: [{ id: "B-entry", userId: "owner-B" }],
+    });
+  });
+
+  test("the count assertions detect the previous logout defect", async ({ page }) => {
+    await mountIdentityQueue(page, { oldCount: true });
+    await expect(page.getByTestId("text-pending-count")).toHaveText("2");
+    await page.evaluate(() => window.queueIdentity.setOwner(undefined));
+    await expect(page.getByTestId("text-pending-count")).toHaveText("2");
+  });
+
+  test("returning to A does not revive A's previous count generation", async ({ page }) => {
+    await mountIdentityQueue(page);
+    await expect(page.getByTestId("text-pending-count")).toHaveText("2");
+    await page.evaluate(() => {
+      window.queueIdentity.hold = "getPendingCount:owner-A";
+      window.queueIdentity.refresh();
+    });
+    await expect.poll(() => page.evaluate(() => window.queueIdentity.held.length)).toBe(1);
+    await page.evaluate(() => window.queueIdentity.setOwner("owner-B"));
+    await expect(page.getByTestId("text-pending-count")).toHaveText("1");
+    await page.evaluate(async () => {
+      const path = "/src/lib/offlineQueue.ts";
+      const queue = await import(path);
+      await queue.saveEntryToQueue({ id: "A-new", userId: "owner-A", sessionId: 41,
+        data: { aisle: "new" }, createdAt: Date.now() });
+      window.queueIdentity.setOwner("owner-A");
+    });
+    await expect(page.getByTestId("text-pending-count")).toHaveText("3");
+    await page.evaluate(() => window.queueIdentity.releaseReads());
+    await expect.poll(() => page.evaluate(() => window.queueIdentity.completed.length)).toBe(1);
+    await expect(page.getByTestId("text-pending-count")).toHaveText("3");
+    expect(await page.evaluate(() => window.queueIdentity.counts.every(Boolean))).toBe(true);
+  });
+
+  test("a late photo upload cannot register after logout or under the replacement owner", async ({ page }) => {
+    await mountIdentityQueue(page, { activePhoto: true });
+    await expect(page.getByTestId("text-syncing-status")).toBeVisible();
+    const original = await page.evaluate(() => window.queueIdentity.snapshot("owner-A"));
+    await page.evaluate(() => window.queueIdentity.setOwner(undefined));
+    await expect(page.getByTestId("network-status-indicator")).toHaveCount(0);
+    expect(await unloadIsBlocked(page)).toBe(false);
+    await page.evaluate(() => window.queueIdentity.setOwner("owner-B"));
+    await expect(page.getByTestId("text-pending-status")).toHaveText("1 pending");
+    await page.evaluate(() => window.queueIdentity.networkReleases.shift()?.());
+    await expect.poll(() => page.evaluate(() => window.queueIdentity.settled)).toBe(1);
+    await expect(page.getByTestId("text-pending-status")).toHaveText("1 pending");
+    expect(await page.evaluate(() => window.queueIdentity.submitted.map(item => item.key)))
+      .toEqual(["upload:photo-A-photo.jpg"]);
+    expect(await page.evaluate(() => window.queueIdentity.snapshot("owner-A"))).toEqual(original);
+  });
+
+  test("late old drain cannot clear replacement activity or publish failure details", async ({ page }) => {
+    await mountIdentityQueue(page, { active: true });
+    await expect(page.getByTestId("text-syncing-status")).toBeVisible();
+    const original = await page.evaluate(() => window.queueIdentity.snapshot("owner-A"));
+    await page.evaluate(() => window.queueIdentity.setOwner(undefined));
+    await expect(page.getByTestId("network-status-indicator")).toHaveCount(0);
+    expect(await unloadIsBlocked(page)).toBe(false);
+    // B has its own eligible entry; its request remains held while A finishes.
+    await page.evaluate(async () => {
+      const path = "/src/lib/offlineQueue.ts";
+      const queue = await import(path);
+      await queue.clearEntryInFlight("B-entry", "owner-B");
+      window.queueIdentity.networkOwner = "owner-B";
+      window.queueIdentity.setOwner("owner-B");
+    });
+    await expect.poll(() => page.evaluate(() => window.queueIdentity.submitted.length)).toBe(2);
+    await expect(page.getByTestId("text-syncing-status")).toBeVisible();
+    await page.evaluate(() => window.queueIdentity.networkReleases.shift()?.());
+    await expect.poll(() => page.evaluate(() => window.queueIdentity.settled)).toBe(1);
+    await expect(page.getByTestId("text-syncing-status")).toBeVisible();
+    await expect(page.getByTestId("panel-sync-failures")).toHaveCount(0);
+    expect(await page.evaluate(() => window.queueIdentity.snapshot("owner-A"))).toEqual(original);
+    expect(await page.evaluate(() => window.queueIdentity.submitted)).toEqual([
+      { owner: "owner-A", key: "A-active" }, { owner: "owner-B", key: "B-entry" },
+    ]);
+    await page.evaluate(() => window.queueIdentity.networkReleases.shift()?.());
+    await expect(page.getByTestId("network-status-indicator")).toHaveCount(0);
+  });
+
+  test("A to B to A and unmount reject late failure restoration", async ({ page }) => {
+    await mountIdentityQueue(page);
+    await expect(page.getByTestId("text-pending-count")).toHaveText("2");
+    await page.evaluate(() => {
+      window.queueIdentity.hold = "getFailedQueuedEntries:owner-A";
+      window.queueIdentity.setOwner("owner-B");
+    });
+    await expect(page.getByTestId("text-pending-count")).toHaveText("1");
+    await page.evaluate(() => window.queueIdentity.setOwner("owner-A"));
+    await expect.poll(() => page.evaluate(() => window.queueIdentity.held.length)).toBeGreaterThan(0);
+    await page.evaluate(() => window.queueIdentity.setOwner("owner-B"));
+    await expect(page.getByTestId("text-pending-count")).toHaveText("1");
+    await page.evaluate(() => window.queueIdentity.releaseReads());
+    await expect.poll(() => page.evaluate(() => window.queueIdentity.completed.length)).toBeGreaterThan(0);
+    await expect(page.getByText("private A failure")).toHaveCount(0);
+    await page.evaluate(() => {
+      window.queueIdentity.hold = "getPendingCount:owner-B";
+      window.queueIdentity.refresh();
+    });
+    await expect.poll(() => page.evaluate(() => window.queueIdentity.releases.length)).toBeGreaterThan(0);
+    await page.evaluate(() => {
+      window.queueIdentity.unmount();
+      window.queueIdentity.releaseReads();
+    });
+    expect(await unloadIsBlocked(page)).toBe(false);
+    expect(await page.evaluate(() => window.queueIdentity.submitted)).toEqual([]);
+  });
+});
 
 declare global {
   interface Window {
