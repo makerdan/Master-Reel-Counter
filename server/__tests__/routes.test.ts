@@ -3542,6 +3542,73 @@ async function buildProductionPatchRouteContext(
   }
 }
 
+test("stale photo-registration HTTP denial contracts preserve pending uploads", { timeout: 45000 }, async (t) => {
+  const context = await buildProductionPatchRouteContext(false, true);
+  t.after(async () => {
+    t.mock.restoreAll();
+    await context.cleanup();
+  });
+  const register = storage.atomicCreatePhoto.bind(storage);
+  for (const reduction of ["removal", "downgrade", "lock", "trash"] as const) {
+    const session = await storage.createSession({ userId: `owner-${randomUUID()}`, name: `stale photos ${reduction}` });
+    const [membership] = await db.insert(databaseSchema.sessionCollaborators).values({
+      sessionId: session.id, userId: context.userId, role: "editor",
+    }).returning();
+    const paths = [0, 1].map(() => `/uploads/${randomUUID()}.jpg`);
+    for (const key of paths) await storage.createUploadIntent(key, context.userId);
+    const retained = await storage.createPhoto({
+      sessionId: session.id, userId: session.userId, objectStorageKey: `/uploads/${randomUUID()}.jpg`,
+    });
+    const intentsBefore = await db.select().from(databaseSchema.uploadIntents)
+      .where(eq(databaseSchema.uploadIntents.userId, context.userId));
+    let release!: () => void;
+    let reached!: () => void;
+    let arrivals = 0;
+    const held = new Promise<void>(resolve => { release = resolve; });
+    const atBoundary = new Promise<void>(resolve => { reached = resolve; });
+    const registrationMock = t.mock.method(storage, "atomicCreatePhoto", async (...args: Parameters<typeof register>) => {
+      // Real HTTP access/schema checks have completed. Each file's independent
+      // registration callback must reauthorize when released.
+      if (++arrivals === 2) reached();
+      await held;
+      return register(...args);
+    });
+    const responses = paths.map(objectStorageKey => fetch(
+      `${context.baseUrl}/api/sessions/${session.id}/photos`, {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ objectStorageKey, registrationKey: randomUUID() }),
+        signal: AbortSignal.timeout(15000),
+      }));
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      await Promise.race([atBoundary, new Promise<never>((_resolve, reject) => {
+        timer = setTimeout(() => reject(new Error("Photo requests did not reach the registration boundary")), 5000);
+      })]);
+      if (reduction === "removal") await storage.removeCollaborator(membership.id, session.id);
+      else if (reduction === "downgrade") await storage.updateCollaboratorRole(membership.id, session.id, "viewer");
+      else if (reduction === "lock") await storage.updateSession(session.id, { isLocked: true });
+      else await storage.softDeleteSession(session.id);
+      release();
+      for (const response of await Promise.all(responses)) {
+        assert.equal(response.status, reduction === "removal" || reduction === "trash" ? 404 : 403, reduction);
+        assert.deepEqual(await response.json(), { message:
+          reduction === "removal" || reduction === "trash" ? "Session not found"
+            : reduction === "downgrade" ? "You don't have permission to add photos" : "This session is locked",
+        });
+      }
+      assert.equal(arrivals, 2, "both independent callbacks passed the earlier route snapshot");
+      assert.deepEqual(await storage.getSessionPhotos(session.id), [retained], "denial creates no rows and preserves foreign photo metadata");
+      assert.deepEqual(await db.select().from(databaseSchema.uploadIntents)
+        .where(eq(databaseSchema.uploadIntents.userId, context.userId)), intentsBefore);
+    } finally {
+      if (timer) clearTimeout(timer);
+      release();
+      await Promise.allSettled(responses);
+      registrationMock.mock.restore();
+    }
+  }
+});
+
 test("PDF cancellation stops owned reads, releases work and rejects foreign users and sessions", { timeout: 30_000 }, async (t) => {
   const context = await buildProductionPatchRouteContext(false, false, (req) =>
     typeof req.headers["x-test-identity"] === "string" ? req.headers["x-test-identity"] : null,
@@ -4741,6 +4808,9 @@ describe("restore and invite authorization — production HTTP and PostgreSQL", 
     assert.equal(intent.userId, callerId);
 
     // A different account cannot consume the deleter's proof.
+    await db.insert(databaseSchema.sessionCollaborators).values({
+      sessionId: localPhoto.sessionId, userId: "other-account", role: "editor",
+    });
     await assert.rejects(storage.atomicCreatePhoto({
       sessionId: localPhoto.sessionId, userId: "other-account", objectStorageKey: key,
     }, ".jpg"), /upload intent is invalid/i);

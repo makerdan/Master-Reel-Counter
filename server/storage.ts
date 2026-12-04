@@ -168,6 +168,15 @@ export class InvalidPhotoUploadIntentError extends Error {
   }
 }
 
+export class PhotoRegistrationAccessError extends Error {
+  constructor(public readonly reason: "session_not_found" | "forbidden" | "locked") {
+    super(reason === "session_not_found" ? "Session not found"
+      : reason === "forbidden" ? "You don't have permission to add photos"
+      : "This session is locked");
+    this.name = "PhotoRegistrationAccessError";
+  }
+}
+
 export interface IStorage {
   createSession(session: InsertSession): Promise<Session>;
   getSession(id: number): Promise<Session | undefined>;
@@ -663,6 +672,31 @@ export class DatabaseStorage implements IStorage {
 
   async atomicCreatePhoto(photo: InsertPhoto, ext: string): Promise<Photo> {
     return db.transaction(async (tx) => {
+      // Serialize with membership reductions and session lock/trash updates.
+      // The route's earlier snapshot cannot authorize an independent callback.
+      const [session] = await tx.select({
+        id: countingSessions.id,
+        userId: countingSessions.userId,
+        deletedAt: countingSessions.deletedAt,
+        isLocked: countingSessions.isLocked,
+      }).from(countingSessions)
+        .where(eq(countingSessions.id, photo.sessionId)).for("update");
+      if (!session || session.deletedAt) throw new PhotoRegistrationAccessError("session_not_found");
+      let role: string | undefined;
+      if (session.userId === photo.userId) {
+        role = "owner";
+      } else {
+        const [membership] = await tx.select({ role: sessionCollaborators.role })
+          .from(sessionCollaborators).where(and(
+            eq(sessionCollaborators.sessionId, session.id),
+            eq(sessionCollaborators.userId, photo.userId),
+          ));
+        role = membership?.role;
+      }
+      if (!role) throw new PhotoRegistrationAccessError("session_not_found");
+      if (role !== "owner" && role !== "editor") throw new PhotoRegistrationAccessError("forbidden");
+      if (session.isLocked && session.userId !== photo.userId) throw new PhotoRegistrationAccessError("locked");
+
       const insert = tx.insert(photos).values(photo);
       const [inserted] = photo.registrationKey
         ? await insert.onConflictDoNothing({
@@ -674,7 +708,15 @@ export class DatabaseStorage implements IStorage {
           eq(photos.sessionId, photo.sessionId),
           eq(photos.registrationKey, photo.registrationKey),
         ));
-        if (existing) return existing;
+        if (existing) {
+          // A registration key is a retry identity, not authority to claim a
+          // different uploader's photo or substitute different uploaded bytes.
+          if (existing.userId !== photo.userId ||
+              canonicalPhysicalObjectKey(existing.objectStorageKey) !== canonicalPhysicalObjectKey(photo.objectStorageKey)) {
+            throw new InvalidPhotoUploadIntentError();
+          }
+          return existing;
+        }
         throw new Error("Photo registration conflict did not resolve to an existing photo");
       }
       if (!inserted) throw new Error("Photo registration did not create a photo");

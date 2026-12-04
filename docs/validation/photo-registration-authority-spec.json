@@ -1,0 +1,37 @@
+{
+  "claim": "task-1371-photo-registration-authority",
+  "title": "Protect Photo Registration Authority",
+  "scope": "Serialize atomic photo registration on the existing counting_sessions row with collaborator removal/downgrade and session lock/trash updates. Recheck current owner/editor authority before photo insertion, intent consumption or idempotent return. Preserve owner lock bypass, identical authorized retries, uploader attribution and independent uploader intents. Denials must leave photo metadata and pending intents unchanged and never delete bytes. Add deterministic PostgreSQL races for both orderings of removal, downgrade, lock and trash in server/__tests__/photo-delete.test.ts and safe HTTP contracts in server/__tests__/routes.test.ts. Record requirement-to-delivery evidence outside this seal. No new upload protocol, queue, quotas, storage migration, production access, deployment, broad authorization rewrite, cross-tab discard, PDF or green-sticker scanning changes. Retain existing database coordination in line with Unified Light. The non-ignored mobile settings watch is not permission to ignore a failure; apply the canonical Single intermittent failure rule.",
+  "tier": "test-standard",
+  "why": "Registration is a route/database transaction authorization repair covered by deterministic API and PostgreSQL unit integration cases.",
+  "coverage": "docs/validation/manifest.json test-standard unit-tests executes npm run test:unit including server/__tests__/photo-delete.test.ts and server/__tests__/routes.test.ts; typecheck and existing lint/contracts remain unchanged.",
+  "approval": {
+    "reference": "Assigned native task 1371 and supplied complete task description",
+    "direction": "Implement Protect Photo Registration Authority in its entirety",
+    "applicability": "Unchanged assigned scope and existing session-row design; no separate review selected"
+  },
+  "ignoredBaselines": [],
+  "ownedBaselines": [],
+  "assertions": [
+    {
+      "requirement": "R1 Current authority determines the serialized registration winner",
+      "check": "Hold the actual session row in disposable PostgreSQL fixtures, queue removal/downgrade/lock/trash and registration in both orders, observe database lock waiters, then assert denial with no photo and unchanged intent when reduction wins, or one committed photo and consumed intent when registration wins."
+    },
+    {
+      "requirement": "R2 Authorized retries and uploader isolation remain intact",
+      "check": "Assert locked owner upload succeeds, concurrent identical authorized retries return one photo with original uploader, conflicting uploader/key retries cannot return another user's photo, independent intents remain unchanged on denial, and registration performs no byte deletion."
+    },
+    {
+      "requirement": "R3 Stale route authorization returns safe errors",
+      "check": "Exercise mounted photo registration handler after an initially valid access snapshot loses authority; assert 404 Session not found for missing/trashed access, 403 add-photo permission for viewer and 403 This session is locked, without new metadata, intent consumption or storage deletion."
+    }
+  ],
+  "regression": {
+    "form": "normal",
+    "material": true,
+    "rationale": "Closes a durable write authorization race between permission checks and registration, preserving transaction and retry integrity.",
+    "covers": "Stale registration permission after collaborator removal, downgrade, session lock or trash; authorized retry and uploader isolation integrity.",
+    "testLocation": "server/__tests__/photo-delete.test.ts current-authority registration races; server/__tests__/routes.test.ts stale photo-registration HTTP denial contracts.",
+    "assertion": "Both serialized orderings assert durable photo and intent state; losing registrations deny without side effects, winning authorized requests commit exactly once with correct attribution, and route denials retain existing safe messages."
+  }
+}

@@ -9,6 +9,7 @@ import {
   pinRetryStats,
   getPinRetryBuckets,
   InvalidPhotoUploadIntentError,
+  PhotoRegistrationAccessError,
   consumePhotoUploadIntent,
 } from "./storage";
 import { getTimezoneConsistentStats } from "./activity-statistics";
@@ -2121,6 +2122,9 @@ export async function registerRoutes(
       broadcastToSession(access.session.id, { type: "sync", entity: "photos", sessionId: access.session.id });
       res.json(photo);
     } catch (error) {
+      if (error instanceof PhotoRegistrationAccessError) {
+        return res.status(error.reason === "session_not_found" ? 404 : 403).json({ message: error.message });
+      }
       if (error instanceof InvalidPhotoUploadIntentError) {
         return res.status(400).json({ message: "Photo upload is invalid or has already been registered" });
       }
