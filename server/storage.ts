@@ -563,6 +563,16 @@ function normalizeDismissedKey(key: string): string {
   return `label||${parts.slice(1).map(p => p.trim().toUpperCase()).join("||")}`;
 }
 
+// API versions are JavaScript Dates (milliseconds), while PostgreSQL defaults
+// retain microseconds. Every content write must issue a distinct visible version,
+// including back-to-back writes or a wall clock behind the stored timestamp.
+function nextSessionVersion() {
+  return sql`greatest(
+    ${new Date().toISOString()}::timestamp,
+    date_trunc('milliseconds', ${countingSessions.lastUpdatedAt}) + interval '1 millisecond'
+  )`;
+}
+
 export class DatabaseStorage implements IStorage {
   async getSharedWireCatalogs(): Promise<SharedWireCatalog[]> {
     return db.select().from(sharedWireCatalogs).orderBy(asc(sharedWireCatalogs.vendor), asc(sharedWireCatalogs.catalog));
@@ -613,7 +623,7 @@ export class DatabaseStorage implements IStorage {
     // a future folder-restore does not pull the session back into its original folder.
     const setData = "folderId" in data ? { ...data, trashedFromFolderId: null } : data;
     const [result] = await db.update(countingSessions)
-      .set({ ...setData, lastUpdatedAt: new Date() })
+      .set({ ...setData, lastUpdatedAt: nextSessionVersion() })
       .where(eq(countingSessions.id, id))
       .returning();
     return result;
@@ -635,15 +645,11 @@ export class DatabaseStorage implements IStorage {
     // including for existing rows, and always advance it so two edits cannot
     // consume the same token even within one clock tick or after clock skew.
     const [result] = await db.update(countingSessions)
-      .set({
-        ...setData,
-        lastUpdatedAt: sql`greatest(
-          date_trunc('milliseconds', ${countingSessions.lastUpdatedAt}) + interval '1 millisecond',
-          ${new Date().toISOString()}::timestamp
-        )`,
-      })
+      .set({ ...setData, lastUpdatedAt: nextSessionVersion() })
       .where(and(
         eq(countingSessions.id, id),
+        // Compare at the precision actually issued to clients. The atomic SET
+        // advances that version, so another writer with this token still loses.
         sql`date_trunc('milliseconds', ${countingSessions.lastUpdatedAt}) = ${expectedLastUpdatedAt.toISOString()}::timestamp`,
       ))
       .returning();

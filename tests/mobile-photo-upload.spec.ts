@@ -1746,6 +1746,142 @@ test.describe("Mobile Flow photo queue @mobile-photo-upload", () => {
     }
   });
 
+  test("two live same-account tabs respect a persisted-upload registration claim", async ({
+    page,
+    context,
+    request,
+    cleanupIds,
+  }, testInfo) => {
+    const session = await createSessionViaApi(request, `Shared registration claim ${Date.now()}`);
+    cleanupIds.push(session.id);
+    const trace = await traceMobileUploads(context, session.id, "same-account-registration-tabs");
+    let releaseRegistration!: () => void;
+    const registrationBarrier = new Promise<void>(resolve => { releaseRegistration = resolve; });
+    const uploadPages: import("@playwright/test").Page[] = [];
+    const registrationPages: import("@playwright/test").Page[] = [];
+    const onRequest = (outgoing: import("@playwright/test").Request) => {
+      if (outgoing.method() !== "POST") return;
+      if (new URL(outgoing.url()).pathname === "/api/uploads/direct") {
+        uploadPages.push(outgoing.frame().page());
+      }
+    };
+    context.on("request", onRequest);
+    await context.route(`**/api/sessions/${session.id}/photos`, async route => {
+      if (route.request().method() === "POST") {
+        registrationPages.push(route.request().frame().page());
+        // Block only the first registration, never a competing submission.
+        // Continue to the real endpoint after release; no fake success response.
+        if (registrationPages.length === 1) await registrationBarrier;
+      }
+      await route.continue();
+    });
+
+    try {
+      await page.goto(`/session/${session.id}`);
+      await enterMobileFlow(page);
+      await page.getByTestId("input-mobile-aisle").fill("A");
+      const jpeg = await sharp({
+        create: {
+          width: 19, height: 17, channels: 3,
+          background: { r: 120, g: 80, b: 200 },
+        },
+      }).jpeg().toBuffer();
+      await context.setOffline(true);
+      await page.getByTestId("input-mobile-file").setInputFiles({
+        name: "shared-registration-capture.jpg",
+        mimeType: "image/jpeg",
+        buffer: jpeg,
+      });
+      await expect.poll(() => queuedPhotoCount(page)).toBe(1);
+      const queued = await queuedPhotoSnapshot(page);
+      expect(queued).toHaveLength(1);
+      expect(queued[0].registrationKey).toEqual(expect.any(String));
+
+      await context.setOffline(false);
+      await expect.poll(() => registrationPages.length).toBe(1);
+      const captures = await trace.snapshot(page);
+      expect(captures).toHaveLength(1);
+      expect(captures[0]).toMatchObject({
+        id: queued[0].id,
+        registrationKey: queued[0].registrationKey,
+        inFlight: true,
+        claimedAt: expect.any(Number),
+      });
+      await expect.poll(() => trace.uploads[0]?.objectPath).toEqual(expect.any(String));
+      const objectPath = trace.uploads[0].objectPath!;
+      expect(await queuedUploadedObjectPaths(page)).toEqual([objectPath]);
+      const beforeRelease = await request.get(`/api/sessions/${session.id}/photos`);
+      expect(beforeRelease.ok()).toBe(true);
+      expect(await beforeRelease.json()).toEqual([]);
+
+      // The owner stays live while a second authenticated consumer completes
+      // actual recovery and an atomic competing claim in the shared IndexedDB.
+      const otherPage = await context.newPage();
+      await otherPage.goto(`/session/${session.id}`);
+      await enterMobileFlow(otherPage);
+      const recovery = await otherPage.evaluate(async ({ id, owner }) => {
+        const modulePath = "/src/lib/offlineQueue.ts";
+        const queue = await import(/* @vite-ignore */ modulePath) as typeof import("../client/src/lib/offlineQueue");
+        const snapshot = async () => {
+          const item = (await queue.getQueuedPhotos()).find(item => item.id === id)!;
+          return {
+            id: item.id, userId: item.userId, registrationKey: item.registrationKey,
+            uploadedObjectPath: item.uploadedObjectPath,
+            inFlight: item.inFlight, claimedAt: item.claimedAt,
+          };
+        };
+        const before = await snapshot();
+        await queue.clearStaleInFlight(owner);
+        const claimed = await queue.claimPhotoInFlight(id, owner);
+        const after = await snapshot();
+        return {
+          before, after, claimed,
+          fresh: typeof after.claimedAt === "number"
+            && Date.now() - after.claimedAt < queue.CLAIM_STALENESS_MS,
+        };
+      }, { id: queued[0].id, owner: queued[0].userId! });
+      expect(recovery.claimed).toBe(false);
+      expect(recovery.fresh).toBe(true);
+      expect(recovery.after).toEqual(recovery.before);
+      expect(recovery.after).toEqual({
+        id: queued[0].id, userId: queued[0].userId,
+        registrationKey: queued[0].registrationKey,
+        uploadedObjectPath: objectPath,
+        inFlight: true, claimedAt: captures[0].claimedAt,
+      });
+      expect(page.isClosed()).toBe(false);
+      expect(uploadPages).toEqual([page]);
+      expect(registrationPages).toEqual([page]);
+      expect(trace.uploads).toHaveLength(1);
+      expect(trace.registrations).toHaveLength(1);
+      expect(trace.registrations[0].status).toBeUndefined();
+
+      releaseRegistration();
+      await trace.assertComplete(captures, [page, otherPage]);
+      expect(uploadPages).toEqual([page]);
+      expect(registrationPages).toEqual([page]);
+      expect(trace.uploads).toHaveLength(1);
+      expect(trace.registrations).toHaveLength(1);
+      const photosResponse = await request.get(`/api/sessions/${session.id}/photos`);
+      expect(photosResponse.ok()).toBe(true);
+      const photos = await photosResponse.json();
+      expect(photos).toHaveLength(1);
+      expect(photos[0]).toMatchObject({
+        id: trace.registrations[0].photoId,
+        registrationKey: queued[0].registrationKey,
+        objectStorageKey: objectPath,
+      });
+      expect(await queuedPhotoCount(page)).toBe(0);
+      expect(await queuedPhotoCount(otherPage)).toBe(0);
+    } finally {
+      releaseRegistration();
+      await context.setOffline(false);
+      context.off("request", onRequest);
+      await trace.attach(testInfo);
+      trace.dispose();
+    }
+  });
+
   test("keeps two deliberate identical offline captures separate through registration", async ({
     page,
     context,

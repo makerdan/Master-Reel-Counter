@@ -272,6 +272,78 @@ test("session edits accept browser timestamp precision and reject competing stal
   assert.equal(persisted[1].name, "unrelated fixture");
 });
 
+test("session versions round-trip database precision and reject stale concurrent updates", { timeout: 30000 }, async (t) => {
+  const schema = `session_versions_${randomUUID().replaceAll("-", "")}`;
+  const setup = new pg.Pool({
+    connectionString: process.env.DATABASE_URL,
+    connectionTimeoutMillis: 5000,
+    options: "-c statement_timeout=10000 -c lock_timeout=8000",
+  });
+  let isolatedPool: pg.Pool | undefined;
+  t.after(async () => {
+    t.mock.restoreAll();
+    try {
+      await isolatedPool?.end();
+    } finally {
+      try { await setup.query(`DROP SCHEMA IF EXISTS "${schema}" CASCADE`); }
+      finally { await setup.end(); }
+    }
+  });
+  await setup.query(`CREATE SCHEMA "${schema}"`);
+  // No production rows or sequences: every fixture write stays in this schema.
+  await setup.query(`
+    CREATE TABLE "${schema}".counting_sessions (
+      id integer PRIMARY KEY, user_id varchar NOT NULL, folder_id integer,
+      name text NOT NULL, location text, description text,
+      status text NOT NULL DEFAULT 'active', is_locked boolean NOT NULL DEFAULT false,
+      started_at timestamp NOT NULL DEFAULT now(),
+      last_updated_at timestamp NOT NULL DEFAULT now(), completed_at timestamp,
+      last_photo_index integer DEFAULT 0, deleted_at timestamp,
+      trashed_from_folder_id integer, review_cohort text
+    );
+    INSERT INTO "${schema}".counting_sessions (id, user_id, name, last_updated_at)
+    VALUES (1, 'version-fixture', 'Original', '2099-01-01 00:00:00.123456')
+  `);
+  isolatedPool = new pg.Pool({
+    connectionString: process.env.DATABASE_URL,
+    connectionTimeoutMillis: 5000,
+    options: `-c search_path=${schema} -c timezone=UTC -c statement_timeout=10000 -c lock_timeout=8000`,
+  });
+  const isolated = drizzle(isolatedPool, { schema: databaseSchema });
+  t.mock.method(db, "select", isolated.select.bind(isolated));
+  t.mock.method(db, "update", isolated.update.bind(isolated));
+  const original = (await storage.getSession(1))!;
+  const browserVersion = new Date(JSON.parse(JSON.stringify(original)).lastUpdatedAt);
+  assert.equal(browserVersion.toISOString(), "2099-01-01T00:00:00.123Z");
+
+  // The existing row deliberately has sub-millisecond PostgreSQL precision
+  // and a future time, so wall-clock luck cannot hide version reuse.
+  const completed = await storage.updateSessionIfUnchanged(1, browserVersion, {
+    status: "completed", completedAt: new Date(),
+  });
+  assert.ok(completed, "the version returned to a browser must accept the first completion");
+  assert.equal(completed.status, "completed");
+  assert.ok(completed.lastUpdatedAt.getTime() > browserVersion.getTime(),
+    "a successful mutation must issue a distinct browser-visible version");
+  assert.equal(await storage.updateSessionIfUnchanged(1, browserVersion, { name: "Stale" }), undefined);
+
+  const attempts = await Promise.all([
+    storage.updateSessionIfUnchanged(1, completed.lastUpdatedAt, { name: "First writer" }),
+    storage.updateSessionIfUnchanged(1, completed.lastUpdatedAt, { name: "Second writer" }),
+  ]);
+  const winners = attempts.filter((row): row is NonNullable<typeof row> => row !== undefined);
+  assert.equal(winners.length, 1, "only one concurrent writer may consume a version");
+  assert.ok(winners[0].lastUpdatedAt.getTime() > completed.lastUpdatedAt.getTime());
+  assert.equal((await storage.getSession(1))!.name, winners[0].name);
+
+  // Non-CAS session writes must also invalidate previously issued versions.
+  const changed = (await storage.updateSession(1, { lastPhotoIndex: 1 }))!;
+  assert.ok(changed.lastUpdatedAt.getTime() > winners[0].lastUpdatedAt.getTime());
+  assert.equal(await storage.updateSessionIfUnchanged(1, winners[0].lastUpdatedAt, { name: "Stale again" }), undefined);
+  assert.equal((await storage.getSession(1))!.name, winners[0].name);
+  assert.equal((await storage.getSession(1))!.lastPhotoIndex, 1);
+});
+
 test("folder expiry honors its exact retention boundary across accounts", { timeout: 30000 }, async (t) => {
   const schema = `folder_expiry_${randomUUID().replaceAll("-", "")}`;
   const fixturePool = new pg.Pool({

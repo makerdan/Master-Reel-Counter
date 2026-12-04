@@ -304,8 +304,23 @@ test.describe("dashboard session actions", () => {
 
     await page.reload();
     await page.getByTestId(`button-session-menu-${session.id}`).click();
+    const reopened = page.waitForResponse(response =>
+      response.request().method() === "PATCH"
+      && new URL(response.url()).pathname === `/api/sessions/${session.id}`);
+    const refreshed = page.waitForResponse(response =>
+      response.request().method() === "GET"
+      && new URL(response.url()).pathname === "/api/sessions");
     await expectPersistedSessionStatus(page, request, session.id, "active", () =>
       page.getByTestId(`menu-toggle-status-${session.id}`).click());
+    expect((await reopened).ok()).toBe(true);
+    await refreshed;
+    // The status refetch can finish before Radix has released its closing menu.
+    // Observe completion of that lifecycle before opening the same menu again.
+    await expect.poll(() => page.evaluate(() => ({
+      pointerEvents: getComputedStyle(document.body).pointerEvents,
+      menus: document.querySelectorAll('[role="menu"]').length,
+      closingOverlays: document.querySelectorAll('.fixed.inset-0[data-state="closed"]').length,
+    }))).toEqual({ pointerEvents: "auto", menus: 0, closingOverlays: 0 });
     await page.getByTestId(`button-session-menu-${session.id}`).click();
     await expectPersistedSessionStatus(page, request, session.id, "completed", () =>
       page.getByTestId(`menu-toggle-status-${session.id}`).click());
@@ -318,8 +333,13 @@ test.describe("dashboard session actions", () => {
 
     await page.goto("/");
     await page.getByTestId(`button-session-menu-${session.id}`).click();
+    const completion = page.waitForResponse(response =>
+      response.request().method() === "PATCH"
+      && new URL(response.url()).pathname === `/api/sessions/${session.id}`);
     await expectPersistedSessionStatus(page, request, session.id, "completed", () =>
       page.getByTestId(`menu-toggle-status-${session.id}`).click());
+    const response = await completion;
+    expect(response.ok(), `session completion ${response.status()}: ${await response.text()}`).toBe(true);
 
     await expect(page.getByTestId("dialog-detail-photo-review")).toHaveCount(0);
     await expect(page.getByTestId(`badge-session-status-${session.id}`)).toHaveText("completed");
@@ -354,7 +374,8 @@ test.describe("dashboard session actions", () => {
     await expect(page.getByTestId(`button-strip-confirm-link-${detail.id}`)).toBeVisible();
     await page.getByTestId(`select-strip-pin-${detail.id}`).selectOption("035");
     await page.getByTestId(`button-strip-confirm-link-${detail.id}`).click();
-    await expect(page.getByTestId(`badge-link-info-${detail.id}`)).toContainText("Detail of P035");
+    await expect(page.getByTestId(`badge-link-info-${detail.id}`)).toHaveText("Detail of P035");
+    await expect(page.getByTestId(`badge-link-info-${detail.id}`)).toHaveAttribute("title", /Pin P035$/);
     const photosResponse = await request.get(`/api/sessions/${session.id}/photos`);
     expect(photosResponse.ok()).toBe(true);
     expect(await photosResponse.json()).toContainEqual(expect.objectContaining({
