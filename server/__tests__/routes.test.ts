@@ -117,6 +117,7 @@ import { registerDetectReceivedTests } from "./detect-received-cases";
 import { registerSharedWireCatalogTests } from "./shared-wire-catalog-cases";
 import { registerRealtimeAuthAdapterTests } from "./realtime-auth-adapter-cases";
 import { registerPdfPhotoTests } from "./pdf-photo-cases";
+import { registerEntryConflictTests } from "./entry-conflict-cases";
 import { pdfCloudPhotos } from "../lib/pdfCloudPhoto";
 import { taskTracker } from "../lib/taskTracker";
 import { authorizeLabelScanPins } from "../lib/labelScanAuthorization";
@@ -3243,6 +3244,7 @@ type PatchRouteTestContext = {
 };
 
 registerBoundedResourceTests(buildProductionPatchRouteContext);
+registerEntryConflictTests(buildProductionPatchRouteContext);
 registerPdfCapacityTests(() => buildProductionPatchRouteContext(false, false, (req, ownerId) =>
   typeof req.headers["x-test-identity"] === "string" ? req.headers["x-test-identity"] : ownerId,
 ));

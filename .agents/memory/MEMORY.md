@@ -103,3 +103,4 @@
 - [PDFKit coordinate transforms](pdfkit-coordinate-transforms.md) — text baselines and image transforms use different y conversions in compressed page streams.
 - [Semantic merge context](semantic-merge-context.md) — check code outside conflict markers; automated merging can duplicate a preamble or leave an import inside a loop.
 - [Reel IDs dropdown fixtures](reel-ids-dropdown-browser-fixtures.md) — settle crop-preview layout and smooth scroll before typing; a taller viewport alone does not prevent dismissal races.
+- [PostgreSQL lock-wait barriers](postgres-lock-wait-barriers.md) — poll live pg_locks, not transaction-cached pg_stat_activity, on a blocking transaction.

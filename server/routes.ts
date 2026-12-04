@@ -2604,26 +2604,30 @@ export async function registerRoutes(
       }
 
       const { serverUpdatedAt, ...entryFields } = parsedEntry.data;
-      if (serverUpdatedAt) {
-        const current = new Date(entry.updatedAt).toISOString();
-        const expected = new Date(serverUpdatedAt).toISOString();
-        if (current !== expected) {
-          return res.status(409).json({ message: "This entry was modified by another user — undo skipped." });
-        }
-      }
-
       const safeBody: Record<string, any> = {};
       for (const [key, val] of Object.entries(entryFields)) {
         if (val !== undefined) safeBody[key] = val;
       }
       const [lk1, lk2] = deriveAdvisoryLockKeys(access.session.userId);
-      const { updated, encKey, syncedPins } = await db.transaction(async (tx) => {
+      const outcome = await db.transaction(async (tx) => {
         await acquireSharedEncodingLock(tx, lk1, lk2);
+        // The authorization snapshot above is not a concurrency check. Lock and
+        // reread the current row so revision validation and both writes serialize.
+        const [current] = await tx.select().from(entries)
+          .where(eq(entries.id, entry.id)).for("update");
+        if (!current) return { kind: "missing" } as const;
+        if (serverUpdatedAt &&
+            current.updatedAt.toISOString() !== new Date(serverUpdatedAt).toISOString()) {
+          return { kind: "conflict" } as const;
+        }
         const key = await getEncryptionKey(access.session.userId);
         let updateData: any = safeBody;
         if (key) updateData = encryptEntry(updateData, key) as any;
+        // JS/JSON revisions have millisecond precision. Even same-clock-tick
+        // edits must issue a new token, including optional-revision callers.
+        const updatedAt = new Date(Math.max(Date.now(), current.updatedAt.getTime() + 1));
         const [row] = await tx.update(entries)
-          .set({ ...updateData, updatedAt: new Date() })
+          .set({ ...updateData, updatedAt })
           .where(eq(entries.id, entry.id))
           .returning();
         const pinSync: Record<string, any> = {};
@@ -2640,8 +2644,15 @@ export async function registerRoutes(
           await tx.update(pins).set({ ...pinSync, updatedAt: new Date() })
             .where(eq(pins.entryId, entry.id));
         }
-        return { updated: row, encKey: key, syncedPins };
+        return { kind: "updated", updated: row, encKey: key, syncedPins } as const;
       });
+      if (outcome.kind === "missing") {
+        return res.status(404).json({ message: "Entry not found" });
+      }
+      if (outcome.kind === "conflict") {
+        return res.status(409).json({ message: "This entry was modified by another user — undo skipped." });
+      }
+      const { updated, encKey, syncedPins } = outcome;
       const result = encKey && updated ? decryptEntry(updated, encKey) : updated;
 
       if (syncedPins) {
@@ -2668,7 +2679,9 @@ export async function registerRoutes(
             const detailShots = sessionPhotos.filter(p => p.parentPhotoId === linkedPin.photoId);
             for (const ds of detailShots) {
               await storage.updatePhoto(ds.id, photoUpdate);
-              const dsPins = allSessionPins.filter(p => p.photoId === ds.id && p.entryId);
+              // A detail pin and its parent pin can share this entry. It already
+              // has these fields; touching it again would invalidate our reply's revision.
+              const dsPins = allSessionPins.filter(p => p.photoId === ds.id && p.entryId && p.entryId !== entry.id);
               for (const dp of dsPins) {
                 if (dp.entryId) {
                   await storage.updateEntry(dp.entryId, photoUpdate);
