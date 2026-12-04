@@ -50,6 +50,33 @@ async function openDashboardReset(page: Page, session: { id: number; name: strin
   await expect(page.getByTestId("button-cancel-reset-session")).toBeFocused();
 }
 
+async function expectPersistedSessionStatus(
+  page: Page,
+  request: Parameters<typeof createSessionViaApi>[0],
+  sessionId: number,
+  status: "active" | "completed",
+  action: () => Promise<unknown>,
+) {
+  const [response] = await Promise.all([
+    page.waitForResponse(response =>
+      new URL(response.url()).pathname === `/api/sessions/${sessionId}`
+      && response.request().method() === "PATCH"),
+    action(),
+  ]);
+  expect(response.ok(), `status change failed: ${response.status()} ${await response.text()}`).toBe(true);
+  const savedResponse = await request.get(`/api/sessions/${sessionId}`);
+  expect(savedResponse.ok()).toBe(true);
+  const saved = await savedResponse.json();
+  expect(saved.status).toBe(status);
+  if (status === "completed") expect(saved.completedAt).toEqual(expect.any(String));
+  else expect(saved.completedAt).toBeNull();
+  await expect(page.getByTestId(`badge-session-status-${sessionId}`)).toHaveText(status);
+  // A fast response can beat the dropdown's closing animation. Finish that
+  // transition before the next action attempts to reopen the same menu.
+  await expect(page.getByRole("menu")).toHaveCount(0);
+  await expect(page.getByTestId(`button-session-menu-${sessionId}`)).toHaveAttribute("aria-expanded", "false");
+}
+
 async function expectDashboardResetReleased(page: Page, sessionId: number, documentOrigin: number) {
   await expect(page.getByRole("alertdialog")).toHaveCount(0);
   // Observe lock cleanup without altering body styles or forcing pointer input.
@@ -272,15 +299,16 @@ test.describe("dashboard session actions", () => {
     await expect(page.getByTestId(`detail-photo-review-item-${detail.id}`)).toBeVisible();
     await page.getByTestId(`button-review-leave-unassigned-${detail.id}`).click();
     await expect(page.getByTestId(`detail-photo-review-item-${detail.id}`)).toHaveCount(0);
-    await page.getByTestId("button-confirm-detail-photo-review").click();
-    await expect(page.getByTestId(`badge-session-status-${session.id}`)).toHaveText("completed");
+    await expectPersistedSessionStatus(page, request, session.id, "completed", () =>
+      page.getByTestId("button-confirm-detail-photo-review").click());
 
     await page.reload();
     await page.getByTestId(`button-session-menu-${session.id}`).click();
-    await page.getByTestId(`menu-toggle-status-${session.id}`).click();
-    await expect(page.getByTestId(`badge-session-status-${session.id}`)).toHaveText("active");
+    await expectPersistedSessionStatus(page, request, session.id, "active", () =>
+      page.getByTestId(`menu-toggle-status-${session.id}`).click());
     await page.getByTestId(`button-session-menu-${session.id}`).click();
-    await page.getByTestId(`menu-toggle-status-${session.id}`).click();
+    await expectPersistedSessionStatus(page, request, session.id, "completed", () =>
+      page.getByTestId(`menu-toggle-status-${session.id}`).click());
     await expect(page.getByTestId("dialog-detail-photo-review")).toHaveCount(0);
     await expect(page.getByTestId(`badge-session-status-${session.id}`)).toHaveText("completed");
   });
@@ -290,7 +318,8 @@ test.describe("dashboard session actions", () => {
 
     await page.goto("/");
     await page.getByTestId(`button-session-menu-${session.id}`).click();
-    await page.getByTestId(`menu-toggle-status-${session.id}`).click();
+    await expectPersistedSessionStatus(page, request, session.id, "completed", () =>
+      page.getByTestId(`menu-toggle-status-${session.id}`).click());
 
     await expect(page.getByTestId("dialog-detail-photo-review")).toHaveCount(0);
     await expect(page.getByTestId(`badge-session-status-${session.id}`)).toHaveText("completed");
@@ -304,7 +333,8 @@ test.describe("dashboard session actions", () => {
     await page.getByTestId(`button-session-menu-${session.id}`).click();
     await page.getByTestId(`menu-toggle-status-${session.id}`).click();
     await expect(page.getByTestId(`detail-photo-review-item-${detail.id}`)).toBeVisible();
-    await page.getByTestId("button-complete-with-unresolved-detail-photos").click();
+    await expectPersistedSessionStatus(page, request, session.id, "completed", () =>
+      page.getByTestId("button-complete-with-unresolved-detail-photos").click());
 
     await expect(page.getByTestId("dialog-detail-photo-review")).toHaveCount(0);
     await expect(page.getByTestId(`badge-session-status-${session.id}`)).toHaveText("completed");
@@ -312,7 +342,7 @@ test.describe("dashboard session actions", () => {
 
   test("completion review opens the existing editor to assign a detail photo pin", async ({ page, request }) => {
     const session = await createSessionViaApi(request, `Dashboard assign detail pin ${Date.now()}`);
-    const { detail } = await createUnassignedDetailPhoto(request, session.id, { pinLabel: "035" });
+    const { parent, detail } = await createUnassignedDetailPhoto(request, session.id, { pinLabel: "035" });
 
     await page.goto("/");
     await page.getByTestId(`button-session-menu-${session.id}`).click();
@@ -324,12 +354,18 @@ test.describe("dashboard session actions", () => {
     await expect(page.getByTestId(`button-strip-confirm-link-${detail.id}`)).toBeVisible();
     await page.getByTestId(`select-strip-pin-${detail.id}`).selectOption("035");
     await page.getByTestId(`button-strip-confirm-link-${detail.id}`).click();
-    await expect(page.getByTestId(`badge-link-info-${detail.id}`)).toContainText("Pin P035");
+    await expect(page.getByTestId(`badge-link-info-${detail.id}`)).toContainText("Detail of P035");
+    const photosResponse = await request.get(`/api/sessions/${session.id}/photos`);
+    expect(photosResponse.ok()).toBe(true);
+    expect(await photosResponse.json()).toContainEqual(expect.objectContaining({
+      id: detail.id, parentPhotoId: parent.id, linkedPinLabel: "035",
+    }));
 
     await page.getByTestId("button-back").click();
     await expect(page.getByTestId("text-dashboard-title")).toBeVisible();
     await page.getByTestId(`button-session-menu-${session.id}`).click();
-    await page.getByTestId(`menu-toggle-status-${session.id}`).click();
+    await expectPersistedSessionStatus(page, request, session.id, "completed", () =>
+      page.getByTestId(`menu-toggle-status-${session.id}`).click());
     await expect(page.getByTestId("dialog-detail-photo-review")).toHaveCount(0);
     await expect(page.getByTestId(`badge-session-status-${session.id}`)).toHaveText("completed");
   });

@@ -630,11 +630,21 @@ export class DatabaseStorage implements IStorage {
   async updateSessionIfUnchanged(id: number, expectedLastUpdatedAt: Date, data: Partial<Session>): Promise<Session | undefined> {
     // Mirror the folderId → trashedFromFolderId clearing from updateSession.
     const setData = "folderId" in data ? { ...data, trashedFromFolderId: null } : data;
+    // SQL defaults can retain microseconds, but the API's Date/JSON version
+    // token has millisecond precision. Compare that public token atomically,
+    // including for existing rows, and always advance it so two edits cannot
+    // consume the same token even within one clock tick or after clock skew.
     const [result] = await db.update(countingSessions)
-      .set({ ...setData, lastUpdatedAt: new Date() })
+      .set({
+        ...setData,
+        lastUpdatedAt: sql`greatest(
+          date_trunc('milliseconds', ${countingSessions.lastUpdatedAt}) + interval '1 millisecond',
+          ${new Date().toISOString()}::timestamp
+        )`,
+      })
       .where(and(
         eq(countingSessions.id, id),
-        eq(countingSessions.lastUpdatedAt, expectedLastUpdatedAt),
+        sql`date_trunc('milliseconds', ${countingSessions.lastUpdatedAt}) = ${expectedLastUpdatedAt.toISOString()}::timestamp`,
       ))
       .returning();
     return result;

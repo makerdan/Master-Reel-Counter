@@ -3,6 +3,7 @@
  * Guards Mobile Flow's browser image preparation and durable queue lifecycle.
  */
 import sharp from "sharp";
+import { createHash } from "node:crypto";
 import { mkdir, writeFile } from "node:fs/promises";
 import { dirname } from "node:path";
 import { observeUploadAttempts } from "./helpers/upload-attempts";
@@ -1591,6 +1592,155 @@ test.describe("Mobile Flow photo queue @mobile-photo-upload", () => {
       releaseUpload();
       await context.setOffline(false);
       context.off("request", onRequest);
+      await trace.attach(testInfo);
+      trace.dispose();
+    }
+  });
+
+  test("keeps two captures from live same-account tabs distinct through registration", async ({
+    page,
+    context,
+    request,
+    cleanupIds,
+  }, testInfo) => {
+    test.setTimeout(120_000);
+    const session = await createSessionViaApi(request, `Shared capture tabs ${Date.now()}`);
+    cleanupIds.push(session.id);
+    const trace = await traceMobileUploads(context, session.id, "shared-owner-captures");
+    // Both real image preparations must reach this barrier before either can
+    // enqueue. No queue records, claims or upload outcomes are manufactured.
+    await context.addInitScript(() => {
+      let release!: () => void;
+      const barrier = new Promise<void>(resolve => { release = resolve; });
+      const state = { ready: 0, release };
+      Object.assign(window, { __sharedCaptureBarrier: state });
+      const convert = OffscreenCanvas.prototype.convertToBlob;
+      OffscreenCanvas.prototype.convertToBlob = async function(options?: ImageEncodeOptions) {
+        const blob = await convert.call(this, options);
+        state.ready++;
+        await barrier;
+        return blob;
+      };
+    });
+    let releaseDrain!: () => void;
+    const drainBarrier = new Promise<void>(resolve => { releaseDrain = resolve; });
+    const uploadPages: import("@playwright/test").Page[] = [];
+    const registrationPayloads: Array<Record<string, unknown>> = [];
+    const onRequest = (outgoing: import("@playwright/test").Request) => {
+      if (outgoing.method() === "POST"
+        && new URL(outgoing.url()).pathname === `/api/sessions/${session.id}/photos`) {
+        registrationPayloads.push(outgoing.postDataJSON());
+      }
+    };
+    const holdUploads = async (route: import("@playwright/test").Route) => {
+      uploadPages.push(route.request().frame().page());
+      // One shared release, not per-request serialization: duplicate or
+      // competing attempts remain visible to the trace assertions.
+      await drainBarrier;
+      await route.continue();
+    };
+    context.on("request", onRequest);
+    await context.route("**/api/uploads/direct", holdUploads);
+    const otherPage = await context.newPage();
+    const pages = [page, otherPage];
+    const locations = [
+      { aisle: "B", section: "007", notes: "First tab: north rack" },
+      { aisle: "C", section: "019", notes: "Second tab: south rack" },
+    ];
+    const files = await Promise.all([
+      { width: 37, height: 23, background: { r: 32, g: 128, b: 224 } },
+      { width: 19, height: 31, background: { r: 224, g: 96, b: 48 } },
+    ].map(async (image, index) => ({
+      name: `shared-tab-${index + 1}.png`,
+      mimeType: "image/png",
+      buffer: await sharp({ create: { ...image, channels: 3 } }).png().toBuffer(),
+    })));
+    try {
+      await Promise.all(pages.map(async (tab, index) => {
+        await tab.goto(`/session/${session.id}`);
+        await enterMobileFlow(tab);
+        await tab.getByTestId("input-mobile-aisle").fill(locations[index].aisle);
+        await tab.getByTestId("input-mobile-section").fill(locations[index].section);
+        await tab.getByTestId("input-mobile-capture-notes").fill(locations[index].notes);
+      }));
+      expect(await trace.snapshot(page)).toEqual([]);
+      expect(await trace.snapshot(otherPage)).toEqual([]);
+      await context.setOffline(true);
+      await Promise.all(pages.map((tab, index) =>
+        tab.getByTestId("input-mobile-file").setInputFiles(files[index])));
+      await Promise.all(pages.map(tab => tab.waitForFunction(() =>
+        (window as typeof window & { __sharedCaptureBarrier: { ready: number } })
+          .__sharedCaptureBarrier.ready === 1)));
+      expect(await queuedPhotoCount(page)).toBe(0);
+      await Promise.all(pages.map(tab => tab.evaluate(() =>
+        (window as typeof window & { __sharedCaptureBarrier: { release: () => void } })
+          .__sharedCaptureBarrier.release())));
+      // This is the committed-enqueue barrier. Both tabs read the same owner
+      // store and must see both captures before the network can drain anything.
+      await Promise.all(pages.map(tab => expect.poll(() => queuedPhotoCount(tab)).toBe(2)));
+      const captures = await trace.snapshot(page);
+      expect(await trace.snapshot(otherPage)).toEqual(captures);
+      expect(new Set(captures.map(item => item.id)).size).toBe(2);
+      expect(new Set(captures.map(item => item.registrationKey)).size).toBe(2);
+      expect(new Set(captures.map(item => item.digest)).size).toBe(2);
+      const queued = await queuedPhotoSnapshot(page);
+      for (const [index, file] of files.entries()) {
+        expect(queued.filter(item => item.originalFilename === file.name)).toEqual([
+          expect.objectContaining(locations[index]),
+        ]);
+      }
+      expect(trace.uploads).toHaveLength(0);
+      expect(trace.registrations).toHaveLength(0);
+
+      await context.setOffline(false);
+      await expect.poll(() => uploadPages.length).toBeGreaterThan(0);
+      expect(pages.every(tab => !tab.isClosed())).toBe(true);
+      expect(uploadPages.every(tab => pages.includes(tab))).toBe(true);
+      await Promise.all(pages.map(tab => expect.poll(() => queuedPhotoCount(tab)).toBe(2)));
+      expect(registrationPayloads).toHaveLength(0);
+      releaseDrain();
+      await Promise.all(pages.map(tab =>
+        expect.poll(() => queuedPhotoCount(tab), { timeout: 90_000 }).toBe(0)));
+      await trace.assertComplete(captures, pages);
+      const response = await request.get(`/api/sessions/${session.id}/photos`);
+      expect(response.ok()).toBe(true);
+      const photos = await response.json() as Array<{
+        id: number; registrationKey: string; objectStorageKey: string;
+      }>;
+      expect(photos).toHaveLength(2);
+      expect(new Set(photos.map(photo => photo.id)).size).toBe(2);
+      expect(new Set(photos.map(photo => photo.registrationKey)))
+        .toEqual(new Set(captures.map(capture => capture.registrationKey)));
+      expect(registrationPayloads).toHaveLength(2);
+      for (const [index, file] of files.entries()) {
+        const capture = captures.find(item => item.originalFilename === file.name)!;
+        expect(capture).toBeDefined();
+        const registration = trace.registrations.find(item =>
+          item.registrationKey === capture.registrationKey)!;
+        expect(registrationPayloads.filter(item => item.registrationKey === capture.registrationKey))
+          .toEqual([expect.objectContaining({
+            ...locations[index], originalFilename: file.name,
+            objectStorageKey: registration.objectStorageKey,
+          })]);
+        expect(photos.filter(photo => photo.registrationKey === capture.registrationKey))
+          .toEqual([expect.objectContaining({
+            ...locations[index], id: registration.photoId,
+            objectStorageKey: registration.objectStorageKey,
+            width: index === 0 ? 37 : 19, height: index === 0 ? 23 : 31,
+          })]);
+        const image = await request.get(registration.objectStorageKey);
+        expect(image.ok()).toBe(true);
+        expect(createHash("sha256").update(await image.body()).digest("hex")).toBe(capture.digest);
+      }
+      for (const tab of pages) {
+        expect(await queuedPhotoCount(tab)).toBe(0);
+        await expect(tab.getByTestId("upload-queue-status")).toBeHidden();
+      }
+    } finally {
+      releaseDrain();
+      await context.setOffline(false);
+      context.off("request", onRequest);
+      await context.unroute("**/api/uploads/direct", holdUploads);
       await trace.attach(testInfo);
       trace.dispose();
     }

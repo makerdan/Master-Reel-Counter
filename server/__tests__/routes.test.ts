@@ -211,6 +211,67 @@ test("label scan identifiers reject malformed and duplicate inputs before lookup
   }
 });
 
+test("session edits accept browser timestamp precision and reject competing stale versions", { timeout: 30000 }, async (t) => {
+  const schema = `session_version_${randomUUID().replaceAll("-", "")}`;
+  const setup = new pg.Pool({
+    connectionString: process.env.DATABASE_URL,
+    connectionTimeoutMillis: 5000,
+    options: "-c statement_timeout=10000 -c lock_timeout=8000",
+  });
+  let isolated: pg.Pool | undefined;
+  t.after(async () => {
+    t.mock.restoreAll();
+    try {
+      await isolated?.end();
+    } finally {
+      try {
+        await setup.query(`DROP SCHEMA IF EXISTS "${schema}" CASCADE`);
+      } finally {
+        await setup.end();
+      }
+    }
+  });
+  await setup.query(`CREATE SCHEMA "${schema}"`);
+  await setup.query(`CREATE TABLE "${schema}".counting_sessions (LIKE counting_sessions INCLUDING ALL)`);
+  isolated = new pg.Pool({
+    connectionString: process.env.DATABASE_URL,
+    connectionTimeoutMillis: 5000,
+    options: `-c search_path=${schema} -c timezone=UTC -c statement_timeout=10000 -c lock_timeout=8000`,
+  });
+  const isolatedDb = drizzle(isolated, { schema: databaseSchema });
+  t.mock.method(db, "update", isolatedDb.update.bind(isolatedDb));
+  // PostgreSQL defaults retain microseconds; browser JSON/Date tokens cannot.
+  // A future fixture also proves a write advances the token if the clock is behind.
+  await isolated.query(`INSERT INTO counting_sessions (id, user_id, name, last_updated_at)
+    VALUES (1, 'version-owner', 'session version fixture', '2099-01-01 00:00:00.123456'),
+           (2, 'version-other', 'unrelated fixture', '2099-01-01 00:00:00.456789')`);
+  const initial = (await isolated.query("SELECT last_updated_at FROM counting_sessions WHERE id=1")).rows[0]
+    .last_updated_at as Date;
+  const browserVersion = new Date(JSON.parse(JSON.stringify(initial)));
+  assert.equal(browserVersion.toISOString(), "2099-01-01T00:00:00.123Z");
+  const completedAt = new Date("2026-12-04T12:00:00.000Z");
+  const completed = await storage.updateSessionIfUnchanged(1, browserVersion, {
+    status: "completed", completedAt,
+  });
+  assert.ok(completed, "the browser-visible token must accept a row with retained PostgreSQL microseconds");
+  assert.equal(completed.status, "completed");
+  assert.equal(completed.completedAt?.toISOString(), completedAt.toISOString());
+  assert.equal(completed.lastUpdatedAt.getTime(), browserVersion.getTime() + 1);
+  assert.equal(await storage.updateSessionIfUnchanged(1, browserVersion, { status: "active" }), undefined);
+
+  const edits = await Promise.all([
+    storage.updateSessionIfUnchanged(1, completed.lastUpdatedAt, { name: "first contender" }),
+    storage.updateSessionIfUnchanged(1, completed.lastUpdatedAt, { name: "second contender" }),
+  ]);
+  const winners = edits.filter((row): row is NonNullable<typeof row> => row !== undefined);
+  assert.equal(winners.length, 1, "exactly one concurrent edit may consume the same version");
+  assert.equal(winners[0].lastUpdatedAt.getTime(), completed.lastUpdatedAt.getTime() + 1);
+  const persisted = (await isolated.query("SELECT * FROM counting_sessions ORDER BY id")).rows;
+  assert.equal(persisted[0].name, winners[0].name);
+  assert.equal(persisted[0].status, "completed");
+  assert.equal(persisted[1].name, "unrelated fixture");
+});
+
 test("folder expiry honors its exact retention boundary across accounts", { timeout: 30000 }, async (t) => {
   const schema = `folder_expiry_${randomUUID().replaceAll("-", "")}`;
   const fixturePool = new pg.Pool({
