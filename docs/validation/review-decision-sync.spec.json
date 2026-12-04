@@ -1,0 +1,33 @@
+{
+  "claim": "synchronize-collaborator-review-decisions",
+  "title": "Synchronize Collaborator Review Decisions",
+  "scope": "Repair missing cross-client review response synchronization using existing authorized session broadcasts and admitted WebSocket cache invalidation. Cover committed submission/replacement, deletion and flag resolution. Retain local mutation save/error behavior, parent-prefix reconnect recovery, cohort/assignment logic and existing entry/photo/pin/comment synchronization. Add route and authenticated two-client browser regression coverage in existing suites, session/admission isolation, revoked/unadmitted denial and disconnected-decision recovery. No polling, messaging service, production writes, cohort redesign or broad cache rewrite. Execute in the assigned isolated checkout; accessible prior claim search found no admission for this scope. Retain existing safeguards under Unified Light.",
+  "tier": "test-heavy",
+  "why": "Actual recipient query and UI updates across distinct authenticated collaborators require browser coverage as well as server route assertions.",
+  "coverage": "docs/validation/manifest.json test-heavy includes unit-tests selecting server/__tests__/routes.test.ts and browser-tests via scripts/run-browser-tests.mjs with tests/review-tab.spec.ts and tests/realtime-auth.spec.ts selected by playwright.config.ts Chromium. Lower tiers omit browser-tests.",
+  "approval": {
+    "reference": "Assigned task 1373 in the current conversation",
+    "direction": "Implement Synchronize Collaborator Review Decisions in its entirety.",
+    "applicability": "Unchanged assigned scope, regression coverage, admission and full test-heavy validation; no separate reviewer selected."
+  },
+  "ignoredBaselines": [],
+  "ownedBaselines": [],
+  "assertions": [
+    {
+      "requirement": "R1 committed decision propagation",
+      "check": "server/__tests__/routes.test.ts checks successful versus rejected and failed review mutations, commit-before-event ordering and payload-free session invalidation. tests/review-tab.spec.ts coordinates two distinct approved clients, snapshots recipient counters before submission/replacement/deletion/resolution, then checks refetch, persisted verdicts and visible progress/flag state without navigation/focus/reconnect."
+    },
+    {
+      "requirement": "R2 isolation and recovery",
+      "check": "tests/realtime-auth.spec.ts and review-tab.spec.ts assert unrelated sessions receive no review event or query refresh, revoked/unadmitted sockets receive no protected review event, rejected requests publish no success, and a disconnected decision appears after authorized readmission through existing prefix invalidation."
+    }
+  ],
+  "regression": {
+    "form": "normal",
+    "material": true,
+    "rationale": "Existing synchronization and concurrency behavior repair across persisted server mutations, authorized session sockets and mounted client caches.",
+    "covers": "Another collaborator commits an approval/flag, replacement, removal or resolution while a mounted recipient retains stale review progress or flag state.",
+    "testLocation": "tests/review-tab.spec.ts — cross-client decision updates; tests/realtime-auth.spec.ts — scoped review delivery; server/__tests__/routes.test.ts — review mutation events",
+    "assertion": "Snapshot recipient query/event counts before mutations; require refetch and visible/persisted state agreement for all mutations. Assert no success on rejected/failed writes, no protected event outside admitted session membership, and disconnected decision recovery on authorized readmission."
+  }
+}

@@ -27,6 +27,78 @@ import "./large-pdf-cases";
 import { pdfOutputStorage } from "../lib/pdfOutput";
 import { pdfJobRepository } from "../lib/pdfJobRepository";
 import { Writable } from "node:stream";
+import ts from "typescript";
+
+test("review mutation events follow committed writes and never rejected or failed writes", async () => {
+  // Execute the actual route registrations, not a separately maintained handler.
+  // Browser tests below exercise their real middleware, DB and WebSocket transport.
+  const source = readFileSync("server/routes.ts", "utf8");
+  const start = source.indexOf('  app.post("/api/sessions/:id/review-responses",');
+  const end = source.indexOf('  app.delete("/api/pins/:pinId"', start);
+  assert.ok(start > 0 && end > start);
+  const code = ts.transpileModule(source.slice(start, end), {
+    compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.None },
+  }).outputText;
+  for (const action of ["submit", "replace", "delete", "resolve"] as const) {
+    for (const outcome of ["success", "denied", "locked", "invalid", "write-failed"] as const) {
+      // DELETE has no request-body validation; preserve that existing contract.
+      if (action === "delete" && outcome === "invalid") continue;
+      const handlers = new Map<string, Function>();
+      const timeline: string[] = [];
+      const events: unknown[] = [];
+      const write = async () => {
+        timeline.push("write");
+        if (outcome === "write-failed") throw new Error("fixture write failed");
+        await Promise.resolve();
+        timeline.push("committed");
+        return { id: 1, verdict: action === "replace" ? "flagged" : "approved" };
+      };
+      const app = Object.fromEntries(["post", "delete"].map(method => [method,
+        (path: string, ...callbacks: Function[]) => handlers.set(`${method} ${path}`, callbacks.at(-1)!),
+      ]));
+      new Function("app", "storage", "isAuthenticated", "verifySessionAccess", "getTesterOwner",
+        "canEdit", "checkLocked", "broadcastToSession", "getOnlineUsers", code)(
+        app,
+        {
+          upsertReviewResponse: write, deleteReviewResponse: write, resolveReviewResponsesByEntry: write,
+          getEntry: async () => ({ sessionId: 42 }),
+          getSession: async () => ({ reviewCohort: "anchored" }),
+        },
+        () => {},
+        async () => outcome === "denied" ? null : ({ session: {}, role: "editor" }),
+        () => undefined, () => true,
+        () => outcome === "locked" ? "Session locked" : null,
+        (sessionId: number, message: unknown) => {
+          assert.equal(sessionId, 42);
+          timeline.push("event");
+          events.push(message);
+        },
+        () => [],
+      );
+      const path = action === "delete"
+        ? "delete /api/sessions/:id/review-responses/:entryId"
+        : `post /api/sessions/:id/review-responses${action === "resolve" ? "/resolve" : ""}`;
+      const response = sessionResponse();
+      await handlers.get(path)!({
+        params: { id: "42", entryId: "7" },
+        user: { claims: { sub: "reviewer" } },
+        body: outcome === "invalid" ? {} : {
+          entryId: 7, verdict: action === "replace" ? "flagged" : "approved", flagReason: "private reason",
+        },
+      }, response.response);
+      if (outcome === "success") {
+        assert.equal(response.statusCode, 200, action);
+        assert.deepEqual(timeline, ["write", "committed", "event"], action);
+        assert.deepEqual(events, [{ type: "sync", entity: "review-responses", sessionId: 42 }]);
+      } else {
+        assert.equal(response.statusCode,
+          { denied: 404, locked: 403, invalid: 400, "write-failed": 500 }[outcome], `${action} ${outcome}`);
+        assert.deepEqual(events, [], `${action} ${outcome} must not emit success`);
+        assert.deepEqual(timeline, outcome === "write-failed" ? ["write"] : []);
+      }
+    }
+  }
+});
 
 test("photo storage timeout diagnosis with isolated route and internal reads", { timeout: 45000 },
   diagnosePhotoStorageTimeouts);

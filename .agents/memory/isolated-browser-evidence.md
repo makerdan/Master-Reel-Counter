@@ -18,3 +18,17 @@ context, while the default report still showed the preceding full suite's totals
 **How to apply:** use the diagnostic's unique evidence path for outcome and the
 fresh failure artifact for detail. Check report provenance before copying it;
 an existing default JSON file is not evidence that this diagnostic produced it.
+
+When testing application reconnect recovery under Vite, close only the application's
+socket path. Keep HTTP online and hold outgoing room admission when a deterministic
+disconnected-mutation barrier is needed.
+
+**Why:** Closing every captured native socket also closes Vite HMR, which can reload
+the document when connectivity returns. Taking the whole context offline additionally
+allows Query's online handler to refetch independently of WebSocket readmission.
+Either can make a reconnect assertion measure the wrong recovery mechanism.
+
+**How to apply:** Filter native socket tracking by the actual application path,
+preserve document/navigation counters, and assert no query refresh before authorized
+readmission. Passive response listeners should record failures rather than throw
+during teardown, where later resource deletion can obscure the original assertion.

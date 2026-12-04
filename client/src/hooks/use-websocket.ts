@@ -261,6 +261,8 @@ export function useSessionWebSocket(
             queryClient.invalidateQueries({ queryKey: ["/api/sessions", sid, "incomplete-pins"] });
           } else if (msg.entity === "scan_results") {
             queryClient.invalidateQueries({ queryKey: ["/api/sessions", sid, "scan-results"] });
+          } else if (msg.entity === "review-responses" && sid === sessionId.toString()) {
+            queryClient.invalidateQueries({ queryKey: ["/api/sessions", sid, "review-responses"] });
           }
         } else if (msg.type === "comment") {
           queryClient.invalidateQueries({ queryKey: ["/api/sessions", sessionId.toString(), "comments"] });

@@ -13,6 +13,136 @@ import {
 import {
   createReviewEvidence, enterReview, expectLinkedSet, expectOverviewCrop, openReview,
 } from "./review-linked-photo-fixtures";
+import pg from "pg";
+import { observeReview, secondReviewClient, trackNativeSockets } from "./review-sync-fixtures";
+
+test("R1 R2 two collaborators refresh committed decisions and recover after readmission @review", async ({
+  page, context, browser, request, secondApprovedIdentity,
+}) => {
+  test.setTimeout(150_000);
+  const owner = await (await request.get("/api/auth/user")).json() as { id: string };
+  expect(owner.id).not.toBe(secondApprovedIdentity.userId);
+  const session = await createSessionViaApi(request, `Review sync ${Date.now()}`);
+  const unrelated = await createSessionViaApi(request, `Unrelated review ${Date.now()}`);
+  await createEntryViaApi(request, unrelated.id);
+  const entries = await Promise.all([1, 2].map(section =>
+    createEntryViaApi(request, session.id, { section: String(section) })));
+  entries.sort((a, b) => a.id - b.id);
+  const added = await request.post(`/api/sessions/${session.id}/collaborators`, {
+    data: { username: secondApprovedIdentity.userId, role: "editor" },
+  });
+  expect(added.ok(), await added.text()).toBe(true);
+  const cohort = [
+    { userId: owner.id, username: "Owner" },
+    { userId: secondApprovedIdentity.userId, username: "Editor" },
+  ].sort((a, b) => a.userId.localeCompare(b.userId));
+  const target = entries[cohort.findIndex(user => user.userId === secondApprovedIdentity.userId)];
+  const ownerEntry = entries.find(entry => entry.id !== target.id)!;
+  const database = new pg.Client({ connectionString: process.env.DATABASE_URL });
+  await database.connect();
+  try {
+    await database.query("UPDATE counting_sessions SET review_cohort=$1 WHERE id=$2",
+      [JSON.stringify(cohort), session.id]);
+  } finally { await database.end(); }
+  // Keep the recipient an existing reviewer rather than redesigning late-joiner
+  // assignment semantics as part of synchronization.
+  expect((await request.post(`/api/sessions/${session.id}/review-responses`, {
+    data: { entryId: ownerEntry.id, verdict: "approved" },
+  })).ok()).toBe(true);
+  const editor = await secondReviewClient(browser, secondApprovedIdentity);
+  const flagsPage = await context.newPage();
+  const unrelatedPage = await context.newPage();
+  try {
+    await page.setViewportSize({ width: 1280, height: 900 });
+    await trackNativeSockets(page);
+    const recipient = observeReview(page, session.id);
+    const actor = observeReview(editor.page, session.id);
+    const flags = observeReview(flagsPage, session.id);
+    const other = observeReview(unrelatedPage, unrelated.id);
+    await Promise.all([
+      openReview(page, session.id), openReview(editor.page, session.id),
+      openReview(flagsPage, session.id), openReview(unrelatedPage, unrelated.id),
+    ]);
+    await flagsPage.getByTestId("tab-flagged-mode").click();
+    await expect(flagsPage.getByTestId("text-flagged-heading")).toBeVisible();
+    await expect.poll(() => [recipient.joins, actor.joins, flags.joins, other.joins]).toEqual([1, 1, 1, 1]);
+    await expect.poll(() => recipient.reads > 0 && actor.reads > 0 && other.reads > 0 && flags.reads > 0).toBe(true);
+    const teamRow = page.getByTestId(`reviewer-status-${secondApprovedIdentity.userId}`);
+    await expect(teamRow).toContainText("0/1");
+    // Settle setup's tab activation before measuring any mutation; no subsequent
+    // action changes the recipient's focus, route or socket during live checks.
+    await page.bringToFront();
+    await expect.poll(() => page.evaluate(() => document.hasFocus() && document.visibilityState === "visible")).toBe(true);
+    const endpoint = `/api/sessions/${session.id}/review-responses`;
+    const baselineOther = { ...other };
+    const navigation = recipient.navigations;
+    const focus = await page.evaluate(() => (window as any).__reviewFocusChanges);
+    const mutate = async (method: "POST" | "DELETE", suffix: string, data?: object) => {
+      const before = [recipient, actor, flags].map(state => ({ reads: state.reads, events: state.events }));
+      const response = await editor.context.request.fetch(endpoint + suffix, { method, data });
+      expect(response.ok(), await response.text()).toBe(true);
+      for (const [index, state] of [recipient, actor, flags].entries()) {
+        await expect.poll(() => state.events).toBeGreaterThan(before[index].events);
+        await expect.poll(() => state.reads).toBeGreaterThan(before[index].reads);
+      }
+      expect(recipient.joins, "no reconnect may cause the live refresh").toBe(1);
+      expect(recipient.navigations, "no navigation may cause the live refresh").toBe(navigation);
+      expect(await page.evaluate(() => (window as any).__reviewFocusChanges), "no focus change may cause the live refresh").toBe(focus);
+      expect(other, "an unrelated mounted query must not refresh").toEqual(baselineOther);
+      for (const state of [recipient, actor, flags]) {
+        expect(state.badReads, "review reads must succeed").toEqual([]);
+        expect(state.badEvents, "review frames must be scoped and payload-free").toBe(0);
+      }
+    };
+    const persisted = async (verdict: string | null, reason: string | null = null) => {
+      for (const client of [request, editor.context.request]) {
+        const response = await client.get(endpoint);
+        expect(response.ok()).toBe(true);
+        const rows = (await response.json() as any[]).filter(row => row.userId === secondApprovedIdentity.userId);
+        expect(rows).toEqual(verdict === null ? [] : [expect.objectContaining({
+          entryId: target.id, verdict, flagReason: reason,
+        })]);
+      }
+    };
+    await mutate("POST", "", { entryId: target.id, verdict: "approved" });
+    await expect(teamRow).toContainText("1/1");
+    await expect(editor.page.getByTestId("badge-review-progress")).toContainText("1 of 1");
+    await persisted("approved");
+    await mutate("POST", "", { entryId: target.id, verdict: "flagged", flagReason: "Check shared label" });
+    await expect(flagsPage.getByTestId(`review-flagged-entry-${target.id}`)).toContainText("Check shared label");
+    await persisted("flagged", "Check shared label");
+    await mutate("DELETE", `/${target.id}`);
+    await expect(teamRow).toContainText("0/1");
+    await expect(editor.page.getByTestId("badge-review-progress")).toContainText("0 of 1");
+    await expect(flagsPage.getByTestId(`review-flagged-entry-${target.id}`)).toHaveCount(0);
+    await persisted(null);
+    await mutate("POST", "", { entryId: target.id, verdict: "flagged", flagReason: "Resolve this flag" });
+    await expect(flagsPage.getByTestId(`review-flagged-entry-${target.id}`)).toContainText("Resolve this flag");
+    await mutate("POST", "/resolve", { entryId: target.id });
+    await expect(teamRow).toContainText("1/1");
+    await expect(flagsPage.getByTestId(`review-flagged-entry-${target.id}`)).toHaveCount(0);
+    await persisted("approved");
+
+    // Existing reconnect prefix invalidation must recover a missed decision.
+    const beforeDisconnect = { ...recipient };
+    await page.evaluate(() => {
+      (window as any).__reviewHoldAdmission = true;
+      (window as any).__reviewSockets.forEach((socket: WebSocket) => socket.close());
+    });
+    const removed = await editor.context.request.delete(`${endpoint}/${target.id}`);
+    expect(removed.ok()).toBe(true);
+    await persisted(null);
+    expect(recipient.events).toBe(beforeDisconnect.events);
+    expect(recipient.reads, "HTTP stays online, but no query may refresh before readmission").toBe(beforeDisconnect.reads);
+    await page.evaluate(() => (window as any).__reviewReleaseAdmission());
+    await expect.poll(() => recipient.joins, { timeout: 20_000 }).toBeGreaterThan(beforeDisconnect.joins);
+    await expect.poll(() => recipient.reads).toBeGreaterThan(beforeDisconnect.reads);
+    await expect(teamRow).toContainText("0/1");
+    expect(recipient.navigations).toBe(navigation);
+  } finally {
+    await Promise.all([editor.context.close(), flagsPage.close(), unrelatedPage.close()]);
+  }
+});
 
 test.describe("review tab persistence @review", () => {
   test("reviewer position is restored after hard reload", async ({

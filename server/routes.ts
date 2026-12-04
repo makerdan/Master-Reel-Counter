@@ -3678,6 +3678,9 @@ export async function registerRoutes(
         verdict,
         flagReason: verdict === "flagged" ? (flagReason || null) : null,
       });
+      // Publish only after persistence, with no verdict, reason or user payload.
+      // Cohort anchoring below is separate from the committed response.
+      broadcastToSession(sessionId, { type: "sync", entity: "review-responses", sessionId });
 
       // Anchor the review cohort on the first response for this session.
       // `setSessionReviewCohort` is a conditional UPDATE (WHERE review_cohort IS NULL)
@@ -3714,6 +3717,7 @@ export async function registerRoutes(
       { const lockMsg = checkLocked(access.session, access.role); if (lockMsg) return res.status(403).json({ message: lockMsg }); }
       const userId = (req as AuthenticatedRequest).user.claims.sub;
       await storage.deleteReviewResponse(sessionId, entryId, userId);
+      broadcastToSession(sessionId, { type: "sync", entity: "review-responses", sessionId });
       res.json({ success: true });
     } catch (error) {
       res.status(500).json({ message: "Failed to delete review response" });
@@ -3734,6 +3738,7 @@ export async function registerRoutes(
         return res.status(400).json({ message: "Entry does not belong to this session" });
       }
       await storage.resolveReviewResponsesByEntry(sessionId, entryId);
+      broadcastToSession(sessionId, { type: "sync", entity: "review-responses", sessionId });
       res.json({ success: true });
     } catch (error) {
       res.status(500).json({ message: "Failed to resolve review responses" });
