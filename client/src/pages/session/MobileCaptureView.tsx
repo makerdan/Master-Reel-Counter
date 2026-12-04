@@ -38,6 +38,7 @@ import {
   clearPhotoInFlight,
   ensurePhotoRegistrationKey,
   persistPhotoUploadedObjectPath,
+  registerQueuedPhoto,
   onQueueChange,
   initializeOfflineQueueIdentity,
   deferPhotoUpload,
@@ -643,7 +644,19 @@ function MobileCaptureView({ sessionId, photos, initialAisle, initialSection, de
         photoPayload.isDetailShot = claimedPhoto.isDetailShot;
         photoPayload.parentPhotoId = claimedPhoto.parentPhotoId;
         photoPayload.linkedPinLabel = claimedPhoto.linkedPinLabel;
-        const res = await apiRequest("POST", `/api/sessions/${sessionId}/photos`, photoPayload, { signal: abortController.signal });
+        const res = await registerQueuedPhoto(
+          { ...claimedPhoto, registrationKey: nextItem.registrationKey },
+          () => {
+            assertIdentityUnchanged();
+            return apiRequest("POST", `/api/sessions/${sessionId}/photos`, photoPayload, { signal: abortController.signal });
+          },
+        );
+        if (!res) {
+          URL.revokeObjectURL(nextItem.blobUrl);
+          blobUrlsRef.current.delete(nextItem.blobUrl);
+          setUploadQueue(prev => prev.filter(item => item.queueId !== nextItem.queueId));
+          return;
+        }
         const savedPhoto = await res.json();
         assertIdentityUnchanged();
 

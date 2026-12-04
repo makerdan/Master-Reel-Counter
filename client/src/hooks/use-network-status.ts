@@ -11,6 +11,7 @@ import {
   clearPhotoInFlight,
   ensurePhotoRegistrationKey,
   persistPhotoUploadedObjectPath,
+  registerQueuedPhoto,
   claimEntryInFlight,
   clearEntryInFlight,
   clearStaleInFlight,
@@ -314,7 +315,11 @@ export function useNetworkStatus(currentUserId?: string, identityAliases: readon
             continue;
           }
 
-          const photoRes = await fetch(`/api/sessions/${photo.sessionId}/photos`, {
+          const photoRes = await registerQueuedPhoto({ ...claimedPhoto, registrationKey }, () => {
+            if (currentUserRef.current !== currentUserId || abortController.signal.aborted) {
+              throw new Error("Queued photo registration was cancelled");
+            }
+            return fetch(`/api/sessions/${photo.sessionId}/photos`, {
             method: "POST",
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify({
@@ -334,7 +339,9 @@ export function useNetworkStatus(currentUserId?: string, identityAliases: readon
             }),
             credentials: "include",
             signal: abortController.signal,
+            });
           });
+          if (!photoRes) continue;
 
           if (photoRes.status === 401) {
             await clearPhotoInFlight(photo.id, currentUserId);

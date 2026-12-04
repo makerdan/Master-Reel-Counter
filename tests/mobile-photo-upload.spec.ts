@@ -13,6 +13,7 @@ import {
   createOrientedJpegFixture,
   createSessionViaApi,
   orientedJpegFixtureCases,
+  uploadTestPhoto,
 } from "./fixtures";
 
 for (const fixtureCase of orientedJpegFixtureCases) {
@@ -2214,6 +2215,118 @@ test.describe("Mobile Flow photo queue @mobile-photo-upload", () => {
       await context.setOffline(false);
     }
   });
+
+  for (const consumer of ["mobile", "background"] as const) {
+    test(`cross-tab discard during held upload stops the ${consumer} consumer`, async ({
+      page, context, request, cleanupIds,
+    }) => {
+      const session = await createSessionViaApi(request, `Cross-tab discard ${consumer} ${Date.now()}`);
+      const otherSession = await createSessionViaApi(request, `Retained queue ${Date.now()}`);
+      cleanupIds.push(session.id, otherSession.id);
+      const committed = await uploadTestPhoto(request, session.id);
+      // Keep the discarding tab from competing for the upload claim. Network
+      // requests remain available, but its queue consumers see an offline tab.
+      await page.addInitScript(() => {
+        Object.defineProperty(navigator, "onLine", { configurable: true, get: () => false });
+      });
+      await page.goto(`/session/${session.id}`);
+      await enterMobileFlow(page);
+      const uploader = await context.newPage();
+      let releaseUpload!: () => void;
+      let uploadStarted!: () => void;
+      const held = new Promise<void>(resolve => { releaseUpload = resolve; });
+      const started = new Promise<void>(resolve => { uploadStarted = resolve; });
+      const registrations: string[] = [];
+      context.on("request", outgoing => {
+        if (outgoing.method() === "POST"
+          && new URL(outgoing.url()).pathname === `/api/sessions/${session.id}/photos`) {
+          registrations.push(outgoing.postData() ?? "");
+        }
+      });
+      await uploader.addInitScript(() => {
+        const locks = navigator.locks;
+        const original = locks.request.bind(locks);
+        (window as any).__finishedPhotoRegistrations = 0;
+        // Observe completion, not merely a request counter sampled too early.
+        locks.request = (async (...args: any[]) => {
+          try {
+            return await (original as any)(...args);
+          } finally {
+            if (String(args[0]).includes("reel-counter-photo-registration")) {
+              (window as any).__finishedPhotoRegistrations++;
+            }
+          }
+        }) as typeof locks.request;
+      });
+      await uploader.route("**/api/uploads/direct", async route => {
+        uploadStarted();
+        await held;
+        await route.fulfill({
+          status: 200,
+          contentType: "application/json",
+          body: JSON.stringify({ objectPath: "cross-tab-discarded-upload-object" }),
+        });
+      });
+      const jpeg = await sharp({
+        create: { width: 19, height: 11, channels: 3, background: "#2480bc" },
+      }).jpeg().toBuffer();
+      try {
+        if (consumer === "mobile") {
+          await uploader.goto(`/session/${session.id}`);
+          await enterMobileFlow(uploader);
+          await uploader.getByTestId("input-mobile-file").setInputFiles({
+            name: "cross-tab.jpg", mimeType: "image/jpeg", buffer: jpeg,
+          });
+        } else {
+          await page.getByTestId("input-mobile-file").setInputFiles({
+            name: "cross-tab.jpg", mimeType: "image/jpeg", buffer: jpeg,
+          });
+          await expect.poll(() => queuedPhotoCount(page)).toBe(1);
+          await uploader.goto("/");
+        }
+        await started;
+        const target = (await queuedPhotoSnapshot(page)).find(item => item.sessionId === session.id);
+        if (!target?.userId) throw new Error("Missing shared queue target identity");
+        await seedQueuedPhoto(page, {
+          id: `cross-tab-other-session-${consumer}`, sessionId: otherSession.id,
+          owner: target.userId, registrationKey: `retained-session-${consumer}`,
+          inFlight: true, claimedAt: Date.now(),
+        });
+        await seedQueuedPhoto(page, {
+          id: `cross-tab-other-owner-${consumer}`, sessionId: session.id,
+          owner: "cross-tab-foreign-owner", registrationKey: `retained-owner-${consumer}`,
+          inFlight: true, claimedAt: Date.now(),
+        });
+        const survivors = (await queuedPhotoSnapshot(page)).filter(item => item.id !== target.id);
+        // Reload proves the first tab discovers the other tab's shared IDB
+        // record without receiving any local discard/queue events.
+        await page.reload();
+        await enterMobileFlow(page);
+        await page.getByTestId("button-discard-all-queued").click();
+        const dialog = page.getByRole("alertdialog");
+        await dialog.getByTestId("button-discard-confirm").click();
+        await expect(dialog).toBeHidden();
+        expect(await queuedPhotoSnapshot(page)).toEqual(survivors);
+        releaseUpload();
+        await expect.poll(() => uploader.evaluate(
+          () => (window as any).__finishedPhotoRegistrations,
+        )).toBeGreaterThan(0);
+        if (consumer === "mobile") {
+          await expect(uploader.getByTestId("upload-queue-status")).toBeHidden();
+        }
+        expect(registrations).toEqual([]);
+        expect(await queuedPhotoSnapshot(page)).toEqual(survivors);
+        const response = await request.get(`/api/sessions/${session.id}/photos`);
+        expect(response.ok()).toBe(true);
+        expect((await response.json()).map((photo: { id: number }) => photo.id)).toEqual([committed.id]);
+        await page.reload();
+        expect(await queuedPhotoSnapshot(page)).toEqual(survivors);
+      } finally {
+        releaseUpload();
+        await uploader.close();
+      }
+    });
+  }
 
   test("does not retain stale items while an online multi-file selection is still preparing", async ({
     page,

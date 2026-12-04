@@ -243,6 +243,58 @@ export async function clearQueuedPhotos(
   sessionId: number,
   userId: string,
 ): Promise<void> {
+  return withPhotoRegistrationLock(sessionId, userId, () =>
+    deleteConfirmedQueuedPhotos(ids, sessionId, userId));
+}
+
+/**
+ * Serialize only registration (not the potentially long blob upload) with
+ * discard across tabs. Holding this through the response makes a successful
+ * registration precede discard; discard never deletes committed server photos.
+ * Queue presence is the durable cancellation authority, even if a tab missed
+ * every notification or was suspended while the other tab discarded the item.
+ */
+export async function registerQueuedPhoto<T>(
+  photo: Pick<QueuedPhoto, "id" | "sessionId" | "userId" | "registrationKey">,
+  register: () => Promise<T>,
+): Promise<T | undefined> {
+  if (!photo.userId) throw new Error("Cannot register a queued photo without an authenticated application identity");
+  return withPhotoRegistrationLock(photo.sessionId, photo.userId, async () => {
+    const db = await openDB();
+    const current = await new Promise<QueuedPhoto | undefined>((resolve, reject) => {
+      const tx = db.transaction(PHOTO_STORE, "readonly");
+      const request = tx.objectStore(PHOTO_STORE).get(photo.id);
+      tx.oncomplete = () => { db.close(); resolve(request.result); };
+      tx.onerror = () => { db.close(); reject(tx.error); };
+      tx.onabort = () => { db.close(); reject(tx.error); };
+    });
+    if (!current || current.userId !== photo.userId || current.sessionId !== photo.sessionId
+      || current.registrationKey !== photo.registrationKey
+      || isQueuedPhotoDiscardRequested(photo.id)) return undefined;
+    return register();
+  });
+}
+
+function withPhotoRegistrationLock<T>(
+  sessionId: number,
+  userId: string,
+  action: () => Promise<T>,
+): Promise<T> {
+  if (!userId) throw new Error("Cannot coordinate queued photos without an authenticated application identity");
+  if (!navigator.locks) {
+    throw new Error("This browser cannot safely coordinate queued photo registration across tabs");
+  }
+  return navigator.locks.request(
+    JSON.stringify(["reel-counter-photo-registration", userId, sessionId]),
+    action,
+  );
+}
+
+async function deleteConfirmedQueuedPhotos(
+  ids: readonly string[],
+  sessionId: number,
+  userId: string,
+): Promise<void> {
   if (!userId) {
     throw new Error("Cannot discard queued photos without an authenticated application identity");
   }
