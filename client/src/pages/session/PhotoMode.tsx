@@ -66,7 +66,7 @@ type OnlineUser = { userId: string; username: string };
 
 export default function PhotoMode({ sessionId, photos, navigateToPhotoId, navigateAisle, navigateSection, navigateToPinId, onNavigated, canEdit = true, initialPhotoIndex = 0, onPushUndo, onClearUndoHistory, undoRedoSignal, onDraftPinsHint, pinRefreshSignal, onCurrentPhotoChange, isAdmin = false, onPinDataChanged, onlineUsers = [], initialScanPanelOpen = false, onJumpToStripPhoto, flushRef, onScanApplied, onPanStateChange, onTriggerUndo }: { sessionId: number; photos: Photo[]; navigateToPhotoId?: number | null; navigateAisle?: string; navigateSection?: string; navigateToPinId?: number | null; onNavigated?: () => void; canEdit?: boolean; initialPhotoIndex?: number; onPushUndo?: (action: any) => void; onClearUndoHistory?: () => void; undoRedoSignal?: number; onDraftPinsHint?: (aisle: string, section: string) => void; pinRefreshSignal?: number; onCurrentPhotoChange?: (photoId: number | null) => void; isAdmin?: boolean; onPinDataChanged?: () => void; onlineUsers?: OnlineUser[]; initialScanPanelOpen?: boolean; onJumpToStripPhoto?: (photoId: number) => void; flushRef?: React.MutableRefObject<(() => Promise<void>) | null>; onScanApplied?: (sectionKey: string) => void; onPanStateChange?: (active: boolean) => void; onTriggerUndo?: () => void }) {
   const tz = useTimezone();
-  const { identityId } = useAuth();
+  const { identityId, isGuest } = useAuth();
   const { toast } = useToast();
   const onTriggerUndoRef = useRef(onTriggerUndo);
   useEffect(() => { onTriggerUndoRef.current = onTriggerUndo; }, [onTriggerUndo]);
@@ -289,6 +289,7 @@ export default function PhotoMode({ sessionId, photos, navigateToPhotoId, naviga
   }, [sessionId]);
 
   const [scanPanelOpen, setScanPanelOpen] = useState(() => {
+    if (isGuest) return false;
     if (initialScanPanelOpen) return true;
     try {
       return localStorage.getItem(scanPanelOpenKey(sessionId)) === "true";
@@ -2005,7 +2006,7 @@ export default function PhotoMode({ sessionId, photos, navigateToPhotoId, naviga
               <span className="font-bold">Quick Entry</span>
               {showQuickEntry ? <ChevronUp className="h-3.5 w-3.5 ml-1" /> : <ChevronDown className="h-3.5 w-3.5 ml-1" />}
             </Button>
-            <Button
+            {!isGuest && <Button
               variant={scanPanelOpen ? "default" : "outline"}
               className={scanPanelOpen ? "bg-[hsl(280_60%_35%)] text-white border-[hsl(280_60%_25%)]" : "border-[hsl(280_50%_40%/0.5)] text-[hsl(280_60%_50%)] dark:text-[hsl(280_60%_70%)] dark:border-[hsl(280_50%_40%/0.4)]"}
               onClick={toggleScanPanel}
@@ -2015,7 +2016,7 @@ export default function PhotoMode({ sessionId, photos, navigateToPhotoId, naviga
               <ScanLine className="h-4 w-4 mr-1" />
               <span className="font-bold">Scan</span>
               {scanPanelOpen ? <ChevronUp className="h-3.5 w-3.5 ml-1" /> : <ChevronDown className="h-3.5 w-3.5 ml-1" />}
-            </Button>
+            </Button>}
           </div>
         </div>
         <div className="flex sm:hidden items-center justify-center gap-4">
@@ -2046,7 +2047,7 @@ export default function PhotoMode({ sessionId, photos, navigateToPhotoId, naviga
           >
             <ListPlus className="h-4 w-4" />
           </Button>
-          <Button
+          {!isGuest && <Button
             variant={scanPanelOpen ? "default" : "outline"}
             className={scanPanelOpen ? "bg-[hsl(280_60%_35%)] text-white border-[hsl(280_60%_25%)]" : "border-[hsl(280_50%_40%/0.5)] text-[hsl(280_60%_50%)] dark:text-[hsl(280_60%_70%)] dark:border-[hsl(280_50%_40%/0.4)]"}
             onClick={toggleScanPanel}
@@ -2054,7 +2055,7 @@ export default function PhotoMode({ sessionId, photos, navigateToPhotoId, naviga
             title="Scan"
           >
             <ScanLine className="h-4 w-4" />
-          </Button>
+          </Button>}
         </div>
       </div>
 

@@ -2,6 +2,18 @@
   "schemaVersion": 1,
   "records": [
     {
+      "id": "clerk-form-client-trust-session-timeout",
+      "suite": "tests/clerk-sign-in-navigation.spec.ts",
+      "test": "signed-out Settings entry returns to protected Settings after form sign-in",
+      "signature": "TimeoutError: page.waitForFunction: Timeout 30000ms exceeded.",
+      "status": "intermittent",
+      "owner": "Application maintainers",
+      "observedOn": "2026-12-04",
+      "reviewBy": "2027-01-03",
+      "verifiedOn": "2026-12-04",
+      "note": "Non-ignored watch only. Exactly one browser failure in complete bound run a9b39842-b2bf-4def-847e-00dbfbc9e58d; all other required checks succeeded. Safe diagnostics showed needs_client_trust after a second-factor 400, with no established session. Exact one-case pattern retry 02d4dbe9-6acd-46c5-beaf-0669806a1710 executed one passing case; complete affected file rerun 1c6a5bb2-9b84-405e-96d8-f6bcf5251a83 executed two passing cases against the identical target. App/auth-routing sources were touched, so the touched-source branch of Single intermittent failure applies. This is not pre-existing provenance, an ignored failure or repair ownership. See docs/validation/guest-session-links-handoff.md."
+    },
+    {
       "id": "mobile-photo-queue-settings-restore-timeout",
       "suite": "tests/mobile-photo-upload.spec.ts",
       "test": "converts, uploads, registers once, and clears the durable queue",

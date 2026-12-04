@@ -1,7 +1,14 @@
-import type { Express } from "express";
+import type { Express, RequestHandler } from "express";
 import { ObjectStorageService } from "./objectStorage";
-import { isAuthenticated } from "../auth";
-import { isApproved } from "../auth/routes";
+import { isAuthenticated as isAccountAuthenticated } from "../auth";
+import { isApproved as isAccountApproved } from "../auth/routes";
+
+// Only the central, session-scoped guestBoundary can set req.guest. Ordinary
+// accounts still execute the original authentication and approval guards.
+const isAuthenticated: RequestHandler = (req, res, next) =>
+  (req as any).guest ? next() : isAccountAuthenticated(req, res, next);
+const isApproved: RequestHandler = (req, res, next) =>
+  (req as any).guest ? next() : isAccountApproved(req, res, next);
 
 /**
  * Register object storage routes.

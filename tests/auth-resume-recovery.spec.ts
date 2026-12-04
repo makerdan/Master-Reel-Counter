@@ -63,6 +63,9 @@ async function installFixture(page: Page) {
   await page.route("**/api/**", route => {
     const path = new URL(route.request().url()).pathname;
     if (path === "/api/auth/user") return route.fallback();
+    // These fixtures model signed-in accounts, including restricted accounts.
+    // Guest detection must report account precedence, not the generic [] stub.
+    if (path === "/api/guest/identity") return route.fulfill({ status: 409, json: { message: "Account fixture" } });
     return route.fulfill({ json: path === "/api/settings" ? {} : [] });
   });
 }

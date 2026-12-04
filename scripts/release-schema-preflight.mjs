@@ -86,6 +86,14 @@ export const REVIEWED_DETAIL_PHOTO_DISPOSITION_PUBLICATION_TRANSITION = Object.f
   candidateFingerprint: "f1d7c332e45d8287238f65c7265631a0f8ba8626fd504d48bbbc71de70d7c9ff",
 });
 
+// Exact additive guest schema, reconstructed by the isolated migration test.
+// Provenance: docs/validation/guest-session-links-migration.md
+export const REVIEWED_GUEST_SESSION_PUBLICATION_TRANSITION = Object.freeze({
+  schemaName: "public",
+  legacyFingerprint: "f1d7c332e45d8287238f65c7265631a0f8ba8626fd504d48bbbc71de70d7c9ff",
+  candidateFingerprint: "3dca06e36a06d91bc3da02ca61c4f5ba53e15704e291125f06a28ca0439eac15",
+});
+
 export class ReleaseSchemaPreflightError extends Error {
   constructor(classification, message, options = {}) {
     super(`${message} [classification: ${classification}]`, options);
@@ -434,6 +442,7 @@ export async function assertPublicationSchema(
         REVIEWED_PROFILE_CLEANUP_PUBLICATION_TRANSITION,
         REVIEWED_PDF_JOB_PUBLICATION_TRANSITION,
         REVIEWED_DETAIL_PHOTO_DISPOSITION_PUBLICATION_TRANSITION,
+        REVIEWED_GUEST_SESSION_PUBLICATION_TRANSITION,
       ]
     : [transition];
   if (
@@ -481,6 +490,7 @@ export async function assertPublicationSchema(
           pair === REVIEWED_PROFILE_CLEANUP_PUBLICATION_TRANSITION
           || pair === REVIEWED_PDF_JOB_PUBLICATION_TRANSITION
           || pair === REVIEWED_DETAIL_PHOTO_DISPOSITION_PUBLICATION_TRANSITION
+          || pair === REVIEWED_GUEST_SESSION_PUBLICATION_TRANSITION
           ? "reviewed-additive" : "reviewed-legacy",
         schema: actual,
       };

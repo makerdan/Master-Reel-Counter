@@ -1,6 +1,7 @@
 const SAFE_RETURN_PATHS = [
   /^\/session\/[A-Za-z0-9_-]+$/,
   /^\/join\/[A-Za-z0-9_-]+$/,
+  /^\/j\/[A-Za-z0-9_-]+$/,
   /^\/settings$/,
   /^\/stats$/,
   /^\/help$/,

@@ -32,3 +32,15 @@ Either can make a reconnect assertion measure the wrong recovery mechanism.
 preserve document/navigation counters, and assert no query refresh before authorized
 readmission. Passive response listeners should record failures rather than throw
 during teardown, where later resource deletion can obscure the original assertion.
+
+For an exact browser retry, use the runner's complete case title or a supported
+unique pattern, then verify the native evidence actually contains the expected
+executed case. A zero-case selection is never passing retry evidence.
+
+**Why:** Playwright's grep includes title-path context such as the project/file;
+an anchored bare display title can execute no tests despite successful type and
+schema preparation.
+
+**How to apply:** Inspect recorded case names and counts before interpreting a
+retry result. Preserve the distinction between selection failure and an actual
+test assertion failure.

@@ -120,7 +120,9 @@ export function log(message: string, source = "express") {
 
 app.use((req, res, next) => {
   const start = Date.now();
-  const reqPath = req.path;
+  // Invitation tokens are bearer secrets, including legacy signed-in joins.
+  const reqPath = req.path.replace(/(\/(?:join|j|guest\/invites)\/)[^/]+/g, "$1[redacted]");
+  if (/\/(?:j|join)\//.test(req.path)) res.setHeader("Referrer-Policy", "no-referrer");
   const requestId = (req.headers["x-request-id"] as string | undefined) || randomUUID();
   res.setHeader("x-request-id", requestId);
 

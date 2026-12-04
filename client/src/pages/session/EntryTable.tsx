@@ -1,6 +1,7 @@
 import { useState, useMemo, Fragment, useEffect, useRef } from "react";
 import { incompleteBannerDismissedKey } from "@/lib/storageKeys";
 import { useQuery, useMutation } from "@tanstack/react-query";
+import { currentGuestIdentity } from "@/lib/guest-runtime";
 import { Eye, Pencil, Trash2, ChevronDown, AlertTriangle, Loader2, Search, X, ShieldAlert, Camera } from "lucide-react";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 
@@ -170,7 +171,7 @@ function EntryTable({
 
   const { data: reviewResponses = [] } = useQuery<ReviewResponse[]>({
     queryKey: ["/api/sessions", sessionId.toString(), "review-responses"],
-    enabled: sessionId > 0,
+    enabled: sessionId > 0 && !currentGuestIdentity(),
   });
 
   const [searchQuery, setSearchQuery] = useState("");

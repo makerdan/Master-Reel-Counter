@@ -31,6 +31,9 @@ import SessionPage from "@/pages/session";
 import SettingsPage from "@/pages/settings";
 import StatsPage from "@/pages/stats";
 import JoinPage from "@/pages/join";
+import GuestSession from "@/pages/guest-session";
+import { LAST_GUEST_SESSION_KEY } from "@/lib/storageKeys";
+import { parseGuestIdentity, type GuestIdentity } from "@/lib/guest-runtime";
 import HelpPage from "@/pages/help";
 import PendingApproval from "@/pages/pending-approval";
 import NotFound from "@/pages/not-found";
@@ -240,6 +243,9 @@ function AuthRouter() {
       <Route path="/join/:token">
         {user ? (isApproved ? <JoinPage /> : <PendingApproval />) : <Landing signInHref={buildSignInPath(location, basePath)} />}
       </Route>
+      <Route path="/j/:token">
+        {user ? (isApproved ? <JoinPage /> : <PendingApproval />) : <JoinPage />}
+      </Route>
       <Route path="/help">
         {user ? (isApproved ? <HelpPage /> : <PendingApproval />) : <Landing signInHref={buildSignInPath(location, basePath)} />}
       </Route>
@@ -430,6 +436,33 @@ function ClerkProviderWithRoutes() {
 }
 
 export default function App() {
+  const [guestState, setGuestState] = useState<{ guest: GuestIdentity | null; mode: boolean; error?: string }>();
+  useEffect(() => {
+    let cancelled = false;
+    fetch("/api/guest/identity", { credentials: "include", cache: "no-store" }).then(async res => {
+      const data = await res.json();
+      if (cancelled) return;
+      const invitation = /^\/(?:j|join)\//.test(stripBase(window.location.pathname));
+      let expiredGuestNavigation = false;
+      try {
+        expiredGuestNavigation = /^\/session\/[1-9]\d*$/.test(stripBase(window.location.pathname)) &&
+          !!localStorage.getItem(LAST_GUEST_SESSION_KEY);
+      } catch {}
+      const guest = res.ok ? parseGuestIdentity(data) : null;
+      setGuestState(res.ok ? guest ? { guest, mode: true }
+        : { guest: null, mode: true, error: "Could not verify guest identity. Retry to check access again." }
+        : res.status === 403 ? { guest: null, mode: true, error: data.message }
+          : res.status === 401 ? { guest: null, mode: invitation || expiredGuestNavigation,
+            ...(expiredGuestNavigation && !invitation ? { error: "Guest access expired. Reopen a current invitation or leave guest mode to use an account." } : {}) }
+            : res.status === 409 ? { guest: null, mode: false }
+              : { guest: null, mode: true, error: "Could not check guest access. Check your connection and retry." });
+    }).catch(() => {
+      if (!cancelled) setGuestState({ guest: null, mode: true, error: "Could not check access. Check your connection and retry." });
+    });
+    return () => { cancelled = true; };
+  }, []);
+  if (!guestState) return <p role="status" className="p-8">Checking session access…</p>;
+  if (guestState.mode) return <WouterRouter base={basePath}><GuestSession identity={guestState.guest} error={guestState.error} /></WouterRouter>;
   return (
     <ErrorBoundary
       fallback={

@@ -292,6 +292,13 @@
       "when": 1796414400000,
       "tag": "0035_intentional_detail_photo_unassigned",
       "breakpoints": true
+    },
+    {
+      "idx": 39,
+      "version": "7",
+      "when": 1796486400000,
+      "tag": "0036_session_guest_credentials",
+      "breakpoints": true
     }
   ]
 }

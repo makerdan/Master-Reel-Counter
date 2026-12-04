@@ -1,5 +1,6 @@
 import { useEffect, useRef, useCallback, useState } from "react";
 import { queryClient } from "@/lib/queryClient";
+import { currentGuestIdentity, GUEST_ACCESS_EVENT } from "@/lib/guest-runtime";
 
 type MessageHandler = (msg: any) => void;
 /**
@@ -104,7 +105,8 @@ export function useSessionWebSocket(
     setReconnectDelayMs(null);
 
     const protocol = window.location.protocol === "https:" ? "wss:" : "ws:";
-    const ws = new WebSocket(`${protocol}//${window.location.host}/ws`);
+    const guest = currentGuestIdentity();
+    const ws = new WebSocket(`${protocol}//${window.location.host}/ws${guest ? `?guestIdentity=${encodeURIComponent(guest.id)}` : ""}`);
     wsRef.current = ws;
     let closed = false;
     let admitted = false;
@@ -185,6 +187,7 @@ export function useSessionWebSocket(
           return;
         }
         if (msg.type === "authorization_changed") {
+          if (currentGuestIdentity()) window.dispatchEvent(new CustomEvent(GUEST_ACCESS_EVENT, { detail: msg.message }));
           const code = typeof msg.outcome === "string" ? msg.outcome : "identity_changed";
           const message = typeof msg.message === "string"
             ? msg.message

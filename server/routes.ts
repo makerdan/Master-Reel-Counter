@@ -17,12 +17,12 @@ import { createPageViewHandler } from "./pageview-tracking";
 import { registerSharedWireCatalogRoutes } from "./shared-wire-catalogs";
 import {
   authenticateWebSocketRequest,
-  isAuthenticated,
+  isAuthenticated as isAccountAuthenticated,
 } from "./replit_integrations/auth";
 import {
   registerAuthRoutes,
   getIdentityAuthorizationOutcome,
-  isApproved,
+  isApproved as isAccountApproved,
   isWebSocketIdentityAuthorized,
   isOwnerIdentity,
   adminOnly,
@@ -75,9 +75,20 @@ import {
 import { pdfCloudPhotos } from "./lib/pdfCloudPhoto";
 import { toDisplayUnit, unitLabel, type UnitType } from "./unit-conversion";
 import sharp from "sharp";
-import { randomUUID, randomBytes, createHash } from "crypto";
+import { randomUUID, createHash } from "crypto";
 import path from "path";
 import fs from "fs/promises";
+import {
+  guestBoundary, registerGuestRoutes, findLiveGuest, guestCookie,
+  guestProjection, reserveGuestUpload, expireGuestCredentials, createCollisionSafeInvite, GuestAccessError, type Guest,
+} from "./guest-sessions";
+
+// A guest may only reach these adapters after the explicit resource allowlist
+// has authorized this request. Imported account guards remain unchanged.
+const isAuthenticated: RequestHandler = (req: any, res, next) =>
+  req.guest ? next() : isAccountAuthenticated(req, res, next);
+const isApproved: RequestHandler = (req: any, res, next) =>
+  req.guest ? next() : isAccountApproved(req, res, next);
 import { createReadStream } from "node:fs";
 import { Writable } from "stream";
 import {
@@ -455,6 +466,10 @@ async function logActivity(sessionId: number, userId: string, username: string |
 }
 
 async function verifySessionAccess(sessionId: number, userId: string, _legacyOwnerUserId?: undefined, allowTrashed = false): Promise<{ session: any; role: "owner" | "editor" | "viewer" } | null> {
+  if (userId.startsWith("guest_")) {
+    const guest = await findLiveGuest({ id: userId });
+    if (!guest || guest.sessionId !== sessionId || allowTrashed) return null;
+  }
   const session = await storage.getSession(sessionId);
   if (!session) return null;
   if (!allowTrashed && session.deletedAt) return null;
@@ -691,6 +706,7 @@ async function requireCapability(
 }
 
 export const accountCapabilityMiddleware: RequestHandler = async (req: any, res, next) => {
+  if (req.guest) return next(); // guestBoundary already denied non-editor operations.
   const path = req.originalUrl.split("?")[0];
   let capability: UserCapability | undefined;
   if (
@@ -1194,8 +1210,21 @@ export function createPhotoRestoreHandler(
       const oldPhotoId = body.oldPhotoId ? parseInt(body.oldPhotoId) : null;
       const [lk1, lk2] = deriveAdvisoryLockKeys(access.session.userId);
       const { photo } = await db.transaction(async (tx) => {
+        if (req.guest) {
+          await tx.execute(sql`SELECT id FROM counting_sessions WHERE id=${access.session.id} FOR UPDATE`);
+          const live = await findLiveGuest({ id: req.guest.id }, tx, true);
+          if (!live || live.role !== "editor" || live.sessionId !== access.session.id) throw new GuestAccessError();
+          safePhotoData.uploadedBy = live.displayName;
+          if (safePhotoData.parentPhotoId) {
+            const parent = await tx.select({ id: photos.id }).from(photos).where(and(
+              eq(photos.id, safePhotoData.parentPhotoId), eq(photos.sessionId, access.session.id),
+            )).limit(1);
+            if (!parent.length) throw new GuestAccessError("guest_scope_denied");
+          }
+        }
         await acquireSharedEncodingLock(tx, lk1, lk2);
-        await consumePhotoUploadIntent(tx, body.objectStorageKey, userId);
+        const validatedBytes = await consumePhotoUploadIntent(tx, body.objectStorageKey, userId, access.session.id);
+        if (validatedBytes !== undefined) safePhotoData.fileSize = validatedBytes;
         const encKey = await getEncryptionKey(access.session.userId);
         const [insertedPhoto] = await tx.insert(photos).values(safePhotoData).returning();
         const idMap = new Map<number, number>();
@@ -1206,7 +1235,7 @@ export function createPhotoRestoreHandler(
               ...entryFields,
               sessionId: access.session.id,
               userId,
-              photoId: (oldPhotoId && entryFields.photoId === oldPhotoId) ? insertedPhoto.id : (entryFields.photoId || null),
+              photoId: req.guest ? insertedPhoto.id : (oldPhotoId && entryFields.photoId === oldPhotoId) ? insertedPhoto.id : (entryFields.photoId || null),
             };
             if (encKey) safeEntryData = encryptEntry(safeEntryData, encKey) as any;
             const parsed = insertEntrySchema.parse(safeEntryData);
@@ -1225,6 +1254,7 @@ export function createPhotoRestoreHandler(
       });
       res.json(photo);
     } catch (error) {
+      if (error instanceof GuestAccessError) return res.status(error.status).json({ code: error.code, message: error.message });
       if (error instanceof InvalidPhotoUploadIntentError) {
         return res.status(400).json({ message: "Photo upload is invalid or has already been registered" });
       }
@@ -1252,6 +1282,9 @@ export async function registerRoutes(
     invalidatePdfJobsForUser(pdfJobs, userId);
     evictUserSockets(userId, outcome);
   });
+
+  registerGuestRoutes(app);
+  app.use(["/api", "/uploads", "/objects"], guestBoundary);
 
   app.use("/api", (req, res, next) => {
     const skipPaths = [
@@ -1364,7 +1397,26 @@ export async function registerRoutes(
 
   const upload = createImageUpload();
 
-  app.post("/api/uploads/direct", isAuthenticated, withImageUploadAdmission(upload.single("file")), async (req: any, res) => {
+  app.post("/api/uploads/direct", isAuthenticated, withImageUploadAdmission(async (req: any, res, next) => {
+    try {
+      if (req.guest) {
+        req.guestUploadPath = await reserveGuestUpload(req.guest);
+        // Also covers parser rejection and disconnection before the handler.
+        const cleanupReservation = () => {
+          if (!req.guestUploadHandlerStarted && req.guestUploadPath) {
+            void storage.resolveUploadIntent(req.guestUploadPath).catch(() => {});
+          }
+        };
+        res.once("finish", cleanupReservation);
+        res.once("close", cleanupReservation);
+      }
+      upload.single("file")(req, res, next);
+    } catch (error) {
+      if (error instanceof GuestAccessError) return res.status(error.status).json({ code: error.code, message: error.message });
+      next(error);
+    }
+  }), async (req: any, res) => {
+    req.guestUploadHandlerStarted = true;
     const authedReq = req as AuthenticatedRequest<UploadBody> & { file?: Express.Multer.File; _rejectedMimetype?: string };
     taskTracker.increment();
     try {
@@ -1378,8 +1430,18 @@ export async function registerRoutes(
       const verifiedImage = await validateImageContent(authedReq.file.buffer, authedReq.file.mimetype);
       const objectId = `${randomUUID()}${verifiedImage.extension}`;
       const objectPath = `/uploads/${objectId}`;
+      if (req.guest) {
+        const live = await findLiveGuest({ id: req.guest.id });
+        if (!live || live.role !== "editor") throw new GuestAccessError();
+        const reserved = await db.execute(sql`UPDATE upload_intents SET object_path = ${objectPath}, reserved_bytes = ${authedReq.file.size}
+          WHERE object_path = ${req.guestUploadPath} AND guest_id = ${req.guest.id}
+            AND expires_at > now() RETURNING id`);
+        if (!reserved.rows.length) throw new GuestAccessError("guest_upload_expired");
+        req.guestUploadPath = objectPath;
+      }
       const objectName = toStorageObjectName(objectPath);
       const localFallback = path.join(UPLOADS_DIR, objectId);
+      req.guestUploadWriteStarted = !!req.guest;
       await putToObjectStorage(
         BUCKET_NAME,
         objectName,
@@ -1397,14 +1459,21 @@ export async function registerRoutes(
       // a best-effort attempt to delete the already-uploaded file.
       const uploadUserId = resolveUserId(authedReq);
       try {
-        await storage.createUploadIntent(objectPath, uploadUserId);
+        if (req.guest) {
+          const live = await findLiveGuest({ id: req.guest.id });
+          const intent = await db.execute(sql`SELECT id FROM upload_intents
+            WHERE object_path=${objectPath} AND guest_id=${req.guest.id} AND expires_at > now()`);
+          if (!live || live.role !== "editor" || !intent.rows.length) throw new GuestAccessError();
+        } else await storage.createUploadIntent(objectPath, uploadUserId);
       } catch (intentErr: unknown) {
+        if (req.guest) throw intentErr;
         console.error("createUploadIntent failed; rolling back object storage write:", (intentErr as Error)?.message);
         objectStorageClient.bucket(BUCKET_NAME).file(objectName).delete({ ignoreNotFound: true }).catch(() => {});
         fs.unlink(localFallback).catch(() => {});
         return res.status(500).json({ error: "Failed to record upload intent; upload rolled back" });
       }
 
+      req.guestUploadComplete = true;
       res.json({
         objectPath,
         metadata: {
@@ -1414,12 +1483,21 @@ export async function registerRoutes(
         },
       });
     } catch (error: any) {
+      if (error instanceof GuestAccessError) return res.status(error.status).json({ code: error.code, message: error.message });
       if (error instanceof InvalidImageContentError) {
         return res.status(400).json({ error: INVALID_IMAGE_CONTENT_MESSAGE });
       }
       console.error("Error uploading file:", error?.message || error, error?.stack);
       res.status(500).json({ error: "Failed to upload file" });
     } finally {
+      if (req.guestUploadPath && !req.guestUploadComplete) {
+        // Once a write may have started, keep its durable intent and charged
+        // bytes until bounded orphan maintenance confirms removal. Deleting
+        // the row before best-effort blob deletion could strand untracked data.
+        if (!req.guestUploadWriteStarted) {
+          await storage.resolveUploadIntent(req.guestUploadPath).catch(() => {});
+        }
+      }
       releaseImageUploadAdmission(authedReq);
       taskTracker.decrement();
     }
@@ -3917,14 +3995,13 @@ export async function registerRoutes(
       if (!isOwner(access.role)) return res.status(403).json({ message: "Only the session owner can create invite links" });
       const inviteParse = createInviteLinkBody.safeParse(req.body ?? {});
       if (!inviteParse.success) return res.status(400).json({ message: "Invalid request body", errors: inviteParse.error.flatten().fieldErrors });
-      const token = randomBytes(24).toString("hex");
-      const link = await storage.createInviteLink({
+      const link = await createCollisionSafeInvite(token => storage.createInviteLink({
         sessionId: access.session.id,
         token,
         createdBy: (req as AuthenticatedRequest).user.claims.sub,
         isActive: true,
         expiresAt: new Date(Date.now() + 7 * 24 * 60 * 60 * 1000),
-      });
+      }));
       logActivity(access.session.id, (req as AuthenticatedRequest).user.claims.sub, (req as AuthenticatedRequest).user.claims.username, "invite_created", "invite_link", link.id);
       res.json(link);
     } catch (error) {
@@ -7759,6 +7836,7 @@ Master Reel Counter helps users photograph pallet sections in warehouses, annota
   });
 
   const wsAlive = new WeakMap<WebSocket, boolean>();
+  const socketGuests = new WeakMap<WebSocket, Guest>();
 
   const cleanupWs = (ws: WebSocket) => {
     const info = wsUserMap.get(ws);
@@ -7773,6 +7851,12 @@ Master Reel Counter helps users photograph pallet sections in warehouses, annota
 
   const processWsMessage = async (ws: WebSocket, raw: RawData) => {
     try {
+      const guest = socketGuests.get(ws);
+      if (guest && !(await findLiveGuest({ id: guest.id }))) {
+        ws.send(JSON.stringify({ type: "authorization_changed", outcome: "denied_join", message: "Guest access ended. Ask the owner for a current invitation." }));
+        ws.close(1008, "Guest access ended");
+        return;
+      }
       const msg = JSON.parse(raw.toString());
       if (msg.type === "ping") {
         ws.send(JSON.stringify({ type: "pong" }));
@@ -7785,7 +7869,9 @@ Master Reel Counter helps users photograph pallet sections in warehouses, annota
           openReadyState: WebSocket.OPEN,
           authorization: realtimeAuthorization,
           authorizeSession: verifySessionAccess,
-          accountOutcome: (userId) => getIdentityAuthorizationOutcome({ claims: { sub: userId } }),
+          accountOutcome: async (userId) => userId.startsWith("guest_")
+            ? await findLiveGuest({ id: userId }) ? "approved" : "denied_join"
+            : getIdentityAuthorizationOutcome({ claims: { sub: userId } }),
           broadcastPresence,
         });
       }
@@ -7823,7 +7909,16 @@ Master Reel Counter helps users photograph pallet sections in warehouses, annota
     };
 
     const loadSocketIdentity = async () => {
-      return authenticateWebSocketRequest(req);
+      const account = await authenticateWebSocketRequest(req);
+      if (account) return account;
+      const secret = guestCookie(req);
+      const guest = secret && await findLiveGuest({ secret });
+      if (!guest) return undefined;
+      if (new URL(req.url, "http://socket.invalid").searchParams.get("guestIdentity") !== guest.id) return undefined;
+      const previous = socketGuests.get(ws);
+      if (previous && previous.id !== guest.id) return undefined;
+      socketGuests.set(ws, guest);
+      return guestProjection(guest);
     };
 
     authTimer = setTimeout(() => {
@@ -7833,7 +7928,7 @@ Master Reel Counter helps users photograph pallet sections in warehouses, annota
 
     loadSocketIdentity().then(async (user) => {
       if (!pendingMessages.isAccepting || ws.readyState !== WebSocket.OPEN) return;
-      const outcome = await getIdentityAuthorizationOutcome(user);
+      const outcome = socketGuests.has(ws) && user ? "approved" : await getIdentityAuthorizationOutcome(user);
       if (!pendingMessages.isAccepting || ws.readyState !== WebSocket.OPEN) return;
       if (!user || outcome !== "approved") {
         ws.send(JSON.stringify({
@@ -7857,7 +7952,8 @@ Master Reel Counter helps users photograph pallet sections in warehouses, annota
         ws.close(1013, "Connection limit reached");
         return;
       }
-      const connUsername = user.claims.username || user.claims.firstName || connUserId;
+      const connUsername = user.claims.username || user.claims.first_name ||
+        ("firstName" in user.claims ? user.claims.firstName : undefined) || connUserId;
       wsUserMap.set(ws, { sessionId: null, userId: connUserId, username: connUsername, role: null });
       authDone = true;
       if (authTimer) {
@@ -7872,17 +7968,18 @@ Master Reel Counter helps users photograph pallet sections in warehouses, annota
 
       // Re-read the signed-in identity; never trust the identity captured at
       // upgrade time after a long-lived socket has been established.
-      const WS_REVALIDATE_MS = 10 * 60 * 1000;
+      const WS_REVALIDATE_MS = socketGuests.has(ws) ? 5_000 : 10 * 60 * 1000;
       revalidateTimer = setInterval(() => {
         if (ws.readyState !== WebSocket.OPEN) {
           if (revalidateTimer) { clearInterval(revalidateTimer); revalidateTimer = null; }
           return;
         }
         loadSocketIdentity().then(async (freshUser) => {
-          const freshOutcome = await getIdentityAuthorizationOutcome(freshUser);
+          const isGuest = socketGuests.has(ws);
+          const freshOutcome = isGuest ? freshUser ? "approved" : "denied_join" : await getIdentityAuthorizationOutcome(freshUser);
           if (
             freshOutcome !== "approved" ||
-            !(await isWebSocketIdentityAuthorized(freshUser, user))
+            !(isGuest ? freshUser?.claims.sub === user.claims.sub : await isWebSocketIdentityAuthorized(freshUser, user))
           ) {
             try {
               ws.send(JSON.stringify({
@@ -8039,6 +8136,7 @@ Master Reel Counter helps users photograph pallet sections in warehouses, annota
 
   async function purgeOrphanedUploads() {
     try {
+      await expireGuestCredentials();
       const expired = await storage.getExpiredUploadIntents(ORPHAN_INTENT_MAX_AGE_MS);
       const purged: number[] = [];
       for (const intent of expired) {

@@ -20,6 +20,7 @@ import {
   REVIEWED_CLEANUP_RETRY_PUBLICATION_TRANSITION,
   REVIEWED_PDF_JOB_PUBLICATION_TRANSITION,
   REVIEWED_DETAIL_PHOTO_DISPOSITION_PUBLICATION_TRANSITION,
+  REVIEWED_GUEST_SESSION_PUBLICATION_TRANSITION,
 } from "../release-schema-preflight.mjs";
 import {
   validateMigrationSet,
@@ -671,6 +672,10 @@ test("release-critical migration SQL executes against an isolated PostgreSQL tar
       await client.connect();
       await client.query(bootstrap.stdout);
       await executeReviewedMigrations(client);
+      const guestCandidate = await assertReleaseSchema(client);
+      console.info("Guest candidate fingerprint:", releaseSchemaFingerprint(guestCandidate));
+      await client.query("DROP TABLE session_guests");
+      await client.query("ALTER TABLE upload_intents DROP COLUMN guest_id, DROP COLUMN session_id, DROP COLUMN reserved_bytes, DROP COLUMN expires_at");
       const detailPhotoCandidate = await assertReleaseSchema(client);
       console.log("Detail photo disposition candidate", JSON.stringify({
         fingerprint: releaseSchemaFingerprint(detailPhotoCandidate),
@@ -923,6 +928,17 @@ test("release-critical migration SQL executes against an isolated PostgreSQL tar
           "the new column is accepted only from an exact, reviewed prior schema",
         );
       }
+      await client.query(await readFile(resolve(root, "migrations/0036_session_guest_credentials.sql"), "utf8"));
+      assert.deepEqual(compareReleaseSchema(guestCandidate, await readReleaseSchema(client)), []);
+      assert.equal(releaseSchemaFingerprint(rebuiltDetailPhotoCandidate), REVIEWED_GUEST_SESSION_PUBLICATION_TRANSITION.legacyFingerprint);
+      assert.equal(releaseSchemaFingerprint(guestCandidate), REVIEWED_GUEST_SESSION_PUBLICATION_TRANSITION.candidateFingerprint);
+      for (const publication of [rebuiltDetailPhotoCandidate, pdfCandidate, schema, legacy, reviewedAdditivePublicationFixture(schema)]) {
+        assert.equal((await assertPublicationSchema(readOnlySchemaClient(publication), { expectedSchema: guestCandidate })).mode, "reviewed-additive");
+      }
+      const driftedGuestSchema = structuredClone(guestCandidate);
+      driftedGuestSchema.schemaState.columns.find(c => c.table_name === "session_guests" && c.column_name === "credential_hash").is_nullable = "NO";
+      await assert.rejects(assertPublicationSchema(readOnlySchemaClient(rebuiltDetailPhotoCandidate), { expectedSchema: driftedGuestSchema }),
+        error => error.classification === "target-drift");
     } finally {
       await client.end();
     }

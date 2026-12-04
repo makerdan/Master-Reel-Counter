@@ -1,4 +1,5 @@
-import { useCallback, useEffect } from "react";
+import { useCallback, useEffect, useContext } from "react";
+import { GuestContext } from "@/lib/guest-runtime";
 import { useAuth as useClerkAuth, useClerk, useUser } from "@clerk/react";
 import { useQuery, useQueryClient, type QueryObserverResult } from "@tanstack/react-query";
 import type { User } from "@shared/models/auth";
@@ -114,6 +115,24 @@ async function clearIdentityTransitionState(
  * account and its approval/admission state.
  */
 export function useAuth() {
+  const guestContext = useContext(GuestContext);
+  // Guest and account trees are separate, immutable mounts. A transition fully
+  // reloads the document; guests never invoke Clerk account hydration hooks.
+  if (guestContext) {
+    return {
+      user: null, identityId: guestContext.guest?.id, identityAliases: NO_IDENTITY_ALIASES,
+      isLoading: false, isAuthenticated: !!guestContext.guest, isClerkSignedIn: false,
+      authState: "guest", identityError: false, isNotProvisioned: false,
+      sessionUnconfirmed: false, isRefreshingIdentity: false,
+      refreshIdentity: async () => undefined,
+      logout: guestContext.exit, signInAgain: guestContext.exit, isLoggingOut: false,
+      isGuest: true, guest: guestContext.guest,
+    };
+  }
+  return useAccountAuth();
+}
+
+function useAccountAuth() {
   const queryClient = useQueryClient();
   const { isLoaded, isSignedIn } = useClerkAuth();
   const { user: clerkUser } = useUser();
@@ -227,6 +246,8 @@ export function useAuth() {
   }, [isLoaded, isSignedIn, authIdentity, confirmedAccount, queryClient]);
 
   return {
+    isGuest: false,
+    guest: null,
     user: localUser,
     identityId,
     identityAliases,

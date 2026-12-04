@@ -1,0 +1,260 @@
+import assert from "node:assert/strict";
+import { randomBytes } from "node:crypto";
+import { describe, test, before, after } from "node:test";
+import { eq, sql } from "drizzle-orm";
+import { db } from "../db";
+import { storage } from "../storage";
+import { countingSessions, sessionGuests, sessionInviteLinks, sessionCollaborators, uploadIntents } from "../../shared/schema";
+import { GUEST_SESSION_UPLOAD_BYTES, guestNameSchema, findLiveGuest, reserveGuestUpload, createCollisionSafeInvite } from "../guest-sessions";
+import { getSafeReturnPath } from "../../shared/auth-routing";
+import WebSocket from "ws";
+import { mkdirSync, writeFileSync } from "node:fs";
+import { unlink } from "node:fs/promises";
+import { basename, join } from "node:path";
+import sharp from "sharp";
+
+// The bounded gate summary may omit an early assertion. Keep safe, test-owned
+// failure evidence without changing the workload or swallowing any failure.
+const guestTest = (name: string, body: () => Promise<void>) => test(name, async () => {
+  try { await body(); }
+  catch (error) {
+    mkdirSync(".local/guest-test-evidence", { recursive: true });
+    writeFileSync(".local/guest-test-evidence/failure.json", JSON.stringify({
+      name, message: error instanceof Error ? error.message : "Unknown failure",
+      recordedAt: new Date().toISOString(),
+      stack: error instanceof Error ? error.stack : undefined,
+    }, null, 2));
+    throw error;
+  }
+});
+
+type Context = { baseUrl: string; userId: string; photoId: number; cleanup(): Promise<void> };
+export function registerGuestSessionTests(buildContext: () => Promise<Context>) {
+  describe("guest invitation security and persistence", () => {
+    let context: Context;
+    let sessionId: number;
+    let otherId: number;
+    let token: string;
+    let inviteId: number;
+    let cookie: string;
+    let guestId: string;
+    const call = (path: string, method = "GET", body?: unknown, extra: Record<string, string> = {}) =>
+      fetch(`${context.baseUrl}${path}`, { method, headers: {
+        Origin: context.baseUrl, Cookie: cookie ?? "", "Content-Type": "application/json",
+        ...(guestId ? { "X-Guest-Identity": guestId } : {}), ...extra,
+      }, ...(body === undefined ? {} : { body: JSON.stringify(body) }), signal: AbortSignal.timeout(15_000) });
+    before(async () => {
+      context = await buildContext();
+      const session = await storage.createSession({ name: "Invited warehouse", userId: context.userId });
+      sessionId = session.id;
+      otherId = (await storage.createSession({ name: "Not invited", userId: context.userId })).id;
+      token = randomBytes(24).toString("base64url");
+      inviteId = (await storage.createInviteLink({ sessionId, token, createdBy: context.userId, expiresAt: new Date(Date.now() + 3_600_000) })).id;
+    });
+    after(async () => { await context?.cleanup(); });
+    guestTest("GET previews do not enroll; explicit concurrent redemption persists one hashed principal", async () => {
+      const preview = await call(`/api/guest/invites/${token}`);
+      assert.equal(preview.status, 200);
+      assert.deepEqual(await preview.json(), { sessionName: "Invited warehouse" });
+      assert.equal((await db.select().from(sessionGuests)).length, 0);
+      const browser = await call("/api/guest/browser", "POST");
+      assert.equal(browser.status, 200);
+      const setCookie = browser.headers.get("set-cookie")!;
+      assert.match(setCookie, /HttpOnly/i); assert.match(setCookie, /SameSite=Strict/i);
+      cookie = setCookie.split(";")[0];
+      const results = await Promise.all([1, 2].map(() => call(`/api/guest/invites/${token}`, "POST", { displayName: "Warehouse guest" })));
+      assert.deepEqual(results.map(result => result.status), [200, 200]);
+      const identities = await Promise.all(results.map(result => result.json()));
+      guestId = identities[0].id;
+      assert.equal(identities[1].id, guestId);
+      const [persisted] = await db.select().from(sessionGuests);
+      assert.equal(persisted.displayName, "Warehouse guest");
+      assert.match(persisted.credentialHash!, /^[a-f0-9]{64}$/);
+      assert.notEqual(persisted.credentialHash, cookie.split("=")[1]);
+      assert.ok(persisted.expiresAt <= (await storage.getInviteLinkByToken(token))!.expiresAt!);
+      assert.equal((await storage.getInviteLinkByToken(token))!.usedCount, 1);
+      assert.equal((await call("/api/guest/identity")).status, 200);
+    });
+    guestTest("guest edits use stable attribution and deny cross-session/account operations", async () => {
+      const added = await call(`/api/sessions/${sessionId}/entries`, "POST", { aisle: "Guest A", section: "1", footage: 50, userId: context.userId });
+      assert.equal(added.status, 200, await added.clone().text());
+      const entry = await added.json();
+      assert.equal(entry.userId, guestId);
+      assert.equal((await call(`/api/entries/${entry.id}`, "PATCH", { footage: 75 })).status, 200);
+      const rows = await (await call(`/api/sessions/${sessionId}/entries`)).json();
+      assert.equal(rows.find((item: any) => item.id === entry.id).footage, 75);
+      for (const path of [`/api/sessions/${otherId}`, "/api/sessions", "/api/settings", "/api/admin/users", `/api/sessions/${sessionId}/collaborators`, `/api/sessions/${sessionId}/export/excel`]) {
+        assert.equal((await call(path)).status, 403, path);
+      }
+      assert.equal((await call(`/api/sessions/${otherId}/entries`, "POST", { aisle: "Forbidden", section: "1" })).status, 403);
+      assert.equal((await call(`/api/sessions/${sessionId}/entries`, "POST", { aisle: "Bad origin", section: "1" }, { Origin: "https://attacker.invalid" })).status, 403);
+      assert.equal((await call(`/api/sessions/${sessionId}/entries`, "POST", { aisle: "Wrong tab", section: "1" }, { "X-Guest-Identity": "guest_another" })).status, 409);
+      assert.equal((await storage.getSessionEntries(otherId)).length, 0);
+      const foreignPhoto = (await storage.getPhoto(context.photoId))!;
+      assert.equal((await call(foreignPhoto.objectStorageKey)).status, 403);
+      assert.equal((await call(`/objects${foreignPhoto.objectStorageKey}`)).status, 403);
+    });
+    guestTest("malformed photo bytes and forged upload targets create no photos or durable reservations", async () => {
+      const upload = (target: number) => {
+        const form = new FormData();
+        form.append("file", new Blob(["not a valid JPEG"], { type: "image/jpeg" }), "bad.jpg");
+        form.append("userId", context.userId);
+        return fetch(`${context.baseUrl}/api/uploads/direct?sessionId=${target}`, {
+          method: "POST", body: form, headers: { Cookie: cookie, Origin: context.baseUrl, "X-Guest-Identity": guestId },
+          signal: AbortSignal.timeout(15_000),
+        });
+      };
+      assert.equal((await upload(otherId)).status, 403);
+      assert.equal((await upload(sessionId)).status, 400);
+      for (let tries = 0; tries < 30; tries++) {
+        if (!(await db.select().from(uploadIntents).where(eq(uploadIntents.guestId, guestId))).length) break;
+        await new Promise(resolve => setTimeout(resolve, 20));
+      }
+      assert.equal((await db.select().from(uploadIntents).where(eq(uploadIntents.guestId, guestId))).length, 0);
+      assert.equal((await storage.getSessionPhotos(sessionId)).length, 0);
+    });
+    guestTest("revocation during storage keeps unregistered bytes charged and discoverable for safe cleanup", async () => {
+      const originalFetch = globalThis.fetch;
+      let revokedDuringStorage = false;
+      globalThis.fetch = async (input, init) => {
+        const url = input instanceof Request ? input.url : String(input);
+        if (url.endsWith("/object-storage/signed-object-url")) {
+          await db.update(sessionInviteLinks).set({ isActive: false }).where(eq(sessionInviteLinks.id, inviteId));
+          revokedDuringStorage = true;
+          // Exercise the production local-storage fallback with synthetic bytes.
+          return new Response("test-owned storage unavailable", { status: 503 });
+        }
+        return originalFetch(input, init);
+      };
+      try {
+        const bytes = await sharp({ create: { width: 4, height: 4, channels: 3, background: "#ac523b" } }).jpeg().toBuffer();
+        const form = new FormData();
+        form.append("file", new Blob([new Uint8Array(bytes)], { type: "image/jpeg" }), "fixture.jpg");
+        const response = await fetch(`${context.baseUrl}/api/uploads/direct?sessionId=${sessionId}`, {
+          method: "POST", body: form, headers: { Cookie: cookie, Origin: context.baseUrl, "X-Guest-Identity": guestId },
+          signal: AbortSignal.timeout(15_000),
+        });
+        assert.equal(revokedDuringStorage, true);
+        assert.equal(response.status, 403);
+        const owned = await db.select().from(uploadIntents).where(eq(uploadIntents.guestId, guestId));
+        assert.equal(owned.length, 1, "a failed deletion or interrupted write must not erase orphan ownership");
+        assert.equal(owned[0].sessionId, sessionId);
+        assert.equal(owned[0].reservedBytes, bytes.length);
+        assert.equal((await storage.getSessionPhotos(sessionId)).length, 0);
+        assert.equal((await call(owned[0].objectPath)).status, 403);
+      } finally {
+        globalThis.fetch = originalFetch;
+        const owned = await db.select().from(uploadIntents).where(eq(uploadIntents.guestId, guestId));
+        for (const intent of owned) {
+          await unlink(join(process.cwd(), "uploads", basename(intent.objectPath))).catch(() => {});
+          await storage.resolveUploadIntent(intent.objectPath);
+        }
+        await db.update(sessionInviteLinks).set({ isActive: true }).where(eq(sessionInviteLinks.id, inviteId));
+      }
+    });
+    guestTest("upload reservations bind live guest, session, bytes and expiry; registration is idempotent", async () => {
+      const guest = (await findLiveGuest({ id: guestId }))!;
+      assert.ok(guest.expiresAt instanceof Date, "raw PostgreSQL timestamps are normalized before using credential expiry");
+      const key = await reserveGuestUpload(guest);
+      const [intent] = await db.select().from(uploadIntents).where(eq(uploadIntents.objectPath, key));
+      assert.equal(intent.guestId, guestId); assert.equal(intent.sessionId, sessionId);
+      assert.ok(intent.reservedBytes! > 0); assert.ok(intent.expiresAt);
+      const data = { sessionId, userId: guestId, registrationKey: "guest-lost-response", objectStorageKey: key, uploadedBy: guest.displayName };
+      const photo = await storage.atomicCreatePhoto(data, ".jpg");
+      assert.equal(photo.fileSize, intent.reservedBytes, "client metadata cannot reduce charged validated bytes");
+      assert.equal((await storage.atomicCreatePhoto(data, ".jpg")).id, photo.id);
+      assert.equal((await storage.getSessionPhotos(sessionId)).length, 1);
+      await storage.deletePhoto(photo.id, guestId);
+      const restore = await call(`/api/sessions/${sessionId}/photos/restore`, "POST", { ...photo, fileSize: 1, uploadedBy: "Spoofed" });
+      assert.equal(restore.status, 200, await restore.clone().text());
+      const restored = await restore.json();
+      assert.equal(restored.fileSize, intent.reservedBytes);
+      assert.equal(restored.uploadedBy, "Warehouse guest");
+      assert.equal((await call(`/api/sessions/${sessionId}/photos/restore`, "POST", { objectStorageKey: "/uploads/forged.jpg" })).status, 400);
+      await assert.rejects(storage.atomicCreatePhoto({ ...data, registrationKey: "forged", objectStorageKey: "/uploads/forged.jpg" }, ".jpg"));
+      const second = await reserveGuestUpload(guest);
+      await assert.rejects(storage.atomicCreatePhoto({ ...data, sessionId: otherId, objectStorageKey: second }, ".jpg"));
+      await db.update(uploadIntents).set({ reservedBytes: GUEST_SESSION_UPLOAD_BYTES }).where(eq(uploadIntents.objectPath, second));
+      await assert.rejects(reserveGuestUpload(guest), /budget is full/);
+      await storage.resolveUploadIntent(second);
+      const third = await reserveGuestUpload(guest);
+      await db.update(sessionInviteLinks).set({ isActive: false }).where(eq(sessionInviteLinks.id, inviteId));
+      await assert.rejects(storage.atomicCreatePhoto({ ...data, registrationKey: "after-revoke", objectStorageKey: third }, ".jpg"));
+      assert.equal((await storage.getSessionPhotos(sessionId)).length, 1);
+      await storage.resolveUploadIntent(third);
+      await db.update(sessionInviteLinks).set({ isActive: true }).where(eq(sessionInviteLinks.id, inviteId));
+    });
+    guestTest("revocation, expiration, membership removal, lock and trash each stop HTTP and registration", async () => {
+      const attempts = [
+        { stop: () => db.update(sessionInviteLinks).set({ isActive: false }).where(eq(sessionInviteLinks.id, inviteId)), reset: () => db.update(sessionInviteLinks).set({ isActive: true }).where(eq(sessionInviteLinks.id, inviteId)) },
+        { stop: () => db.update(sessionGuests).set({ expiresAt: new Date(0) }).where(eq(sessionGuests.id, guestId)), reset: () => db.update(sessionGuests).set({ expiresAt: new Date(Date.now() + 3_600_000) }).where(eq(sessionGuests.id, guestId)) },
+        { stop: () => db.update(countingSessions).set({ isLocked: true }).where(eq(countingSessions.id, sessionId)), reset: () => db.update(countingSessions).set({ isLocked: false }).where(eq(countingSessions.id, sessionId)) },
+        { stop: () => db.update(countingSessions).set({ deletedAt: new Date() }).where(eq(countingSessions.id, sessionId)), reset: () => db.update(countingSessions).set({ deletedAt: null }).where(eq(countingSessions.id, sessionId)) },
+        { readStatus: 200, stop: () => db.update(sessionCollaborators).set({ role: "viewer" }).where(eq(sessionCollaborators.userId, guestId)), reset: () => db.update(sessionCollaborators).set({ role: "editor" }).where(eq(sessionCollaborators.userId, guestId)) },
+        { stop: () => db.delete(sessionCollaborators).where(eq(sessionCollaborators.userId, guestId)), reset: () => db.insert(sessionCollaborators).values({ sessionId, userId: guestId, username: "Warehouse guest", role: "editor" }) },
+      ];
+      for (const attempt of attempts) {
+        const key = await reserveGuestUpload((await findLiveGuest({ id: guestId }))!);
+        await attempt.stop();
+        assert.equal((await call(`/api/sessions/${sessionId}`)).status, "readStatus" in attempt ? attempt.readStatus : 403);
+        assert.equal((await call(`/api/sessions/${sessionId}/entries`, "POST", { aisle: "No", section: "1" })).status, 403);
+        await assert.rejects(storage.atomicCreatePhoto({ sessionId, userId: guestId, objectStorageKey: key }, ".jpg"));
+        await attempt.reset();
+        await storage.resolveUploadIntent(key);
+      }
+    });
+    guestTest("real guest sockets expose display-name presence, deny other rooms and close after revocation", async () => {
+      const socket = () => new WebSocket(`${context.baseUrl.replace(/^http/, "ws")}/ws?guestIdentity=${guestId}`, {
+        headers: { Cookie: cookie },
+      });
+      const waitFrame = (ws: WebSocket, matches: (frame: any) => boolean) => new Promise<any>((resolve, reject) => {
+        const timer = setTimeout(() => { ws.off("message", onMessage); reject(new Error("Guest socket frame timed out")); }, 12_000);
+        const onMessage = (raw: WebSocket.RawData) => {
+          const frame = JSON.parse(raw.toString());
+          if (matches(frame)) { clearTimeout(timer); ws.off("message", onMessage); resolve(frame); }
+        };
+        ws.on("message", onMessage); ws.once("error", reject);
+      });
+      const ws = socket();
+      const presence = waitFrame(ws, frame => frame.type === "presence");
+      ws.on("open", () => ws.send(JSON.stringify({ type: "join", sessionId })));
+      try {
+        const frame = await presence;
+        assert.ok(frame.users.some((user: any) => user.userId === guestId && user.username === "Warehouse guest"));
+        const closed = new Promise<number>(resolve => ws.once("close", code => resolve(code)));
+        await db.update(sessionInviteLinks).set({ isActive: false }).where(eq(sessionInviteLinks.id, inviteId));
+        assert.equal(await Promise.race([closed, new Promise(resolve => setTimeout(() => resolve(-1), 12_000))]), 1008);
+      } finally {
+        ws.terminate();
+        await db.update(sessionInviteLinks).set({ isActive: true }).where(eq(sessionInviteLinks.id, inviteId));
+      }
+      const foreign = socket();
+      const denied = waitFrame(foreign, frame => frame.type === "authorization_changed");
+      foreign.on("open", () => foreign.send(JSON.stringify({ type: "join", sessionId: otherId })));
+      try { assert.equal((await denied).outcome, "denied_join"); }
+      finally { foreign.terminate(); }
+    });
+    guestTest("legacy format and safe shorter return paths remain valid; names are not authority", async () => {
+      const candidates: string[] = [];
+      const collisionSafe = await createCollisionSafeInvite(async candidate => {
+        candidates.push(candidate);
+        if (candidates.length === 1) throw Object.assign(new Error("collision"), { code: "23505", constraint: "session_invite_links_token_unique" });
+        return candidate;
+      });
+      assert.equal(candidates.length, 2); assert.notEqual(candidates[0], candidates[1]);
+      assert.match(collisionSafe, /^[A-Za-z0-9_-]{32}$/);
+      assert.equal(token.length, 32); assert.match(token, /^[A-Za-z0-9_-]{32}$/);
+      assert.equal(getSafeReturnPath(`/j/${token}`), `/j/${token}`);
+      assert.equal(getSafeReturnPath("//attacker.invalid/j/abc"), null);
+      assert.equal(guestNameSchema.safeParse("<script>").success, false);
+      assert.equal(guestNameSchema.safeParse(" ").success, false);
+      const legacy = randomBytes(24).toString("hex");
+      await storage.createInviteLink({ sessionId, token: legacy, createdBy: context.userId, expiresAt: new Date(Date.now() + 60_000) });
+      assert.equal((await call(`/api/guest/invites/${legacy}`)).status, 200);
+      assert.equal((await call("/api/guest/exit", "POST")).status, 200);
+      assert.equal((await call(`/api/sessions/${sessionId}`)).status, 403);
+      const result = await db.execute(sql`SELECT count(*)::int AS count FROM session_guests WHERE id=${guestId} AND credential_hash IS NULL`);
+      assert.equal(result.rows[0].count, 1);
+    });
+  });
+}

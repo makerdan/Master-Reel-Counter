@@ -188,6 +188,7 @@ import { registerSamplePixelTests } from "./sample-pixel-cases";
 import { registerDetectReceivedTests } from "./detect-received-cases";
 import { registerSharedWireCatalogTests } from "./shared-wire-catalog-cases";
 import { registerRealtimeAuthAdapterTests } from "./realtime-auth-adapter-cases";
+import { registerGuestSessionTests } from "./guest-session-cases";
 import { registerPdfPhotoTests } from "./pdf-photo-cases";
 import { registerEntryConflictTests } from "./entry-conflict-cases";
 import { pdfCloudPhotos } from "../lib/pdfCloudPhoto";
@@ -3457,6 +3458,7 @@ registerSamplePixelTests(buildProductionPatchRouteContext);
 registerDetectReceivedTests(buildProductionPatchRouteContext);
 registerSharedWireCatalogTests(createIsolatedPatchTestSchema);
 registerRealtimeAuthAdapterTests(createIsolatedPatchTestSchema);
+registerGuestSessionTests(() => buildProductionPatchRouteContext(false, false, () => null));
 registerPdfPhotoTests(() => buildProductionPatchRouteContext(
   false,
   false,

@@ -1,0 +1,29 @@
+{
+  "claim": "repair-guest-session-links",
+  "title": "Repair Guest Session Links",
+  "scope": "Execute the approved Repair Guest Session Links design in .local/tasks/task-1389.md in the existing Master Reel Counter app, not Mockup Sandbox. Add durable distinct guest principals, hashed opaque HttpOnly SameSite credentials bounded by invitation expiry, explicit validated display-name redemption with atomic once-only join counts and read-only previews. Reuse PostgreSQL, Clerk account auth, collaboration roles, responsive session editor, protected photo serving, bounded direct multipart upload and durable upload-intent registration, identity-scoped queues and existing realtime authorization. Explicitly allowlist session guest operations; revalidate invitation, grant, membership, lock and live session on HTTP, images, WebSockets and upload admission/registration. Guests cannot use other sessions, settings/admin/team/ownership/session creation/deletion or account-only AI/export. Preserve pending/rejected account rules without silent guest fallback. Bind uploads to guest, session, grant, generated key and expiry, enforce finite owner/session aggregate budget and existing content limits/idempotency/cleanup. Hydrate verified guest identity independently from Clerk, isolate protected caches and pending work through transitions and tabs, provide explicit exit and actionable failure states, redact secrets, enforce origin/CSRF and rate limits, suppress referrer leakage and replace redeemed invitation URLs. Generate /j/ links with base64url encoding of 24 random bytes, retaining /join/ and signed-in enrollment and safe return paths. No deployment, new provider/service/protocol, owner impersonation, unrelated redesign or general queue repair. Deliver executed server and fresh-browser desktop/mobile regressions for R1-R4 with disposable fixtures and a revision-bound handoff outside the sealed plan. The catalog mobile-photo-queue-settings-restore-timeout record is a non-ignored watch, not an ignored failure or owned repair; passing retries do not establish pre-existing provenance. Follow the canonical Single intermittent failure rule.",
+  "tier": "test-heavy",
+  "why": "Cross-boundary guest authentication, schema, protected photos, realtime and responsive browser persistence require integration, migration and browser coverage.",
+  "coverage": "docs/validation/manifest.json test-heavy includes unit-tests executing routes.test.ts and imported authorization cases, schema-check, migration-contract, release-schema-contract, typecheck, storage-lint and browser-tests discovering tests/guest-invite.spec.ts through scripts/run-browser-tests.mjs. Existing 2040000ms bound and tier workload stay unchanged.",
+  "approval": {
+    "reference": "Assigned task 1389 and its approved design in the active conversation",
+    "direction": "Repair Guest Session Links in its entirety using the supplied guest identity, authorization, upload, UI and compatibility contracts",
+    "applicability": "Approved unchanged scope; execution admission before application edits; separate read-only verification not selected"
+  },
+  "ignoredBaselines": [],
+  "ownedBaselines": [],
+  "assertions": [
+    {"requirement": "R1 account-free entry", "check": "Empty-cookie desktop/mobile visitors explicitly submit a name and reach the editor without Clerk signup or approval; invitation GET does not enroll; concurrent redemption increments once."},
+    {"requirement": "R2 scoped live authorization", "check": "Cross-session HTTP/upload/register/image/WebSocket and account/admin/team operations deny with no unauthorized state; revoked/expired/removed/locked/trashed grants stop effects and evict sockets, preserving pending/rejected account checks."},
+    {"requirement": "R3 durable work and identity", "check": "Inventory and photo registration survive reload with stable attribution and once-only lost-reply registration; forged ownership/keys/intents, malformed/oversized/budget-exhausted uploads and lifecycle races fail safely; tabs/transitions never replay another identity's pending work."},
+    {"requirement": "R4 compatible shorter links", "check": "New tokens are 32 URL-safe characters from 24 random bytes, both /j/ and /join/ redeem on desktop/mobile, and signed-in enrollment, safe return paths and base-path link construction remain valid."}
+  ],
+  "regression": {
+    "form": "normal",
+    "material": true,
+    "rationale": "Repairs an existing broken invitation flow and materially changes authorization, durable identity, uploads, lifecycle and link compatibility.",
+    "covers": "R1 signed-out invitations rendering Landing; R2 guest HTTP/image/WebSocket authority escaping live scope; R3 lost/duplicated edits/photos and cross-identity replay; R4 shorter tokens breaking existing links and responsive entry.",
+    "testLocation": "tests/guest-invite.spec.ts; server/__tests__/routes.test.ts with imported guest cases; server/__tests__/session-authorization-cases.ts; server/__tests__/realtime-auth-adapter-cases.ts",
+    "assertion": "Assert real fresh-browser name redemption, durable desktop/mobile inventory/photo reload and attribution, once-only enrollment/registration, safe cross-session/account denials, upload validation/budget/key/intent ownership, revocation/expiry/removal/lock/trash enforcement and socket eviction, isolated queue transitions and both invitation formats, using disposable fixtures and negative controls or equivalent recurrence evidence."
+  }
+}

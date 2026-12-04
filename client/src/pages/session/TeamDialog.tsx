@@ -145,7 +145,7 @@ export default function TeamDialog({
     },
     onSuccess: (link: any) => {
       queryClient.invalidateQueries({ queryKey: ["/api/sessions", sessionId.toString(), "invite-links"] });
-      const inviteUrl = `${window.location.origin}/join/${link.token}`;
+      const inviteUrl = `${window.location.origin}${import.meta.env.BASE_URL}j/${link.token}`;
       const subject = encodeURIComponent(`You've been invited to count reels - ${sessionName}`);
       const body = encodeURIComponent(`You've been invited to collaborate on the counting session '${sessionName}'. Click the link to join: ${inviteUrl}`);
       window.open(`mailto:${encodeURIComponent(email)}?subject=${subject}&body=${body}`, "_self");
@@ -276,7 +276,7 @@ export default function TeamDialog({
                 <div className="space-y-2">
                   <p className="text-xs text-muted-foreground">Active invite links:</p>
                   {activeLinks.map((link: any) => {
-                    const fullUrl = `${window.location.origin}/join/${link.token}`;
+                    const fullUrl = `${window.location.origin}${import.meta.env.BASE_URL}j/${link.token}`;
                     const expiresAt = link.expiresAt ? new Date(link.expiresAt) : null;
                     const now = new Date();
                     const isExpired = expiresAt && expiresAt < now;

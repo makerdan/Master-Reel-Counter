@@ -1,3 +1,5 @@
+import { currentGuestIdentity } from "./guest-runtime";
+
 /**
  * Central registry of all localStorage, sessionStorage, and IndexedDB keys
  * used by the client application.
@@ -182,7 +184,13 @@ export const FLAGGED_PHOTO_CACHE_STORE_NAME = "parent-photos";
 // ─── Session-scoped localStorage key factories ────────────────────────────────
 
 /** Currently active tab within the session page. */
-export const sessionTabKey = (sid: number) => `session-tab-${sid}`;
+const guestSessionSuffix = () => {
+  const guest = currentGuestIdentity();
+  return guest ? `:guest:${encodeURIComponent(guest.id)}` : "";
+};
+// Navigation hint only. Never used as a principal, alias or authorization.
+export const LAST_GUEST_SESSION_KEY = "reelcounter:last-guest-session";
+export const sessionTabKey = (sid: number) => `session-tab-${sid}${guestSessionSuffix()}`;
 
 /** Persisted AI scanner results for a session (JSON array, 24-hour TTL). */
 export const scannerResultsKey = (sid: number) => `scanner-results-${sid}`;
@@ -197,12 +205,12 @@ export const scannerSelectKey = (sid: number) => `scanner-select-${sid}`;
 export const scanPanelOpenKey = (sid: number) => `scan-panel-open-${sid}`;
 
 /** Undo action stack for a session. */
-export const undoStackKey = (sid: number) => `reelcounter:undo-stack:${sid}`;
+export const undoStackKey = (sid: number) => `reelcounter:undo-stack:${sid}${guestSessionSuffix()}`;
 /** Key prefix used by pruneStaleSessionKeys to sweep all undo stacks. */
 export const UNDO_STACK_KEY_PREFIX = "reelcounter:undo-stack:";
 
 /** Redo action stack for a session. */
-export const redoStackKey = (sid: number) => `reelcounter:redo-stack:${sid}`;
+export const redoStackKey = (sid: number) => `reelcounter:redo-stack:${sid}${guestSessionSuffix()}`;
 /** Key prefix used by pruneStaleSessionKeys to sweep all redo stacks. */
 export const REDO_STACK_KEY_PREFIX = "reelcounter:redo-stack:";
 

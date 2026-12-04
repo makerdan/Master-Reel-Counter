@@ -1,5 +1,6 @@
 import { useState, useMemo } from "react";
 import { useQuery } from "@tanstack/react-query";
+import { currentGuestIdentity } from "@/lib/guest-runtime";
 import { ChevronDown, MapPin, CheckCircle2, Flag, CircleDot } from "lucide-react";
 import { Card, CardContent } from "@/components/ui/card";
 import type { Entry, Pin, ReviewResponse } from "@shared/schema";
@@ -51,7 +52,7 @@ export default function SessionProgress({
 
   const { data: reviewResponses = [] } = useQuery<ReviewResponse[]>({
     queryKey: ["/api/sessions", sessionId.toString(), "review-responses"],
-    enabled: sessionId > 0,
+    enabled: sessionId > 0 && !currentGuestIdentity(),
   });
 
   const metrics = useMemo(() => {

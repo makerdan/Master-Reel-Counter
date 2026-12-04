@@ -67,7 +67,7 @@ export default function SingleEntryMode({
   onIsDirtyChange?: (isDirty: boolean) => void;
   onTriggerUndo?: () => void;
 }) {
-  const { identityId } = useAuth();
+  const { identityId, isGuest } = useAuth();
   const { toast } = useToast();
   const onTriggerUndoRef = useRef(onTriggerUndo);
   useEffect(() => { onTriggerUndoRef.current = onTriggerUndo; }, [onTriggerUndo]);
@@ -339,6 +339,7 @@ export default function SingleEntryMode({
   // Check encoding status once at mount so button reflects reconfiguration
   // that was already running before this form was opened.
   useEffect(() => {
+    if (isGuest) return;
     let active = true;
     fetch("/api/settings/encoding-status")
       .then(r => r.ok ? r.json() : null)
@@ -347,11 +348,12 @@ export default function SingleEntryMode({
       })
       .catch(() => {});
     return () => { active = false; };
-  }, []);
+  }, [isGuest]);
 
   // Low-frequency background probe (10 s) to catch toggles that start after
   // mount — sets encodingReconfiguring=true, which activates the 2 s fast poll.
   useEffect(() => {
+    if (isGuest) return;
     const id = setInterval(async () => {
       try {
         const r = await fetch("/api/settings/encoding-status");
@@ -362,7 +364,7 @@ export default function SingleEntryMode({
       } catch {}
     }, 10000);
     return () => clearInterval(id);
-  }, []);
+  }, [isGuest]);
 
   // While encoding is reconfiguring, poll every 2 s and clear once done.
   useEffect(() => {

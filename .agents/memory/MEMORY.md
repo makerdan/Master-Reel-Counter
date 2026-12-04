@@ -104,3 +104,4 @@
 - [Semantic merge context](semantic-merge-context.md) — check code outside conflict markers; automated merging can duplicate a preamble or leave an import inside a loop.
 - [Reel IDs dropdown fixtures](reel-ids-dropdown-browser-fixtures.md) — settle crop-preview layout and smooth scroll before typing; a taller viewport alone does not prevent dismissal races.
 - [PostgreSQL lock-wait barriers](postgres-lock-wait-barriers.md) — poll live pg_locks, not transaction-cached pg_stat_activity, on a blocking transaction.
+- [Raw PostgreSQL value types](postgres-raw-value-types.md) — raw timestamp results bypass ORM mapping; normalize UTC dates before expiry arithmetic.

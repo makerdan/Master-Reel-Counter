@@ -1,4 +1,6 @@
 import { db } from "./db";
+import { findLiveGuest } from "./guest-sessions";
+import { IMAGE_UPLOAD_MAX_BYTES } from "./lib/imageUpload";
 import { calculateActivityStreaks, dateKeyInTimezone, localActivityDate, localActivityTimestamp } from "./activity-statistics";
 import { eq, and, desc, asc, inArray, notInArray, sql, count, sum, min, max, ilike, or, isNull, isNotNull, lt } from "drizzle-orm";
 import { canonicalPhysicalObjectKey } from "./replit_integrations/object_storage/objectStorageClient.mjs";
@@ -88,14 +90,30 @@ export async function consumePhotoUploadIntent(
   tx: Parameters<Parameters<typeof db.transaction>[0]>[0],
   objectPath: string,
   userId: string,
-): Promise<void> {
-  const [intent] = await tx.select({ id: uploadIntents.id }).from(uploadIntents)
+  sessionId?: number,
+): Promise<number | undefined> {
+  const guestUpload = userId.startsWith("guest_");
+  const [intent] = await tx.select({
+    id: uploadIntents.id,
+    guestId: guestUpload ? uploadIntents.guestId : sql<string | null>`NULL`,
+    sessionId: guestUpload ? uploadIntents.sessionId : sql<number | null>`NULL`,
+    expiresAt: guestUpload ? uploadIntents.expiresAt : sql<Date | null>`NULL`,
+    reservedBytes: guestUpload ? uploadIntents.reservedBytes : sql<number | null>`NULL`,
+  }).from(uploadIntents)
     .where(and(
       inArray(uploadIntents.objectPath, physicalObjectKeyAliases(objectPath)),
       eq(uploadIntents.userId, userId),
     )).for("update").limit(1);
   if (!intent) throw new InvalidPhotoUploadIntentError();
+  if (userId.startsWith("guest_")) {
+    const guest = await findLiveGuest({ id: userId }, tx, true);
+    if (!guest || guest.role !== "editor" || guest.sessionId !== sessionId ||
+        intent.guestId !== guest.id || intent.sessionId !== guest.sessionId ||
+        !intent.expiresAt || intent.expiresAt <= new Date() ||
+        !intent.reservedBytes || intent.reservedBytes <= 0) throw new InvalidPhotoUploadIntentError();
+  }
   await tx.delete(uploadIntents).where(eq(uploadIntents.id, intent.id));
+  return guestUpload ? intent.reservedBytes! : undefined;
 }
 
 export type InviteJoinResult =
@@ -442,7 +460,7 @@ export interface IStorage {
    */
   getAllKnownStorageKeys(): Promise<Set<string>>;
   isStorageKeyReferenced(key: string): Promise<boolean>;
-  getExpiredUploadIntents(olderThanMs: number): Promise<UploadIntent[]>;
+  getExpiredUploadIntents(olderThanMs: number): Promise<Pick<UploadIntent, "id" | "objectPath" | "userId" | "createdAt">[]>;
   /**
    * Bulk-deletes upload_intents rows by primary-key IDs. Used by the purge
    * job after it has deleted the corresponding object storage files.
@@ -698,6 +716,12 @@ export class DatabaseStorage implements IStorage {
       }).from(countingSessions)
         .where(eq(countingSessions.id, photo.sessionId)).for("update");
       if (!session || session.deletedAt) throw new PhotoRegistrationAccessError("session_not_found");
+      if (photo.userId.startsWith("guest_")) {
+        const guest = await findLiveGuest({ id: photo.userId }, tx, true);
+        if (!guest || guest.sessionId !== session.id || guest.role !== "editor") {
+          throw new PhotoRegistrationAccessError("forbidden");
+        }
+      }
       let role: string | undefined;
       if (session.userId === photo.userId) {
         role = "owner";
@@ -740,11 +764,11 @@ export class DatabaseStorage implements IStorage {
       // A photo row may only claim an upload that this user created. Locking
       // the matching intent prevents the same upload from being registered
       // concurrently in multiple sessions.
-      await consumePhotoUploadIntent(tx, photo.objectStorageKey, photo.userId);
+      const validatedBytes = await consumePhotoUploadIntent(tx, photo.objectStorageKey, photo.userId, photo.sessionId);
 
       const uniqueFilename = `S${inserted.sessionId}_P${String(inserted.id).padStart(4, "0")}${ext}`;
       const [updated] = await tx.update(photos)
-        .set({ originalFilename: uniqueFilename })
+        .set({ originalFilename: uniqueFilename, ...(validatedBytes === undefined ? {} : { fileSize: validatedBytes }) })
         .where(eq(photos.id, inserted.id))
         .returning();
       return updated;
@@ -882,9 +906,17 @@ export class DatabaseStorage implements IStorage {
       // Undo retains the bytes, so retain server-issued ownership proof too.
       // The caller supplies the authenticated deleter, never a body field.
       if (restoreUserId) {
+        const guest = restoreUserId.startsWith("guest_")
+          ? await findLiveGuest({ id: restoreUserId }, tx, true) : undefined;
+        if (restoreUserId.startsWith("guest_") && (!guest || guest.role !== "editor" || guest.sessionId !== photo.sessionId)) {
+          throw new PhotoRegistrationAccessError("forbidden");
+        }
         await tx.insert(uploadIntents).values({
           objectPath: canonicalPhysicalObjectKey(photo.objectStorageKey),
           userId: restoreUserId,
+          ...(guest ? { guestId: guest.id, sessionId: photo.sessionId,
+            reservedBytes: photo.fileSize || IMAGE_UPLOAD_MAX_BYTES,
+            expiresAt: new Date(Math.min(guest.expiresAt.getTime(), Date.now() + 15 * 60_000)) } : {}),
         }).onConflictDoNothing();
       }
       await tx.update(photos).set({
@@ -3467,7 +3499,7 @@ export class DatabaseStorage implements IStorage {
     return photoRows.length > 0 || logoRows.length > 0 || avatarRows.length > 0 || intentRows.length > 0;
   }
 
-  async getExpiredUploadIntents(olderThanMs: number): Promise<UploadIntent[]> {
+  async getExpiredUploadIntents(olderThanMs: number): Promise<Pick<UploadIntent, "id" | "objectPath" | "userId" | "createdAt">[]> {
     const cutoff = new Date(Date.now() - olderThanMs);
     return db.select({ id: uploadIntents.id, objectPath: uploadIntents.objectPath, userId: uploadIntents.userId, createdAt: uploadIntents.createdAt })
       .from(uploadIntents)

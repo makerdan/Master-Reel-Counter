@@ -202,7 +202,9 @@ function SessionWorkspace({
   const [, setLocation] = useLocation();
   const { toast } = useToast();
   const tz = useTimezone();
+  const { isGuest } = useAuth();
   const initialTab = (() => {
+    if (isGuest) return "strip";
     try {
       const params = new URLSearchParams(window.location.search);
       const tab = params.get("tab");
@@ -221,7 +223,7 @@ function SessionWorkspace({
     } catch { return false; }
   })();
   const [mode, setMode] = useState<string>(initialTab);
-  const TAB_ORDER = ["strip", "photo", "flagged", "review", "results"];
+  const TAB_ORDER = isGuest ? ["strip", "photo", "flagged"] : ["strip", "photo", "flagged", "review", "results"];
   const tabSwipeRef = useRef<{ x: number; y: number; time: number } | null>(null);
   const panActiveRef = useRef(false);
   const handleTabSwipeStart = useCallback((e: React.TouchEvent) => {
@@ -357,7 +359,7 @@ function SessionWorkspace({
 
   const { data: serverActiveTasks } = useQuery<{ pdf: boolean; excel: boolean; scan: boolean }>({
     queryKey: ["/api/sessions", sessionId.toString(), "active-tasks"],
-    enabled: sessionId > 0,
+    enabled: sessionId > 0 && !isGuest,
     refetchInterval: 5000,
   });
 
@@ -926,11 +928,11 @@ function SessionWorkspace({
             </Tooltip>
             <div
               className="min-w-0 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring rounded"
-              role="button"
-              tabIndex={0}
+              role={isGuest ? undefined : "button"}
+              tabIndex={isGuest ? undefined : 0}
               aria-label="Edit session details"
-              onClick={() => { setEditName(session.name); setEditLocation(session.location || ""); setEditDescription((session as any).description || ""); setEditSessionOpen(true); }}
-              onKeyDown={(e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); setEditName(session.name); setEditLocation(session.location || ""); setEditDescription((session as any).description || ""); setEditSessionOpen(true); } }}
+              onClick={() => { if (isGuest) return; setEditName(session.name); setEditLocation(session.location || ""); setEditDescription((session as any).description || ""); setEditSessionOpen(true); }}
+              onKeyDown={(e) => { if (!isGuest && (e.key === "Enter" || e.key === " ")) { e.preventDefault(); setEditName(session.name); setEditLocation(session.location || ""); setEditDescription((session as any).description || ""); setEditSessionOpen(true); } }}
             >
               <h1 className="text-sm font-semibold truncate" data-testid="text-session-name">{session.name}</h1>
               <span className="mono text-xs text-muted-foreground hidden sm:inline" data-testid="text-session-time">{formatSessionTimeWithTz(session.firstPhotoAt ?? null, session.lastPhotoAt ?? null, tz, captureMode)}</span>
@@ -1059,7 +1061,7 @@ function SessionWorkspace({
               </TooltipTrigger>
               <TooltipContent>{captureMode ? "Switch to Reel IDs" : "Switch to mobile capture mode"}</TooltipContent>
             </Tooltip>
-            <DropdownMenu>
+            {!isGuest && <DropdownMenu>
               <DropdownMenuTrigger asChild>
                 <Button size="sm" variant="outline" data-testid="button-export" title="Export session data" disabled={isAnyExportRunning} className="!border-[hsl(215_40%_35%)]">
                   {isAnyExportRunning ? <Loader2 className="h-4 w-4 sm:mr-1 animate-spin text-orange-600" /> : <Download className="h-4 w-4 sm:mr-1" />}
@@ -1107,9 +1109,9 @@ function SessionWorkspace({
                   Share via Email
                 </DropdownMenuItem>
               </DropdownMenuContent>
-            </DropdownMenu>
+            </DropdownMenu>}
             <ThemeToggle className="h-7 w-7 sm:h-9 sm:w-9" />
-            <HelpMenu mode={captureMode ? "mobile" : "full"} />
+            {!isGuest && <HelpMenu mode={captureMode ? "mobile" : "full"} />}
           </div>
         </div>
         <div className="sm:hidden border-t border-border/50 px-4 py-1 flex items-center justify-center gap-1" data-testid="header-mobile-date">
@@ -1117,7 +1119,7 @@ function SessionWorkspace({
         </div>
       </header>
 
-      {showActivity && (
+      {showActivity && !isGuest && (
         <div className="border-b bg-card">
           <div className="max-w-5xl mx-auto w-full px-4">
             <div className="flex items-center gap-2 py-2 border-b border-border/50">
@@ -1204,11 +1206,11 @@ function SessionWorkspace({
                   <Flag className="h-6 w-6 sm:h-4 sm:w-4 sm:mr-1" />
                   <span className="hidden sm:inline">Flagged</span>
                 </TabsTrigger>
-                <TabsTrigger value="review" className="flex-1 py-2.5 sm:py-1.5 text-white/70 data-[state=active]:bg-blue-800 data-[state=active]:text-white data-[state=active]:shadow-md" data-testid="tab-review-mode" aria-label="Review">
+                {!isGuest && <TabsTrigger value="review" className="flex-1 py-2.5 sm:py-1.5 text-white/70 data-[state=active]:bg-blue-800 data-[state=active]:text-white data-[state=active]:shadow-md" data-testid="tab-review-mode" aria-label="Review">
                   <ClipboardCheck className="h-6 w-6 sm:h-4 sm:w-4 sm:mr-1" />
                   <span className="hidden sm:inline">Review</span>
-                </TabsTrigger>
-                <TabsTrigger value="results" className="flex-1 py-2.5 sm:py-1.5 text-white/70 data-[state=active]:bg-blue-800 data-[state=active]:text-white data-[state=active]:shadow-md" data-testid="tab-results-mode" aria-label="Final Results">
+                </TabsTrigger>}
+                {!isGuest && <TabsTrigger value="results" className="flex-1 py-2.5 sm:py-1.5 text-white/70 data-[state=active]:bg-blue-800 data-[state=active]:text-white data-[state=active]:shadow-md" data-testid="tab-results-mode" aria-label="Final Results">
                   <BarChart2 className="h-6 w-6 sm:h-4 sm:w-4 sm:mr-1" />
                   <span className="hidden sm:inline">Final Results</span>
                   {displayTotalFootage > 0 && (
@@ -1217,6 +1219,7 @@ function SessionWorkspace({
                     </span>
                   )}
                 </TabsTrigger>
+                }
               </TabsList>
 
               {entries.length > 0 && (
@@ -1487,14 +1490,14 @@ function SessionWorkspace({
         </DialogContent>
       </Dialog>
 
-      <TeamDialog
+      {!isGuest && <TeamDialog
         open={teamDialogOpen}
         onOpenChange={setTeamDialogOpen}
         sessionId={sessionId}
         sessionName={session.name}
         isOwner={(session as any).role === "owner"}
         onlineUsers={onlineUsers}
-      />
+      />}
 
       <AlertDialog open={exportWarningOpen} onOpenChange={setExportWarningOpen}>
         <AlertDialogContent>

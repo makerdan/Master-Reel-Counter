@@ -231,6 +231,19 @@ export const sessionInviteLinks = pgTable("session_invite_links", {
   index("session_invite_links_session_id_idx").on(table.sessionId),
 ]);
 
+// A guest is never an account. Keep attribution after its browser secret expires.
+export const sessionGuests = pgTable("session_guests", {
+  id: varchar("id").primaryKey(),
+  sessionId: integer("session_id").notNull().references(() => countingSessions.id, { onDelete: "cascade" }),
+  inviteId: integer("invite_id").notNull().references(() => sessionInviteLinks.id, { onDelete: "cascade" }),
+  displayName: varchar("display_name", { length: 80 }).notNull(),
+  credentialHash: varchar("credential_hash", { length: 64 }).unique(),
+  expiresAt: timestamp("expires_at").notNull(),
+  createdAt: timestamp("created_at").defaultNow().notNull(),
+}, (table) => [
+  index("session_guests_session_idx").on(table.sessionId),
+]);
+
 export const userSettingsColumns = () => ({
   id: serial("id").primaryKey(),
   userId: varchar("user_id").notNull().unique(),
@@ -554,6 +567,10 @@ export const uploadIntents = pgTable("upload_intents", {
   id: serial("id").primaryKey(),
   objectPath: text("object_path").notNull().unique(),
   userId: varchar("user_id").notNull(),
+  guestId: varchar("guest_id"),
+  sessionId: integer("session_id"),
+  reservedBytes: integer("reserved_bytes"),
+  expiresAt: timestamp("expires_at"),
   createdAt: timestamp("created_at").defaultNow().notNull(),
 }, (table) => [
   index("upload_intents_created_at_idx").on(table.createdAt),
