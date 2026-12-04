@@ -5280,6 +5280,128 @@ describe("Detail-shot references — production session isolation", () => {
     }
   });
 
+  test("detail-photo completion review filters resolved photos and persists intentional unassignment", async () => {
+    const [unresolved] = await db.insert(databaseSchema.photos).values({
+      sessionId: localPhoto.sessionId,
+      userId: localPhoto.userId,
+      objectStorageKey: "/uploads/review-unresolved.jpg",
+      isDetailShot: true,
+      parentPhotoId: localPhoto.id,
+    }).returning();
+    const [assigned] = await db.insert(databaseSchema.photos).values({
+      sessionId: localPhoto.sessionId,
+      userId: localPhoto.userId,
+      objectStorageKey: "/uploads/review-assigned.jpg",
+      isDetailShot: true,
+      parentPhotoId: localPhoto.id,
+      linkedPinLabel: "target",
+    }).returning();
+    const [standalone] = await db.insert(databaseSchema.photos).values({
+      sessionId: localPhoto.sessionId,
+      userId: localPhoto.userId,
+      objectStorageKey: "/uploads/review-standalone.jpg",
+    }).returning();
+    const [foreignParentDetail] = await db.insert(databaseSchema.photos).values({
+      sessionId: localPhoto.sessionId,
+      userId: localPhoto.userId,
+      objectStorageKey: "/uploads/review-foreign-parent.jpg",
+      isDetailShot: true,
+      parentPhotoId: victimParent.id,
+    }).returning();
+    const additionalUnresolved = await db.insert(databaseSchema.photos).values(
+      Array.from({ length: 55 }, (_, index) => ({
+        sessionId: localPhoto.sessionId,
+        userId: localPhoto.userId,
+        objectStorageKey: `/uploads/review-unresolved-${index}.jpg`,
+        isDetailShot: true,
+        parentPhotoId: localPhoto.id,
+      })),
+    ).returning({ id: databaseSchema.photos.id });
+    const reviewPath = `/api/sessions/${localPhoto.sessionId}/detail-photo-review`;
+    const initialReview = await httpReq(context.baseUrl, "GET", reviewPath);
+    assert.equal(initialReview.status, 200);
+    assert.equal(initialReview.body.length, additionalUnresolved.length + 1,
+      "the review includes unresolved rows beyond the ordinary 50-photo page");
+    assert.ok(initialReview.body.some((photo: any) => photo.id === unresolved.id));
+    assert.ok(!initialReview.body.some((photo: any) => photo.id === assigned.id));
+    assert.ok(!initialReview.body.some((photo: any) => photo.id === standalone.id));
+    assert.ok(!initialReview.body.some((photo: any) => photo.id === foreignParentDetail.id));
+    const invalidStandaloneDecision = await httpReq(context.baseUrl, "PATCH", `/api/photos/${standalone.id}`, {
+      body: { intentionalUnassigned: true },
+    });
+    assert.equal(invalidStandaloneDecision.status, 400,
+      "standalone photos cannot be given a linked-detail disposition");
+
+    const decision = await httpReq(context.baseUrl, "PATCH", `/api/photos/${unresolved.id}`, {
+      body: { intentionalUnassigned: true },
+    });
+    assert.equal(decision.status, 200);
+    assert.equal(decision.body.intentionalUnassigned, true);
+    const reloadedReview = await httpReq(context.baseUrl, "GET", reviewPath);
+    assert.ok(!reloadedReview.body.some((photo: any) => photo.id === unresolved.id),
+      "saved decision remains excluded after a separate read");
+
+    const unlinked = await httpReq(context.baseUrl, "PATCH", `/api/photos/${unresolved.id}`, {
+      body: { parentPhotoId: null, isDetailShot: false },
+    });
+    assert.equal(unlinked.status, 200);
+    assert.equal(unlinked.body.intentionalUnassigned, false,
+      "changing the parent relationship clears the old decision");
+    const relinked = await httpReq(context.baseUrl, "PATCH", `/api/photos/${unresolved.id}`, {
+      body: { parentPhotoId: localPhoto.id, isDetailShot: true },
+    });
+    assert.equal(relinked.status, 200);
+    assert.equal(relinked.body.intentionalUnassigned, false);
+    const afterRelink = await httpReq(context.baseUrl, "GET", reviewPath);
+    assert.ok(afterRelink.body.some((photo: any) => photo.id === unresolved.id),
+      "a relinked photo is reviewed under its new relationship");
+    const secondDecision = await httpReq(context.baseUrl, "PATCH", `/api/photos/${unresolved.id}`, {
+      body: { intentionalUnassigned: true },
+    });
+    assert.equal(secondDecision.status, 200);
+    const pinAssigned = await httpReq(context.baseUrl, "PATCH", `/api/photos/${unresolved.id}`, {
+      body: { linkedPinLabel: "target" },
+    });
+    assert.equal(pinAssigned.status, 200);
+    assert.equal(pinAssigned.body.intentionalUnassigned, false,
+      "assigning a pin clears a stale unassigned disposition");
+    const pinRemoved = await httpReq(context.baseUrl, "PATCH", `/api/photos/${unresolved.id}`, {
+      body: { linkedPinLabel: null },
+    });
+    assert.equal(pinRemoved.status, 200);
+    const afterPinRemoval = await httpReq(context.baseUrl, "GET", reviewPath);
+    assert.ok(afterPinRemoval.body.some((photo: any) => photo.id === unresolved.id));
+    const thirdDecision = await httpReq(context.baseUrl, "PATCH", `/api/photos/${unresolved.id}`, {
+      body: { intentionalUnassigned: true },
+    });
+    assert.equal(thirdDecision.status, 200);
+    const relinkedToSameParent = await httpReq(context.baseUrl, "PATCH", `/api/photos/${unresolved.id}`, {
+      body: { parentPhotoId: localPhoto.id, isDetailShot: true },
+    });
+    assert.equal(relinkedToSameParent.status, 200);
+    assert.equal(relinkedToSameParent.body.intentionalUnassigned, false,
+      "reapplying the link through the editor clears the previous decision");
+
+    const [parentToDelete] = await db.insert(databaseSchema.photos).values({
+      sessionId: localPhoto.sessionId,
+      userId: localPhoto.userId,
+      objectStorageKey: "/uploads/review-parent-to-delete.jpg",
+    }).returning();
+    const [childOfDeletedParent] = await db.insert(databaseSchema.photos).values({
+      sessionId: localPhoto.sessionId,
+      userId: localPhoto.userId,
+      objectStorageKey: "/uploads/review-child-of-deleted-parent.jpg",
+      isDetailShot: true,
+      parentPhotoId: parentToDelete.id,
+      intentionalUnassigned: true,
+    }).returning();
+    await storage.deletePhoto(parentToDelete.id);
+    const childAfterParentDelete = await storage.getPhoto(childOfDeletedParent.id);
+    assert.equal(childAfterParentDelete?.parentPhotoId, null);
+    assert.equal(childAfterParentDelete?.intentionalUnassigned, false,
+      "deleting the parent clears the saved disposition along with the relationship");
+  });
+
   test("resolver refuses foreign detail, foreign entry, and legacy foreign parent relationships", async () => {
     // An attacker's entry referencing a victim detail must never resolve the victim pin.
     const [badEntry] = await db.insert(databaseSchema.entries).values({

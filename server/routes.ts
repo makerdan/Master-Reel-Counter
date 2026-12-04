@@ -912,6 +912,7 @@ export const patchPhotoSchema = z.object({
   pinScale: z.number().optional(),
   linkReason: z.string().nullable().optional(),
   linkedPinLabel: z.string().nullable().optional(),
+  intentionalUnassigned: z.boolean().optional(),
 });
 
 export const patchPinSchema = z.object({
@@ -2061,6 +2062,37 @@ export async function registerRoutes(
     }
   });
 
+  app.get("/api/sessions/:sessionId/detail-photo-review", isAuthenticated, async (req: any, res) => {
+    try {
+      const sessionId = parseInt(req.params.sessionId, 10);
+      if (!Number.isSafeInteger(sessionId) || sessionId <= 0) {
+        return res.status(400).json({ message: "Invalid session ID" });
+      }
+      const access = await verifySessionAccess(
+        sessionId,
+        (req as AuthenticatedRequest).user.claims.sub,
+        getTesterOwner(req as AuthenticatedRequest),
+      );
+      if (!access) return res.status(404).json({ message: "Session not found" });
+      // Inspect the complete set, never a page-sized subset.
+      const sessionPhotos = await storage.getSessionPhotos(sessionId);
+      const photosById = new Map(sessionPhotos.map((photo) => [photo.id, photo]));
+      const unresolved = sessionPhotos
+        .filter((photo) => {
+          if (!photo.isDetailShot || photo.parentPhotoId == null) return false;
+          if (photo.linkedPinLabel?.trim() || photo.intentionalUnassigned) return false;
+          const parent = photosById.get(photo.parentPhotoId);
+          return !!parent && parent.sessionId === photo.sessionId;
+        })
+        .map(({ id, originalFilename, parentPhotoId, aisle, section }) => ({
+          id, originalFilename, parentPhotoId, aisle, section,
+        }));
+      res.json(unresolved);
+    } catch {
+      res.status(500).json({ message: "Failed to review detail photo links" });
+    }
+  });
+
   app.post("/api/sessions/:sessionId/photos", isAuthenticated, async (req: any, res) => {
     const r = req as AuthenticatedRequest<PhotoCreateBody>; // typed access — TODO(req-typing): migrate all handlers
     try {
@@ -2111,7 +2143,7 @@ export async function registerRoutes(
       if (!parsedPhoto.success) {
         return res.status(400).json({ message: "Invalid photo update data", errors: parsedPhoto.error.flatten().fieldErrors });
       }
-      const { aisle, section, rotation, notes, isDetailShot, parentPhotoId, pinScale, linkReason, linkedPinLabel } = parsedPhoto.data;
+      const { aisle, section, rotation, notes, isDetailShot, parentPhotoId, pinScale, linkReason, linkedPinLabel, intentionalUnassigned } = parsedPhoto.data;
       // Authorizing the edited photo does not authorize an independent parent ID.
       if (parentPhotoId !== undefined && parentPhotoId !== null) {
         const parent = await storage.getPhoto(parentPhotoId);
@@ -2129,8 +2161,38 @@ export async function registerRoutes(
       if (linkReason !== undefined) safeUpdate.linkReason = linkReason;
       if (linkedPinLabel !== undefined) safeUpdate.linkedPinLabel = linkedPinLabel;
       if (pinScale !== undefined && typeof pinScale === "number" && !isNaN(pinScale)) safeUpdate.pinScale = Math.max(0.5, Math.min(5, pinScale));
+      const parentChanges = parentPhotoId !== undefined && parentPhotoId !== photo.parentPhotoId;
+      const pinAssignmentChanges = linkedPinLabel !== undefined && linkedPinLabel !== photo.linkedPinLabel;
+      if (parentPhotoId !== undefined || linkedPinLabel !== undefined || isDetailShot === false) {
+        safeUpdate.intentionalUnassigned = false;
+      }
+      if (intentionalUnassigned !== undefined) {
+        const resultingParentId = parentPhotoId !== undefined ? parentPhotoId : photo.parentPhotoId;
+        const resultingPinLabel = linkedPinLabel !== undefined ? linkedPinLabel : photo.linkedPinLabel;
+        const remainsDetailShot = isDetailShot !== undefined ? isDetailShot : photo.isDetailShot;
+        if (intentionalUnassigned && (
+          parentChanges || pinAssignmentChanges || !remainsDetailShot
+          || resultingParentId == null || !!resultingPinLabel?.trim()
+        )) {
+          return res.status(400).json({ message: "Only an unassigned linked detail photo can be left intentionally unassigned" });
+        }
+        safeUpdate.intentionalUnassigned = intentionalUnassigned;
+      }
       if (Object.keys(safeUpdate).length === 0) return res.status(400).json({ message: "No valid fields to update" });
-      const updated = await storage.updatePhoto(photo.id, safeUpdate);
+      const updated = await storage.updatePhoto(
+        photo.id,
+        safeUpdate,
+        intentionalUnassigned === true ? {
+          isDetailShot: photo.isDetailShot,
+          parentPhotoId: photo.parentPhotoId,
+          linkedPinLabel: photo.linkedPinLabel,
+        } : undefined,
+      );
+      if (!updated) {
+        return intentionalUnassigned === true
+          ? res.status(409).json({ message: "The photo link changed; review this photo again" })
+          : res.status(404).json({ message: "Photo not found" });
+      }
 
       if (safeUpdate.section !== undefined || safeUpdate.aisle !== undefined) {
         const { db } = await import("./db");
@@ -2252,6 +2314,7 @@ export async function registerRoutes(
         notes:            original.notes,
         isDetailShot:     original.isDetailShot ?? false,
         parentPhotoId:    original.parentPhotoId,
+        intentionalUnassigned: false,
         pinScale:         original.pinScale ?? 1,
         fileSize:         original.fileSize,
         createdAt:        original.createdAt,

@@ -76,6 +76,16 @@ export const REVIEWED_PDF_JOB_PUBLICATION_TRANSITION = Object.freeze({
   candidateFingerprint: "fe35208d9f888fec8283e0235b8efc13dc829fec78685a2778ea662114c0f329",
 });
 
+// Add the per-photo intentional-unassigned disposition to the exact PDF-job
+// candidate. Both fingerprints are reconstructed by the isolated migration
+// contract; older accepted sources compose only through exact approved pairs.
+// Provenance: docs/validation/detail-photo-disposition-migration.md
+export const REVIEWED_DETAIL_PHOTO_DISPOSITION_PUBLICATION_TRANSITION = Object.freeze({
+  schemaName: "public",
+  legacyFingerprint: "fe35208d9f888fec8283e0235b8efc13dc829fec78685a2778ea662114c0f329",
+  candidateFingerprint: "f1d7c332e45d8287238f65c7265631a0f8ba8626fd504d48bbbc71de70d7c9ff",
+});
+
 export class ReleaseSchemaPreflightError extends Error {
   constructor(classification, message, options = {}) {
     super(`${message} [classification: ${classification}]`, options);
@@ -423,6 +433,7 @@ export async function assertPublicationSchema(
         REVIEWED_CLEANUP_RETRY_PUBLICATION_TRANSITION,
         REVIEWED_PROFILE_CLEANUP_PUBLICATION_TRANSITION,
         REVIEWED_PDF_JOB_PUBLICATION_TRANSITION,
+        REVIEWED_DETAIL_PHOTO_DISPOSITION_PUBLICATION_TRANSITION,
       ]
     : [transition];
   if (
@@ -469,19 +480,33 @@ export async function assertPublicationSchema(
           pair === REVIEWED_CLEANUP_RETRY_PUBLICATION_TRANSITION ||
           pair === REVIEWED_PROFILE_CLEANUP_PUBLICATION_TRANSITION
           || pair === REVIEWED_PDF_JOB_PUBLICATION_TRANSITION
+          || pair === REVIEWED_DETAIL_PHOTO_DISPOSITION_PUBLICATION_TRANSITION
           ? "reviewed-additive" : "reviewed-legacy",
         schema: actual,
       };
     }
   }
-  // Compose only the exact, immutable historical pairs with this exact PDF
-  // delta. An explicit single-pair override never gains extra authority.
-  if (transition === undefined &&
-    releaseSchemaFingerprint(expectedSchema) === REVIEWED_PDF_JOB_PUBLICATION_TRANSITION.candidateFingerprint &&
-    transitions.some(pair => pair !== REVIEWED_PDF_JOB_PUBLICATION_TRANSITION &&
-      pair.legacyFingerprint === releaseSchemaFingerprint(actual) &&
-      pair.candidateFingerprint === REVIEWED_PDF_JOB_PUBLICATION_TRANSITION.legacyFingerprint)) {
-    return { mode: "reviewed-additive", schema: actual };
+  // Compose only paths made from exact, immutable reviewed pairs. Every
+  // intermediate schema is an explicit candidate/legacy fingerprint; no
+  // inferred differences or caller-supplied override gain new authority.
+  const actualFingerprint = releaseSchemaFingerprint(actual);
+  const expectedFingerprint = releaseSchemaFingerprint(expectedSchema);
+  const reviewedCandidatesByLegacy = new Map();
+  for (const pair of transitions) {
+    const candidates = reviewedCandidatesByLegacy.get(pair.legacyFingerprint) ?? new Set();
+    candidates.add(pair.candidateFingerprint);
+    reviewedCandidatesByLegacy.set(pair.legacyFingerprint, candidates);
+  }
+  const pendingFingerprints = [actualFingerprint];
+  const visitedFingerprints = new Set();
+  while (transition === undefined && pendingFingerprints.length > 0) {
+    const fingerprint = pendingFingerprints.pop();
+    if (fingerprint === expectedFingerprint) {
+      return { mode: "reviewed-additive", schema: actual };
+    }
+    if (visitedFingerprints.has(fingerprint)) continue;
+    visitedFingerprints.add(fingerprint);
+    pendingFingerprints.push(...(reviewedCandidatesByLegacy.get(fingerprint) ?? []));
   }
   throw new ReleaseSchemaPreflightError(
     "target-drift",

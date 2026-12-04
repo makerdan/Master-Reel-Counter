@@ -199,7 +199,11 @@ export interface IStorage {
   getPhotoByStorageKey(key: string): Promise<Photo | undefined>;
   getSessionPhotos(sessionId: number): Promise<Photo[]>;
   getSessionPhotosPaginated(sessionId: number, limit: number, offset: number): Promise<{ photos: Photo[]; total: number }>;
-  updatePhoto(id: number, data: Partial<Photo>): Promise<Photo | undefined>;
+  updatePhoto(
+    id: number,
+    data: Partial<Photo>,
+    expectedRelationship?: Pick<Photo, "isDetailShot" | "parentPhotoId" | "linkedPinLabel">,
+  ): Promise<Photo | undefined>;
   /**
    * Deletes a photo and its transitive dependents in a single transaction:
    * 1. Detail shots that referenced this photo as their parent are demoted to
@@ -716,12 +720,35 @@ export class DatabaseStorage implements IStorage {
     return { photos: result, total };
   }
 
-  async updatePhoto(id: number, data: Partial<Photo>): Promise<Photo | undefined> {
-    const [result] = await db.update(photos)
-      .set(data)
-      .where(eq(photos.id, id))
-      .returning();
-    return result;
+  async updatePhoto(
+    id: number,
+    data: Partial<Photo>,
+    expectedRelationship?: Pick<Photo, "isDetailShot" | "parentPhotoId" | "linkedPinLabel">,
+  ): Promise<Photo | undefined> {
+    return db.transaction(async (tx) => {
+      const [current] = await tx.select().from(photos).where(eq(photos.id, id)).for("update");
+      if (!current) return undefined;
+      if (data.intentionalUnassigned === true && expectedRelationship && (
+        current.isDetailShot !== expectedRelationship.isDetailShot
+        || current.parentPhotoId !== expectedRelationship.parentPhotoId
+        || current.linkedPinLabel !== expectedRelationship.linkedPinLabel
+      )) {
+        return undefined;
+      }
+      const linkUpdated = (
+        data.parentPhotoId !== undefined
+        || data.linkedPinLabel !== undefined
+        || data.isDetailShot === false
+      );
+      const update = linkUpdated
+        ? { ...data, intentionalUnassigned: false }
+        : data;
+      const [result] = await tx.update(photos)
+        .set(update)
+        .where(eq(photos.id, id))
+        .returning();
+      return result;
+    });
   }
 
   async getAllPhotosPaginated(limit: number, offset: number): Promise<{
@@ -802,7 +829,11 @@ export class DatabaseStorage implements IStorage {
           userId: restoreUserId,
         }).onConflictDoNothing();
       }
-      await tx.update(photos).set({ isDetailShot: false, parentPhotoId: null }).where(eq(photos.parentPhotoId, id));
+      await tx.update(photos).set({
+        isDetailShot: false,
+        parentPhotoId: null,
+        intentionalUnassigned: false,
+      }).where(eq(photos.parentPhotoId, id));
       const committedPinRows = await tx.select({ entryId: pins.entryId }).from(pins)
         .where(and(eq(pins.photoId, id), sql`${pins.entryId} IS NOT NULL`));
       const pinnedEntryIds = committedPinRows.map(r => r.entryId as number);
@@ -1634,6 +1665,7 @@ export class DatabaseStorage implements IStorage {
         sessionId: newSession.id,
         userId,
         objectStorageKey: newKey,
+        intentionalUnassigned: false,
       }).returning();
       photoIdMap.set(oldPhotoId, newPhoto.id);
     }
@@ -1716,7 +1748,13 @@ export class DatabaseStorage implements IStorage {
       await tx.delete(dismissedDuplicates).where(eq(dismissedDuplicates.sessionId, sessionId));
       await tx.delete(reviewResponses).where(eq(reviewResponses.sessionId, sessionId));
       await tx.delete(activityLogs).where(eq(activityLogs.sessionId, sessionId));
-      await tx.update(photos).set({ pinScale: 1, isDetailShot: false, parentPhotoId: null, linkedPinLabel: null }).where(eq(photos.sessionId, sessionId));
+      await tx.update(photos).set({
+        pinScale: 1,
+        isDetailShot: false,
+        parentPhotoId: null,
+        linkedPinLabel: null,
+        intentionalUnassigned: false,
+      }).where(eq(photos.sessionId, sessionId));
       await tx.update(countingSessions).set({ status: "active" }).where(eq(countingSessions.id, sessionId));
     });
   }

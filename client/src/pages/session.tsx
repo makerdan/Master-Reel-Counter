@@ -302,6 +302,11 @@ function SessionWorkspace({
   const [editSessionOpen, setEditSessionOpen] = useState(false);
   const [teamDialogOpen, setTeamDialogOpen] = useState(false);
   const [navigateToPhotoId, setNavigateToPhotoId] = useState<number | null>(null);
+  const [openLinkPhotoId, setOpenLinkPhotoId] = useState<number | null>(() => {
+    const value = new URLSearchParams(window.location.search).get("linkPhotoId");
+    const parsed = value ? Number(value) : NaN;
+    return Number.isSafeInteger(parsed) && parsed > 0 ? parsed : null;
+  });
   const [navigateAisle, setNavigateAisle] = useState<string>("");
   const [navigateSection, setNavigateSection] = useState<string>("");
   const [navigateToPinId, setNavigateToPinId] = useState<number | null>(null);
@@ -1232,9 +1237,13 @@ function SessionWorkspace({
                   }}
                   onClearUndoHistory={clearHistory}
                   onPushUndo={pushUndo}
-                  scrollToPhotoId={stripScrollToPhotoId}
-                  onScrolled={() => setStripScrollToPhotoId(null)}
+                  scrollToPhotoId={stripScrollToPhotoId ?? openLinkPhotoId}
+                  onScrolled={() => {
+                    setStripScrollToPhotoId(null);
+                    setOpenLinkPhotoId(null);
+                  }}
                   onAddPhoto={() => setMode("photo")}
+                  openLinkPhotoId={openLinkPhotoId}
                 />
               </TabsContent>
 

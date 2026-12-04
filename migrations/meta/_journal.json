@@ -285,6 +285,13 @@
       "when": 1796328000000,
       "tag": "0034_pdf_export_jobs",
       "breakpoints": true
+    },
+    {
+      "idx": 38,
+      "version": "7",
+      "when": 1796414400000,
+      "tag": "0035_intentional_detail_photo_unassigned",
+      "breakpoints": true
     }
   ]
 }

@@ -127,6 +127,7 @@ export const photos = pgTable("photos", {
   parentPhotoId: integer("parent_photo_id"),
   linkReason: text("link_reason"),
   linkedPinLabel: text("linked_pin_label"),
+  intentionalUnassigned: boolean("intentional_unassigned").notNull().default(false),
   pinScale: real("pin_scale").default(1),
   fileSize: integer("file_size"),
   createdAt: timestamp("created_at").defaultNow().notNull(),

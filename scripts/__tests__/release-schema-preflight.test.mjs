@@ -19,6 +19,7 @@ import {
   REVIEWED_ADDITIVE_PUBLICATION_TRANSITION,
   REVIEWED_CLEANUP_RETRY_PUBLICATION_TRANSITION,
   REVIEWED_PDF_JOB_PUBLICATION_TRANSITION,
+  REVIEWED_DETAIL_PHOTO_DISPOSITION_PUBLICATION_TRANSITION,
 } from "../release-schema-preflight.mjs";
 import {
   validateMigrationSet,
@@ -670,22 +671,28 @@ test("release-critical migration SQL executes against an isolated PostgreSQL tar
       await client.connect();
       await client.query(bootstrap.stdout);
       await executeReviewedMigrations(client);
-      const pdfCandidate = await assertReleaseSchema(client);
-      console.log("Large PDF additive candidate", JSON.stringify({
-        fingerprint: releaseSchemaFingerprint(pdfCandidate),
-        columns: pdfCandidate.schemaState.columns.filter(c => c.table_name === "pdf_export_jobs"),
-        indexes: pdfCandidate.schemaState.indexes.filter(i => i.indexname.startsWith("pdf_export_jobs")),
+      const detailPhotoCandidate = await assertReleaseSchema(client);
+      console.log("Detail photo disposition candidate", JSON.stringify({
+        fingerprint: releaseSchemaFingerprint(detailPhotoCandidate),
+        columns: detailPhotoCandidate.schemaState.columns.filter(c =>
+          c.table_name === "photos" && c.column_name === "intentional_unassigned"),
       }));
       await mkdir(resolve(root, ".local/pdf-test-evidence"), { recursive: true });
       await writeFile(resolve(root, ".local/pdf-test-evidence/schema.json"), JSON.stringify({
-        fingerprint: releaseSchemaFingerprint(pdfCandidate),
-        columns: pdfCandidate.schemaState.columns.filter(c => c.table_name === "pdf_export_jobs"),
-        indexes: pdfCandidate.schemaState.indexes.filter(i => i.indexname.startsWith("pdf_export_jobs")),
+        fingerprint: releaseSchemaFingerprint(detailPhotoCandidate),
+        columns: detailPhotoCandidate.schemaState.columns.filter(c =>
+          c.table_name === "photos" && c.column_name === "intentional_unassigned"),
       }, null, 2));
-      // Keep every historical reviewed pair immutable. Exercise the PDF delta
-      // separately below, rather than teaching old fixtures to accept drift.
+      // Keep the PDF candidate immutable and test the new disposition as its
+      // own exact additive transition.
+      await client.query("ALTER TABLE photos DROP COLUMN intentional_unassigned");
+      const pdfCandidate = await readReleaseSchema(client);
+      assert.equal(
+        releaseSchemaFingerprint(pdfCandidate),
+        REVIEWED_PDF_JOB_PUBLICATION_TRANSITION.candidateFingerprint,
+      );
       await client.query("DROP TABLE pdf_export_jobs");
-      const schema = await assertReleaseSchema(client);
+      const schema = await readReleaseSchema(client);
       assert.deepEqual(schema.missingColumns, []);
       assert.deepEqual(schema.missingRoleValues, []);
       assert.deepEqual(
@@ -896,6 +903,26 @@ test("release-critical migration SQL executes against an isolated PostgreSQL tar
       }
       await client.query(await readFile(resolve(root, "migrations/0034_pdf_export_jobs.sql"), "utf8"));
       assert.deepEqual(compareReleaseSchema(pdfCandidate, await readReleaseSchema(client)), []);
+      await client.query(await readFile(resolve(root, "migrations/0035_intentional_detail_photo_unassigned.sql"), "utf8"));
+      const rebuiltDetailPhotoCandidate = await readReleaseSchema(client);
+      assert.deepEqual(compareReleaseSchema(detailPhotoCandidate, rebuiltDetailPhotoCandidate), []);
+      assert.equal(
+        releaseSchemaFingerprint(pdfCandidate),
+        REVIEWED_DETAIL_PHOTO_DISPOSITION_PUBLICATION_TRANSITION.legacyFingerprint,
+      );
+      assert.equal(
+        releaseSchemaFingerprint(rebuiltDetailPhotoCandidate),
+        REVIEWED_DETAIL_PHOTO_DISPOSITION_PUBLICATION_TRANSITION.candidateFingerprint,
+      );
+      for (const publication of [pdfCandidate, schema, legacy, reviewedAdditivePublicationFixture(schema)]) {
+        assert.equal(
+          (await assertPublicationSchema(readOnlySchemaClient(publication), {
+            expectedSchema: rebuiltDetailPhotoCandidate,
+          })).mode,
+          "reviewed-additive",
+          "the new column is accepted only from an exact, reviewed prior schema",
+        );
+      }
     } finally {
       await client.end();
     }

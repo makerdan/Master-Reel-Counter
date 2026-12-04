@@ -1,8 +1,28 @@
-import { test, expect, createEntryViaApi, createSessionViaApi } from "./fixtures";
+import { test, expect, createEntryViaApi, createSessionViaApi, uploadTestPhoto } from "./fixtures";
 import { checkPdfCancelReopen } from "./pdf-cancellation-helpers";
 import { exercisePdfBusyRetry } from "./pdf-capacity-helpers";
 import type { Page } from "@playwright/test";
 import { fulfillNativePdfDownload } from "./pdf-native-download-helpers";
+
+async function createUnassignedDetailPhoto(
+  request: Parameters<typeof createSessionViaApi>[0],
+  sessionId: number,
+  options: { pinLabel?: string } = {},
+) {
+  const parent = await uploadTestPhoto(request, sessionId);
+  const detail = await uploadTestPhoto(request, sessionId);
+  if (options.pinLabel) {
+    const pinResponse = await request.post(`/api/photos/${parent.id}/pins`, {
+      data: { xPercent: 25, yPercent: 35, label: options.pinLabel },
+    });
+    expect(pinResponse.ok(), await pinResponse.text()).toBe(true);
+  }
+  const linkResponse = await request.patch(`/api/photos/${detail.id}`, {
+    data: { parentPhotoId: parent.id, isDetailShot: true },
+  });
+  expect(linkResponse.ok(), await linkResponse.text()).toBe(true);
+  return { parent, detail };
+}
 
 async function openDashboardReset(page: Page, session: { id: number; name: string }, keyboard = false) {
   const trigger = page.getByTestId(`button-session-menu-${session.id}`);
@@ -215,17 +235,103 @@ test.describe("dashboard session actions", () => {
     expect(postCount).toBe(3);
   });
 
-  test("bulk completion updates the selected session", async ({ page, request }) => {
+  test("bulk completion reviews and completes every selected session", async ({ page, request }) => {
     const session = await createSessionViaApi(request, `Dashboard bulk ${Date.now()}`);
+    const secondSession = await createSessionViaApi(request, `Dashboard bulk second ${Date.now()}`);
+    const { detail } = await createUnassignedDetailPhoto(request, session.id);
+    const { detail: secondDetail } = await createUnassignedDetailPhoto(request, secondSession.id);
 
     await page.goto("/");
     await expect(page.getByTestId(`card-session-${session.id}`)).toBeVisible();
+    await expect(page.getByTestId(`card-session-${secondSession.id}`)).toBeVisible();
     await page.getByTestId(`checkbox-select-session-${session.id}`).click();
+    await page.getByTestId(`checkbox-select-session-${secondSession.id}`).click();
     await expect(page.getByTestId("bulk-action-bar")).toBeVisible();
     await page.getByTestId("button-bulk-complete").click();
 
+    await expect(page.getByTestId("dialog-detail-photo-review")).toBeVisible();
+    await expect(page.getByTestId(`detail-photo-review-item-${detail.id}`)).toBeVisible();
+    await expect(page.getByTestId(`detail-photo-review-item-${secondDetail.id}`)).toBeVisible();
+    await page.getByTestId(`button-review-leave-unassigned-${detail.id}`).click();
+    await page.getByTestId(`button-review-leave-unassigned-${secondDetail.id}`).click();
+    await expect(page.getByTestId(`detail-photo-review-item-${detail.id}`)).toHaveCount(0);
+    await expect(page.getByTestId(`detail-photo-review-item-${secondDetail.id}`)).toHaveCount(0);
+    await page.getByTestId("button-confirm-detail-photo-review").click();
     await expect(page.getByTestId(`badge-session-status-${session.id}`)).toHaveText("completed");
+    await expect(page.getByTestId(`badge-session-status-${secondSession.id}`)).toHaveText("completed");
     await expect(page.getByTestId("bulk-action-bar")).toHaveCount(0);
+  });
+
+  test("individual completion honors a saved unassigned photo decision after reload and reopen", async ({ page, request }) => {
+    const session = await createSessionViaApi(request, `Dashboard detail completion ${Date.now()}`);
+    const { detail } = await createUnassignedDetailPhoto(request, session.id);
+
+    await page.goto("/");
+    await page.getByTestId(`button-session-menu-${session.id}`).click();
+    await page.getByTestId(`menu-toggle-status-${session.id}`).click();
+    await expect(page.getByTestId(`detail-photo-review-item-${detail.id}`)).toBeVisible();
+    await page.getByTestId(`button-review-leave-unassigned-${detail.id}`).click();
+    await expect(page.getByTestId(`detail-photo-review-item-${detail.id}`)).toHaveCount(0);
+    await page.getByTestId("button-confirm-detail-photo-review").click();
+    await expect(page.getByTestId(`badge-session-status-${session.id}`)).toHaveText("completed");
+
+    await page.reload();
+    await page.getByTestId(`button-session-menu-${session.id}`).click();
+    await page.getByTestId(`menu-toggle-status-${session.id}`).click();
+    await expect(page.getByTestId(`badge-session-status-${session.id}`)).toHaveText("active");
+    await page.getByTestId(`button-session-menu-${session.id}`).click();
+    await page.getByTestId(`menu-toggle-status-${session.id}`).click();
+    await expect(page.getByTestId("dialog-detail-photo-review")).toHaveCount(0);
+    await expect(page.getByTestId(`badge-session-status-${session.id}`)).toHaveText("completed");
+  });
+
+  test("sessions without unresolved detail photos complete without a review prompt", async ({ page, request }) => {
+    const session = await createSessionViaApi(request, `Dashboard no detail review ${Date.now()}`);
+
+    await page.goto("/");
+    await page.getByTestId(`button-session-menu-${session.id}`).click();
+    await page.getByTestId(`menu-toggle-status-${session.id}`).click();
+
+    await expect(page.getByTestId("dialog-detail-photo-review")).toHaveCount(0);
+    await expect(page.getByTestId(`badge-session-status-${session.id}`)).toHaveText("completed");
+  });
+
+  test("completion remains possible while a linked photo is still unresolved", async ({ page, request }) => {
+    const session = await createSessionViaApi(request, `Dashboard unresolved completion ${Date.now()}`);
+    const { detail } = await createUnassignedDetailPhoto(request, session.id);
+
+    await page.goto("/");
+    await page.getByTestId(`button-session-menu-${session.id}`).click();
+    await page.getByTestId(`menu-toggle-status-${session.id}`).click();
+    await expect(page.getByTestId(`detail-photo-review-item-${detail.id}`)).toBeVisible();
+    await page.getByTestId("button-complete-with-unresolved-detail-photos").click();
+
+    await expect(page.getByTestId("dialog-detail-photo-review")).toHaveCount(0);
+    await expect(page.getByTestId(`badge-session-status-${session.id}`)).toHaveText("completed");
+  });
+
+  test("completion review opens the existing editor to assign a detail photo pin", async ({ page, request }) => {
+    const session = await createSessionViaApi(request, `Dashboard assign detail pin ${Date.now()}`);
+    const { detail } = await createUnassignedDetailPhoto(request, session.id, { pinLabel: "035" });
+
+    await page.goto("/");
+    await page.getByTestId(`button-session-menu-${session.id}`).click();
+    await page.getByTestId(`menu-toggle-status-${session.id}`).click();
+    await expect(page.getByTestId(`detail-photo-review-item-${detail.id}`)).toBeVisible();
+    await page.getByTestId(`button-review-assign-pin-${detail.id}`).click();
+
+    await expect(page).toHaveURL(new RegExp(`/session/${session.id}\\?tab=strip&linkPhotoId=${detail.id}`));
+    await expect(page.getByTestId(`button-strip-confirm-link-${detail.id}`)).toBeVisible();
+    await page.getByTestId(`select-strip-pin-${detail.id}`).selectOption("035");
+    await page.getByTestId(`button-strip-confirm-link-${detail.id}`).click();
+    await expect(page.getByTestId(`badge-link-info-${detail.id}`)).toContainText("Pin P035");
+
+    await page.getByTestId("button-back").click();
+    await expect(page.getByTestId("text-dashboard-title")).toBeVisible();
+    await page.getByTestId(`button-session-menu-${session.id}`).click();
+    await page.getByTestId(`menu-toggle-status-${session.id}`).click();
+    await expect(page.getByTestId("dialog-detail-photo-review")).toHaveCount(0);
+    await expect(page.getByTestId(`badge-session-status-${session.id}`)).toHaveText("completed");
   });
 
   test("inline rename can be cancelled without changing the session", async ({ page, request }) => {

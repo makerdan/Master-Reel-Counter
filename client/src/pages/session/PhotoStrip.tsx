@@ -106,6 +106,7 @@ function PhotoCard({
   onLightbox,
   onClearUndoHistory,
   onPushUndo,
+  openLinkPickerInitially,
 }: {
   photo: Photo;
   sessionId: number;
@@ -117,6 +118,7 @@ function PhotoCard({
   onLightbox: (url: string, label: string) => void;
   onClearUndoHistory?: () => void;
   onPushUndo?: (action: any) => void;
+  openLinkPickerInitially?: boolean;
 }) {
   const { toast } = useToast();
   const [imgNaturalSize, setImgNaturalSize] = useState<{ w: number; h: number } | null>(null);
@@ -167,6 +169,14 @@ function PhotoCard({
   const notesRef = useRef(notes);
   const thumbContainerRef = useRef<HTMLDivElement>(null);
   const [containerSize, setContainerSize] = useState<{ w: number; h: number } | null>(null);
+  const initialLinkEditorOpenedRef = useRef(false);
+
+  useEffect(() => {
+    if (!openLinkPickerInitially || initialLinkEditorOpenedRef.current) return;
+    initialLinkEditorOpenedRef.current = true;
+    setSelectedParentForLink(parentId);
+    setLinkPickerOpen(true);
+  }, [openLinkPickerInitially, parentId]);
 
   useEffect(() => {
     const el = thumbContainerRef.current;
@@ -658,16 +668,30 @@ function PhotoCard({
                 {linkBadgeText}
               </span>
               {canEdit && (
-                <button
-                  className="text-muted-foreground hover:text-destructive transition-colors"
-                  onClick={() => handleUnlink()}
-                  disabled={unlinkMutation.isPending}
-                  title="Unlink from parent"
-                  aria-label="Unlink from parent photo"
-                  data-testid={`button-strip-unlink-${photo.id}`}
-                >
-                  <X className="h-2.5 w-2.5" />
-                </button>
+                <>
+                  <button
+                    className="text-[10px] text-muted-foreground hover:text-primary transition-colors"
+                    onClick={() => {
+                      setSelectedParentForLink(parentId);
+                      setLinkPickerOpen((open) => !open);
+                    }}
+                    title="Edit parent photo or pin"
+                    aria-label="Edit photo link"
+                    data-testid={`button-strip-edit-link-${photo.id}`}
+                  >
+                    Edit link
+                  </button>
+                  <button
+                    className="text-muted-foreground hover:text-destructive transition-colors"
+                    onClick={() => handleUnlink()}
+                    disabled={unlinkMutation.isPending}
+                    title="Unlink from parent"
+                    aria-label="Unlink from parent photo"
+                    data-testid={`button-strip-unlink-${photo.id}`}
+                  >
+                    <X className="h-2.5 w-2.5" />
+                  </button>
+                </>
               )}
             </span>
           )}
@@ -848,7 +872,7 @@ function PhotoCard({
           </div>
         )}
 
-        {linkPickerOpen && canEdit && parentId === null && (
+        {linkPickerOpen && canEdit && (
           <div className="flex flex-col gap-1.5">
             <label className="text-[10px] text-muted-foreground uppercase tracking-wide">Link to parent photo</label>
             <select
@@ -1349,6 +1373,7 @@ export default function PhotoStrip({
   scrollToPhotoId,
   onScrolled,
   onAddPhoto,
+  openLinkPhotoId,
 }: {
   sessionId: number;
   canEdit: boolean;
@@ -1358,6 +1383,7 @@ export default function PhotoStrip({
   scrollToPhotoId?: number | null;
   onScrolled?: () => void;
   onAddPhoto?: () => void;
+  openLinkPhotoId?: number | null;
 }) {
   const [lightbox, setLightbox] = useState<{ photos: LightboxPhoto[]; index: number } | null>(null);
 
@@ -1549,6 +1575,7 @@ export default function PhotoStrip({
                         }}
                         onClearUndoHistory={onClearUndoHistory}
                         onPushUndo={onPushUndo}
+                        openLinkPickerInitially={photo.id === openLinkPhotoId}
                       />
                     ))}
                   </div>

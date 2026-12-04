@@ -11,7 +11,7 @@ const reelIconPath = "/favicon.png";
 import { useQuery } from "@tanstack/react-query";
 import { useLocation } from "wouter";
 import {
-  Cable, Plus, LogOut, MapPin, Clock, Trash2, ChevronRight, Settings, BarChart3,
+  Cable, Plus, LogOut, MapPin, Clock, Trash2, ChevronRight, Settings, BarChart3, Link2,
   Pencil, CheckCircle2, RotateCcw, Users,
   FolderPlus, Folder, MoreVertical, Copy, FolderInput,
   Search, X, ArrowUpDown, ArrowUp, ArrowDown, AlertTriangle,
@@ -42,7 +42,8 @@ import {
 import { ThemeToggle } from "@/components/theme-toggle";
 import HelpMenu from "@/components/HelpMenu";
 import { useAuth } from "@/hooks/use-auth";
-import { queryClient } from "@/lib/queryClient";
+import { apiRequest, queryClient } from "@/lib/queryClient";
+import { useToast } from "@/hooks/use-toast";
 import { useTimezone } from "@/hooks/use-timezone";
 import { formatTimestamp } from "@/lib/timezone";
 import type { Folder as FolderType } from "@shared/schema";
@@ -62,6 +63,16 @@ import { DashboardFolderTree } from "./dashboard/components/DashboardFolderTree"
 import { DashboardSessionCard } from "./dashboard/components/DashboardSessionCard";
 import { PullToRefresh } from "@/components/PullToRefresh";
 import type { SessionWithStats, SharedSessionWithStats, SortField } from "./dashboard/types";
+
+type DetailPhotoReviewItem = {
+  id: number;
+  originalFilename: string | null;
+  parentPhotoId: number;
+  aisle: string | null;
+  section: string | null;
+  sessionId: number;
+  sessionName: string;
+};
 
 export default function Dashboard() {
   const { user, identityId, identityAliases, logout } = useAuth();
@@ -110,6 +121,12 @@ export default function Dashboard() {
   const [permanentDeleteTarget, setPermanentDeleteTarget] = useState<{ id: number; name: string } | null>(null);
   const [resetSessionTarget, setResetSessionTarget] = useState<{ id: number; name: string } | null>(null);
   const [showTrash, setShowTrash] = useState(false);
+  const [completionReview, setCompletionReview] = useState<{
+    sessions: SessionWithStats[];
+    photos: DetailPhotoReviewItem[];
+  } | null>(null);
+  const [savingUnassignedPhotoId, setSavingUnassignedPhotoId] = useState<number | null>(null);
+  const { toast } = useToast();
 
   const [folderConflict, setFolderConflict] = useState<FolderConflict | null>(null);
 
@@ -236,6 +253,85 @@ export default function Dashboard() {
     toggleSessionSelection,
   } = sessionActions;
 
+  const requestCompletion = async (targets: SessionWithStats[]) => {
+    const activeTargets = targets.filter((session) => session.status === "active");
+    if (activeTargets.length === 0) return;
+    try {
+      const reviewResults = await Promise.all(activeTargets.map(async (session) => {
+        const response = await apiRequest(
+          "GET",
+          `/api/sessions/${session.id}/detail-photo-review`,
+        );
+        const photos = await response.json() as Omit<DetailPhotoReviewItem, "sessionId" | "sessionName">[];
+        return photos.map((photo) => ({
+          ...photo,
+          sessionId: session.id,
+          sessionName: session.name,
+        }));
+      }));
+      const unresolvedPhotos = reviewResults.flat();
+      if (unresolvedPhotos.length > 0) {
+        setCompletionReview({ sessions: activeTargets, photos: unresolvedPhotos });
+      } else if (activeTargets.length === 1) {
+        const [session] = activeTargets;
+        toggleStatus.mutate({
+          id: session.id,
+          status: "completed",
+          expectedLastUpdatedAt: session.lastUpdatedAt,
+        });
+      } else {
+        bulkUpdateStatus.mutate({
+          ids: activeTargets.map((session) => session.id),
+          status: "completed",
+        });
+      }
+    } catch {
+      toast({
+        title: "Could not review detail photo links",
+        description: "Session completion was not changed. Please try again.",
+        variant: "destructive",
+      });
+    }
+  };
+
+  const markPhotoIntentionallyUnassigned = async (photoId: number, sessionId: number) => {
+    setSavingUnassignedPhotoId(photoId);
+    try {
+      await apiRequest("PATCH", `/api/photos/${photoId}`, { intentionalUnassigned: true });
+      setCompletionReview((current) => current ? {
+        ...current,
+        photos: current.photos.filter((photo) => photo.id !== photoId || photo.sessionId !== sessionId),
+      } : current);
+    } catch {
+      toast({
+        title: "Could not save this photo decision",
+        description: "The photo is still in the completion review.",
+        variant: "destructive",
+      });
+    } finally {
+      setSavingUnassignedPhotoId(null);
+    }
+  };
+
+  const finishReviewedCompletion = () => {
+    if (!completionReview) return;
+    const { sessions: targets } = completionReview;
+    setCompletionReview(null);
+    if (targets.length === 1) {
+      const [session] = targets;
+      toggleStatus.mutate({
+        id: session.id,
+        status: "completed",
+        expectedLastUpdatedAt: session.lastUpdatedAt,
+      });
+    } else {
+      bulkUpdateStatus.mutate({
+        ids: targets.map((session) => session.id),
+        status: "completed",
+      });
+    }
+  };
+
   const openEditDialog = (session: SessionWithStats, e?: React.MouseEvent) => {
     e?.stopPropagation();
     setEditingSession(session);
@@ -312,11 +408,17 @@ export default function Dashboard() {
         }
       }}
       onCancelInlineRename={() => setInlineRenameId(null)}
-      onToggleStatus={(target) => toggleStatus.mutate({
-        id: target.id,
-        status: target.status === "active" ? "completed" : "active",
-        expectedLastUpdatedAt: target.lastUpdatedAt,
-      })}
+      onToggleStatus={(target) => {
+        if (target.status === "active") {
+          void requestCompletion([target]);
+        } else {
+          toggleStatus.mutate({
+            id: target.id,
+            status: "active",
+            expectedLastUpdatedAt: target.lastUpdatedAt,
+          });
+        }
+      }}
       onRename={openEditDialog}
       onDuplicate={openDuplicateDialog}
       onMove={(target, folderId) => moveSession.mutate({ id: target.id, folderId })}
@@ -1641,6 +1743,94 @@ export default function Dashboard() {
         </AlertDialogContent>
       </AlertDialog>
 
+      <Dialog
+        open={!!completionReview}
+        onOpenChange={(open) => { if (!open) setCompletionReview(null); }}
+      >
+        <DialogContent className="max-h-[85vh] overflow-y-auto sm:max-w-xl" data-testid="dialog-detail-photo-review">
+          <DialogHeader>
+            <DialogTitle>Review detail photo pin links</DialogTitle>
+            <DialogDescription>
+              These linked detail photos have no specific pin. Assign a pin or record that each photo is intentionally unassigned.
+            </DialogDescription>
+          </DialogHeader>
+          <div className="space-y-3">
+            {completionReview?.photos.map((photo) => (
+              <div
+                key={`${photo.sessionId}-${photo.id}`}
+                className="flex flex-col gap-2 rounded-md border p-3 sm:flex-row sm:items-center sm:justify-between"
+                data-testid={`detail-photo-review-item-${photo.id}`}
+              >
+                <div className="min-w-0">
+                  {completionReview.sessions.length > 1 && (
+                    <p className="truncate text-xs font-medium text-muted-foreground">{photo.sessionName}</p>
+                  )}
+                  <p className="truncate text-sm font-medium">
+                    {photo.originalFilename || `Photo #${photo.id}`}
+                  </p>
+                  <p className="text-xs text-muted-foreground">
+                    {photo.aisle || "—"} / {photo.section || "—"} · linked to photo #{photo.parentPhotoId}
+                  </p>
+                </div>
+                <div className="flex shrink-0 gap-2">
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    onClick={() => {
+                      setCompletionReview(null);
+                      setLocation(`/session/${photo.sessionId}?tab=strip&linkPhotoId=${photo.id}`);
+                    }}
+                    data-testid={`button-review-assign-pin-${photo.id}`}
+                  >
+                    <Link2 className="mr-1 h-3.5 w-3.5" />
+                    Assign pin
+                  </Button>
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    disabled={savingUnassignedPhotoId === photo.id}
+                    onClick={() => void markPhotoIntentionallyUnassigned(photo.id, photo.sessionId)}
+                    data-testid={`button-review-leave-unassigned-${photo.id}`}
+                  >
+                    {savingUnassignedPhotoId === photo.id ? "Saving…" : "Leave unassigned"}
+                  </Button>
+                </div>
+              </div>
+            ))}
+            {completionReview?.photos.length === 0 && (
+              <p className="text-sm text-muted-foreground" data-testid="text-detail-photo-review-resolved">
+                All listed photos now have a saved decision.
+              </p>
+            )}
+          </div>
+          <DialogFooter className="flex-col-reverse gap-2 sm:flex-row">
+            <Button
+              variant="ghost"
+              onClick={() => setCompletionReview(null)}
+              data-testid="button-cancel-detail-photo-review"
+            >
+              Cancel
+            </Button>
+            {completionReview?.photos.length ? (
+              <Button
+                variant="outline"
+                onClick={finishReviewedCompletion}
+                data-testid="button-complete-with-unresolved-detail-photos"
+              >
+                Complete anyway
+              </Button>
+            ) : (
+              <Button
+                onClick={finishReviewedCompletion}
+                data-testid="button-confirm-detail-photo-review"
+              >
+                Complete {completionReview?.sessions.length === 1 ? "session" : "sessions"}
+              </Button>
+            )}
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+
       {selectedSessions.size > 0 && (() => {
         const selectedList = (sessions || []).filter((s: any) => selectedSessions.has(s.id));
         const hasActive = selectedList.some((s: any) => s.status === "active");
@@ -1661,7 +1851,10 @@ export default function Dashboard() {
           <Button
             size="sm"
             variant="outline"
-            onClick={() => bulkUpdateStatus.mutate({ ids: Array.from(selectedSessions), status: "completed" })}
+            onClick={() => {
+              const targets = selectedList.filter((session: any) => session.status === "active");
+              void requestCompletion(targets);
+            }}
             disabled={bulkUpdateStatus.isPending}
             data-testid="button-bulk-complete"
             title="Mark as complete"
