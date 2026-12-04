@@ -7,6 +7,7 @@ import type { SessionWithStats } from "../types";
 import { createDashboardExportRetryAction } from "../components/DashboardExportRetryAction";
 import { useAuth } from "@/hooks/use-auth";
 import { usePdfExportLifecycle, type PdfExportAttempt } from "@/hooks/use-pdf-export-lifecycle";
+import { getPdfDownloadGrant, startNativePdfDownload, type PdfDownloadReady } from "@/lib/pdf-native-download";
 
 type ExportSettings = {
   companyName?: string | null;
@@ -16,7 +17,7 @@ type ExportSettings = {
 type PdfProgress = { done: number; total: number };
 type PdfExportLayout = "standard" | "exploded";
 type PdfPollFailure = { kind: "failed"; code: unknown; photoId?: unknown };
-type PdfPollResult = Blob | null | "job_missing" | PdfPollFailure;
+type PdfPollResult = PdfDownloadReady | null | "job_missing" | PdfPollFailure;
 
 export function useDashboardExports(userSettings?: ExportSettings) {
   const { toast } = useToast();
@@ -75,8 +76,10 @@ export function useDashboardExports(userSettings?: ExportSettings) {
     }
   };
 
-  const buildPdfStartUrl = (sessionId: number, quality: "full" | "standard", layout: PdfExportLayout) => {
+  const buildPdfStartUrl = (session: SessionWithStats, quality: "full" | "standard", layout: PdfExportLayout) => {
+    const sessionId = session.id;
     const params = new URLSearchParams();
+    params.set("filename", buildExportFilename(session, "pdf").replace(/\.pdf$/, `${layout === "exploded" ? " (Exploded)" : ""}${quality === "standard" ? " (Standard Quality)" : ""}.pdf`));
     if (userSettings?.companyName) params.set("companyName", userSettings.companyName);
     if (userSettings?.exportFooterText) params.set("footerText", userSettings.exportFooterText);
     params.set("quality", quality);
@@ -91,7 +94,7 @@ export function useDashboardExports(userSettings?: ExportSettings) {
     params.set("quality", quality);
     params.set("jobId", jobId);
     const path = layout === "exploded" ? "pdf/exploded" : "pdf";
-    fetch(`/api/sessions/${sessionId}/export/${path}?${params}`, { credentials: "include", signal }).catch(() => null);
+    return fetch(`/api/sessions/${sessionId}/export/${path}?${params}`, { credentials: "include", signal }).catch(() => null);
   };
 
   const pollPdfJob = async (
@@ -118,18 +121,7 @@ export function useDashboardExports(userSettings?: ExportSettings) {
         };
         if (progress.total > 0) onProgress({ done: progress.done, total: progress.total });
         if (progress.complete) {
-          const download = await fetch(`/api/sessions/${sessionId}/export/pdf/download/${jobId}`, {
-            credentials: "include", signal,
-          });
-          if (!download.ok) {
-            const payload = await download.json().catch(() => null);
-            return {
-              kind: "failed",
-              code: payload?.failure?.code,
-              photoId: payload?.failure?.photoId,
-            };
-          }
-          return await download.blob();
+          return getPdfDownloadGrant(sessionId, jobId, signal);
         }
       } catch {
         return null;
@@ -138,9 +130,10 @@ export function useDashboardExports(userSettings?: ExportSettings) {
     return null;
   };
 
-  const startPdfJob = (sessionId: number, quality: "full" | "standard", layout: PdfExportLayout, attempt: PdfExportAttempt) => {
+  const startPdfJob = (session: SessionWithStats, quality: "full" | "standard", layout: PdfExportLayout, attempt: PdfExportAttempt) => {
+    const sessionId = session.id;
     const epoch = pdfStartEpochRef.current;
-    fetch(buildPdfStartUrl(sessionId, quality, layout), { method: "POST", credentials: "include" })
+    return fetch(buildPdfStartUrl(session, quality, layout), { method: "POST", credentials: "include" })
       .then(async (res) => {
         const data = await res.json().catch(() => null);
         if (epoch !== pdfStartEpochRef.current) return res.ok ? data : null;
@@ -150,7 +143,7 @@ export function useDashboardExports(userSettings?: ExportSettings) {
         }
         return data;
       })
-      .then((data) => {
+      .then(async (data) => {
         if (!data?.jobId) return;
         const jobId = data.jobId;
         if (!pdfLifecycle.track(attempt, sessionId, jobId)) return;
@@ -158,7 +151,8 @@ export function useDashboardExports(userSettings?: ExportSettings) {
           if (quality === "full") fullJobRef.current = jobId;
           else stdJobRef.current = jobId;
         }
-        triggerPdfGeneration(sessionId, quality, jobId, layout, attempt.controller.signal);
+        const triggered = await triggerPdfGeneration(sessionId, quality, jobId, layout, attempt.controller.signal);
+        return triggered?.ok ? jobId as string : null;
       })
       .catch(() => null);
   };
@@ -168,9 +162,7 @@ export function useDashboardExports(userSettings?: ExportSettings) {
     setPdfExportLayout("standard");
     abortPdfFetches();
     setPdfQualityOpen(true);
-    const attempt = pdfLifecycle.begin();
-    startPdfJob(session.id, "full", "standard", attempt);
-    startPdfJob(session.id, "standard", "standard", attempt);
+    pdfLifecycle.begin();
   };
 
   const handleExportExplodedPdf = (session: SessionWithStats) => {
@@ -178,9 +170,7 @@ export function useDashboardExports(userSettings?: ExportSettings) {
     setPdfExportLayout("exploded");
     abortPdfFetches();
     setPdfQualityOpen(true);
-    const attempt = pdfLifecycle.begin();
-    startPdfJob(session.id, "full", "exploded", attempt);
-    startPdfJob(session.id, "standard", "exploded", attempt);
+    pdfLifecycle.begin();
   };
 
   const confirmPdfQualityExport = async () => {
@@ -190,6 +180,19 @@ export function useDashboardExports(userSettings?: ExportSettings) {
     const layout = pdfExportLayout;
     const session = exportSessionTarget;
     localStorage.setItem(PDF_EXPORT_QUALITY_KEY, pdfQualityChoice);
+    if (attempt.started) return;
+    attempt.started = true;
+    setPdfDialogWaiting(true);
+    const startedJobId = await startPdfJob(session, pdfQualityChoice, layout, attempt);
+    if (!pdfLifecycle.isCurrent(attempt)) return;
+    if (!startedJobId) {
+      const code = pdfStartErrorsRef.current[pdfQualityChoice];
+      abortPdfFetches();
+      setPdfQualityOpen(false);
+      toast({ title: "PDF Export Failed", description: getPdfExportFailure(code).message, variant: "destructive",
+        action: createDashboardExportRetryAction(() => layout === "exploded" ? handleExportExplodedPdf(session) : handleExportPdf(session)) });
+      return;
+    }
     const jobId = pdfQualityChoice === "full" ? fullJobRef.current : stdJobRef.current;
     if (!jobId) {
       setPdfDialogWaiting(true);
@@ -219,6 +222,7 @@ export function useDashboardExports(userSettings?: ExportSettings) {
     setPdfDialogWaiting(false);
     setPdfQualityOpen(false);
     setExportSessionTarget(null);
+    if (blob && blob !== "job_missing" && blob.kind === "ready") pdfLifecycle.handoff(attempt, finalJobId);
     abortPdfFetches();
     if (blob === "job_missing") {
       toast({
@@ -231,7 +235,7 @@ export function useDashboardExports(userSettings?: ExportSettings) {
       });
       return;
     }
-    if (blob && !(blob instanceof Blob)) {
+    if (blob && blob.kind === "failed") {
       toast({
         title: "PDF Export Failed",
         description: getPdfExportFailure(blob.code, blob.photoId).message,
@@ -240,7 +244,7 @@ export function useDashboardExports(userSettings?: ExportSettings) {
       });
       return;
     }
-    if (!blob || blob.size < 500) {
+    if (!blob) {
       toast({
         title: "PDF Export Failed",
         description: getPdfExportFailure(undefined).message,
@@ -249,19 +253,15 @@ export function useDashboardExports(userSettings?: ExportSettings) {
       });
       return;
     }
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement("a");
-    a.href = url;
     const baseName = buildExportFilename(session, "pdf").replace(
       /\.pdf$/,
       layout === "exploded" ? " (Exploded).pdf" : ".pdf",
     );
-    a.download = pdfQualityChoice === "standard"
+    const filename = pdfQualityChoice === "standard"
       ? baseName.replace(/\.pdf$/, " (Standard Quality).pdf")
       : baseName;
-    a.click();
-    URL.revokeObjectURL(url);
-    toast({ title: "PDF export complete" });
+    startNativePdfDownload(blob.url, filename);
+    toast({ title: "PDF download started" });
   };
 
   const cancelPdfQualityDialog = () => {

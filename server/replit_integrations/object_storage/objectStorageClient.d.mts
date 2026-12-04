@@ -1,6 +1,13 @@
-import type { File, Storage } from "@google-cloud/storage";
+import type { File, Storage, StorageOptions } from "@google-cloud/storage";
 
 export const objectStorageClient: Storage;
+
+export function createObjectStorageClient(clientOptions?: StorageOptions["clientOptions"]): Storage;
+
+export function createCancellableObjectStorageClient(signal?: AbortSignal, transportOptions?: {
+  timeout?: number;
+  adapter?: (options: any, send: (options: any) => Promise<any>) => Promise<any>;
+}): Promise<Storage>;
 
 export function canonicalPhysicalObjectKey(objectPath: string): string;
 

@@ -275,9 +275,10 @@ function drawDetailCard(
     .text(caption, textX, y + 58, { width: textWidth, height: 48, ellipsis: true });
 }
 
-export function drawExplodedPhotoPage(doc: PDFKit.PDFDocument, input: ExplodedPdfPageInput): void {
+function* explodedPageSteps(doc: PDFKit.PDFDocument, input: ExplodedPdfPageInput): Generator<void> {
   doc.addPage({ size: "LETTER", layout: "landscape", margin: 0 });
   drawPageHeader(doc, input);
+  yield;
   drawParent(doc, input.parent, input.details, input.parentPins);
 
   if (!input.parent) {
@@ -302,9 +303,10 @@ export function drawExplodedPhotoPage(doc: PDFKit.PDFDocument, input: ExplodedPd
     const end = input.detailOffset + input.details.length;
     doc.font("Helvetica-Bold").fontSize(8).fillColor(INK)
       .text(`DETAIL PHOTOGRAPHS  ${start}-${end} OF ${input.totalDetails}`, RIGHT_X, 119, { lineBreak: false });
-    input.details.forEach((detail, index) => {
+    for (const [index, detail] of input.details.entries()) {
+      yield;
       drawDetailCard(doc, detail, index, input.detailOffset + index + 1);
-    });
+    }
   }
 
   const footer = input.footerText?.trim() || `Field inspection record | ${input.sessionName}`;
@@ -317,4 +319,14 @@ export function drawExplodedPhotoPage(doc: PDFKit.PDFDocument, input: ExplodedPd
       align: "right",
       lineBreak: false,
     });
+}
+
+export function drawExplodedPhotoPage(doc: PDFKit.PDFDocument, input: ExplodedPdfPageInput): void {
+  for (const _step of explodedPageSteps(doc, input)) { /* synchronous compatibility API */ }
+}
+
+export async function drawExplodedPhotoPageStreamed(
+  doc: PDFKit.PDFDocument, input: ExplodedPdfPageInput, checkpoint: () => Promise<void>,
+): Promise<void> {
+  for (const _step of explodedPageSteps(doc, input)) await checkpoint();
 }

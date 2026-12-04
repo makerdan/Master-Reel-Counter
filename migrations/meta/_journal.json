@@ -278,6 +278,13 @@
       "when": 1794682744929,
       "tag": "0033_reliable_profile_image_cleanup",
       "breakpoints": true
+    },
+    {
+      "idx": 37,
+      "version": "7",
+      "when": 1796328000000,
+      "tag": "0034_pdf_export_jobs",
+      "breakpoints": true
     }
   ]
 }

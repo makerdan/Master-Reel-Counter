@@ -9,6 +9,8 @@ import {
   integer,
   real,
   doublePrecision,
+  bigint,
+  jsonb,
   timestamp,
   boolean,
   uniqueIndex,
@@ -570,6 +572,28 @@ export const storageCleanupRetries = pgTable("storage_cleanup_retries", {
 ]);
 
 export type StorageCleanupRetry = typeof storageCleanupRetries.$inferSelect;
+
+// Export bytes stay in private object storage, never in this metadata table.
+export const pdfExportJobs = pgTable("pdf_export_jobs", {
+  id: text("id").primaryKey(),
+  userId: text("user_id").notNull(),
+  sessionId: integer("session_id").notNull(),
+  state: text("state").notNull().default("queued"),
+  runner: text("runner"),
+  objectPath: text("object_path"),
+  storedBytes: bigint("stored_bytes", { mode: "number" }).notNull().default(0),
+  reservedBytes: bigint("reserved_bytes", { mode: "number" }).notNull().default(0),
+  payload: jsonb("payload").notNull().default({}),
+  createdAt: timestamp("created_at").notNull().defaultNow(),
+  expiresAt: timestamp("expires_at").notNull(),
+  completedAt: timestamp("completed_at"),
+  cleanupPending: boolean("cleanup_pending").notNull().default(false),
+  cleanupAttemptCount: integer("cleanup_attempt_count").notNull().default(0),
+  cleanupNextAttemptAt: timestamp("cleanup_next_attempt_at").notNull().defaultNow(),
+}, table => [
+  index("pdf_export_jobs_expiry_idx").on(table.expiresAt),
+  index("pdf_export_jobs_owner_idx").on(table.userId),
+]);
 
 export const profileImageRevisions = pgTable("profile_image_revisions", {
   userId: varchar("user_id").notNull().references(() => authUsers.id, { onDelete: "cascade" }),

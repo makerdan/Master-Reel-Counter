@@ -21,9 +21,10 @@ import { createLinkedFootageEntry, readFootagePair, dismissWelcome } from "./foo
 import { inflateSync } from "node:zlib";
 import { checkPdfCancelReopen } from "./pdf-cancellation-helpers";
 import { exercisePdfBusyRetry } from "./pdf-capacity-helpers";
+import { fulfillNativePdfDownload } from "./pdf-native-download-helpers";
 
 for (const exploded of [false, true]) {
-  test(`session PDF capacity busy retry preserves paired qualities (${exploded ? "exploded" : "standard"})`, async ({ page, request }) => {
+  test(`session PDF busy retry generates only the selected quality (${exploded ? "exploded" : "standard"})`, async ({ page, request }) => {
     const session = await createSessionViaApi(request, `PDF busy retry ${Date.now()}`);
     await exercisePdfBusyRetry(page, session.id, false, exploded);
   });
@@ -351,7 +352,7 @@ test.describe("export checks @export", () => {
       });
     });
     await page.route(downloadUrl, async (route) => {
-      await route.fulfill({ status: 200, contentType: "application/pdf", body: "x".repeat(600) });
+      await fulfillNativePdfDownload(page, route);
     });
 
     await page.goto(`/session/${session.id}`);
@@ -365,8 +366,8 @@ test.describe("export checks @export", () => {
     await page.getByTestId("button-pdf-quality-confirm").click();
     const download = await downloadPromise;
     expect(download.suggestedFilename()).toMatch(/Exploded.*\.pdf$/);
-    await expect.poll(() => startCalls.sort()).toEqual(["full", "standard"]);
-    expect(generationCalls).toHaveLength(2);
+    await expect.poll(() => startCalls).toEqual(["standard"]);
+    expect(generationCalls).toHaveLength(1);
     expect(generationCalls.every((url) => new URL(url).pathname.endsWith("/export/pdf/exploded"))).toBe(true);
   });
 
@@ -600,11 +601,7 @@ test.describe("export checks @export", () => {
     });
     await page.route(downloadUrl, async (route) => {
       expect(new URL(route.request().url()).pathname).toContain("session-retry-full-2");
-      await route.fulfill({
-        status: 200,
-        contentType: "application/pdf",
-        body: "x".repeat(600),
-      });
+      await fulfillNativePdfDownload(page, route);
     });
 
     await page.goto(`/session/${session.id}`);
@@ -637,8 +634,8 @@ test.describe("export checks @export", () => {
     await expect(fullQualityButton).toBeVisible();
     await fullQualityButton.click();
     await expect(page.getByTestId("button-pdf-quality-confirm")).toBeVisible();
-    await expect.poll(() => startCounts.full).toBe(2);
-    await expect.poll(() => startCounts.standard).toBe(2);
+    expect(startCounts.full).toBe(1);
+    expect(startCounts.standard).toBe(0);
 
     const downloadPromise = page.waitForEvent("download");
     await page.getByTestId("button-pdf-quality-confirm").click();
@@ -716,11 +713,7 @@ test.describe("export checks @export", () => {
     });
     await page.route(downloadUrl, async (route) => {
       expect(new URL(route.request().url()).pathname).toContain("session-safe-full-3");
-      await route.fulfill({
-        status: 200,
-        contentType: "application/pdf",
-        body: "x".repeat(600),
-      });
+      await fulfillNativePdfDownload(page, route);
     });
 
     await page.goto(`/session/${session.id}`);
@@ -736,7 +729,7 @@ test.describe("export checks @export", () => {
     await expect(page.locator("body")).not.toContainText(sentinel);
     await page.getByRole("button", { name: "Try Again" }).click();
     await expect(page.getByTestId("button-pdf-quality-confirm")).toBeVisible();
-    await expect.poll(() => startCounts.full).toBe(2);
+    expect(startCounts.full).toBe(1);
     await page.getByTestId("button-pdf-quality-confirm").click();
 
     await expect(page.getByText(
@@ -746,7 +739,7 @@ test.describe("export checks @export", () => {
     await expect(page.locator("body")).not.toContainText(sentinel);
     await page.getByRole("button", { name: "Try Again" }).click();
     await expect(page.getByTestId("button-pdf-quality-confirm")).toBeVisible();
-    await expect.poll(() => startCounts.full).toBe(3);
+    expect(startCounts.full).toBe(2);
 
     const downloadPromise = page.waitForEvent("download");
     await page.getByTestId("button-pdf-quality-confirm").click();

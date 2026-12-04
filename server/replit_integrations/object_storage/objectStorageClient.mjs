@@ -3,7 +3,8 @@ import { createHash } from "node:crypto";
 
 const REPLIT_SIDECAR_ENDPOINT = "http://127.0.0.1:1106";
 
-export const objectStorageClient = new Storage({
+export function createObjectStorageClient(clientOptions) {
+  return new Storage({
   credentials: {
     audience: "replit",
     subject_token_type: "access_token",
@@ -19,7 +20,29 @@ export const objectStorageClient = new Storage({
     universe_domain: "googleapis.com",
   },
   projectId: "",
-});
+  clientOptions,
+  });
+}
+
+export const objectStorageClient = createObjectStorageClient();
+
+/** Keep all export auth phases on the same cancellable transport. */
+export async function createCancellableObjectStorageClient(signal, transportOptions = {}) {
+  const storage = createObjectStorageClient({
+    transporterOptions: { timeout: 10_000, ...transportOptions, signal },
+  });
+  const identity = await storage.authClient.getClient();
+  signal?.throwIfAborted();
+  // google-auth-library constructs a separate STS transporter without inheriting
+  // IdentityPoolClient's transport options. This guarded compatibility boundary
+  // is covered by real HTTP credential and token-exchange cancellation tests.
+  if (identity.constructor.name !== "IdentityPoolClient" ||
+      !identity.stsCredential?.transporter || !identity.transporter?.request) {
+    throw new Error("Object-storage auth cancellation contract changed");
+  }
+  identity.stsCredential.transporter = identity.transporter;
+  return storage;
+}
 
 export function canonicalPhysicalObjectKey(objectPath) {
   const normalized = objectPath.startsWith("/") ? objectPath : `/${objectPath}`;

@@ -1,4 +1,5 @@
 import { expect, type Page, type Route } from "@playwright/test";
+import { fulfillNativePdfDownload, guardAgainstPdfBlobs } from "./pdf-native-download-helpers";
 
 export async function checkPdfCancelReopen(page: Page, sessionId: number, surface: "session" | "dashboard") {
   const base = `/api/sessions/${sessionId}/export/pdf`;
@@ -9,6 +10,8 @@ export async function checkPdfCancelReopen(page: Page, sessionId: number, surfac
   const staleStarts: Route[] = [];
   let staleProgress: Route | undefined;
   let downloadEvents = 0;
+  await page.addInitScript(() => localStorage.setItem("pdfExportQuality", "full"));
+  await guardAgainstPdfBlobs(page);
   page.on("download", () => { downloadEvents++; });
   await page.route(`**${base}/**`, async route => {
     const request = route.request();
@@ -29,7 +32,7 @@ export async function checkPdfCancelReopen(page: Page, sessionId: number, surfac
     } else if (end.startsWith("download/")) {
       const jobId = end.split("/").at(-1)!;
       downloaded.push(jobId);
-      await route.fulfill({ contentType: "application/pdf", body: "x".repeat(600) });
+      await fulfillNativePdfDownload(page, route);
     } else await route.fallback();
   });
   await page.route(`**${base}?*`, async route => {
@@ -50,25 +53,26 @@ export async function checkPdfCancelReopen(page: Page, sessionId: number, surfac
     await expect(page.getByTestId(`${prefix}-confirm`)).toBeVisible();
   };
   await open();
-  await expect.poll(() => staleStarts.length).toBe(2);
+  expect(starts).toEqual({ full: 0, standard: 0 });
+  await page.getByTestId(`${prefix}-confirm`).click();
+  await expect.poll(() => staleStarts.length).toBe(1);
   await page.getByTestId(`${prefix}-cancel`).click();
   await open();
-  await expect.poll(() => generated.length).toBe(2);
-  // Deliver the old POST responses after a new pair has already started.
+  expect(generated).toEqual([]);
+  // Deliver the old POST response after a new chooser has opened.
   for (const [index, route] of staleStarts.entries()) {
     await route.fulfill({ json: { jobId: `stale-start-${index}` } });
   }
-  await expect.poll(() => cancelled.filter(id => id.startsWith("stale-start-")).length).toBe(2);
-  expect(generated).toEqual(expect.arrayContaining(["full-2", "standard-2"]));
+  await expect.poll(() => cancelled.filter(id => id.startsWith("stale-start-")).length).toBe(1);
   expect(generated.some(id => id.startsWith("stale-start-"))).toBe(false);
 
   await page.getByTestId(`${prefix}-full`).click();
   await page.getByTestId(`${prefix}-confirm`).click();
   await expect.poll(() => !!staleProgress).toBe(true);
   await page.getByTestId(`${prefix}-cancel`).click();
-  await expect.poll(() => cancelled.includes("full-2") && cancelled.includes("standard-2")).toBe(true);
+  await expect.poll(() => cancelled.includes("full-2")).toBe(true);
   await open();
-  await expect.poll(() => generated.length).toBe(4);
+  expect(generated).toEqual(["full-2"]);
   await staleProgress!.fulfill({ json: { done: 999, total: 999, complete: true } }).catch(() => {});
   // A browser round trip lets any stale continuation execute before asserting.
   await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
@@ -81,5 +85,7 @@ export async function checkPdfCancelReopen(page: Page, sessionId: number, surfac
   await page.getByTestId(`${prefix}-confirm`).click();
   await download;
   expect(downloaded).toEqual(["full-3"]);
-  await expect.poll(() => cancelled.includes("standard-3")).toBe(true);
+  expect(starts.standard).toBe(0);
+  expect(cancelled).not.toContain("full-3");
+  expect(await page.evaluate(() => (window as any).__pdfBlobCalls)).toBe(0);
 }

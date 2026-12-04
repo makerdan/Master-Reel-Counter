@@ -1,6 +1,6 @@
 import express from "express";
 import helmet from "helmet";
-import { registerRoutes } from "./routes";
+import { registerRoutes, abortPdfExportsForShutdown } from "./routes";
 import { serveStatic } from "./static";
 import { createServer } from "http";
 import { taskTracker, type CrashRecord } from "./lib/taskTracker";
@@ -192,6 +192,7 @@ function beginShutdown(exitCode: number, reason: string) {
   if (drainStarted) return; // idempotent — only the first caller drives the drain
   drainStarted = true;
   shuttingDown = true;
+  abortPdfExportsForShutdown();
   log(`${reason} — draining active requests, tasks, and collaboration connections`, "shutdown");
   liveConnections.beginDrain();
 

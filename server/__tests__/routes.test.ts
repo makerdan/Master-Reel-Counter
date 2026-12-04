@@ -23,6 +23,10 @@ import {
 import { committedPinFootagePatch } from "../../shared/committed-pin-footage";
 import { diagnosePhotoStorageTimeouts } from "./photo-storage-timeout-diagnosis.test";
 import { registerPdfCapacityTests } from "./pdf-capacity-cases";
+import "./large-pdf-cases";
+import { pdfOutputStorage } from "../lib/pdfOutput";
+import { pdfJobRepository } from "../lib/pdfJobRepository";
+import { Writable } from "node:stream";
 
 test("photo storage timeout diagnosis with isolated route and internal reads", { timeout: 45000 },
   diagnosePhotoStorageTimeouts);
@@ -3352,6 +3356,28 @@ async function buildProductionPatchRouteContext(
   app.use(express.json());
 
   const userId = `routes-test-${randomUUID()}`;
+  const originalPdfOutputStorage = { ...pdfOutputStorage };
+  const pdfFixtureObjects = new Map<string, Buffer>();
+  const pdfFixtureNames = new Map<string, string>();
+  let pdfFixtureBase = "";
+  Object.assign(pdfOutputStorage, {
+    key: () => `/fixture-bucket/private/pdf-exports/${randomUUID()}.pdf`,
+    open(key: string, filename: string) {
+      const chunks: Buffer[] = [];
+      return new Writable({
+        write(chunk, _enc, callback) { chunks.push(Buffer.from(chunk)); callback(); },
+        final(callback) { pdfFixtureObjects.set(key, Buffer.concat(chunks)); pdfFixtureNames.set(key, filename); callback(); },
+      });
+    },
+    async verify(key: string, bytes: number) { assert.equal(pdfFixtureObjects.get(key)?.length, bytes); },
+    async remove(key: string) { pdfFixtureObjects.delete(key); pdfFixtureNames.delete(key); },
+    async grant(key: string) { return `${pdfFixtureBase}/__fixture-pdf/${encodeURIComponent(key)}`; },
+  });
+  app.get("/__fixture-pdf/:key", (req, res) => {
+    const bytes = pdfFixtureObjects.get(req.params.key);
+    if (!bytes) return res.status(404).end();
+    res.attachment(pdfFixtureNames.get(req.params.key) ?? "fixture.pdf").type("application/pdf").send(bytes);
+  });
   let sessionId = 0;
   let server: http.Server | undefined;
   const testUser = {
@@ -3379,6 +3405,24 @@ async function buildProductionPatchRouteContext(
   let storagePatched = false;
 
   const cleanup = async () => {
+    if (server?.listening && sessionId) {
+      const owned = await pool.query("SELECT id,session_id FROM pdf_export_jobs WHERE user_id=$1", [userId]);
+      for (const row of owned.rows) {
+        await fetch(`${pdfFixtureBase}/api/sessions/${row.session_id}/export/pdf/${row.id}`, {
+          method: "DELETE", headers: { "x-test-identity": userId, "x-replit-e2e": "1" },
+          signal: AbortSignal.timeout(3000),
+        }).catch(() => {});
+      }
+      const deadline = Date.now() + 5000;
+      while (Date.now() < deadline) {
+        const active = await pool.query(`SELECT count(*)::int AS count FROM pdf_export_jobs
+          WHERE user_id=$1 AND state IN ('running','cancelling')`, [userId]);
+        if (!active.rows[0].count) break;
+        await new Promise(resolve => setTimeout(resolve, 10));
+      }
+      await pdfJobRepository.cleanup();
+    }
+    Object.assign(pdfOutputStorage, originalPdfOutputStorage);
     if (server?.listening) await closeHttpServer(server);
     await new Promise<void>((resolve) => setImmediate(resolve));
     while (pendingActivityLogs.size > 0) {
@@ -3479,6 +3523,7 @@ async function buildProductionPatchRouteContext(
       stack.splice(index, 1);
     }
     const baseUrl = await listenOnLoopback(server);
+    pdfFixtureBase = baseUrl;
 
     return {
       baseUrl,
@@ -3592,6 +3637,7 @@ test("PDF job progress and download responses expose only allowlisted failure de
     typeof req.headers["x-test-identity"] === "string" ? req.headers["x-test-identity"] : null,
   );
   t.after(() => context.cleanup());
+  try {
 
   const sessionId = (await storage.getPhoto(context.photoId))!.sessionId;
   const sentinel = "/private/reports/export-secret.pem api_key=PDF_PRIVATE_SENTINEL_7f8c";
@@ -3661,6 +3707,12 @@ test("PDF job progress and download responses expose only allowlisted failure de
       message: "Could not load report photo 987654321. Retry the export; if it still fails, replace or remove that photo before exporting.",
       photoId: 987654321,
     }, layout);
+  }
+  } catch (error) {
+    await fsPromises.mkdir(".local/pdf-test-evidence", { recursive: true });
+    await fsPromises.writeFile(".local/pdf-test-evidence/public-failure-error.txt",
+      error instanceof Error ? error.stack ?? error.message : String(error));
+    throw error;
   }
 });
 

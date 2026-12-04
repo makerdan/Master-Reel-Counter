@@ -1,16 +1,20 @@
 import { getPdfExportFailure, PDF_EXPORT_FAILURE_CODES } from "../../shared/pdf-export-errors";
+import { checkPdfOutputBytes, PDF_MAX_OUTPUT_BYTES } from "./pdfOutput";
 
 // Process-local budgets shared by every PDF entry point. Two slots per account
-// preserve the chooser's speculative Full + Standard pair.
+// bound working output buffers independently of the on-disk output ceiling.
 export const PDF_EXPORT_LIMITS = Object.freeze({
   active: 4,
   accountActive: 2,
   jobs: 64,
   accountJobs: 16,
-  outputBytes: 64 * 1024 * 1024,
+  outputBytes: PDF_MAX_OUTPUT_BYTES,
+  bufferBytes: 64 * 1024 * 1024,
   retainedBytes: 256 * 1024 * 1024,
   accountRetainedBytes: 128 * 1024 * 1024,
-  pendingTtlMs: 15 * 60 * 1000,
+  pendingTtlMs: 6 * 60 * 60 * 1000,
+  queuedTtlMs: 15 * 60 * 1000,
+  // Local metadata cache only. Durable ready files retain their separate 24h TTL.
   completedTtlMs: 2 * 60 * 1000,
 });
 
@@ -26,11 +30,11 @@ type CapacityJob = {
   completedAt?: number;
   buffer?: Buffer;
 };
-type Lease = { owner: string; running: boolean; active: boolean; bytes: number; detached: boolean };
+type Lease = { owner: string; running: boolean; active: boolean; bytes: number; detached: boolean; startedAt?: number };
 type PdfExportLimits = { [K in keyof typeof PDF_EXPORT_LIMITS]: number };
 
 /**
- * Admission reserves the maximum output before work starts. Detaching a running
+ * Admission reserves a bounded output buffer, not the maximum file size. Detaching a running
  * job never frees its reservation early: only the generator's finally can do so.
  * Counts include detached generators, but no account history is retained.
  */
@@ -55,9 +59,9 @@ export class PdfExportJobStore<T extends CapacityJob> extends Map<string, T> {
     }
     if (this.has(id) || this.leases.size >= this.limits.jobs || ownJobs >= this.limits.accountJobs ||
       active >= this.limits.active || ownActive >= this.limits.accountActive ||
-      bytes + this.limits.outputBytes > this.limits.retainedBytes ||
-      ownBytes + this.limits.outputBytes > this.limits.accountRetainedBytes) return false;
-    this.leases.set(job, { owner: job.userId, active: true, running: false, bytes: this.limits.outputBytes, detached: false });
+      bytes + this.limits.bufferBytes > this.limits.retainedBytes ||
+      ownBytes + this.limits.bufferBytes > this.limits.accountRetainedBytes) return false;
+    this.leases.set(job, { owner: job.userId, active: true, running: false, bytes: this.limits.bufferBytes, detached: false });
     super.set(id, job);
     return true;
   }
@@ -69,14 +73,58 @@ export class PdfExportJobStore<T extends CapacityJob> extends Map<string, T> {
 
   begin(job: T): boolean {
     const lease = this.leases.get(job);
-    if (!lease || lease.detached || !lease.active || lease.running) return false;
+    if (!lease || lease.detached || lease.running || job.completedAt !== undefined ||
+      (!lease.active && lease.startedAt !== undefined)) return false;
+    // Hydration only caches durable metadata. Acquire a local buffer only after
+    // the database has awarded this instance the generation claim.
+    if (!lease.active) {
+      let active = 0, ownActive = 0, bytes = 0, ownBytes = 0;
+      for (const current of this.leases.values()) {
+        if (current.active) active++;
+        bytes += current.bytes;
+        if (current.owner === lease.owner) {
+          if (current.active) ownActive++;
+          ownBytes += current.bytes;
+        }
+      }
+      if (active >= this.limits.active || ownActive >= this.limits.accountActive ||
+        bytes + this.limits.bufferBytes > this.limits.retainedBytes ||
+        ownBytes + this.limits.bufferBytes > this.limits.accountRetainedBytes) return false;
+      lease.active = true;
+      lease.bytes = this.limits.bufferBytes;
+    }
     lease.running = true;
+    lease.startedAt = this.now();
     return true;
   }
 
   assertOutput(job: T, totalBytes: number): void {
     const lease = this.leases.get(job);
-    if (!lease || lease.detached || totalBytes > this.limits.outputBytes) throw new PdfExportBusyError();
+    if (!lease || lease.detached) throw new PdfExportBusyError();
+    checkPdfOutputBytes(totalBytes);
+    if (totalBytes > this.limits.outputBytes) throw new PdfExportBusyError();
+  }
+
+  /** Durable metadata hydration does not reserve a second generator slot. */
+  restore(id: string, job: T): boolean {
+    this.expire();
+    if (this.has(id)) return this.get(id) === job;
+    let ownJobs = [...this.leases.values()].filter(lease => lease.owner === job.userId).length;
+    // Cached remote/queued metadata is replaceable: its authoritative copy is
+    // durable. Never evict a local reservation or a running/detached generator.
+    for (const [cachedId, cached] of this) {
+      if (this.leases.size < this.limits.jobs && ownJobs < this.limits.accountJobs) break;
+      const lease = this.leases.get(cached);
+      if (!lease || lease.active || lease.running ||
+        (ownJobs >= this.limits.accountJobs && lease.owner !== job.userId)) continue;
+      if (lease.owner === job.userId) ownJobs--;
+      this.delete(cachedId);
+    }
+    if (this.leases.size >= this.limits.jobs || ownJobs >= this.limits.accountJobs) return false;
+    super.set(id, job);
+    this.leases.set(job, { owner: job.userId, active: false, running: false,
+      bytes: 0, detached: false });
+    return true;
   }
 
   retain(job: T, buffer: Buffer): void {
@@ -123,9 +171,11 @@ export class PdfExportJobStore<T extends CapacityJob> extends Map<string, T> {
   expire(): void {
     const now = this.now();
     for (const [id, job] of this) {
+      const lease = this.leases.get(job);
+      const age = now - (lease?.running ? lease.startedAt ?? job.createdAt : job.createdAt);
       if (job.completedAt !== undefined
         ? now - job.completedAt >= this.limits.completedTtlMs
-        : now - job.createdAt >= this.limits.pendingTtlMs) this.delete(id);
+        : age >= (lease?.running ? this.limits.pendingTtlMs : Math.min(this.limits.pendingTtlMs, this.limits.queuedTtlMs))) this.delete(id);
     }
   }
 }

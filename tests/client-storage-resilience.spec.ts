@@ -1,4 +1,5 @@
 import { test, expect, createSessionViaApi } from "./fixtures";
+import { fulfillNativePdfDownload, guardAgainstPdfBlobs } from "./pdf-native-download-helpers";
 
 test("keeps the authenticated shell and PDF quality controls usable when preference storage throws", async ({
   page,
@@ -7,6 +8,7 @@ test("keeps the authenticated shell and PDF quality controls usable when prefere
 }) => {
   const session = await createSessionViaApi(request, `Storage Resilience ${Date.now()}`);
   cleanupIds.push(session.id);
+  await guardAgainstPdfBlobs(page);
 
   await page.route(
     url => url.pathname === `/api/sessions/${session.id}/export/pdf/start`,
@@ -18,11 +20,7 @@ test("keeps the authenticated shell and PDF quality controls usable when prefere
   );
   await page.route(
     url => url.pathname === `/api/sessions/${session.id}/export/pdf/download/storage-resilience-job`,
-    route => route.fulfill({
-      status: 200,
-      contentType: "application/pdf",
-      body: Buffer.alloc(600, "%"),
-    }),
+    route => fulfillNativePdfDownload(page, route),
   );
   await page.route(
     url => url.pathname === `/api/sessions/${session.id}/export/pdf`,
@@ -65,5 +63,6 @@ test("keeps the authenticated shell and PDF quality controls usable when prefere
   await page.getByTestId("button-pdf-quality-confirm").click();
   const download = await downloadPromise;
   expect(download.suggestedFilename()).toMatch(/\.pdf$/i);
+  expect(await page.evaluate(() => (window as any).__pdfBlobCalls)).toBe(0);
   await expect(page.getByTestId("button-export")).toBeVisible();
 });

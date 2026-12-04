@@ -18,6 +18,7 @@ import {
   REVIEWED_PUBLICATION_TRANSITION,
   REVIEWED_ADDITIVE_PUBLICATION_TRANSITION,
   REVIEWED_CLEANUP_RETRY_PUBLICATION_TRANSITION,
+  REVIEWED_PDF_JOB_PUBLICATION_TRANSITION,
 } from "../release-schema-preflight.mjs";
 import {
   validateMigrationSet,
@@ -669,6 +670,21 @@ test("release-critical migration SQL executes against an isolated PostgreSQL tar
       await client.connect();
       await client.query(bootstrap.stdout);
       await executeReviewedMigrations(client);
+      const pdfCandidate = await assertReleaseSchema(client);
+      console.log("Large PDF additive candidate", JSON.stringify({
+        fingerprint: releaseSchemaFingerprint(pdfCandidate),
+        columns: pdfCandidate.schemaState.columns.filter(c => c.table_name === "pdf_export_jobs"),
+        indexes: pdfCandidate.schemaState.indexes.filter(i => i.indexname.startsWith("pdf_export_jobs")),
+      }));
+      await mkdir(resolve(root, ".local/pdf-test-evidence"), { recursive: true });
+      await writeFile(resolve(root, ".local/pdf-test-evidence/schema.json"), JSON.stringify({
+        fingerprint: releaseSchemaFingerprint(pdfCandidate),
+        columns: pdfCandidate.schemaState.columns.filter(c => c.table_name === "pdf_export_jobs"),
+        indexes: pdfCandidate.schemaState.indexes.filter(i => i.indexname.startsWith("pdf_export_jobs")),
+      }, null, 2));
+      // Keep every historical reviewed pair immutable. Exercise the PDF delta
+      // separately below, rather than teaching old fixtures to accept drift.
+      await client.query("DROP TABLE pdf_export_jobs");
       const schema = await assertReleaseSchema(client);
       assert.deepEqual(schema.missingColumns, []);
       assert.deepEqual(schema.missingRoleValues, []);
@@ -858,6 +874,28 @@ test("release-critical migration SQL executes against an isolated PostgreSQL tar
           );
         }
       }
+      assert.equal(releaseSchemaFingerprint(schema), "475a6fcbb49db6c20a9cf93c9c773934d94cab5eb6dc3cdaa5ba5e80cc28783f");
+      assert.equal(releaseSchemaFingerprint(pdfCandidate), REVIEWED_PDF_JOB_PUBLICATION_TRANSITION.candidateFingerprint);
+      for (const publication of [schema, legacy, reviewedAdditivePublicationFixture(schema), catalogCandidate]) {
+        assert.equal((await assertPublicationSchema(readOnlySchemaClient(publication), { expectedSchema: pdfCandidate })).mode, "reviewed-additive");
+        await assert.rejects(assertPublicationSchema(readOnlySchemaClient(publication), {
+          expectedSchema: pdfCandidate, transition: REVIEWED_PUBLICATION_TRANSITION,
+        }), error => error.classification === "target-drift");
+        for (const mutate of mutations) {
+          const badCandidate = structuredClone(pdfCandidate);
+          mutate(badCandidate);
+          await assert.rejects(assertPublicationSchema(readOnlySchemaClient(publication), {
+            expectedSchema: badCandidate,
+          }), error => error.classification === "target-drift");
+          const badSource = structuredClone(publication);
+          mutate(badSource);
+          await assert.rejects(assertPublicationSchema(readOnlySchemaClient(badSource), {
+            expectedSchema: pdfCandidate,
+          }), error => error.classification === "target-drift");
+        }
+      }
+      await client.query(await readFile(resolve(root, "migrations/0034_pdf_export_jobs.sql"), "utf8"));
+      assert.deepEqual(compareReleaseSchema(pdfCandidate, await readReleaseSchema(client)), []);
     } finally {
       await client.end();
     }

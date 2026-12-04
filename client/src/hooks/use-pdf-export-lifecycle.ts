@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef } from "react";
 
 export type PdfExportAttempt = {
+  started?: boolean;
   controller: AbortController;
   jobs: Map<string, number>;
 };
@@ -43,5 +44,8 @@ export function usePdfExportLifecycle(identity: string | undefined, scope?: stri
       cancel();
     };
   }, [identity, scope, cancel]);
-  return { current, begin, cancel, isCurrent, track };
+  const handoff = (attempt: PdfExportAttempt, jobId: string) => {
+    if (isCurrent(attempt)) attempt.jobs.delete(jobId);
+  };
+  return { current, begin, cancel, isCurrent, track, handoff };
 }

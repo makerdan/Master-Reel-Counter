@@ -66,6 +66,16 @@ export const REVIEWED_PROFILE_CLEANUP_PUBLICATION_TRANSITION = Object.freeze({
   candidateFingerprint: "475a6fcbb49db6c20a9cf93c9c773934d94cab5eb6dc3cdaa5ba5e80cc28783f",
 });
 
+// Add only the durable PDF-job table to the exact prior candidate. Both shapes
+// are reconstructed and compared in an owned disposable PostgreSQL database;
+// this is not a claim about the currently deployed schema.
+// Provenance: docs/validation/large-pdf-export-delivery.md
+export const REVIEWED_PDF_JOB_PUBLICATION_TRANSITION = Object.freeze({
+  schemaName: "public",
+  legacyFingerprint: "475a6fcbb49db6c20a9cf93c9c773934d94cab5eb6dc3cdaa5ba5e80cc28783f",
+  candidateFingerprint: "fe35208d9f888fec8283e0235b8efc13dc829fec78685a2778ea662114c0f329",
+});
+
 export class ReleaseSchemaPreflightError extends Error {
   constructor(classification, message, options = {}) {
     super(`${message} [classification: ${classification}]`, options);
@@ -412,6 +422,7 @@ export async function assertPublicationSchema(
         REVIEWED_ADDITIVE_PUBLICATION_TRANSITION,
         REVIEWED_CLEANUP_RETRY_PUBLICATION_TRANSITION,
         REVIEWED_PROFILE_CLEANUP_PUBLICATION_TRANSITION,
+        REVIEWED_PDF_JOB_PUBLICATION_TRANSITION,
       ]
     : [transition];
   if (
@@ -457,10 +468,20 @@ export async function assertPublicationSchema(
         mode: pair === REVIEWED_ADDITIVE_PUBLICATION_TRANSITION ||
           pair === REVIEWED_CLEANUP_RETRY_PUBLICATION_TRANSITION ||
           pair === REVIEWED_PROFILE_CLEANUP_PUBLICATION_TRANSITION
+          || pair === REVIEWED_PDF_JOB_PUBLICATION_TRANSITION
           ? "reviewed-additive" : "reviewed-legacy",
         schema: actual,
       };
     }
+  }
+  // Compose only the exact, immutable historical pairs with this exact PDF
+  // delta. An explicit single-pair override never gains extra authority.
+  if (transition === undefined &&
+    releaseSchemaFingerprint(expectedSchema) === REVIEWED_PDF_JOB_PUBLICATION_TRANSITION.candidateFingerprint &&
+    transitions.some(pair => pair !== REVIEWED_PDF_JOB_PUBLICATION_TRANSITION &&
+      pair.legacyFingerprint === releaseSchemaFingerprint(actual) &&
+      pair.candidateFingerprint === REVIEWED_PDF_JOB_PUBLICATION_TRANSITION.legacyFingerprint)) {
+    return { mode: "reviewed-additive", schema: actual };
   }
   throw new ReleaseSchemaPreflightError(
     "target-drift",

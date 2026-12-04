@@ -61,7 +61,10 @@ import {
   validateImageContent,
   withImageUploadAdmission,
 } from "./lib/imageUpload";
-import PDFDocument from "pdfkit";
+import { LargePdfDocument as PDFDocument } from "./lib/largePdfDocument";
+import { pdfGenerationOutput } from "./lib/pdfGenerationOutput";
+import { pdfJobRepository, PDF_GENERATION_MS } from "./lib/pdfJobRepository";
+import { pdfOutputStorage, PdfOutputError } from "./lib/pdfOutput";
 import { loadPdfPhoto, PdfPhotoError, readPdfPhoto } from "./lib/pdfPhoto";
 import {
   getPdfExportFailure,
@@ -75,13 +78,12 @@ import { randomUUID, randomBytes, createHash } from "crypto";
 import path from "path";
 import fs from "fs/promises";
 import { createReadStream } from "node:fs";
-import { PassThrough } from "stream";
+import { Writable } from "stream";
 import {
   acquireLabelScanSlot, LabelScanResourceError, prepareLabelScan, readBoundedScanImage, LABEL_SCAN_LIMITS,
 } from "./lib/labelScanResources";
 import ExcelJS from "exceljs";
 import { taskTracker } from "./lib/taskTracker";
-import { streamPdfDownload } from "./lib/pdf-download";
 import {
   DELETE_STALE_UNCOMMITTED_PINS_QUERY,
   STALE_UNCOMMITTED_PINS_QUERY,
@@ -130,7 +132,7 @@ export function resolveLocalUploadPath(
 // Errors are suppressed so logging never disrupts the caller's flow.
 import { insertSessionSchema, insertEntrySchema, insertPinSchema, insertPhotoBodySchema, photos, pins, entries, userSettings, insertFeedbackSchema, insertUserWireCatalogSchema, countingSessions, SESSION_VALIDATION_ERROR_CODE, type InsertSession, type Session } from "@shared/schema";
 import {
-  drawExplodedPhotoPage,
+  drawExplodedPhotoPageStreamed,
   type ExplodedPdfDetail,
   type ExplodedPdfPhoto,
   type ExplodedPdfPin,
@@ -148,12 +150,18 @@ import { replitTextProvider, type ReplitTextProvider } from "./providers/replit-
 import { PdfExportJobStore, PdfExportBusyError } from "./lib/pdfExportCapacity";
 
 export type PdfExportJob = {
+  id?: string;
+  objectPath?: string;
+  generationTimer?: NodeJS.Timeout;
   done: number;
   total: number;
   complete: boolean;
   failure?: PdfExportFailure;
   buffer?: Buffer;
   filename?: string;
+  quality?: "full" | "standard";
+  companyName?: string;
+  footerText?: string;
   createdAt: number;
   completedAt?: number;
   userId: string;
@@ -164,6 +172,52 @@ export type PdfExportJob = {
 };
 
 const pdfJobs = new PdfExportJobStore<PdfExportJob>();
+
+export function abortPdfExportsForShutdown(): void {
+  for (const job of pdfJobs.values()) if (job.running) job.controller?.abort();
+}
+
+function pdfJobOptions(req: any) {
+  return {
+    quality: req.query.quality === "full" ? "full" : "standard",
+    companyName: typeof req.query.companyName === "string" ? req.query.companyName : undefined,
+    footerText: typeof req.query.footerText === "string" ? req.query.footerText : undefined,
+    filename: typeof req.query.filename === "string" && /^[a-zA-Z0-9 ._'()-]{1,236}\.pdf$/.test(req.query.filename)
+      ? req.query.filename : undefined,
+  };
+}
+
+async function loadPdfJob(id: string): Promise<PdfExportJob | undefined> {
+  const row = await pdfJobRepository.get(id);
+  if (!row) {
+    pdfJobs.get(id)?.controller?.abort();
+    pdfJobs.delete(id);
+    return undefined;
+  }
+  let job = pdfJobs.get(id);
+  if (job?.running && row.state === "running") return job;
+  if (!job) {
+    job = { id, userId: row.user_id, sessionId: row.session_id,
+      createdAt: row.created_at.getTime(), complete: false, done: 0, total: 0 };
+    if (!pdfJobs.restore(id, job)) throw new PdfExportBusyError();
+  }
+  // Durable state wins over metadata in any instance's cache.
+  Object.assign(job, row.payload, { id, objectPath: row.object_path ?? undefined,
+    complete: row.state === "ready" || row.state === "failed",
+    completedAt: row.completed_at?.getTime() });
+  if (job.complete && !job.running) pdfJobs.settle(job);
+  return job;
+}
+
+async function beginPdfGeneration(id: string, job: PdfExportJob): Promise<boolean> {
+  const key = pdfOutputStorage.key();
+  if (!await pdfJobRepository.begin(id, key)) return false;
+  job.id = id;
+  job.objectPath = key;
+  if (pdfJobs.begin(job)) return true;
+  await pdfJobRepository.stopped(id, getPdfExportFailure("PDF_EXPORT_INTERRUPTED"), false);
+  return false;
+}
 
 function removePdfJobs<T extends PdfExportJob>(
   jobs: Map<string, T>,
@@ -182,6 +236,7 @@ function removePdfJobs<T extends PdfExportJob>(
 }
 
 function invalidatePdfJobs(sessionId: number, userId?: string): void {
+  void pdfJobRepository.invalidate(sessionId, userId).catch(() => console.error("[pdf] Could not persist invalidation"));
   removePdfJobs(
     pdfJobs,
     (job) => job.sessionId === sessionId && (!userId || job.userId === userId),
@@ -192,6 +247,8 @@ export function invalidatePdfJobsForUser(
   jobs: Map<string, PdfExportJob>,
   userId: string,
 ): number {
+  if (jobs === pdfJobs) void pdfJobRepository.invalidate(undefined, userId)
+    .catch(() => console.error("[pdf] Could not persist account invalidation"));
   return removePdfJobs(jobs, (job) => job.userId === userId);
 }
 
@@ -199,9 +256,10 @@ export type PdfJobDownloadResult =
   | { kind: "not_found" }
   | { kind: "not_ready" }
   | { kind: "failed"; failure: PdfExportFailure }
-  | { kind: "ready"; buffer: Buffer; filename: string };
+  | { kind: "ready"; buffer?: Buffer; objectPath?: string; filename: string };
 
 function safePdfFailureForError(error: unknown): PdfExportFailure {
+  if (error instanceof PdfOutputError) return getPdfExportFailure(error.code);
   if (error instanceof PdfExportBusyError) {
     return getPdfExportFailure(PDF_EXPORT_FAILURE_CODES.PDF_EXPORT_BUSY);
   }
@@ -239,19 +297,25 @@ export async function resolvePdfJobDownload(
   if (job.failure) {
     return { kind: "failed", failure: job.failure };
   }
-  if (!job.buffer) {
+  if (!job.buffer && !job.objectPath) {
     return { kind: "failed", failure: getPdfExportFailure(undefined) };
   }
   return {
     kind: "ready",
     buffer: job.buffer,
+    ...(job.objectPath ? { objectPath: job.objectPath } : {}),
     filename: job.filename || "export.pdf",
   };
 }
 
+let pdfCleanupRunning = false;
 const pdfCleanupTimer = setInterval(() => {
   pdfJobs.expire();
-}, 60 * 1000); // run every minute so completed-job TTL (2 min) is honoured promptly
+  if (pdfCleanupRunning) return;
+  pdfCleanupRunning = true;
+  void pdfJobRepository.cleanup().catch(() => console.error("[pdf] Cleanup pass unavailable"))
+    .finally(() => { pdfCleanupRunning = false; });
+}, 60 * 1000);
 pdfCleanupTimer.unref();
 
 function formatPinLabel(label: string): string {
@@ -3814,6 +3878,16 @@ export async function registerRoutes(
     }
   });
 
+  // Every instance hydrates authorization/progress from durable state.
+  app.use("/api/sessions/:id/export/pdf", async (req: any, res, next) => {
+    try {
+      const candidate = typeof req.query.jobId === "string" ? req.query.jobId
+        : /^\/(?:progress\/|download\/)?([^/]+)$/.exec(req.path)?.[1];
+      if (candidate && /^[a-f0-9-]{36}$/.test(candidate)) await loadPdfJob(candidate);
+      next();
+    } catch { res.status(503).json({ failure: getPdfExportFailure("PDF_EXPORT_STORAGE") }); }
+  });
+
   // POST /api/sessions/:id/export/pdf/exploded/start — create a linked-photo PDF job.
   app.post("/api/sessions/:id/export/pdf/exploded/start", isAuthenticated, resourceRateLimiter, async (req: any, res) => {
     try {
@@ -3822,7 +3896,14 @@ export async function registerRoutes(
       const access = await verifySessionAccess(sessionId, userId, getTesterOwner(req as AuthenticatedRequest));
       if (!access) return res.status(404).json({ message: "Session not found" });
       const jobId = randomUUID();
-      const admitted = pdfJobs.admit(jobId, {
+      if (!await pdfJobRepository.create(jobId, userId, sessionId, {
+        ...pdfJobOptions(req), layout: "exploded",
+      })) {
+        res.setHeader("Retry-After", "5");
+        return res.status(503).json({ failure: getPdfExportFailure("PDF_EXPORT_BUSY") });
+      }
+      const admitted = pdfJobs.restore(jobId, {
+        id: jobId,
         done: 0,
         total: 0,
         complete: false,
@@ -3832,6 +3913,7 @@ export async function registerRoutes(
         layout: "exploded",
       });
       if (!admitted) {
+        await pdfJobRepository.cancel(jobId);
         res.setHeader("Retry-After", "5");
         return res.status(503).json({ failure: getPdfExportFailure(PDF_EXPORT_FAILURE_CODES.PDF_EXPORT_BUSY) });
       }
@@ -3849,7 +3931,14 @@ export async function registerRoutes(
       if (!access) return res.status(404).json({ message: "Session not found" });
       const jobId = randomUUID();
       const sessionId = parseInt(req.params.id);
-      if (!pdfJobs.admit(jobId, { done: 0, total: 0, complete: false, createdAt: Date.now(), userId, sessionId })) {
+      if (!await pdfJobRepository.create(jobId, userId, sessionId, {
+        ...pdfJobOptions(req),
+      })) {
+        res.setHeader("Retry-After", "5");
+        return res.status(503).json({ failure: getPdfExportFailure("PDF_EXPORT_BUSY") });
+      }
+      if (!pdfJobs.restore(jobId, { id: jobId, done: 0, total: 0, complete: false, createdAt: Date.now(), userId, sessionId })) {
+        await pdfJobRepository.cancel(jobId);
         res.setHeader("Retry-After", "5");
         return res.status(503).json({ failure: getPdfExportFailure(PDF_EXPORT_FAILURE_CODES.PDF_EXPORT_BUSY) });
       }
@@ -3872,6 +3961,7 @@ export async function registerRoutes(
       }
       job.controller?.abort();
       job.buffer = undefined;
+      await pdfJobRepository.cancel(req.params.jobId);
       pdfJobs.delete(req.params.jobId);
       res.status(204).end();
     } catch {
@@ -3905,7 +3995,7 @@ export async function registerRoutes(
     });
   });
 
-  // GET /api/sessions/:id/export/pdf/download/:jobId — retrieve completed PDF buffer
+  // Authenticated, renewable access; PDF bytes never pass through a browser Blob.
   app.get("/api/sessions/:id/export/pdf/download/:jobId", isAuthenticated, async (req: any, res) => {
     const userId = resolveUserId(req as AuthenticatedRequest);
     const routeSessionId = parseInt(req.params.id);
@@ -3921,14 +4011,14 @@ export async function registerRoutes(
     }
     if (result.kind === "not_ready") return res.status(202).json({ message: "Not ready" });
     if (result.kind === "failed") return res.status(500).json({ failure: result.failure });
-    const job = pdfJobs.get(req.params.jobId);
-    if (!job || !pdfJobs.holdDownload(job)) return res.status(404).json({ error: "Job not found" });
-    pdfJobs.delete(req.params.jobId);
-    try {
-      await streamPdfDownload(res, result.buffer, result.filename);
-    } finally {
-      pdfJobs.settle(job);
-    }
+    if (!result.objectPath) return res.status(500).json({ failure: getPdfExportFailure("PDF_EXPORT_STORAGE") });
+    let url: string;
+    try { url = await pdfOutputStorage.grant(result.objectPath); }
+    catch { return res.status(503).json({ failure: getPdfExportFailure("PDF_EXPORT_STORAGE") }); }
+    res.setHeader("Cache-Control", "private, no-store");
+    res.setHeader("Referrer-Policy", "no-referrer");
+    if (req.query.access === "1") return res.json({ url });
+    res.redirect(302, url);
   });
 
   app.get("/api/sessions/:id/export/pdf/exploded", isAuthenticated, resourceRateLimiter, async (req: any, res) => {
@@ -3941,15 +4031,16 @@ export async function registerRoutes(
 
     taskTracker.increment();
     let pdfDoc: InstanceType<typeof PDFDocument> | undefined;
-    let pdfOutput: PassThrough | undefined;
+    let pdfOutput: Writable | undefined;
+    let generationOutput: ReturnType<typeof pdfGenerationOutput> | undefined;
     let sessionTaskStarted = false;
     let generationStarted = false;
     let stopWork: (() => void) | undefined;
-    const chunks: Buffer[] = [];
     let controller: AbortController | undefined;
     const checkpoint = async () => {
       await new Promise<void>(resolve => setImmediate(resolve));
       controller?.signal.throwIfAborted();
+      await generationOutput?.checkpoint();
     };
     try {
       const userId = resolveUserId(req as AuthenticatedRequest);
@@ -3958,16 +4049,17 @@ export async function registerRoutes(
         return res.status(404).json({ message: "Session not found" });
       }
       if (pdfJobs.get(jobId) !== job) return res.status(404).json({ error: "Job not found" });
-      if (job.running || job.complete || !pdfJobs.begin(job)) return res.json({ started: true });
+      if (job.running || job.complete || !await beginPdfGeneration(jobId, job)) return res.json({ started: true });
       generationStarted = true;
       job.running = true;
       const jobController = job.controller = new AbortController();
       controller = jobController;
+      job.generationTimer = setTimeout(() => jobController.abort(), PDF_GENERATION_MS);
+      job.generationTimer.unref();
       stopWork = () => {
         pdfDoc?.unpipe();
         pdfDoc?.destroy();
         pdfOutput?.destroy(new Error("PDF export cancelled"));
-        chunks.length = 0;
       };
       jobController.signal.addEventListener("abort", stopWork, { once: true });
 
@@ -4015,8 +4107,9 @@ export async function registerRoutes(
       job.total = totalPages;
       job.done = 0;
 
-      const quality = req.query.quality === "full" ? "full" : "standard";
+      const quality = job.quality ?? (req.query.quality === "full" ? "full" : "standard");
       const loadExplodedPhoto = async (photo: typeof sessionPhotos[number]) => {
+        await checkpoint();
         if (streamError) throw streamError;
         pdfJobs.assertOutput(job, 0);
         return loadPdfPhoto(
@@ -4066,38 +4159,17 @@ export async function registerRoutes(
           dateLabel = startedAt.toISOString().slice(0, 10);
         }
       }
-      const companyName = typeof req.query.companyName === "string" ? req.query.companyName : null;
-      const footerText = typeof req.query.footerText === "string" ? req.query.footerText : null;
+      const companyName = job.companyName ?? null;
+      const footerText = job.footerText ?? null;
       const doc = new PDFDocument({ autoFirstPage: false, size: "LETTER", layout: "landscape", margin: 0 });
       pdfDoc = doc;
-      const output = new PassThrough();
-      pdfOutput = output;
+      const safeName = session.name.replace(/[^a-zA-Z0-9 _-]/g, "").replace(/\s+/g, " ").trim().replace(/ /g, "_") || "session";
+      const filename = job.filename ?? `${safeName}_Exploded_Photo_Report.pdf`;
+      generationOutput = pdfGenerationOutput(doc,
+        job as Required<Pick<PdfExportJob, "id" | "objectPath" | "controller" | "done" | "total">>, filename);
+      pdfOutput = generationOutput.sink;
       let streamError: Error | undefined;
-      doc.on("error", (error) => {
-        streamError = error;
-        output.destroy(error);
-      });
-      output.on("error", (error) => { streamError = error; });
-      let outputBytes = 0;
-      output.on("data", (chunk: Buffer) => {
-        try {
-          pdfJobs.assertOutput(job, outputBytes + chunk.length);
-          outputBytes += chunk.length;
-          chunks.push(chunk);
-        } catch (error) {
-          streamError = error as Error;
-          chunks.length = 0;
-          output.destroy(error as Error);
-          doc.destroy();
-        }
-      });
-      doc.pipe(output);
-      const finished = new Promise<void>((resolve, reject) => {
-        output.once("finish", resolve);
-        output.once("error", reject);
-      });
-      // Cancellation may happen during photo work, before we await completion.
-      void finished.catch(() => {});
+      void generationOutput.finished.catch(error => { streamError = error; });
 
       let pageNumber = 0;
       const drawGroupPages = async (
@@ -4126,7 +4198,7 @@ export async function registerRoutes(
             return { photo: toExplodedPhoto(photo, loaded), pinReference, pin };
           });
           pageNumber += 1;
-          drawExplodedPhotoPage(doc, {
+          await drawExplodedPhotoPageStreamed(doc, {
             sessionName: session.name,
             sessionLocation: session.location,
             companyName,
@@ -4139,14 +4211,14 @@ export async function registerRoutes(
             details,
             detailOffset: offset,
             totalDetails: detailCount,
-          });
+          }, checkpoint);
           job.done = pageNumber;
         }
       };
 
       if (roots.length === 0) {
         pageNumber = 1;
-        drawExplodedPhotoPage(doc, {
+        await drawExplodedPhotoPageStreamed(doc, {
           sessionName: session.name,
           sessionLocation: session.location,
           companyName,
@@ -4159,7 +4231,7 @@ export async function registerRoutes(
           details: [],
           detailOffset: 0,
           totalDetails: 0,
-        });
+        }, checkpoint);
         job.done = 1;
       } else {
         for (const parentPhoto of roots) {
@@ -4169,13 +4241,10 @@ export async function registerRoutes(
       if (streamError) throw streamError;
       await checkpoint();
       doc.end();
-      await finished;
+      await generationOutput.complete();
       controller.signal.throwIfAborted();
       if (pdfJobs.get(jobId) !== job) return;
 
-      const safeName = session.name.replace(/[^a-zA-Z0-9 _-]/g, "").replace(/\s+/g, " ").trim().replace(/ /g, "_") || "session";
-      const filename = `${safeName}_Exploded_Photo_Report.pdf`;
-      pdfJobs.retain(job, Buffer.concat(chunks));
       job.filename = filename;
       job.complete = true;
       job.completedAt = Date.now();
@@ -4185,14 +4254,17 @@ export async function registerRoutes(
       pdfDoc?.destroy();
       pdfOutput?.destroy();
       if (!controller?.signal.aborted && pdfJobs.get(jobId) === job) {
-        console.error("Error generating exploded photo PDF:", error);
+        console.error("[pdf] Exploded generation failed:", safePdfFailureForError(error).code);
         job.failure = safePdfFailureForError(error);
         job.complete = true;
         job.completedAt = Date.now();
       }
     } finally {
       if (stopWork) controller?.signal.removeEventListener("abort", stopWork);
-      chunks.length = 0;
+      clearTimeout(job.generationTimer);
+      await generationOutput?.finished.catch(() => {});
+      if (generationStarted) await pdfJobRepository.stopped(jobId, job.failure ?? getPdfExportFailure("PDF_EXPORT_INTERRUPTED"),
+        controller?.signal.aborted ?? false).catch(() => console.error("[pdf] Could not record stopped generator"));
       if (generationStarted) {
         job.running = false;
         pdfJobs.settle(job);
@@ -4209,10 +4281,10 @@ export async function registerRoutes(
     const jobId = typeof req.query.jobId === "string" ? req.query.jobId : null;
     const job = jobId ? pdfJobs.get(jobId) : null;
     let pdfDoc: InstanceType<typeof PDFDocument> | undefined;
-    let pdfOutput: PassThrough | undefined;
+    let pdfOutput: Writable | undefined;
+    let generationOutput: ReturnType<typeof pdfGenerationOutput> | undefined;
     let stopWork: (() => void) | undefined;
     let sessionTaskStarted = false;
-    const pdfChunks: Buffer[] = [];
     const controller = new AbortController();
     let generation: PdfExportJob | undefined;
     let directJobId: string | undefined;
@@ -4220,6 +4292,7 @@ export async function registerRoutes(
     const checkpoint = async () => {
       await new Promise<void>(resolve => setImmediate(resolve));
       controller.signal.throwIfAborted();
+      await generationOutput?.checkpoint();
     };
     try {
       const userId = resolveUserId(req as AuthenticatedRequest);
@@ -4227,19 +4300,24 @@ export async function registerRoutes(
       if (!access) return res.status(404).json({ message: "Session not found" });
       if (jobId && (!job || job.layout === "exploded" || job.userId !== userId ||
         job.sessionId !== _sid || pdfJobs.get(jobId) !== job)) return res.status(404).json({ error: "Job not found" });
-      if (job && (job.running || job.complete || !pdfJobs.begin(job))) return res.json({ started: true });
+      if (job && (job.running || job.complete || !await beginPdfGeneration(jobId!, job))) return res.json({ started: true });
       if (job) {
         generation = job;
       } else {
         directJobId = randomUUID();
         const directJob: PdfExportJob = {
-          done: 0, total: 0, complete: false, createdAt: Date.now(), userId, sessionId: _sid,
+          id: directJobId, done: 0, total: 0, complete: false, createdAt: Date.now(), userId, sessionId: _sid,
         };
+        if (!await pdfJobRepository.create(directJobId, userId, _sid, { quality: req.query.quality === "full" ? "full" : "standard" })) {
+          res.setHeader("Retry-After", "5");
+          return res.status(503).json({ failure: getPdfExportFailure("PDF_EXPORT_BUSY") });
+        }
         if (!pdfJobs.admit(directJobId, directJob)) {
+          await pdfJobRepository.cancel(directJobId);
           res.setHeader("Retry-After", "5");
           return res.status(503).json({ failure: getPdfExportFailure(PDF_EXPORT_FAILURE_CODES.PDF_EXPORT_BUSY) });
         }
-        if (!pdfJobs.begin(directJob)) {
+        if (!await beginPdfGeneration(directJobId, directJob)) {
           pdfJobs.delete(directJobId);
           directJobId = undefined;
           res.setHeader("Retry-After", "5");
@@ -4250,11 +4328,12 @@ export async function registerRoutes(
       generationStarted = true;
       generation.controller = controller;
       generation.running = true;
+      generation.generationTimer = setTimeout(() => controller.abort(), PDF_GENERATION_MS);
+      generation.generationTimer.unref();
       stopWork = () => {
         pdfDoc?.unpipe();
         pdfDoc?.destroy();
         pdfOutput?.destroy(new Error("PDF export cancelled"));
-        pdfChunks.length = 0;
       };
       controller.signal.addEventListener("abort", stopWork, { once: true });
       taskTracker.startSession(_sid, "pdf");
@@ -4357,36 +4436,16 @@ export async function registerRoutes(
       await checkpoint();
       const doc = new PDFDocument({ size: "LETTER", layout: "landscape", margin: 36 });
       pdfDoc = doc;
-      const filename = buildExportFilename("pdf");
-      const bufferStream = new PassThrough();
-      pdfOutput = bufferStream;
-      // Install error handling before asynchronous photo work can fail.
+      const filename = job?.filename ?? buildExportFilename("pdf");
+      generationOutput = pdfGenerationOutput(doc,
+        generation as Required<Pick<PdfExportJob, "id" | "objectPath" | "controller" | "done" | "total">>, filename);
+      pdfOutput = generationOutput.sink;
       let streamError: Error | undefined;
-      doc.on("error", error => { streamError = error; bufferStream.destroy(error); });
-      bufferStream.on("error", error => { streamError = error; });
-      let outputBytes = 0;
-      bufferStream.on("data", (chunk: Buffer) => {
-        try {
-          pdfJobs.assertOutput(generation!, outputBytes + chunk.length);
-          outputBytes += chunk.length;
-          pdfChunks.push(chunk);
-        } catch (error) {
-          streamError = error as Error;
-          pdfChunks.length = 0;
-          bufferStream.destroy(error as Error);
-          doc.destroy();
-        }
-      });
-      doc.pipe(bufferStream);
-      const finished = new Promise<void>((resolve, reject) => {
-        bufferStream.once("finish", resolve);
-        bufferStream.once("error", reject);
-      });
-      void finished.catch(() => {});
+      void generationOutput.finished.catch(error => { streamError = error; });
 
-      const companyName = typeof req.query.companyName === "string" ? req.query.companyName : null;
-      const footerText = typeof req.query.footerText === "string" ? req.query.footerText : null;
-      const exportQuality = req.query.quality === "full" ? "full" : "standard";
+      const companyName = job ? job.companyName ?? null : typeof req.query.companyName === "string" ? req.query.companyName : null;
+      const footerText = job ? job.footerText ?? null : typeof req.query.footerText === "string" ? req.query.footerText : null;
+      const exportQuality = job?.quality ?? (req.query.quality === "full" ? "full" : "standard");
 
       const userSettingsForPdf = await storage.getUserSettings(userId);
       let logoBuffer: Buffer | null = null;
@@ -4879,6 +4938,7 @@ export async function registerRoutes(
 
       type PhotoLayout = { photo: any; buffer: Buffer; imgW: number; imgH: number; origW: number; origH: number };
       const loadPhoto = async (photo: any): Promise<PhotoLayout> => {
+        await checkpoint();
         if (streamError) throw streamError;
         pdfJobs.assertOutput(generation!, 0);
         return loadPdfPhoto(
@@ -4946,7 +5006,8 @@ export async function registerRoutes(
         ).renderedH;
       };
 
-      const renderPhoto = (pl: PhotoLayout, x: number, y: number, maxW: number, maxH: number, photoEntries?: any[]) => {
+      const renderPhoto = async (pl: PhotoLayout, x: number, y: number, maxW: number, maxH: number, photoEntries?: any[]) => {
+        await checkpoint();
         const captionText = photoCaptionText(pl, photoEntries);
         const layout = fitPhotoWithCaption(
           pl, maxW, maxH, width => measureCaption(captionText, width, "Helvetica", 6), 2,
@@ -4974,7 +5035,8 @@ export async function registerRoutes(
         return { renderedW: w, renderedH: layout.renderedH, imgX };
       };
 
-      const renderCompactPhotoWithEntries = (pl: PhotoLayout, entries: any[], x: number, y: number, maxW: number, maxH: number) => {
+      const renderCompactPhotoWithEntries = async (pl: PhotoLayout, entries: any[], x: number, y: number, maxW: number, maxH: number) => {
+        await checkpoint();
         const imgW = Math.min(maxW * 0.35, 200);
         const captionText = photoCaptionText(pl, entries);
         const layout = fitPhotoWithCaption(
@@ -5326,9 +5388,13 @@ export async function registerRoutes(
         };
         const loadLayouts = async (metas: any[]): Promise<Map<number, PhotoLayout>> => {
           const layoutMap = new Map<number, PhotoLayout>();
-          for (let i = 0; i < metas.length; i += PDF_PHOTO_BATCH_SIZE) {
+          const parentIds = new Set(metas.map(photo => photo.id));
+          // Linked detail images are loaded one at a time when rendered below.
+          // A parent with thousands of detail shots must not retain all images.
+          const primaryMetas = metas.filter(photo => !parentIds.has(photo.parentPhotoId));
+          for (let i = 0; i < primaryMetas.length; i += PDF_PHOTO_BATCH_SIZE) {
             await checkpoint();
-            const batch = metas.slice(i, i + PDF_PHOTO_BATCH_SIZE);
+            const batch = primaryMetas.slice(i, i + PDF_PHOTO_BATCH_SIZE);
             // Settle the entire bounded batch before unwinding generation.
             const settled = await Promise.allSettled(batch.map((p: any) => loadPhoto(p)));
             await checkpoint();
@@ -5370,7 +5436,8 @@ export async function registerRoutes(
           ).renderedH;
         };
 
-        const renderDetailShotColumnList = (pl: PhotoLayout, photoEntries: any[], x: number, y: number, maxW: number, maxH: number) => {
+        const renderDetailShotColumnList = async (pl: PhotoLayout, photoEntries: any[], x: number, y: number, maxW: number, maxH: number) => {
+          await checkpoint();
           const imgW = Math.min(maxW * 0.38, 220);
           const { detailLabel, captionText } = detailShotCaption(pl, photoEntries);
           const detailLabelHeight = (width: number) => detailLabel
@@ -5437,25 +5504,25 @@ export async function registerRoutes(
         // Renders detail shots for a parent using buffers already in `layouts`.
         // Called right after the parent is rendered so all buffers for the unit
         // go out of scope together when the enclosing block exits.
-        const renderDetailShotsWithLayouts = (parentPhotoId: number, layouts: Map<number, PhotoLayout>) => {
+        const renderDetailShotsWithLayouts = async (parentPhotoId: number, _layouts: Map<number, PhotoLayout>) => {
           const detailMinH = 90;
           for (const { photoMeta, entries: photoEntries } of (detailMetaByParent.get(parentPhotoId) || [])) {
-            const dpl = layouts.get(photoMeta.id);
+            const dpl = await loadPhoto(photoMeta);
             if (!dpl) {
               deferFailedEntries(photoEntries);
               continue;
             }
             ensureSpace(Math.max(detailMinH, detailShotBlockHeight(dpl, photoEntries, 200)));
             const availH = Math.min(maxY - currentY, 200);
-            const result = renderDetailShotColumnList(dpl, photoEntries, tableLeft, currentY, pageWidth, availH);
+            const result = await renderDetailShotColumnList(dpl, photoEntries, tableLeft, currentY, pageWidth, availH);
             currentY += result.renderedH + gap;
           }
           for (const photoMeta of (detailMetaWithoutByParent.get(parentPhotoId) || [])) {
-            const dpl = layouts.get(photoMeta.id);
+            const dpl = await loadPhoto(photoMeta);
             if (!dpl) continue;
             ensureSpace(Math.max(detailMinH, detailShotBlockHeight(dpl, [], 200)));
             const availH = Math.min(maxY - currentY, 200);
-            const result = renderDetailShotColumnList(dpl, [], tableLeft, currentY, pageWidth, availH);
+            const result = await renderDetailShotColumnList(dpl, [], tableLeft, currentY, pageWidth, availH);
             currentY += result.renderedH + gap;
           }
         };
@@ -5483,10 +5550,10 @@ export async function registerRoutes(
               photoCaptionBlockHeight(pl, Math.min(pageWidth * 0.35, 200), photoContentMaxH, item.entries),
             ));
             const availH = maxY - currentY;
-            const result = renderCompactPhotoWithEntries(pl, item.entries, tableLeft, currentY, pageWidth, availH);
+            const result = await renderCompactPhotoWithEntries(pl, item.entries, tableLeft, currentY, pageWidth, availH);
             currentY += result.renderedH + gap;
             renderedParentIds.add(item.photoMeta.id);
-            renderDetailShotsWithLayouts(item.photoMeta.id, layouts);
+            await renderDetailShotsWithLayouts(item.photoMeta.id, layouts);
           }
         }
 
@@ -5517,23 +5584,23 @@ export async function registerRoutes(
               const pl = layouts.get(rowPhotos[c].id);
               if (!pl) continue;
               const x = tableLeft + c * (cellW + gap);
-              const result = renderPhoto(pl, x, currentY, cellW, availH);
+              const result = await renderPhoto(pl, x, currentY, cellW, availH);
               if (result.renderedH > maxRowH) maxRowH = result.renderedH;
             }
             currentY += maxRowH + gap;
             for (const photoMeta of rowPhotos) {
               if (layouts.get(photoMeta.id)) {
                 renderedParentIds.add(photoMeta.id);
-                renderDetailShotsWithLayouts(photoMeta.id, layouts);
+                await renderDetailShotsWithLayouts(photoMeta.id, layouts);
               }
             }
             idx += perRow;
           }
         }
 
-        const renderStandardPhotoAt = (item: { pl: PhotoLayout; entries: any[] }, x: number, photoW: number, tblW: number, y: number, availH: number) => {
+        const renderStandardPhotoAt = async (item: { pl: PhotoLayout; entries: any[] }, x: number, photoW: number, tblW: number, y: number, availH: number) => {
           const tblX = x + photoW + gap;
-          const result = renderPhoto(item.pl, x, y, photoW, availH, item.entries);
+          const result = await renderPhoto(item.pl, x, y, photoW, availH, item.entries);
           let tblEndY = y;
           if (item.entries.length > 0) {
             const photoPins = allPinsMap.get(item.pl.photo.id) || [];
@@ -5564,10 +5631,10 @@ export async function registerRoutes(
           const photoW = pageWidth * 0.45;
           const tblW = pageWidth - photoW - gap;
           ensureSpace(Math.max(minPhotoH, photoCaptionBlockHeight(pl, photoW, photoContentMaxH, item.entries)));
-          const r = renderStandardPhotoAt({ pl, entries: item.entries }, tableLeft, photoW, tblW, currentY, maxY - currentY);
+          const r = await renderStandardPhotoAt({ pl, entries: item.entries }, tableLeft, photoW, tblW, currentY, maxY - currentY);
           currentY = r.bottomY + gap;
           renderedParentIds.add(item.photoMeta.id);
-          renderDetailShotsWithLayouts(item.photoMeta.id, layouts);
+          await renderDetailShotsWithLayouts(item.photoMeta.id, layouts);
           // `layouts` goes out of scope → GC can collect the image buffers
         }
 
@@ -5591,10 +5658,10 @@ export async function registerRoutes(
                 ensureSpace(Math.max(minPhotoH, photoCaptionBlockHeight(pl, maxW, photoContentMaxH)));
                 const availH = maxY - currentY;
                 const centeredX = tableLeft + (pageWidth - maxW) / 2;
-                const result = renderPhoto(pl, centeredX, currentY, maxW, availH);
+                const result = await renderPhoto(pl, centeredX, currentY, maxW, availH);
                 currentY += result.renderedH + gap;
                 renderedParentIds.add(photoMeta.id);
-                renderDetailShotsWithLayouts(photoMeta.id, layouts);
+                await renderDetailShotsWithLayouts(photoMeta.id, layouts);
               }
               idx++;
             } else {
@@ -5620,14 +5687,14 @@ export async function registerRoutes(
                 const pl = layouts.get(rowPhotos[c].id);
                 if (!pl) continue;
                 const x = tableLeft + c * (cellW + gap);
-                const result = renderPhoto(pl, x, currentY, cellW, availH);
+                const result = await renderPhoto(pl, x, currentY, cellW, availH);
                 if (result.renderedH > maxRowH) maxRowH = result.renderedH;
               }
               currentY += maxRowH + gap;
               for (const photoMeta of rowPhotos) {
                 if (layouts.get(photoMeta.id)) {
                   renderedParentIds.add(photoMeta.id);
-                  renderDetailShotsWithLayouts(photoMeta.id, layouts);
+                  await renderDetailShotsWithLayouts(photoMeta.id, layouts);
                 }
               }
               idx += photosInRow;
@@ -5648,7 +5715,7 @@ export async function registerRoutes(
             }
             ensureSpace(Math.max(80, photoCaptionBlockHeight(pl, Math.min(pageWidth * 0.35, 200), 180, photoEntries)));
             const availH = Math.min(maxY - currentY, 180);
-            const result = renderCompactPhotoWithEntries(pl, photoEntries, tableLeft, currentY, pageWidth, availH);
+            const result = await renderCompactPhotoWithEntries(pl, photoEntries, tableLeft, currentY, pageWidth, availH);
             currentY += result.renderedH + gap;
           }
         }
@@ -5660,7 +5727,7 @@ export async function registerRoutes(
             if (!pl) continue;
             ensureSpace(Math.max(80, photoCaptionBlockHeight(pl, pageWidth * 0.35, 180)));
             const availH = Math.min(maxY - currentY, 180);
-            const result = renderPhoto(pl, tableLeft, currentY, pageWidth * 0.35, availH);
+            const result = await renderPhoto(pl, tableLeft, currentY, pageWidth * 0.35, availH);
             currentY += result.renderedH + gap;
           }
         }
@@ -6192,27 +6259,28 @@ export async function registerRoutes(
       if (streamError) throw streamError;
       await checkpoint();
       doc.end();
-      await finished;
+      await generationOutput.complete();
       controller.signal.throwIfAborted();
       const activeJobId = jobId ?? directJobId;
       if (!activeJobId || pdfJobs.get(activeJobId) !== generation) return;
 
-      const pdfBuffer = Buffer.concat(pdfChunks);
       logActivity(session.id, userId, (req as AuthenticatedRequest).user?.claims?.username, "exported_pdf", "session", session.id);
       if (job) {
-        pdfJobs.retain(job, pdfBuffer);
         job.filename = filename;
         job.complete = true;
         job.completedAt = Date.now();
       } else {
-        await streamPdfDownload(res, pdfBuffer, filename);
+        generation!.complete = true;
+        res.setHeader("Cache-Control", "private, no-store");
+        res.setHeader("Referrer-Policy", "no-referrer");
+        res.redirect(302, await pdfOutputStorage.grant(generation!.objectPath!));
       }
     } catch (error) {
       pdfDoc?.unpipe();
       pdfDoc?.destroy();
       pdfOutput?.destroy();
       if (controller.signal.aborted) return;
-      console.error("Error generating PDF:", error);
+      console.error("[pdf] Generation failed:", safePdfFailureForError(error).code);
       if (job && job.controller === controller && pdfJobs.get(jobId!) === job) {
         job.failure = safePdfFailureForError(error);
         job.complete = true;
@@ -6222,7 +6290,11 @@ export async function registerRoutes(
       }
     } finally {
       if (stopWork) controller.signal.removeEventListener("abort", stopWork);
-      pdfChunks.length = 0;
+      clearTimeout(generation?.generationTimer);
+      await generationOutput?.finished.catch(() => {});
+      if (generationStarted && generation?.id) await pdfJobRepository.stopped(generation.id,
+        generation.failure ?? getPdfExportFailure("PDF_EXPORT_INTERRUPTED"), controller.signal.aborted)
+        .catch(() => console.error("[pdf] Could not record stopped generator"));
       if (generationStarted && generation) {
         generation.running = false;
         pdfJobs.settle(generation);
@@ -8622,7 +8694,7 @@ Master Reel Counter helps users photograph pallet sections in warehouses, annota
   // Admin endpoint: current PDF export job stats (owner-only).
   // Returns active/completed job counts, total buffer memory, oldest job age,
   // and the individual job list so operators can cancel stuck jobs.
-  app.get("/api/admin/pdf-jobs", isAuthenticated, (req: any, res) => {
+  app.get("/api/admin/pdf-jobs", isAuthenticated, async (req: any, res) => {
     if (!isOwnerIdentity((req as AuthenticatedRequest).user)) {
       return res.status(403).json({ message: "Forbidden" });
     }
@@ -8632,14 +8704,14 @@ Master Reel Counter helps users photograph pallet sections in warehouses, annota
     let totalBufferBytes = 0;
     let oldestJobAgeMs: number | null = null;
     const jobs: Array<{ id: string; createdAt: number; complete: boolean; completedAt?: number }> = [];
-    for (const [id, job] of pdfJobs.entries()) {
+    for (const row of await pdfJobRepository.metadataForAdmin()) {
+      const id = row.id;
+      const job = { createdAt: row.created_at.getTime(), completedAt: row.completed_at?.getTime(),
+        complete: !["queued","running","cancelling"].includes(row.state) };
       if (job.complete) {
         completedCount++;
       } else {
         activeCount++;
-      }
-      if (job.buffer) {
-        totalBufferBytes += job.buffer.length;
       }
       const ageMs = now - job.createdAt;
       if (oldestJobAgeMs === null || ageMs > oldestJobAgeMs) {
@@ -8651,16 +8723,16 @@ Master Reel Counter helps users photograph pallet sections in warehouses, annota
   });
 
   // Admin endpoint: force-remove a single PDF export job (owner-only).
-  // Removes the job from the in-memory map regardless of its current state,
-  // freeing any buffer memory immediately without requiring a server restart.
-  app.delete("/api/admin/pdf-jobs/:jobId", isAuthenticated, (req: any, res) => {
+  // Persist cancellation; running capacity remains held until the writer stops.
+  app.delete("/api/admin/pdf-jobs/:jobId", isAuthenticated, async (req: any, res) => {
     if (!isOwnerIdentity((req as AuthenticatedRequest).user)) {
       return res.status(403).json({ message: "Forbidden" });
     }
     const { jobId } = req.params;
-    if (!pdfJobs.has(jobId)) {
+    if (!await pdfJobRepository.cancel(jobId)) {
       return res.status(404).json({ message: "Job not found" });
     }
+    pdfJobs.get(jobId)?.controller?.abort();
     pdfJobs.delete(jobId);
     res.json({ ok: true, jobId });
   });

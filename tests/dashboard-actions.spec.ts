@@ -2,6 +2,7 @@ import { test, expect, createEntryViaApi, createSessionViaApi } from "./fixtures
 import { checkPdfCancelReopen } from "./pdf-cancellation-helpers";
 import { exercisePdfBusyRetry } from "./pdf-capacity-helpers";
 import type { Page } from "@playwright/test";
+import { fulfillNativePdfDownload } from "./pdf-native-download-helpers";
 
 async function openDashboardReset(page: Page, session: { id: number; name: string }, keyboard = false) {
   const trigger = page.getByTestId(`button-session-menu-${session.id}`);
@@ -133,7 +134,7 @@ test("Dashboard reset repeated cancel and reopen keeps both session menus usable
 });
 
 for (const exploded of [false, true]) {
-  test(`Dashboard PDF capacity busy retry preserves paired qualities (${exploded ? "exploded" : "standard"})`, async ({ page, request }) => {
+  test(`Dashboard PDF busy retry generates only the selected quality (${exploded ? "exploded" : "standard"})`, async ({ page, request }) => {
     const session = await createSessionViaApi(request, `Dashboard PDF busy retry ${Date.now()}`);
     await exercisePdfBusyRetry(page, session.id, true, exploded);
   });
@@ -318,7 +319,7 @@ test.describe("dashboard session actions", () => {
       });
     });
     await page.route(downloadUrl, async (route) => {
-      await route.fulfill({ status: 200, contentType: "application/pdf", body: "x".repeat(600) });
+      await fulfillNativePdfDownload(page, route);
     });
 
     await page.goto("/");
@@ -331,8 +332,8 @@ test.describe("dashboard session actions", () => {
     await page.getByTestId("button-dashboard-pdf-quality-standard").click();
     await page.getByTestId("button-dashboard-pdf-quality-confirm").click();
     expect((await downloadPromise).suggestedFilename()).toMatch(/Exploded.*\.pdf$/);
-    await expect.poll(() => startCalls.sort()).toEqual(["full", "standard"]);
-    expect(generationCalls).toHaveLength(2);
+    await expect.poll(() => startCalls).toEqual(["standard"]);
+    expect(generationCalls).toHaveLength(1);
     expect(generationCalls.every((url) => new URL(url).pathname.endsWith("/export/pdf/exploded"))).toBe(true);
   });
 
@@ -397,11 +398,7 @@ test.describe("dashboard session actions", () => {
     });
     await page.route(downloadUrl, async (route) => {
       expect(new URL(route.request().url()).pathname).toContain("dashboard-safe-full-3");
-      await route.fulfill({
-        status: 200,
-        contentType: "application/pdf",
-        body: "x".repeat(600),
-      });
+      await fulfillNativePdfDownload(page, route);
     });
 
     await page.goto("/");
@@ -418,7 +415,7 @@ test.describe("dashboard session actions", () => {
     await expect(page.locator("body")).not.toContainText(sentinel);
     await page.getByRole("button", { name: "Try Again" }).click();
     await expect(page.getByTestId("button-dashboard-pdf-quality-confirm")).toBeVisible();
-    await expect.poll(() => startCounts.full).toBe(2);
+    expect(startCounts.full).toBe(1);
     await page.getByTestId("button-dashboard-pdf-quality-confirm").click();
 
     await expect(page.getByText(
@@ -428,7 +425,7 @@ test.describe("dashboard session actions", () => {
     await expect(page.locator("body")).not.toContainText(sentinel);
     await page.getByRole("button", { name: "Try Again" }).click();
     await expect(page.getByTestId("button-dashboard-pdf-quality-confirm")).toBeVisible();
-    await expect.poll(() => startCounts.full).toBe(3);
+    expect(startCounts.full).toBe(2);
 
     const downloadPromise = page.waitForEvent("download");
     await page.getByTestId("button-dashboard-pdf-quality-confirm").click();
@@ -477,11 +474,7 @@ test.describe("dashboard session actions", () => {
     });
     await page.route(downloadUrl, async (route) => {
       expect(new URL(route.request().url()).pathname).toContain("dashboard-full-job-2");
-      await route.fulfill({
-        status: 200,
-        contentType: "application/pdf",
-        body: "x".repeat(600),
-      });
+      await fulfillNativePdfDownload(page, route);
     });
 
     await page.goto("/");
@@ -497,11 +490,11 @@ test.describe("dashboard session actions", () => {
     )).toBeVisible();
     await page.getByRole("button", { name: "Try Again" }).click();
     await expect(page.getByTestId("button-dashboard-pdf-quality-confirm")).toBeVisible();
-    await expect.poll(() => startCounts.full).toBe(2);
-    await expect.poll(() => startCounts.standard).toBe(2);
+    expect(startCounts.full).toBe(1);
+    expect(startCounts.standard).toBe(0);
 
     await page.getByTestId("button-dashboard-pdf-quality-confirm").click();
-    await expect(page.getByText("PDF export complete", { exact: true })).toBeVisible();
+    await expect(page.getByText("PDF download started", { exact: true })).toBeVisible();
   });
 
   test("retrying an interrupted session-page PDF export starts a fresh export", async ({
@@ -546,11 +539,7 @@ test.describe("dashboard session actions", () => {
     });
     await page.route(downloadUrl, async (route) => {
       expect(new URL(route.request().url()).pathname).toContain("session-full-job-2");
-      await route.fulfill({
-        status: 200,
-        contentType: "application/pdf",
-        body: "x".repeat(600),
-      });
+      await fulfillNativePdfDownload(page, route);
     });
 
     await page.goto(`/session/${session.id}`);
@@ -567,8 +556,8 @@ test.describe("dashboard session actions", () => {
     await page.getByRole("button", { name: "Try Again" }).click();
     await expect(page.getByTestId("button-pdf-quality-full")).toBeVisible();
     await expect(page.getByTestId("button-pdf-quality-confirm")).toBeVisible();
-    await expect.poll(() => startCounts.full).toBe(2);
-    await expect.poll(() => startCounts.standard).toBe(2);
+    expect(startCounts.full).toBe(1);
+    expect(startCounts.standard).toBe(0);
 
     const downloadPromise = page.waitForEvent("download");
     await page.getByTestId("button-pdf-quality-confirm").click();

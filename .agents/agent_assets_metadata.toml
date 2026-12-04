@@ -126,3 +126,17 @@ mtime_ms = 1795973327973
 storage_uri = "gcs://replit-rams-assets-janeway/rams/assets/repl:49cb79aa-e0b4-43e3-9725-318db9cca44f/7a0b9495-7f9c-4576-a21a-ccc1fdc7fe70/a42c1ea4-2dd6-4ead-be7f-20cb2c938987"
 storage_version_token = "1795973348735984"
 content_type = "application/octet-stream"
+
+[[outputs]]
+id = "SFVtJfLhjscWxQ5QBW3XN"
+uri = "file://docs/superpowers/specs/2026-12-03-large-full-quality-pdf-design.md"
+type = "text"
+title = "20 GB Full Quality PDF design"
+description = "Written specification for review before implementation; no PDF behavior or hosting changes yet."
+logical_id = "b590cf4d-9c63-4b06-bff0-76c760fec3b3"
+content_hash = "sha256:222d8b5935c0dca92ffb4c1d3c933c2ec85b7d8274bd7773d0e7cc787b10f830"
+size = 13809
+mtime_ms = 1796330517917
+storage_uri = "gcs://replit-rams-assets-janeway/rams/assets/repl:49cb79aa-e0b4-43e3-9725-318db9cca44f/b590cf4d-9c63-4b06-bff0-76c760fec3b3/4597e9c8-d25e-4069-80a9-763cda469d24"
+storage_version_token = "1796331002832655"
+content_type = "text/markdown"
