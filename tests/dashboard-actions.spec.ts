@@ -1,6 +1,136 @@
-import { test, expect, createSessionViaApi } from "./fixtures";
+import { test, expect, createEntryViaApi, createSessionViaApi } from "./fixtures";
 import { checkPdfCancelReopen } from "./pdf-cancellation-helpers";
 import { exercisePdfBusyRetry } from "./pdf-capacity-helpers";
+import type { Page } from "@playwright/test";
+
+async function openDashboardReset(page: Page, session: { id: number; name: string }, keyboard = false) {
+  const trigger = page.getByTestId(`button-session-menu-${session.id}`);
+  if (keyboard) {
+    await trigger.focus();
+    await trigger.press("Enter");
+    await page.keyboard.press("End");
+    await expect(page.getByTestId(`menu-delete-session-${session.id}`)).toBeFocused();
+    await page.keyboard.press("ArrowUp");
+    await expect(page.getByTestId(`menu-reset-session-${session.id}`)).toBeFocused();
+    await page.keyboard.press("Enter");
+  } else {
+    await trigger.click();
+    await page.getByTestId(`menu-reset-session-${session.id}`).click();
+  }
+  await expect(page.getByRole("alertdialog")).toHaveCount(1);
+  await expect(page.getByRole("heading", {
+    name: `Reset "${session.name}" to photos only?`, exact: true,
+  })).toBeVisible();
+  if (!keyboard) return;
+  await expect(page.getByTestId("button-cancel-reset-session")).toBeFocused();
+  await page.keyboard.press("Tab");
+  await expect(page.getByTestId("button-confirm-reset-session")).toBeFocused();
+  await page.keyboard.press("Shift+Tab");
+  await expect(page.getByTestId("button-cancel-reset-session")).toBeFocused();
+}
+
+async function expectDashboardResetReleased(page: Page, sessionId: number, documentOrigin: number) {
+  await expect(page.getByRole("alertdialog")).toHaveCount(0);
+  // Observe lock cleanup without altering body styles or forcing pointer input.
+  await expect.poll(() => page.evaluate(() => ({
+    bodyPointerEvents: getComputedStyle(document.body).pointerEvents,
+    closedOverlays: document.querySelectorAll('.fixed.inset-0[data-state="closed"]').length,
+    menus: document.querySelectorAll('[role="menu"]').length,
+  })), "closed reset must release the dropdown/dialog modal locks").toEqual({
+    bodyPointerEvents: "auto", closedOverlays: 0, menus: 0,
+  });
+  await page.keyboard.press("Tab");
+  await expect.poll(() => page.evaluate(() =>
+    document.activeElement !== document.body && document.activeElement !== document.documentElement,
+  )).toBe(true);
+  await page.getByTestId(`card-session-${sessionId}`).click();
+  await expect(page).toHaveURL(`/session/${sessionId}`);
+  expect(await page.evaluate(() => performance.timeOrigin)).toBe(documentOrigin);
+  await page.getByTestId("button-back").click();
+  await expect(page.getByTestId("text-dashboard-title")).toBeVisible();
+  expect(await page.evaluate(() => performance.timeOrigin)).toBe(documentOrigin);
+}
+
+for (const exit of ["success", "cancel", "escape", "failure"] as const) {
+  test(`Dashboard reset releases input after ${exit}`, async ({ page, request }, testInfo) => {
+    const session = await createSessionViaApi(request, `Dashboard reset ${exit} ${Date.now()}`);
+    const other = await createSessionViaApi(request, `Dashboard reset other ${Date.now()}`);
+    // Exercise a meaningful reset, not the separate unchanged-list invalidation path.
+    if (exit === "success") await createEntryViaApi(request, session.id);
+    const resetRequests: string[] = [];
+    page.on("request", (req) => {
+      if (req.method() === "POST" && /\/api\/sessions\/\d+\/reset-to-photos$/.test(new URL(req.url()).pathname)) {
+        resetRequests.push(new URL(req.url()).pathname);
+      }
+    });
+    if (exit === "failure") {
+      await page.route(`**/api/sessions/${session.id}/reset-to-photos`, (route) => route.fulfill({
+        status: 503, contentType: "application/json",
+        body: JSON.stringify({ message: "Controlled disposable reset failure" }),
+      }));
+    }
+
+    await page.goto("/");
+    const documentOrigin = await page.evaluate(() => performance.timeOrigin);
+    await openDashboardReset(page, session, exit === "escape");
+    if (exit === "escape") {
+      await page.keyboard.press("Escape");
+    } else if (exit === "cancel") {
+      await page.getByTestId("button-cancel-reset-session").click();
+    } else {
+      const response = page.waitForResponse((res) =>
+        new URL(res.url()).pathname === `/api/sessions/${session.id}/reset-to-photos`
+        && res.request().method() === "POST");
+      await page.getByTestId("button-confirm-reset-session").click();
+      expect((await response).status()).toBe(exit === "failure" ? 503 : 200);
+      await expect(page.getByText(
+        exit === "failure" ? "Failed to reset session" : "Session reset to photos only",
+        { exact: true },
+      )).toBeVisible();
+    }
+    try {
+      await expectDashboardResetReleased(page, other.id, documentOrigin);
+      await expectDashboardResetReleased(page, session.id, documentOrigin);
+      expect(resetRequests).toEqual(exit === "cancel" || exit === "escape"
+        ? [] : [`/api/sessions/${session.id}/reset-to-photos`]);
+    } finally {
+      // Identity-free diagnostics also establish the old transition's residual lock.
+      await testInfo.attach("reset-modal-lifecycle", {
+        contentType: "application/json",
+        body: JSON.stringify(await page.evaluate(() => ({
+          bodyPointerEvents: getComputedStyle(document.body).pointerEvents,
+          inlinePointerEvents: document.body.style.pointerEvents,
+          dialogs: document.querySelectorAll('[role="alertdialog"]').length,
+          menus: document.querySelectorAll('[role="menu"]').length,
+          closedOverlays: document.querySelectorAll('.fixed.inset-0[data-state="closed"]').length,
+          focusedTag: document.activeElement?.tagName,
+        }))),
+      });
+    }
+  });
+}
+
+test("Dashboard reset repeated cancel and reopen keeps both session menus usable", async ({ page, request }) => {
+  const sessions = [
+    await createSessionViaApi(request, `Dashboard reset repeat A ${Date.now()}`),
+    await createSessionViaApi(request, `Dashboard reset repeat B ${Date.now()}`),
+  ];
+  let resetRequests = 0;
+  page.on("request", (req) => {
+    if (req.method() === "POST" && /\/reset-to-photos$/.test(new URL(req.url()).pathname)) resetRequests++;
+  });
+  await page.goto("/");
+  const documentOrigin = await page.evaluate(() => performance.timeOrigin);
+  for (const keyboard of [false, true, false]) {
+    for (const session of sessions) {
+      await openDashboardReset(page, session, keyboard);
+      if (keyboard) await page.keyboard.press("Escape");
+      else await page.getByTestId("button-cancel-reset-session").click();
+      await expectDashboardResetReleased(page, sessions.find((s) => s.id !== session.id)!.id, documentOrigin);
+    }
+  }
+  expect(resetRequests).toBe(0);
+});
 
 for (const exploded of [false, true]) {
   test(`Dashboard PDF capacity busy retry preserves paired qualities (${exploded ? "exploded" : "standard"})`, async ({ page, request }) => {

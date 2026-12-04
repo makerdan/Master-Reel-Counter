@@ -1,4 +1,17 @@
 {
   "schemaVersion": 1,
-  "records": []
+  "records": [
+    {
+      "id": "mobile-photo-queue-settings-restore-timeout",
+      "suite": "tests/mobile-photo-upload.spec.ts",
+      "test": "converts, uploads, registers once, and clears the durable queue",
+      "signature": "Error: apiRequestContext.patch: Test timeout of 30000ms exceeded.",
+      "status": "intermittent",
+      "owner": "Application maintainers",
+      "observedOn": "2026-12-03",
+      "reviewBy": "2027-01-02",
+      "verifiedOn": "2026-12-03",
+      "note": "Non-ignored watch only. One failure in complete bound run 544ef95d-9aea-4d63-a31f-c0a6e01e6364 while restoring /api/settings; exact supported isolated retry 82c8bf0a-7ee7-4294-8cc0-324b00bc8d62 executed and passed. Test file, suite, mobile upload/settings sources and dependencies were untouched. Classified under the Single intermittent failure rule, not as pre-existing provenance and not an ignored baseline. See docs/validation/dashboard-reset-click-lock-handoff.md."
+    }
+  ]
 }

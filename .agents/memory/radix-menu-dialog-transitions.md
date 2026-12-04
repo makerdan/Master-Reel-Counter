@@ -15,3 +15,12 @@ after menu cleanup allowed cancel–reopen and fresh download to succeed.
 **How to apply:** Use a pending action consumed by the menu's close-autofocus
 callback for menu-launched dialogs. Do not reset global body styles, force
 browser clicks, or rely on arbitrary sleeps to hide an overlapping-lock defect.
+
+An absent overlay is not proof that input locks were released.
+
+**Why:** The reset transition left the body's computed `pointer-events` at `none`
+even after both the menu and confirmation overlays had fully disappeared.
+
+**How to apply:** Pair normal pointer navigation with overlay absence and computed
+body pointer-state observations; keep focus checks too, since overlapping cleanup
+can also take focus away from the newly opened confirmation.

@@ -132,14 +132,23 @@ test.describe("session state cleanup @session-cleanup", () => {
     ).toBeVisible({ timeout: 5_000 });
     await resetItem.click();
 
-    const confirmReset = page.getByRole("button", { name: /reset|confirm/i }).last();
-    if (await confirmReset.isVisible({ timeout: 2_000 }).catch(() => false)) {
-      await confirmReset.click();
-    }
-
-    await page.waitForTimeout(2_000);
+    // The menu intentionally releases its modal locks before opening confirmation.
+    // isVisible() does not wait and used to silently skip the reset during handoff.
+    const confirmReset = page.getByTestId("button-confirm-reset-session");
+    await expect(confirmReset).toBeVisible();
+    const resetResponse = page.waitForResponse((response) =>
+      new URL(response.url()).pathname === `/api/sessions/${sid}/reset-to-photos`
+      && response.request().method() === "POST",
+    );
+    await confirmReset.click();
+    expect((await resetResponse).status()).toBe(200);
+    await expect(page.getByText("Session reset to photos only", { exact: true })).toBeVisible();
 
     // Scanner + undo/redo keys must be gone
+    await expect.poll(() => getKeyPresence(page, [tabKey, ...resetKeys])).toEqual({
+      [tabKey]: true,
+      ...Object.fromEntries(resetKeys.map((key) => [key, false])),
+    });
     const after = await getKeyPresence(page, [tabKey, ...resetKeys]);
     for (const k of resetKeys) {
       expect(after[k], `${k} must be removed after session reset`).toBe(false);

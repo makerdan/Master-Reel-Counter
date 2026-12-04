@@ -69,8 +69,8 @@ export function DashboardSessionActionsMenu({
   onDelete,
 }: DashboardSessionActionsMenuProps) {
   const availableFolders = folders.filter((folder) => folder.id !== session.folderId);
-  const pendingPdfExport = useRef<(() => void) | null>(null);
-  useEffect(() => () => { pendingPdfExport.current = null; }, []);
+  const pendingDialogAction = useRef<(() => void) | null>(null);
+  useEffect(() => () => { pendingDialogAction.current = null; }, []);
 
   return (
     <DropdownMenu>
@@ -90,12 +90,12 @@ export function DashboardSessionActionsMenu({
         collisionPadding={8}
         onClick={(event) => event.stopPropagation()}
         onCloseAutoFocus={(event) => {
-          const openExport = pendingPdfExport.current;
-          if (!openExport) return;
+          const openDialog = pendingDialogAction.current;
+          if (!openDialog) return;
           event.preventDefault();
-          pendingPdfExport.current = null;
+          pendingDialogAction.current = null;
           // Open the dialog only after the menu releases its modal/focus locks.
-          openExport();
+          openDialog();
         }}
       >
         <DropdownMenuItem
@@ -207,7 +207,7 @@ export function DashboardSessionActionsMenu({
                 <DropdownMenuItem
                   onClick={(event) => {
                     event.stopPropagation();
-                    pendingPdfExport.current = () => onExportPdf(session);
+                    pendingDialogAction.current = () => onExportPdf(session);
                   }}
                   data-testid={`menu-export-pdf-${session.id}`}
                 >
@@ -219,7 +219,7 @@ export function DashboardSessionActionsMenu({
                 <DropdownMenuItem
                   onClick={(event) => {
                     event.stopPropagation();
-                    pendingPdfExport.current = () => onExportPdf(session);
+                    pendingDialogAction.current = () => onExportPdf(session);
                   }}
                   data-testid={`menu-export-pdf-${session.id}`}
                 >
@@ -239,7 +239,7 @@ export function DashboardSessionActionsMenu({
             <DropdownMenuItem
               onClick={(event) => {
                 event.stopPropagation();
-                pendingPdfExport.current = () => onExportExplodedPdf(session);
+                pendingDialogAction.current = () => onExportExplodedPdf(session);
               }}
               data-testid={`menu-export-pdf-exploded-${session.id}`}
             >
@@ -252,7 +252,7 @@ export function DashboardSessionActionsMenu({
           className="text-destructive"
           onClick={(event) => {
             event.stopPropagation();
-            onReset(session);
+            pendingDialogAction.current = () => onReset(session);
           }}
           data-testid={`menu-reset-session-${session.id}`}
         >
