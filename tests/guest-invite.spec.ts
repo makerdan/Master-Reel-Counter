@@ -43,6 +43,10 @@ for (const mobile of [false, true]) {
       await page.goto(`/j/${link.token}`);
       await expect(page.getByLabel("Display name")).toBeVisible();
       await expect(page.getByText("No account is needed.", { exact: false })).toBeVisible();
+      await expect(page.getByRole("button", { name: "Retry invitation" })).toHaveCount(0);
+      await expect(page.getByRole("button", { name: "Join as guest" })).toBeDisabled();
+      await page.getByLabel("Display name").fill("   ");
+      await expect(page.getByRole("button", { name: "Join as guest" })).toBeDisabled();
       await page.getByLabel("Display name").fill("Guest Casey");
       await page.getByRole("button", { name: "Join as guest" }).click();
       await expect(page).toHaveURL(new RegExp(`/session/${session.id}$`));
@@ -119,6 +123,7 @@ for (const mobile of [false, true]) {
       expect((await context.request.patch(`/api/pins/${(await pin.json()).id}`, { headers, data: { xPercent: 30 } })).ok()).toBe(true);
       await page.reload();
       await expect(page.getByTestId("text-session-name")).toHaveText(session.name);
+      await expect(page.getByText("Guest: Guest Casey", { exact: true })).toBeVisible();
       expect((await (await context.request.get("/api/guest/identity")).json()).id).toBe(identity.id);
       expect((await (await context.request.get(`/api/sessions/${session.id}/entries`, { headers })).json())[0].footage).toBe(456);
       expect(accountRequests).toEqual([]);
@@ -142,6 +147,102 @@ for (const mobile of [false, true]) {
     } finally { await context.close(); }
   });
 }
+
+for (const mobile of [false, true]) {
+  test(`guest retries a lost enrollment reply once without a separate retry control on ${mobile ? "mobile @mobile-image-orientation" : "desktop"}`, async ({ browser, request, baseURL }) => {
+    const session = await createSessionViaApi(request, "Recoverable guest join");
+    const link = await (await request.post(`/api/sessions/${session.id}/invite-links`)).json();
+    const context = await browser.newContext({ baseURL, storageState: { cookies: [], origins: [] },
+      viewport: mobile ? { width: 390, height: 844 } : { width: 1280, height: 900 } });
+    const database = new pg.Client({ connectionString: process.env.DATABASE_URL });
+    await database.connect();
+    let releaseRetry!: () => void;
+    const retryHeld = new Promise<void>(resolve => { releaseRetry = resolve; });
+    let attempts = 0;
+    try {
+      const page = await context.newPage();
+      await page.route(`**/api/guest/invites/${link.token}`, async route => {
+        if (route.request().method() !== "POST") return route.continue();
+        attempts++;
+        if (attempts === 1) {
+          const committed = await route.fetch();
+          expect(committed.status()).toBe(200);
+          // The server committed but the caller received a recoverable failure.
+          await route.fulfill({ status: 503, json: { message: "Enrollment reply interrupted. Join again to check access." } });
+        } else {
+          await retryHeld;
+          await route.continue();
+        }
+      });
+      await page.goto(`/j/${link.token}`);
+      await page.getByLabel("Display name").fill("Retry Guest");
+      const join = page.getByRole("button", { name: "Join as guest", exact: true });
+      await join.click();
+      await expect(page.getByTestId("text-join-error")).toContainText("Enrollment reply interrupted");
+      await expect(page.getByLabel("Display name")).toHaveValue("Retry Guest");
+      await expect(page.getByRole("button", { name: "Retry invitation" })).toHaveCount(0);
+      await expect(join).toBeEnabled();
+      await join.click();
+      await expect.poll(() => attempts).toBe(2);
+      await expect(join).toBeDisabled();
+      // Force repeated submits even though the visible button is disabled.
+      await page.locator("form").evaluate(form => {
+        form.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
+        form.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
+      });
+      releaseRetry();
+      await expect(page).toHaveURL(new RegExp(`/session/${session.id}$`));
+      await expect(page.getByTestId("text-session-name")).toHaveText(session.name);
+      await expect(page.getByText("Guest: Retry Guest", { exact: true })).toBeVisible();
+      await expect(page.getByTestId("text-join-error")).toHaveCount(0);
+      expect(attempts).toBe(2);
+      const counts = (await database.query(
+        `SELECT (SELECT count(*)::int FROM session_guests WHERE session_id=$1) AS guests,
+          (SELECT count(*)::int FROM session_collaborators WHERE session_id=$1) AS memberships,
+          (SELECT used_count FROM session_invite_links WHERE id=$2) AS uses`, [session.id, link.id],
+      )).rows[0];
+      expect(counts).toEqual({ guests: 1, memberships: 1, uses: 1 });
+      await page.reload();
+      await expect(page.getByText("Guest: Retry Guest", { exact: true })).toBeVisible();
+    } finally {
+      releaseRetry();
+      await context.close();
+      await database.end();
+    }
+  });
+}
+
+test("invalid invitation errors have no invitation retry control and cannot submit", async ({ browser, baseURL }) => {
+  const context = await browser.newContext({ baseURL, storageState: { cookies: [], origins: [] } });
+  try {
+    const page = await context.newPage();
+    let writes = 0;
+    page.on("request", req => { if (req.method() === "POST" && req.url().includes("/api/guest/")) writes++; });
+    await page.goto("/j/invalid");
+    await expect(page.getByTestId("text-join-error")).toContainText("Invalid invitation");
+    await expect(page.getByRole("button", { name: "Retry invitation" })).toHaveCount(0);
+    await page.getByLabel("Display name").fill("Cannot Join");
+    await expect(page.getByRole("button", { name: "Join as guest" })).toBeDisabled();
+    await page.locator("form").evaluate(form => form.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true })));
+    expect(writes).toBe(0);
+  } finally { await context.close(); }
+});
+
+test("signed-in invitation keeps account enrollment and cannot silently create a guest", async ({ page, request, baseURL }) => {
+  const session = await createSessionViaApi(request, "Account invitation compatibility");
+  const link = await (await request.post(`/api/sessions/${session.id}/invite-links`)).json();
+  let guestWrites = 0;
+  page.on("request", req => { if (req.method() === "POST" && req.url().includes("/api/guest/")) guestWrites++; });
+  await page.goto(`/j/${link.token}`);
+  await expect(page).toHaveURL(new RegExp(`/session/${session.id}$`));
+  await expect(page.getByTestId("text-session-name")).toHaveText(session.name);
+  await expect(page.getByRole("button", { name: "Join as guest" })).toHaveCount(0);
+  expect(guestWrites).toBe(0);
+  const headers = { Origin: new URL(baseURL!).origin };
+  expect((await request.post("/api/guest/browser", { headers })).status()).toBe(409);
+  expect((await request.post(`/api/guest/invites/${link.token}`, { headers, data: { displayName: "Not a guest" } })).status()).toBe(409);
+  expect((await request.get("/api/guest/identity")).status()).toBe(409);
+});
 
 test("legacy invitation is redeemed without an account; a second invitation cannot switch the active guest", async ({ browser, request, baseURL }) => {
   const session = await createSessionViaApi(request, "Legacy guest invitation");

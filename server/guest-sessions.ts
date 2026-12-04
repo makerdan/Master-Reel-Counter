@@ -27,11 +27,24 @@ export function guestCookie(req: Pick<Request, "headers">): string | undefined {
   return value && /^[A-Za-z0-9_-]{43}$/.test(value) ? value : undefined;
 }
 
+export function guestRequestOrigin(req: Request): string {
+  const host = req.get("host");
+  // The development preview terminates TLS before this HTTP server. Pin the
+  // external origin to the host supplied by the runtime, never request-supplied
+  // Forwarded/X-Forwarded-* headers. Keep production and Express proxy trust
+  // unchanged. A pinned preview host must not also accept an HTTP Origin.
+  const previewHost = process.env.NODE_ENV !== "production" ? process.env.REPLIT_DEV_DOMAIN : undefined;
+  if (previewHost && /^[a-zA-Z0-9.-]+\.replit\.dev$/.test(previewHost) && host === previewHost) {
+    return `https://${previewHost}`;
+  }
+  return `${req.protocol}://${host}`;
+}
+
 export function sameGuestOrigin(req: Request): boolean {
   // Browser writes require Origin, including multipart; never accept cross-site
   // simple form posts on the strength of a SameSite cookie alone.
   const origin = req.get("origin");
-  return !!origin && origin === `${req.protocol}://${req.get("host")}` &&
+  return !!origin && origin === guestRequestOrigin(req) &&
     !["cross-site", "same-site"].includes(req.get("sec-fetch-site") ?? "");
 }
 
@@ -233,7 +246,7 @@ export function registerGuestRoutes(app: Express) {
     if (!sameGuestOrigin(req)) return res.status(403).json({ message: "Open the invitation in the app." });
     if (getAuth(req).userId) return res.status(409).json({ message: "Sign out before entering guest mode." });
     if (!guestCookie(req)) res.cookie(GUEST_COOKIE, randomBytes(32).toString("base64url"), {
-      httpOnly: true, secure: req.secure, sameSite: "strict", path: "/", maxAge: GUEST_LIFETIME_MS,
+      httpOnly: true, secure: guestRequestOrigin(req).startsWith("https://"), sameSite: "strict", path: "/", maxAge: GUEST_LIFETIME_MS,
     });
     res.json({ ok: true });
   });
@@ -242,7 +255,7 @@ export function registerGuestRoutes(app: Express) {
       if (!sameGuestOrigin(req)) return res.status(403).json({ message: "Open the app and try again." });
       const secret = guestCookie(req);
       if (secret) await db.execute(sql`UPDATE session_guests SET credential_hash = NULL WHERE credential_hash = ${hash(secret)}`);
-      res.clearCookie(GUEST_COOKIE, { httpOnly: true, secure: req.secure, sameSite: "strict", path: "/" });
+    res.clearCookie(GUEST_COOKIE, { httpOnly: true, secure: guestRequestOrigin(req).startsWith("https://"), sameSite: "strict", path: "/" });
       res.json({ ok: true });
     } catch { unavailable(res); }
   });

@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useRoute, useLocation } from "wouter";
 import { useMutation, useQuery } from "@tanstack/react-query";
 import { Loader2, AlertTriangle } from "lucide-react";
@@ -17,6 +17,7 @@ export default function JoinPage() {
   const token = shortParams?.token || longParams?.token || "";
   const { isGuest, guest, logout } = useAuth();
   const [displayName, setDisplayName] = useState("");
+  const submitting = useRef(false);
   const preview = useQuery<{ sessionName: string }>({
     queryKey: ["/api/guest/invites", token],
     queryFn: async () => (await apiRequest("GET", `/api/guest/invites/${encodeURIComponent(token)}`)).json(),
@@ -59,14 +60,18 @@ export default function JoinPage() {
       <h1 className="text-xl font-semibold">Join counting session</h1>
       {isGuest && preview.data && <p>{preview.data.sessionName}</p>}
       {message && <div role="alert" data-testid="text-join-error"><AlertTriangle className="h-6 w-6 text-destructive" /><p>{message}</p></div>}
-      {isGuest && <form onSubmit={event => { event.preventDefault(); joinMutation.mutate(); }} className="space-y-4">
+      {isGuest && <form onSubmit={event => {
+        event.preventDefault();
+        if (submitting.current || !displayName.trim() || !preview.data) return;
+        submitting.current = true;
+        joinMutation.mutate(undefined, { onSettled: () => { submitting.current = false; } });
+      }} className="space-y-4">
         <p className="text-sm text-muted-foreground">Enter your name to edit this session. No account is needed. Your name will identify your work to the team.</p>
         <Label htmlFor="guest-display-name">Display name</Label>
         <Input id="guest-display-name" autoComplete="nickname" required maxLength={80} value={displayName} onChange={event => setDisplayName(event.target.value)} />
         <Button type="submit" disabled={!displayName.trim() || !preview.data || joinMutation.isPending}>Join as guest</Button>
       </form>}
       {(joinMutation.isPending || preview.isLoading) && <p role="status"><Loader2 className="inline h-4 w-4 animate-spin" /> Joining session…</p>}
-      {error && <Button variant="outline" onClick={() => { joinMutation.reset(); void preview.refetch(); }}>Retry invitation</Button>}
       {isGuest && guest && <Button variant="outline" onClick={logout}>Leave current guest session</Button>}
     </CardContent></Card>
   </main>;

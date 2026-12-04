@@ -12,6 +12,7 @@ import { mkdirSync, writeFileSync } from "node:fs";
 import { unlink } from "node:fs/promises";
 import { basename, join } from "node:path";
 import sharp from "sharp";
+import { request as httpRequest } from "node:http";
 
 // The bounded gate summary may omit an early assertion. Keep safe, test-owned
 // failure evidence without changing the workload or swallowing any failure.
@@ -38,11 +39,33 @@ export function registerGuestSessionTests(buildContext: () => Promise<Context>) 
     let inviteId: number;
     let cookie: string;
     let guestId: string;
-    const call = (path: string, method = "GET", body?: unknown, extra: Record<string, string> = {}) =>
-      fetch(`${context.baseUrl}${path}`, { method, headers: {
+    const call = (path: string, method = "GET", body?: unknown, extra: Record<string, string> = {}): Promise<Response> => {
+      const headers = {
         Origin: context.baseUrl, Cookie: cookie ?? "", "Content-Type": "application/json",
         ...(guestId ? { "X-Guest-Identity": guestId } : {}), ...extra,
-      }, ...(body === undefined ? {} : { body: JSON.stringify(body) }), signal: AbortSignal.timeout(15_000) });
+      };
+      // Node's fetch can discard a custom Host. Use the actual HTTP transport
+      // for proxy-topology cases so the backend really receives the public Host.
+      if (extra.Host) return new Promise((resolve, reject) => {
+        const request = httpRequest(`${context.baseUrl}${path}`, { method, headers }, incoming => {
+          const chunks: Buffer[] = [];
+          incoming.on("data", chunk => chunks.push(Buffer.from(chunk)));
+          incoming.on("error", reject);
+          incoming.on("end", () => {
+            const responseHeaders = new Headers();
+            for (const [key, value] of Object.entries(incoming.headers)) {
+              for (const item of Array.isArray(value) ? value : value === undefined ? [] : [value]) responseHeaders.append(key, item);
+            }
+            resolve(new Response(Buffer.concat(chunks), { status: incoming.statusCode, headers: responseHeaders }));
+          });
+        });
+        request.on("error", reject);
+        request.setTimeout(15_000, () => request.destroy(new Error("Guest fixture HTTP request timed out")));
+        request.end(body === undefined ? undefined : JSON.stringify(body));
+      });
+      return fetch(`${context.baseUrl}${path}`, { method, headers,
+        ...(body === undefined ? {} : { body: JSON.stringify(body) }), signal: AbortSignal.timeout(15_000) });
+    };
     before(async () => {
       context = await buildContext();
       const session = await storage.createSession({ name: "Invited warehouse", userId: context.userId });
@@ -52,6 +75,57 @@ export function registerGuestSessionTests(buildContext: () => Promise<Context>) 
       inviteId = (await storage.createInviteLink({ sessionId, token, createdBy: context.userId, expiresAt: new Date(Date.now() + 3_600_000) })).id;
     });
     after(async () => { await context?.cleanup(); });
+    guestTest("pinned HTTPS preview enrolls securely without trusting forwarded origins", async () => {
+      const previousHost = process.env.REPLIT_DEV_DOMAIN;
+      const previewHost = "guest-fixture.replit.dev";
+      const httpsHeaders = { Host: previewHost, Origin: `https://${previewHost}`, Cookie: "" };
+      process.env.REPLIT_DEV_DOMAIN = previewHost;
+      try {
+        const before = (await storage.getInviteLinkByToken(token))!.usedCount;
+        // This is the observed topology: HTTP backend, exact public Host,
+        // HTTPS browser Origin, and Express trust proxy left disabled.
+        const initialized = await call("/api/guest/browser", "POST", undefined, httpsHeaders);
+        assert.equal(initialized.status, 200);
+        const setCookie = initialized.headers.get("set-cookie")!;
+        assert.match(setCookie, /;\s*Secure/i);
+        assert.match(setCookie, /HttpOnly/i);
+        assert.match(setCookie, /SameSite=Strict/i);
+        const credential = setCookie.split(";")[0];
+        const headers = { ...httpsHeaders, Cookie: credential };
+        const rejected = [
+          { ...headers, Origin: "https://attacker.invalid", "X-Forwarded-Host": "attacker.invalid", "X-Forwarded-Proto": "https" },
+          { ...headers, Origin: `http://${previewHost}` },
+          { ...headers, "Sec-Fetch-Site": "cross-site" },
+          { ...headers, Host: "untrusted.invalid", "X-Forwarded-Host": previewHost, "X-Forwarded-Proto": "https" },
+        ];
+        for (const forged of rejected) {
+          assert.equal((await call("/api/guest/browser", "POST", undefined, forged)).status, 403);
+          assert.equal((await call(`/api/guest/invites/${token}`, "POST", { displayName: "Preview fixture" }, forged)).status, 403);
+        }
+        assert.equal((await storage.getInviteLinkByToken(token))!.usedCount, before);
+        assert.equal((await db.select().from(sessionGuests)).length, 0);
+        const joined = await call(`/api/guest/invites/${token}`, "POST", { displayName: "Preview fixture" }, headers);
+        assert.equal(joined.status, 200);
+        const identity = await joined.json();
+        assert.equal(identity.sessionId, sessionId);
+        assert.equal(identity.displayName, "Preview fixture");
+        const repeated = await call(`/api/guest/invites/${token}`, "POST", { displayName: "Changed" }, headers);
+        assert.equal(repeated.status, 200);
+        assert.equal((await repeated.json()).id, identity.id);
+        assert.equal((await storage.getInviteLinkByToken(token))!.usedCount, before + 1);
+        const exit = await call("/api/guest/exit", "POST", undefined, headers);
+        assert.equal(exit.status, 200);
+        assert.match(exit.headers.get("set-cookie")!, /;\s*Secure/i);
+        // This test owns only its principal; leave the following local-HTTP
+        // enrollment assertions with their original empty-fixture precondition.
+        await db.delete(sessionCollaborators).where(eq(sessionCollaborators.userId, identity.id));
+        await db.delete(sessionGuests).where(eq(sessionGuests.id, identity.id));
+        await db.update(sessionInviteLinks).set({ usedCount: before }).where(eq(sessionInviteLinks.id, inviteId));
+      } finally {
+        if (previousHost === undefined) delete process.env.REPLIT_DEV_DOMAIN;
+        else process.env.REPLIT_DEV_DOMAIN = previousHost;
+      }
+    });
     guestTest("GET previews do not enroll; explicit concurrent redemption persists one hashed principal", async () => {
       const preview = await call(`/api/guest/invites/${token}`);
       assert.equal(preview.status, 200);
@@ -74,6 +148,37 @@ export function registerGuestSessionTests(buildContext: () => Promise<Context>) 
       assert.ok(persisted.expiresAt <= (await storage.getInviteLinkByToken(token))!.expiresAt!);
       assert.equal((await storage.getInviteLinkByToken(token))!.usedCount, 1);
       assert.equal((await call("/api/guest/identity")).status, 200);
+    });
+    guestTest("expired revoked locked and invalid invitations cannot enroll a fresh browser", async () => {
+      const before = (await storage.getInviteLinkByToken(token))!.usedCount;
+      const principals = (await db.select().from(sessionGuests)).length;
+      const freshBrowser = await call("/api/guest/browser", "POST", undefined, { Cookie: "" });
+      assert.equal(freshBrowser.status, 200);
+      const headers = { Cookie: freshBrowser.headers.get("set-cookie")!.split(";")[0] };
+      assert.equal((await call(`/api/guest/invites/${token}`, "POST", { displayName: " " }, headers)).status, 400);
+      assert.equal((await call("/api/guest/invites/invalid")).status, 404);
+      assert.equal((await call("/api/guest/invites/invalid", "POST", { displayName: "Fresh guest" }, headers)).status, 400);
+      const changes = [
+        { stop: () => db.update(sessionInviteLinks).set({ expiresAt: new Date(0) }).where(eq(sessionInviteLinks.id, inviteId)),
+          reset: () => db.update(sessionInviteLinks).set({ expiresAt: new Date(Date.now() + 3_600_000) }).where(eq(sessionInviteLinks.id, inviteId)) },
+        { stop: () => db.update(sessionInviteLinks).set({ isActive: false }).where(eq(sessionInviteLinks.id, inviteId)),
+          reset: () => db.update(sessionInviteLinks).set({ isActive: true }).where(eq(sessionInviteLinks.id, inviteId)) },
+        { stop: () => db.update(countingSessions).set({ isLocked: true }).where(eq(countingSessions.id, sessionId)),
+          reset: () => db.update(countingSessions).set({ isLocked: false }).where(eq(countingSessions.id, sessionId)) },
+      ];
+      for (const change of changes) {
+        await change.stop();
+        try {
+          const preview = await call(`/api/guest/invites/${token}`);
+          assert.equal(preview.status, 410);
+          assert.match((await preview.json()).message, /expired, revoked, or session unavailable/i);
+          const enrollment = await call(`/api/guest/invites/${token}`, "POST", { displayName: "Fresh guest" }, headers);
+          assert.equal(enrollment.status, 403);
+          assert.equal((await enrollment.json()).code, "guest_access_ended");
+        } finally { await change.reset(); }
+      }
+      assert.equal((await storage.getInviteLinkByToken(token))!.usedCount, before);
+      assert.equal((await db.select().from(sessionGuests)).length, principals);
     });
     guestTest("guest edits use stable attribution and deny cross-session/account operations", async () => {
       const added = await call(`/api/sessions/${sessionId}/entries`, "POST", { aisle: "Guest A", section: "1", footage: 50, userId: context.userId });
