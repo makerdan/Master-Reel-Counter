@@ -2,6 +2,18 @@
   "schemaVersion": 1,
   "records": [
     {
+      "id": "review-sync-readmission-review-read-401",
+      "suite": "tests/review-tab.spec.ts",
+      "test": "R1 R2 two collaborators refresh committed decisions and recover after readmission @review",
+      "signature": "Error: review reads must succeed\n\nexpect(received).toEqual(expected) // deep equality\n\n- Expected  - 1\n+ Received  + 3\n\n- Array []\n+ Array [\n+   401,\n+ ]",
+      "status": "intermittent",
+      "owner": "Application maintainers",
+      "observedOn": "2026-12-04",
+      "reviewBy": "2027-01-03",
+      "verifiedOn": "2026-12-04",
+      "note": "Non-ignored watch only. Exactly one failure in complete bound run 4e81d596-b8e7-4a34-9a4b-4c901e106894: 285 browser cases passed, two existing cases skipped, all 18 other steps succeeded. Exact one-case isolated retry 27cc696b-10b7-4886-87b1-314dc8194ecc executed and passed against the identical target. The review test, its suite/fixtures, ReviewTab, WebSocket and auth sources were untouched; product diff only changed TeamDialog layout, which this case never opens. Classified under Single intermittent failure, not pre-existing provenance or an ignored baseline. See docs/validation/team-dialog-mobile-handoff.md."
+    },
+    {
       "id": "clerk-form-client-trust-session-timeout",
       "suite": "tests/clerk-sign-in-navigation.spec.ts",
       "test": "signed-out Settings entry returns to protected Settings after form sign-in",

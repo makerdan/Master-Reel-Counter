@@ -172,14 +172,18 @@ export default function TeamDialog({
   return (
     <>
       <Dialog open={open} onOpenChange={onOpenChange}>
-        <DialogContent className="max-w-md max-h-[90vh] overflow-y-auto" data-testid="dialog-team">
-          <DialogHeader>
+        <DialogContent
+          className="flex w-[calc(100%-1rem)] max-w-md max-h-[min(90vh,calc(100vh-1rem))] supports-[height:100dvh]:max-h-[min(90dvh,calc(100dvh-1rem))] flex-col rounded-lg p-0"
+          data-testid="dialog-team"
+        >
+          <DialogHeader className="shrink-0 px-4 pt-4 pr-10 sm:px-6 sm:pt-6 sm:pr-10">
             <DialogTitle className="flex items-center gap-2">
               <Users className="h-4 w-4" />
               Team Management
             </DialogTitle>
           </DialogHeader>
 
+          <div className="min-h-0 min-w-0 space-y-4 overflow-y-auto overscroll-contain px-4 pb-4 sm:px-6 sm:pb-6" data-testid="team-dialog-scroll">
           {(() => {
             const onlineSet = new Set(onlineUsers.map((u) => u.userId));
             const ownerUserId = collaboratorsData?.owner?.userId;
@@ -204,10 +208,10 @@ export default function TeamDialog({
                   {displayList.map((m) => {
                     const isOnline = onlineSet.has(m.userId);
                     return (
-                      <div key={m.userId} className={`flex items-center gap-1.5 text-xs px-2 py-0.5 rounded-full border ${isOnline ? "border-green-500/40 bg-green-500/10" : "border-border bg-muted/40 opacity-60"}`} data-testid={`online-user-${m.userId}`}>
+                      <div key={m.userId} className={`flex min-w-0 max-w-full items-center gap-1.5 text-xs px-2 py-0.5 rounded-full border ${isOnline ? "border-green-500/40 bg-green-500/10" : "border-border bg-muted/40 opacity-60"}`} data-testid={`online-user-${m.userId}`}>
                         <span className={`w-1.5 h-1.5 rounded-full shrink-0 ${isOnline ? "bg-green-500" : "bg-muted-foreground/40"}`} />
-                        <span className="font-medium">{m.username}</span>
-                        <span className="text-muted-foreground capitalize">{m.role}</span>
+                        <span className="min-w-0 break-all font-medium">{m.username}</span>
+                        <span className="shrink-0 text-muted-foreground capitalize">{m.role}</span>
                       </div>
                     );
                   })}
@@ -216,7 +220,7 @@ export default function TeamDialog({
             );
           })()}
 
-          <Tabs defaultValue="username" className="w-full">
+          <Tabs defaultValue="username" className="min-w-0 w-full">
             <TabsList className="w-full grid grid-cols-2 sm:flex h-auto sm:h-9" data-testid="tabs-invite-method">
               <TabsTrigger value="username" className="flex-1 border border-white/20" data-testid="tab-invite-username">
                 <UserPlus className="h-3 w-3 mr-1" />
@@ -284,7 +288,7 @@ export default function TeamDialog({
                     return (
                       <div key={link.id} className="space-y-1" data-testid={`invite-link-${link.id}`}>
                         <div className="flex items-center gap-2 text-xs">
-                          <code className="flex-1 truncate bg-muted px-2 py-1 rounded text-xs" data-testid={`text-invite-url-${link.id}`}>
+                          <code className="min-w-0 flex-1 break-all whitespace-normal bg-muted px-2 py-1 rounded text-xs" data-testid={`text-invite-url-${link.id}`}>
                             {fullUrl}
                           </code>
                           <TooltipProvider>
@@ -353,12 +357,12 @@ export default function TeamDialog({
             <div className="space-y-2 pt-2 border-t">
               <p className="text-xs font-medium text-muted-foreground">Team Members ({collaborators.length})</p>
               {collaborators.map((collab: any) => (
-                <div key={collab.id} className="flex items-center justify-between gap-2" data-testid={`collaborator-${collab.id}`}>
+                <div key={collab.id} className="flex min-w-0 flex-col items-stretch justify-between gap-2 sm:flex-row sm:items-center" data-testid={`collaborator-${collab.id}`}>
                   <div className="flex items-center gap-2 min-w-0">
                     <div className="w-7 h-7 rounded-full bg-primary/20 text-primary flex items-center justify-center text-xs font-bold uppercase shrink-0">
                       {(collab.username || "?").charAt(0)}
                     </div>
-                    <span className="text-sm truncate" data-testid={`text-collaborator-username-${collab.id}`}>
+                    <span className="min-w-0 break-all text-sm" data-testid={`text-collaborator-username-${collab.id}`}>
                       {collab.username || collab.userId}
                     </span>
                   </div>
@@ -410,6 +414,7 @@ export default function TeamDialog({
               ))}
             </div>
           )}
+          </div>
         </DialogContent>
       </Dialog>
 
