@@ -131,12 +131,11 @@ export function resolveLocalUploadPath(
 // Fire-and-forget helper: records one AI API call to ai_usage_logs.
 // Errors are suppressed so logging never disrupts the caller's flow.
 import { insertSessionSchema, insertEntrySchema, insertPinSchema, insertPhotoBodySchema, photos, pins, entries, userSettings, insertFeedbackSchema, insertUserWireCatalogSchema, countingSessions, SESSION_VALIDATION_ERROR_CODE, type InsertSession, type Session } from "@shared/schema";
-import {
-  drawExplodedPhotoPageStreamed,
-  type ExplodedPdfDetail,
-  type ExplodedPdfPhoto,
-  type ExplodedPdfPin,
-} from "./lib/explodedPhotoPdf";
+import { renderExplodedReportSections } from "./lib/explodedReportSections";
+import { drawExplodedPins } from "./lib/explodedPhotoPdf";
+import { drawPaginatedInventoryTable } from "./lib/pdfInventoryTable";
+import { PDF_REPORT_THEME } from "./lib/pdfReportTheme";
+import { reportPageLabels } from "./lib/pdfReportPageLabels";
 import {
   getPoeProvider,
   getPoeHealthStatus,
@@ -4098,259 +4097,16 @@ export async function registerRoutes(
   });
 
   app.get("/api/sessions/:id/export/pdf/exploded", isAuthenticated, resourceRateLimiter, async (req: any, res) => {
-    const sessionId = parseInt(req.params.id);
-    const jobId = typeof req.query.jobId === "string" ? req.query.jobId : null;
-    const job = jobId ? pdfJobs.get(jobId) : null;
-    if (!jobId || !job || job.layout !== "exploded") {
-      return res.status(404).json({ error: "Exploded photo PDF job not found" });
-    }
-
-    taskTracker.increment();
-    let pdfDoc: InstanceType<typeof PDFDocument> | undefined;
-    let pdfOutput: Writable | undefined;
-    let generationOutput: ReturnType<typeof pdfGenerationOutput> | undefined;
-    let sessionTaskStarted = false;
-    let generationStarted = false;
-    let stopWork: (() => void) | undefined;
-    let controller: AbortController | undefined;
-    const checkpoint = async () => {
-      await new Promise<void>(resolve => setImmediate(resolve));
-      controller?.signal.throwIfAborted();
-      await generationOutput?.checkpoint();
-    };
-    try {
-      const userId = resolveUserId(req as AuthenticatedRequest);
-      const access = await verifySessionAccess(sessionId, userId, getTesterOwner(req as AuthenticatedRequest));
-      if (!access || job.sessionId !== sessionId || job.userId !== userId) {
-        return res.status(404).json({ message: "Session not found" });
-      }
-      if (pdfJobs.get(jobId) !== job) return res.status(404).json({ error: "Job not found" });
-      if (job.running || job.complete || !await beginPdfGeneration(jobId, job)) return res.json({ started: true });
-      generationStarted = true;
-      job.running = true;
-      const jobController = job.controller = new AbortController();
-      controller = jobController;
-      job.generationTimer = setTimeout(() => jobController.abort(), PDF_GENERATION_MS);
-      job.generationTimer.unref();
-      stopWork = () => {
-        pdfDoc?.unpipe();
-        pdfDoc?.destroy();
-        pdfOutput?.destroy(new Error("PDF export cancelled"));
-      };
-      jobController.signal.addEventListener("abort", stopWork, { once: true });
-
-      taskTracker.startSession(sessionId, "pdf");
-      sessionTaskStarted = true;
-      res.json({ started: true });
-      const session = access.session;
-      const sessionPhotos = await storage.getSessionPhotos(sessionId);
-      await checkpoint();
-      const allPins = await storage.getSessionPins(sessionId);
-      await checkpoint();
-      const pinsByPhotoId = new Map<number, ExplodedPdfPin[]>();
-      for (const pin of allPins) {
-        const photoPins = pinsByPhotoId.get(pin.photoId) || [];
-        photoPins.push({
-          label: pin.label,
-          xPercent: Number.isFinite(pin.xPercent) ? Math.min(100, Math.max(0, pin.xPercent)) : 50,
-          yPercent: Number.isFinite(pin.yPercent) ? Math.min(100, Math.max(0, pin.yPercent)) : 50,
-        });
-        pinsByPhotoId.set(pin.photoId, photoPins);
-      }
-
-      const photosById = new Map(sessionPhotos.map((photo) => [photo.id, photo]));
-      const detailPhotosByParentId = new Map<number, typeof sessionPhotos>();
-      const linkedDetailIds = new Set<number>();
-      for (const photo of sessionPhotos) {
-        if (!photo.isDetailShot || photo.parentPhotoId == null || !photosById.has(photo.parentPhotoId)) continue;
-        const linked = detailPhotosByParentId.get(photo.parentPhotoId) || [];
-        linked.push(photo);
-        detailPhotosByParentId.set(photo.parentPhotoId, linked);
-        linkedDetailIds.add(photo.id);
-      }
-      const roots = sessionPhotos
-        .filter((photo) => !linkedDetailIds.has(photo.id))
-        .sort((a, b) => a.id - b.id);
-      for (const linked of detailPhotosByParentId.values()) linked.sort((a, b) => a.id - b.id);
-
-      const detailsPerPage = 3;
-      const totalPages = roots.length === 0
-        ? 1
-        : roots.reduce((total, parent) => {
-          const details = detailPhotosByParentId.get(parent.id) || [];
-          return total + Math.max(1, Math.ceil(details.length / detailsPerPage));
-        }, 0);
-      job.total = totalPages;
-      job.done = 0;
-
-      const quality = job.quality ?? (req.query.quality === "full" ? "full" : "standard");
-      const loadExplodedPhoto = async (photo: typeof sessionPhotos[number]) => {
-        await checkpoint();
-        if (streamError) throw streamError;
-        pdfJobs.assertOutput(job, 0);
-        return loadPdfPhoto(
-          photo,
-          quality,
-          (signal) => pdfCloudPhotos.open(BUCKET_NAME, toStorageObjectName(photo.objectStorageKey), signal),
-          () => {
-            const localPath = resolveLocalUploadPath(UPLOADS_DIR, photo.objectStorageKey);
-            if (!localPath) throw new Error("No legitimate local photo path");
-            return createReadStream(localPath.path);
-          },
-          controller!.signal,
-        );
-      };
-      const toExplodedPhoto = (
-        photo: typeof sessionPhotos[number],
-        loaded?: Awaited<ReturnType<typeof loadExplodedPhoto>>,
-      ): ExplodedPdfPhoto => ({
-        id: photo.id,
-        originalFilename: photo.originalFilename,
-        aisle: photo.aisle,
-        section: photo.section,
-        notes: photo.notes,
-        linkReason: photo.linkReason,
-        linkedPinLabel: photo.linkedPinLabel,
-        pins: pinsByPhotoId.get(photo.id) || [],
-        rotation: photo.rotation,
-        buffer: loaded?.buffer,
-        width: loaded?.imgW,
-        height: loaded?.imgH,
-      });
-
-      const userSettingsData = await storage.getUserSettings(userId);
-      await checkpoint();
-      const timezone = userSettingsData?.timezone || "America/Chicago";
-      const startedAt = new Date(session.startedAt);
-      let dateLabel = "Not recorded";
-      if (!Number.isNaN(startedAt.getTime())) {
-        try {
-          dateLabel = new Intl.DateTimeFormat("en-US", {
-            timeZone: timezone,
-            month: "short",
-            day: "numeric",
-            year: "numeric",
-          }).format(startedAt);
-        } catch {
-          dateLabel = startedAt.toISOString().slice(0, 10);
-        }
-      }
-      const companyName = job.companyName ?? null;
-      const footerText = job.footerText ?? null;
-      const doc = new PDFDocument({ autoFirstPage: false, size: "LETTER", layout: "landscape", margin: 0 });
-      pdfDoc = doc;
-      const safeName = session.name.replace(/[^a-zA-Z0-9 _-]/g, "").replace(/\s+/g, " ").trim().replace(/ /g, "_") || "session";
-      const filename = job.filename ?? `${safeName}_Exploded_Photo_Report.pdf`;
-      generationOutput = pdfGenerationOutput(doc,
-        job as Required<Pick<PdfExportJob, "id" | "objectPath" | "controller" | "done" | "total">>, filename);
-      pdfOutput = generationOutput.sink;
-      let streamError: Error | undefined;
-      void generationOutput.finished.catch(error => { streamError = error; });
-
-      let pageNumber = 0;
-      const drawGroupPages = async (
-        parentPhoto: typeof sessionPhotos[number],
-        detailPhotos: typeof sessionPhotos,
-      ) => {
-        const loadedParent = await loadExplodedPhoto(parentPhoto);
-        await checkpoint();
-        const parentPins = pinsByPhotoId.get(parentPhoto.id) || [];
-        const detailCount = detailPhotos.length;
-        const pageOffsets = detailCount === 0
-          ? [0]
-          : Array.from({ length: Math.ceil(detailCount / detailsPerPage) }, (_, index) => index * detailsPerPage);
-        for (const offset of pageOffsets) {
-          const pagePhotos = detailPhotos.slice(offset, offset + detailsPerPage);
-          const loadedDetails = await Promise.allSettled(pagePhotos.map(loadExplodedPhoto));
-          await checkpoint();
-          const failedDetail = loadedDetails.find((item) => item.status === "rejected");
-          if (failedDetail?.status === "rejected") throw failedDetail.reason;
-          const details: ExplodedPdfDetail[] = pagePhotos.map((photo, index) => {
-            const loaded = (loadedDetails[index] as PromiseFulfilledResult<Awaited<ReturnType<typeof loadExplodedPhoto>>>).value;
-            const pinReference = photo.linkedPinLabel?.trim() || null;
-            const pin = pinReference
-              ? parentPins.find((candidate) => String(candidate.label) === pinReference) || null
-              : null;
-            return { photo: toExplodedPhoto(photo, loaded), pinReference, pin };
-          });
-          pageNumber += 1;
-          await drawExplodedPhotoPageStreamed(doc, {
-            sessionName: session.name,
-            sessionLocation: session.location,
-            companyName,
-            footerText,
-            dateLabel,
-            pageNumber,
-            totalPages,
-            parent: toExplodedPhoto(parentPhoto, loadedParent),
-            parentPins,
-            details,
-            detailOffset: offset,
-            totalDetails: detailCount,
-          }, checkpoint);
-          job.done = pageNumber;
-        }
-      };
-
-      if (roots.length === 0) {
-        pageNumber = 1;
-        await drawExplodedPhotoPageStreamed(doc, {
-          sessionName: session.name,
-          sessionLocation: session.location,
-          companyName,
-          footerText,
-          dateLabel,
-          pageNumber,
-          totalPages,
-          parent: null,
-          parentPins: [],
-          details: [],
-          detailOffset: 0,
-          totalDetails: 0,
-        }, checkpoint);
-        job.done = 1;
-      } else {
-        for (const parentPhoto of roots) {
-          await drawGroupPages(parentPhoto, detailPhotosByParentId.get(parentPhoto.id) || []);
-        }
-      }
-      if (streamError) throw streamError;
-      await checkpoint();
-      doc.end();
-      await generationOutput.complete();
-      controller.signal.throwIfAborted();
-      if (pdfJobs.get(jobId) !== job) return;
-
-      job.filename = filename;
-      job.complete = true;
-      job.completedAt = Date.now();
-      logActivity(session.id, userId, (req as AuthenticatedRequest).user?.claims?.username, "exported_pdf", "session", session.id, "exploded photo report");
-    } catch (error) {
-      pdfDoc?.unpipe();
-      pdfDoc?.destroy();
-      pdfOutput?.destroy();
-      if (!controller?.signal.aborted && pdfJobs.get(jobId) === job) {
-        console.error("[pdf] Exploded generation failed:", safePdfFailureForError(error).code);
-        job.failure = safePdfFailureForError(error);
-        job.complete = true;
-        job.completedAt = Date.now();
-      }
-    } finally {
-      if (stopWork) controller?.signal.removeEventListener("abort", stopWork);
-      clearTimeout(job.generationTimer);
-      await generationOutput?.finished.catch(() => {});
-      if (generationStarted) await pdfJobRepository.stopped(jobId, job.failure ?? getPdfExportFailure("PDF_EXPORT_INTERRUPTED"),
-        controller?.signal.aborted ?? false).catch(() => console.error("[pdf] Could not record stopped generator"));
-      if (generationStarted) {
-        job.running = false;
-        pdfJobs.settle(job);
-      }
-      taskTracker.decrement();
-      if (sessionTaskStarted) taskTracker.endSession(sessionId, "pdf");
-    }
+    return generatePdfReport(req, res, "exploded");
   });
 
   app.get("/api/sessions/:id/export/pdf", isAuthenticated, resourceRateLimiter, async (req: any, res) => {
+    return generatePdfReport(req, res, "standard");
+  });
+
+  // Both layouts share one inventory preparation/rendering path, not HTTP calls
+  // or separately generated PDFs. Only their photo/associated-table stage differs.
+  const generatePdfReport = async (req: any, res: ExpressResponse, layout: "standard" | "exploded") => {
     const _sid = parseInt(req.params.id);
     taskTracker.increment();
     // Hoist jobId/job outside try so the catch block can safely mark the job failed
@@ -4374,7 +4130,10 @@ export async function registerRoutes(
       const userId = resolveUserId(req as AuthenticatedRequest);
       const access = await verifySessionAccess(parseInt(req.params.id), userId, getTesterOwner(req as AuthenticatedRequest));
       if (!access) return res.status(404).json({ message: "Session not found" });
-      if (jobId && (!job || job.layout === "exploded" || job.userId !== userId ||
+      if (layout === "exploded" && (!jobId || !job || job.layout !== "exploded")) {
+        return res.status(404).json({ error: "Exploded photo PDF job not found" });
+      }
+      if (jobId && (!job || (job.layout === "exploded") !== (layout === "exploded") || job.userId !== userId ||
         job.sessionId !== _sid || pdfJobs.get(jobId) !== job)) return res.status(404).json({ error: "Job not found" });
       if (job && (job.running || job.complete || !await beginPdfGeneration(jobId!, job))) return res.json({ started: true });
       if (job) {
@@ -4512,7 +4271,14 @@ export async function registerRoutes(
       await checkpoint();
       const doc = new PDFDocument({ size: "LETTER", layout: "landscape", margin: 36 });
       pdfDoc = doc;
-      const filename = job?.filename ?? buildExportFilename("pdf");
+      const labels = layout === "exploded" ? reportPageLabels(doc, pages => {
+        // Total is a growing upper estimate until rendering finishes.
+        generation!.done = pages - 1;
+        generation!.total = pages;
+      }) : undefined;
+      const explodedName = session.name.replace(/[^a-zA-Z0-9 _-]/g, "").replace(/\s+/g, " ").trim().replace(/ /g, "_") || "session";
+      const filename = job?.filename ?? (layout === "exploded"
+        ? `${explodedName}_Exploded_Photo_Report.pdf` : buildExportFilename("pdf"));
       generationOutput = pdfGenerationOutput(doc,
         generation as Required<Pick<PdfExportJob, "id" | "objectPath" | "controller" | "done" | "total">>, filename);
       pdfOutput = generationOutput.sink;
@@ -4545,7 +4311,7 @@ export async function registerRoutes(
         }
       }
 
-      const accentHex = "#ea580c";
+      const accentHex = PDF_REPORT_THEME.accent;
       const BLUE_SHADES_HEX = [
         "#3B82F6",
         "#38BDF8",
@@ -4554,8 +4320,8 @@ export async function registerRoutes(
         "#06B6D4",
         "#8B5CF6",
       ];
-      const headerBg = "#f5f0eb";
-      const borderColor = "#cccccc";
+      const headerBg = PDF_REPORT_THEME.header;
+      const borderColor = PDF_REPORT_THEME.border;
 
       let titleY = 36;
       let logoRightEdge = 36;
@@ -4641,7 +4407,8 @@ export async function registerRoutes(
       if (session.description) {
         titleY += 4;
         doc.fontSize(9).fillColor("#666666").text(session.description, 36, titleY, { width: doc.page.width - 72 });
-        titleY += doc.heightOfString(session.description, { width: doc.page.width - 72 }) + 4;
+        titleY = layout === "exploded" ? doc.y + 4
+          : titleY + doc.heightOfString(session.description, { width: doc.page.width - 72 }) + 4;
       }
 
       const tableLeft = 36;
@@ -4756,6 +4523,10 @@ export async function registerRoutes(
 
       if (tocSections.length > 0) {
         currentY += 10;
+        if (layout === "exploded" && currentY + 50 > maxY) {
+          doc.addPage({ size: "LETTER", layout: "landscape", margin: 36 });
+          currentY = 36;
+        }
         doc.font('Helvetica-Bold').fontSize(14).fillColor(accentHex).text("Table of Contents", 36, currentY);
         currentY += 22;
 
@@ -5212,6 +4983,16 @@ export async function registerRoutes(
         currentY += 28;
       };
 
+      const inventoryCells = (e: any, pinMap?: Map<number, string>) => {
+        const cells = [
+          { text: fmtSentinel(e.reelTag), corrupted: isSentinel(e.reelTag) },
+          { text: fmtSentinel(e.manufacturer), corrupted: isSentinel(e.manufacturer) },
+          { text: String(e.reelCount || 1), corrupted: false },
+          { text: e.footage ? `${fmtFootage(e.footage)} ${pdfULabel}` : "", corrupted: false },
+          { text: fmtSentinel(e.notes), corrupted: isSentinel(e.notes) },
+        ];
+        return pinMap ? [{ text: pinMap.get(e.id) || "", corrupted: false }, ...cells] : cells;
+      };
       const drawEntriesTable = (entries: any[], tblX: number, tblW: number, startY: number, fontSize: number, rH: number, pinMap?: Map<number, string>) => {
         const pinColW = pinMap ? 30 : 0;
         const dataW = tblW - pinColW;
@@ -5233,26 +5014,9 @@ export async function registerRoutes(
           if (i % 2 === 1) doc.rect(tblX, tblY, tblW, actualRowH).fill("#fafaf8");
           doc.font('Helvetica-Bold').fontSize(fontSize).fillColor("#333333");
           let x = tblX;
-          const baseVals = [
-            fmtSentinel(e.reelTag),
-            fmtSentinel(e.manufacturer),
-            String(e.reelCount || 1),
-            e.footage ? `${fmtFootage(e.footage)} ${pdfULabel}` : "",
-            notesText,
-          ];
-          const baseCorrupted = [
-            isSentinel(e.reelTag),
-            isSentinel(e.manufacturer),
-            false,
-            false,
-            isSentinel(e.notes),
-          ];
-          const vals = pinMap
-            ? [pinMap.get(e.id) || "", ...baseVals]
-            : baseVals;
-          const corruptedFlags = pinMap
-            ? [false, ...baseCorrupted]
-            : baseCorrupted;
+          const cells = inventoryCells(e, pinMap);
+          const vals = cells.map(cell => cell.text);
+          const corruptedFlags = cells.map(cell => cell.corrupted);
           const cellTextY = tblY + Math.max(1, (actualRowH - fontSize) / 2);
           for (let j = 0; j < allCols.length; j++) {
             const isNotesCol = j === notesColIdx;
@@ -5339,9 +5103,30 @@ export async function registerRoutes(
 
       let pdfSecsDone = 0;
       const pdfSecsTotal = sortedSections.length;
-      if (job) job.total = pdfSecsTotal;
+      if (job && layout === "standard") job.total = pdfSecsTotal;
 
-      for (const sec of sortedSections) {
+      if (layout === "exploded") {
+        await renderExplodedReportSections({
+          doc, session, sections: sortedSections, entries: activeEntries,
+          pins: await storage.getSessionPins(session.id), loadPhoto, checkpoint,
+          companyName, footerText, dateLabel: formatCT(new Date(session.startedAt)),
+          addSectionDestination: addSectionPdfDestination,
+          drawTable: (entries, pinMap, y) => {
+            const byId = new Map(entries.map(entry => [entry.id, entry]));
+            return drawPaginatedInventoryTable({
+              doc, entries, columns: [{ header: "Pin:", width: 30 }, ...scaleSecCols(pageWidth - 30)],
+              cells: entry => inventoryCells(entry, pinMap), header: drawSecEntryHeader,
+              addDestination: (id, rowY) => {
+                addEntryPdfDestination(id, rowY);
+                const entry = byId.get(id)!;
+                addSectionPdfDestination(entry.aisle || "", entry.section || "", rowY);
+              },
+              checkpoint, startY: y,
+            });
+          },
+        });
+      }
+      for (const sec of layout === "standard" ? sortedSections : []) {
         await checkpoint();
         const allPhotos = sec.photos || [];
         const secFootage = sec.entries.reduce((s: number, e: any) => s + (e.footage || 0), 0);
@@ -5955,13 +5740,18 @@ export async function registerRoutes(
 
             const committedPins = allPinsMap.get(pl.photo.id) || [];
             const pinScale = pl.photo.pinScale || 1;
-            for (const cp of committedPins) {
-              if (cp.id === item.pin.id) continue;
-              const shade = getPinColor(cp, pl.photo.id, pl.photo);
-              drawCommittedPin(cp, tableLeft, currentY, w, h, pl.origW, pinScale, shade);
+            if (layout === "exploded") {
+              drawExplodedPins(doc, pl.photo, [
+                ...committedPins.filter((pin: any) => pin.id !== item.pin.id), item.pin,
+              ], { x: tableLeft, y: currentY, width: w, height: h });
+            } else {
+              for (const cp of committedPins) {
+                if (cp.id === item.pin.id) continue;
+                const shade = getPinColor(cp, pl.photo.id, pl.photo);
+                drawCommittedPin(cp, tableLeft, currentY, w, h, pl.origW, pinScale, shade);
+              }
+              drawFlaggedPin(item.pin, tableLeft, currentY, w, h, pl.origW, pinScale);
             }
-
-            drawFlaggedPin(item.pin, tableLeft, currentY, w, h, pl.origW, pinScale);
 
             doc.rect(tableLeft, currentY, w, h).strokeColor(borderColor).lineWidth(0.5).stroke();
 
@@ -6254,6 +6044,10 @@ export async function registerRoutes(
         altIdx++;
       }
 
+      if (layout === "exploded" && currentY + rowHeight + 6 > maxY) {
+        doc.addPage({ size: "LETTER", layout: "landscape", margin: 36 });
+        currentY = drawSumHeader(36);
+      }
       currentY += 6;
       doc.rect(tableLeft, currentY, pageWidth, rowHeight).fill(headerBg);
       doc.font('Helvetica-Bold').fontSize(7).fillColor("#333333");
@@ -6270,7 +6064,7 @@ export async function registerRoutes(
 
       // --- Audit Trail ---
       currentY += 20;
-      if (currentY + 90 > maxY) {
+      if (currentY + (layout === "exploded" ? 200 : 90) > maxY) {
         doc.addPage({ size: "LETTER", layout: "landscape", margin: 36 });
         currentY = 36;
       }
@@ -6334,6 +6128,10 @@ export async function registerRoutes(
       console.log(`[pdf] layout+render done in ${Date.now() - t0}ms`);
       if (streamError) throw streamError;
       await checkpoint();
+      if (labels) {
+        await labels.finish(checkpoint);
+        generation!.done = generation!.total = labels.count;
+      }
       doc.end();
       await generationOutput.complete();
       controller.signal.throwIfAborted();
@@ -6379,7 +6177,7 @@ export async function registerRoutes(
       taskTracker.decrement();
       if (sessionTaskStarted) taskTracker.endSession(_sid, "pdf");
     }
-  });
+  };
 
   // Export session data (authenticated, decrypted)
   app.get("/api/sessions/:id/export", isAuthenticated, async (req: any, res) => {

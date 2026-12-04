@@ -16,6 +16,8 @@ import { objectStorageClient } from "../replit_integrations/object_storage";
 import { loadPdfPhoto, readPdfPhoto, PDF_PHOTO_READ_TIMEOUT_MS } from "../lib/pdfPhoto";
 import { pdfCloudPhotos } from "../lib/pdfCloudPhoto";
 import { taskTracker } from "../lib/taskTracker";
+import { storage } from "../storage";
+import { deriveKEK, encryptEntry, generateDataKey, generateSalt, UNREADABLE_SENTINEL, wrapKey } from "../encryption";
 
 type Context = {
   baseUrl: string; photoId: number; pinId: number; entryId: number; userId: string;
@@ -42,16 +44,21 @@ function drawnImages(pdf: Buffer) {
     return Buffer.from(object.slice(start.index + start[0].length, start.index + start[0].length + size), "latin1");
   }
   const drawn: { width: number; height: number; hash: string; page: number; x: number; y: number; widthPoints: number; heightPoints: number }[] = [];
-  const textRuns: { page: number; text: string; x: number; y: number; fontSize: number }[] = [];
+  const textRuns: { page: number; text: string; x: number; y: number; fontSize: number; font: string; fill: string }[] = [];
   const paths: { page: number; stroke: string; dashed: boolean; paint: string; ops: { command: string; values: number[] }[] }[] = [];
+  const pageOperators: string[] = [];
   let text = "";
   const pages = [...objects.entries()]
     .filter(([, page]) => /\/Type\s*\/Page\b/.test(page))
     .sort(([a], [b]) => a - b);
   for (const [pageIndex, [, page]] of pages.entries()) {
     if (!/\/Type\s*\/Page\b/.test(page)) continue;
-    const content = objects.get(Number(/\/Contents\s+(\d+) 0 R/.exec(page)![1]))!;
-    const ops = inflateSync(stream(content)).toString("latin1");
+    const contents = /\/Contents\s+(\[[^\]]+\]|\d+ 0 R)/.exec(page)![1];
+    const ops = [...contents.matchAll(/(\d+) 0 R/g)].map(reference => {
+      const content = objects.get(Number(reference[1]))!;
+      return (/\/FlateDecode/.test(content) ? inflateSync(stream(content)) : stream(content)).toString("latin1");
+    }).join("\n");
+    pageOperators.push(ops);
     let stroke = "";
     let dashed = false;
     const stack: { stroke: string; dashed: boolean }[] = [];
@@ -62,7 +69,7 @@ function drawnImages(pdf: Buffer) {
       else if (line.endsWith(" SCN")) stroke = line;
       else if (/ d$/.test(line)) dashed = !/^\[\s*\]/.test(line);
       else {
-        const operation = /^([-\d. ]+)\s([mlc])$/.exec(line);
+        const operation = /^([-\d. ]+)\s([mlc]|re)$/.exec(line);
         if (operation) current.push({ command: operation[2], values: operation[1].trim().split(/\s+/).map(Number) });
         else if (/^[SfBn](?:\*)?$/.test(line)) {
           if (current.length) paths.push({ page: pageIndex + 1, stroke, dashed, paint: line, ops: current });
@@ -74,7 +81,7 @@ function drawnImages(pdf: Buffer) {
     text += [...ops.matchAll(/<([0-9a-f]+)>/gi)].map(m => Buffer.from(m[1], "hex").toString("latin1")).join("");
     for (const [, block] of ops.matchAll(/BT([\s\S]*?)ET/g)) {
       const matrix = /1 0 0 1\s+([-\d.]+)\s+([-\d.]+)\s+Tm/.exec(block);
-      const font = /\/F\d+\s+([\d.]+)\s+Tf/.exec(block);
+      const font = /\/(F\d+)\s+([\d.]+)\s+Tf/.exec(block);
       const renderedText = [...block.matchAll(/<([0-9a-f]+)>/gi)]
         .map(match => Buffer.from(match[1], "hex").toString("latin1"))
         .join("");
@@ -84,7 +91,13 @@ function drawnImages(pdf: Buffer) {
         text: renderedText,
         x: Number(matrix[1]),
         y: pageHeight - Number(matrix[2]),
-        fontSize: Number(font[1]),
+        fontSize: Number(font[2]),
+        font: (() => {
+          const resources = objects.get(Number(/\/Resources\s+(\d+) 0 R/.exec(page)![1]))!;
+          const ref = new RegExp(`/${font[1]}\\s+(\\d+) 0 R`).exec(resources);
+          return ref ? /\/BaseFont\s+\/(\S+)/.exec(objects.get(Number(ref[1]))!)?.[1] || "" : "";
+        })(),
+        fill: [...ops.slice(0, ops.indexOf(`BT${block}ET`)).matchAll(/([\d. ]+) scn/g)].at(-1)?.[1].trim() || "",
       });
     }
     const resources = objects.get(Number(/\/Resources\s+(\d+) 0 R/.exec(page)![1]))!;
@@ -105,7 +118,7 @@ function drawnImages(pdf: Buffer) {
       });
     }
   }
-  return { drawn, text, textRuns, paths, source: pdf.toString("latin1") };
+  return { drawn, text, textRuns, paths, source: pdf.toString("latin1"), pageOperators, objects, pages };
 }
 
 type ParsedPdf = ReturnType<typeof drawnImages>;
@@ -115,23 +128,24 @@ const ORANGE_STROKE = `${[234 / 255, 88 / 255, 12 / 255].join(" ")} SCN`;
 function assertPinAt(pdf: ParsedPdf, image: ParsedPdf["drawn"][number], label: string, x: number, y: number) {
   const centerX = image.x + x * image.widthPoints;
   const centerY = image.y + y * image.heightPoints;
-  const marker = pdf.paths.find(p => p.page === image.page && p.paint === "f"
-    && p.ops.length === 5 && p.ops[0].command === "m"
-    && p.ops.slice(1).every(op => op.command === "c")
-    // PDFKit circles begin at centerX-radius, centerY.
-    && Math.abs(p.ops[0].values[1] - centerY) < 0.01
-    && Math.abs((p.ops[0].values[0] + p.ops[2].values[4]) / 2 - centerX) < 0.01);
+  const marker = pdf.paths.find(p => p.page === image.page && p.paint === "S" && p.stroke === ORANGE_STROKE
+    && p.ops.length === 1 && p.ops[0].command === "re"
+    && Math.abs(p.ops[0].values[0] + p.ops[0].values[2] / 2 - centerX) < 0.01
+    && Math.abs(p.ops[0].values[1] + p.ops[0].values[3] / 2 - centerY) < 0.01);
   assert.ok(marker, `${label} marker must be centered on its displayed photo (${centerX}, ${centerY})`);
   const measure = new PDFDocument({ autoFirstPage: false });
-  measure.font("Helvetica-Bold").fontSize(7);
+  measure.font("Helvetica").fontSize(7);
   const labelWidth = measure.widthOfString(label);
   assert.ok(pdf.textRuns.some(run => run.page === image.page && run.text === label && run.fontSize === 7
+    && run.font === "Helvetica" && `${run.fill} SCN` === ORANGE_STROKE
     && Math.abs(run.x + labelWidth / 2 - centerX) < 0.02
     && Math.abs(run.y - centerY) < 4), `${label} must be legible and centered on its marker`);
 }
 
 function assertConnectors(pdf: ParsedPdf, expected: { page: number; x: number; y: number; endY: number }[]) {
-  const connectors = pdf.paths.filter(p => p.paint === "S" && p.stroke === ORANGE_STROKE);
+  const connectors = pdf.paths.filter(p => p.paint === "S" && p.stroke === ORANGE_STROKE
+    && p.ops.length === 2 && p.ops[0].command === "m"
+    && p.ops[1].values.at(-2) === 380);
   assert.equal(connectors.length, expected.length, "one solid orange stroke per detail, not separated segments");
   for (const [i, want] of expected.entries()) {
     const path = connectors[i];
@@ -142,6 +156,72 @@ function assertConnectors(pdf: ParsedPdf, expected: { page: number; x: number; y
     assert.ok(Math.abs(path.ops[0].values[1] - want.y) < 0.01, "connector must start at the resolved parent pin y");
     assert.deepEqual(path.ops[1].values.slice(4), [380, want.endY], "connector must reach its detail card");
   }
+}
+
+async function explodedReport(base: string, quality = "standard") {
+  const start = await fetchPdf(`${base}/exploded/start?quality=${quality}`, { method: "POST" });
+  assert.equal(start.status, 200, await start.clone().text());
+  const { jobId } = await start.json();
+  assert.equal((await fetchPdf(`${base}/exploded?jobId=${jobId}`)).status, 200);
+  const deadline = Date.now() + 25_000;
+  let progress: any;
+  do {
+    progress = await (await fetchPdf(`${base}/progress/${jobId}`)).json();
+    if (progress.complete) break;
+    await new Promise(resolve => setTimeout(resolve, 20));
+  } while (Date.now() < deadline);
+  assert.equal(progress.complete, true, "background report must finish");
+  assert.equal(progress.failure, null, JSON.stringify(progress));
+  assert.equal(progress.done, progress.total);
+  const response = await fetchPdf(`${base}/download/${jobId}`);
+  assert.equal(response.status, 200);
+  const bytes = Buffer.from(await response.arrayBuffer());
+  await fs.mkdir(".local/pdf-test-evidence", { recursive: true });
+  await fs.writeFile(".local/pdf-test-evidence/long-report.pdf", bytes);
+  const pdf = drawnImages(bytes);
+  assert.equal(pdf.pages.length, progress.total, "progress counts every emitted report page");
+  for (let page = 1; page <= pdf.pages.length; page++) {
+    assert.ok(pdf.text.includes(`PAGE ${page} OF ${pdf.pages.length}`), "each page has the final streamed page count");
+  }
+  return pdf;
+}
+
+function pdfCase(name: string, options: { timeout: number }, run: (t: TestContext) => Promise<void>) {
+  return test(name, options, async t => {
+    try { await run(t); }
+    catch (error) {
+      await fs.mkdir(".local/pdf-test-evidence", { recursive: true });
+      await fs.writeFile(`.local/pdf-test-evidence/${name.replace(/[^a-z0-9]+/gi, "-")}.json`,
+        JSON.stringify(error, Object.getOwnPropertyNames(error as Error), 2));
+      throw error;
+    }
+  });
+}
+
+function sectionLinks(pdf: ParsedPdf) {
+  const destinations = new Map([...pdf.source.matchAll(/\((location-section-[^)]*)\)\s*\[\s*(\d+) 0 R/g)]
+    .map(match => [match[1], Number(match[2])]));
+  const links = [...pdf.objects.values()].filter(object => /\/Subtype\s*\/Link/.test(object))
+    .flatMap(object => {
+      const actionRef = /\/A\s+(\d+) 0 R/.exec(object);
+      const action = actionRef ? pdf.objects.get(Number(actionRef[1])) || "" : object;
+      return [...action.matchAll(/\/D\s+\((location-section-[^)]*)\)/g)].map(match => match[1]);
+    });
+  assert.ok(destinations.size > 0 && links.length > 0, "real named destinations and GoTo links must exist");
+  for (const name of links) assert.ok(destinations.has(name), `GoTo ${name} resolves`);
+  return { destinations, links };
+}
+
+function assertTheme(pdf: ParsedPdf) {
+  const ops = pdf.pageOperators.join("\n");
+  const color = (hex: string) => hex.match(/\w\w/g)!.map(value => parseInt(value, 16) / 255).join(" ");
+  for (const former of ["26796e", "1d5f57", "a86a23", "233432", "64726c", "d7ded8", "fbfaf6", "fffefa", "d3a052", "e5e6dc", "e6e6da", "172522"]) {
+    assert.ok(!ops.includes(`${color(former)} scn`) && !ops.includes(`${color(former)} SCN`), `former exploded color ${former} removed`);
+  }
+  for (const expected of ["ea580c", "cccccc", "f5f0eb", "e8e0d8", "1a6bc4"]) {
+    assert.ok(ops.includes(`${color(expected)} scn`) || ops.includes(`${color(expected)} SCN`), `normal theme role ${expected}`);
+  }
+  assert.ok(/1 1 1 scn/.test(ops), "photo pages use a white background");
 }
 
 export function registerPdfPhotoTests(build: () => Promise<Context>) {
@@ -176,6 +256,184 @@ export function registerPdfPhotoTests(build: () => Promise<Context>) {
     }
     return { ...context, parent, detail, flagged, images, sessionId: parent.sessionId };
   }
+
+  for (const quality of ["standard", "full"]) {
+    pdfCase(`exploded PDF: ${quality} inventory, cover, contents, summary and audit match ordinary reports`, { timeout: 45_000 }, async t => {
+      const f = await fixture(t);
+      const encoded = quality === "full";
+      const dataKey = generateDataKey();
+      const salt = generateSalt();
+      const originalSettings = storage.getUserSettings.bind(storage);
+      t.mock.method(storage, "getUserSettings", async (userId: string) => {
+        const settings = await originalSettings(userId);
+        return userId !== f.userId ? settings : {
+          ...settings, userId, defaultUnit: encoded ? "meters" : "feet", timezone: "UTC",
+          encodingEnabled: encoded, encryptionKey: encoded ? wrapKey(dataKey, deriveKEK(salt)) : null,
+          encryptionSalt: encoded ? salt : null, companyLogoKey: `/uploads/${f.userId}-logo.jpg`,
+        } as any;
+      });
+      const encode = (entry: Record<string, any>) => encoded ? encryptEntry(entry, dataKey) : entry;
+      await db.update(countingSessions).set({
+        name: "Complete inventory fixture", location: "Warehouse report fixture",
+        description: "Opening report description", status: "completed",
+        startedAt: new Date("2024-01-01T00:00:00Z"), completedAt: new Date("2024-01-05T00:00:00Z"),
+      }).where(eq(countingSessions.id, f.sessionId));
+      for (const [i, photo] of [f.parent, f.detail, f.flagged].entries()) {
+        await db.update(photos).set({ createdAt: new Date(Date.UTC(2024, 0, i + 2)) }).where(eq(photos.id, photo.id));
+      }
+      await db.update(entries).set(encode({
+        reelTag: "PARENT-CATALOG", manufacturer: "PV", notes: "Parent-row-note", footage: 1000,
+        reelCount: 2, photoId: f.parent.id, aisle: "A", section: "1",
+      })).where(eq(entries.id, f.entryId));
+      const extra = await db.insert(entries).values([
+        { ...encode({ reelTag: "CHILD-CATALOG", manufacturer: "CV", notes: "Child-row-note" }),
+          sessionId: f.sessionId, userId: f.userId, photoId: f.detail.id, aisle: "C", section: "3", footage: 500, reelCount: 3 },
+        { ...encode({ reelTag: "MANUAL-CATALOG", manufacturer: "MV", notes: "Manual-row-note" }),
+          sessionId: f.sessionId, userId: f.userId, aisle: "Z", section: "9", footage: 250, reelCount: 1 },
+        { ...encode({ reelTag: "COMMITTED-CATALOG", manufacturer: "FV", notes: "Committed-row-note" }),
+          sessionId: f.sessionId, userId: f.userId, photoId: f.flagged.id, aisle: "B", section: "2", footage: 2000, reelCount: 4 },
+        { ...encode({ reelTag: "UNPINNED-CATALOG", manufacturer: "UV" }),
+          notes: encoded ? "enc:00000000000000000000000000000000:00000000000000000000000000000000:00" : UNREADABLE_SENTINEL,
+          sessionId: f.sessionId, userId: f.userId, photoId: f.parent.id, aisle: "A", section: "1", footage: 50, reelCount: 1 },
+      ] as any).returning();
+      await db.insert(pins).values({
+        photoId: f.detail.id, entryId: extra[0].id, xPercent: 20, yPercent: 40, label: "1d1",
+      });
+      const [flag] = await db.select().from(pins).where(eq(pins.photoId, f.flagged.id));
+      // Ordinary eligibility is deliberately uncommitted flagged pins only.
+      // A stale flag on a committed pin remains active, matching that contract.
+      await db.update(pins).set({
+        wireDetails: "FLAGGED-CATALOG", vendorCode: "FV", footage: 2000, reelCount: 4,
+      }).where(eq(pins.id, flag.id));
+      await db.insert(pins).values({
+        photoId: f.flagged.id, entryId: extra[2].id, label: "9", xPercent: 80, yPercent: 30, flagged: true,
+      });
+      f.images.set(`${f.userId}-logo.jpg`, await sharp({ create: {
+        width: 40, height: 20, channels: 3, background: "black",
+      } }).jpeg().toBuffer());
+      t.mock.method(pdfCloudPhotos, "open", async (_bucket: string, key: string) => {
+        const bytes = f.images.get(path.basename(key));
+        assert.ok(bytes);
+        return Readable.from([bytes]);
+      });
+      const base = `${f.baseUrl}/api/sessions/${f.sessionId}/export/pdf`;
+      const ordinary = await fetchPdf(`${base}?quality=${quality}&companyName=Report%20Company`);
+      assert.equal(ordinary.status, 200);
+      const normal = drawnImages(Buffer.from(await ordinary.arrayBuffer()));
+      // Background settings are captured on job creation, as in the ordinary job flow.
+      const startBase = `${base}`;
+      const start = await fetchPdf(`${startBase}/exploded/start?quality=${quality}&companyName=Report%20Company`, { method: "POST" });
+      const { jobId } = await start.json();
+      assert.equal(start.status, 200);
+      assert.equal((await fetchPdf(`${base}/exploded?jobId=${jobId}`)).status, 200);
+      let progress: any;
+      const deadline = Date.now() + 20_000;
+      do {
+        progress = await (await fetchPdf(`${base}/progress/${jobId}`)).json();
+        if (!progress.complete) await new Promise(resolve => setTimeout(resolve, 20));
+      } while (!progress.complete && Date.now() < deadline);
+      assert.equal(progress.failure, null, JSON.stringify(progress));
+      assert.equal(progress.complete, true);
+      const download = await fetchPdf(`${base}/download/${jobId}`);
+      const bytes = Buffer.from(await download.arrayBuffer());
+      await fs.mkdir(".local/pdf-test-evidence", { recursive: true });
+      await fs.writeFile(`.local/pdf-test-evidence/parity-${quality}.pdf`, bytes);
+      const exploded = drawnImages(bytes);
+      assert.equal(exploded.pages.length, progress.total);
+      assert.equal(progress.done, progress.total);
+      const beforeSummary = exploded.text.slice(0, exploded.text.indexOf("Summary Totals"));
+      for (const catalog of ["PARENT-CATALOG", "CHILD-CATALOG", "MANUAL-CATALOG", "UNPINNED-CATALOG", "COMMITTED-CATALOG"]) {
+        assert.equal(beforeSummary.split(catalog).length - 1, 1, `${catalog} has exactly one inventory row`);
+      }
+      assert.equal(beforeSummary.split("FLAGGED-CATALOG").length - 1, 1, "flagged entry occurs once in Flagged Reels only");
+      const foundEnd = beforeSummary.indexOf("Flagged Reels");
+      assert.ok(!beforeSummary.slice(0, foundEnd).includes("FLAGGED-CATALOG"), "flagged inventory excluded from Found Reels");
+      const withoutLabels = (text: string) => text.replace(/PAGE \d+ OF \d+/g, "");
+      const summary = (pdf: ParsedPdf) => withoutLabels(pdf.text.slice(pdf.text.indexOf("Summary Totals"), pdf.text.indexOf("Audit Trail:")));
+      assert.equal(summary(exploded), summary(normal), "same normal summary grouping, units, exclusions and totals");
+      const audit = (pdf: ParsedPdf) => withoutLabels(pdf.text.slice(pdf.text.indexOf("Starting Photo:"), pdf.text.indexOf("VERIFIED EXPORT")));
+      assert.equal(audit(exploded), audit(normal), "same timing, completed state, encoding and integrity handling");
+      assert.ok(exploded.text.includes(encoded ? "Active (entries decrypted for export)" : "Data Encoding:"));
+      assert.ok(exploded.text.includes("Data Integrity Warning:"));
+      const cover = (pdf: ParsedPdf) => withoutLabels(pdf.text.slice(0, pdf.text.indexOf("Table of Contents")));
+      assert.equal(cover(exploded), cover(normal), "opening summary uses identical company, metadata, counts and calculations");
+      const toc = (pdf: ParsedPdf) => pdf.textRuns.filter(run => run.text.startsWith("Aisle ")
+        && run.text.includes(" entries, ")).map(run => run.text);
+      assert.deepEqual(toc(exploded), toc(normal), "contents labels, counts, units and ordering match ordinary output");
+      assert.ok(exploded.drawn.some(image => image.width === 40 && image.page === 1), "configured logo drawn on cover");
+      assertTheme(exploded);
+      const { destinations } = sectionLinks(exploded);
+      const manualName = `location-section-${encodeURIComponent(JSON.stringify(["Z", "9"]))}`;
+      const manualPage = exploded.pages.findIndex(([id]) => id === destinations.get(manualName)) + 1;
+      assert.ok(manualPage > 1);
+      assert.ok(exploded.textRuns.some(run => run.page === manualPage && run.text.includes("MANUAL-CATALOG")),
+        "no-photo section link lands on its actual table page");
+      const headings = exploded.textRuns.filter(run => run.page === exploded.textRuns.find(run => run.text === "Found Reels")!.page
+        && ["Pin:", "Catalog:", "Vendor:", "# of Reels:", `Total (${encoded ? "m" : "ft"}):`, "Notes:"].includes(run.text));
+      assert.deepEqual(headings.sort((a, b) => a.x - b.x).map(run => run.text),
+        ["Pin:", "Catalog:", "Vendor:", "# of Reels:", `Total (${encoded ? "m" : "ft"}):`, "Notes:"]);
+      assert.ok(beforeSummary.includes("P001d1"), "child table retains its local pin association");
+      const childRow = exploded.textRuns.find(run => run.text === "CHILD-CATALOG")!;
+      assert.ok(exploded.textRuns.some(run => run.text === "P001d1" && run.page === childRow.page
+        && Math.abs(run.y - childRow.y) < 1), "child entry and its local pin share the same table row");
+      const childLocationName = `location-section-${encodeURIComponent(JSON.stringify(["C", "3"]))}`;
+      assert.equal(exploded.pages[childRow.page - 1][0], destinations.get(childLocationName),
+        "a linked entry with a different inventory location navigates to its actual row, not an empty placeholder");
+      const withoutTables = { ...exploded, text: exploded.text.replace("MANUAL-CATALOG", "") };
+      assert.notEqual(summary({ ...exploded, text: exploded.text.replace(/3,800/g, "5,800").replace(/1,158/g, "1,768") }), summary(normal),
+        "counting flagged footage would change the exact parity assertion");
+      assert.equal(withoutTables.text.slice(0, withoutTables.text.indexOf("Summary Totals")).includes("MANUAL-CATALOG"), false,
+        "omitting a manual row changes the asserted inventory evidence");
+    });
+  }
+
+  pdfCase("exploded PDF: multipage contents and long tables retain every row and note above footers", { timeout: 45_000 }, async t => {
+    const f = await fixture(t);
+    const tail = "LONG-NOTE-END";
+    const note = `${Array.from({ length: 1400 }, (_, i) => `word${i}`).join(" ")} ${tail}`;
+    await db.update(entries).set({ reelTag: "LONG-ROW-CATALOG", notes: note, aisle: "A", section: "1" })
+      .where(eq(entries.id, f.entryId));
+    const extra = Array.from({ length: 72 }, (_, i) => ({
+      sessionId: f.sessionId, userId: f.userId, aisle: String(i + 10), section: "1",
+      reelTag: `UNIQUE-CATALOG-${String(i).padStart(3, "0")}`, footage: i + 10, reelCount: 1, notes: `row-note-${i}`,
+    }));
+    await db.insert(entries).values(extra);
+    t.mock.method(pdfCloudPhotos, "open", async (_bucket: string, key: string) => {
+      const bytes = f.images.get(path.basename(key));
+      assert.ok(bytes);
+      return Readable.from([bytes]);
+    });
+    const pdf = await explodedReport(`${f.baseUrl}/api/sessions/${f.sessionId}/export/pdf`);
+    const summaryStart = pdf.text.indexOf("Summary Totals");
+    const body = pdf.text.slice(0, summaryStart);
+    assert.ok(body.includes(tail), "the end of an oversized note is rendered, not clipped");
+    const noteWords = pdf.textRuns.filter(run => /^\s*word\d/.test(run.text) || run.text === tail)
+      .map(run => run.text.trim()).join(" ").split(/\s+/);
+    assert.deepEqual(noteWords, note.split(/\s+/), "every word of an oversized note survives page continuations exactly once");
+    assert.equal(body.split("LONG-ROW-CATALOG").length - 1, 1, "note continuations never repeat inventory identity");
+    for (const row of extra) assert.equal(body.split(row.reelTag).length - 1, 1, row.reelTag);
+    assert.ok(body.includes("Found Reels (cont.)"));
+    const { destinations } = sectionLinks(pdf);
+    assert.equal(destinations.size, 74, "every inventory-only and photo section has a destination");
+    const firstPhoto = Math.min(...pdf.drawn.map(image => image.page));
+    assert.ok(firstPhoto >= 4, "large contents continue before evidence pages");
+    const tocRuns = pdf.textRuns.filter(run => run.page < firstPhoto && run.text.startsWith("Aisle "));
+    assert.equal(tocRuns.length, 74);
+    assert.ok(new Set(tocRuns.map(run => run.page)).size > 1);
+    for (const [index, row] of extra.entries()) {
+      const name = `location-section-${encodeURIComponent(JSON.stringify([row.aisle, row.section]))}`;
+      const page = pdf.pages.findIndex(([id]) => id === destinations.get(name)) + 1;
+      assert.ok(page > firstPhoto && pdf.textRuns.some(run => run.page === page && run.text === row.reelTag),
+        `contents destination ${index} lands on its matching inventory section`);
+    }
+    const tableStart = pdf.textRuns.find(run => run.text === "Found Reels")!.page;
+    const summaryPage = pdf.textRuns.find(run => run.text === "Summary Totals")!.page;
+    for (const run of pdf.textRuns.filter(run => run.page >= tableStart && run.page < summaryPage
+      && !run.text.startsWith("PAGE ") && !run.text.startsWith("Field inspection"))) {
+      assert.ok(run.y + 2 <= 562, `table text stays above footer: ${run.text.slice(0, 30)} at ${run.y}`);
+    }
+    assertTheme(pdf);
+  });
 
   for (const metadata of ["denied", "slow"] as const) {
     test(`PDF photos: ${metadata} metadata cannot suppress cloud original/detail/flagged drawings in either quality`, { timeout: 30_000 }, async t => {
@@ -223,6 +481,7 @@ export function registerPdfPhotoTests(build: () => Promise<Context>) {
   test(`exploded PDF: ${quality} preserves all photo pins, local references, rotation and solid orange paths`, { timeout: 30_000 }, async t => {
     try {
     const f = await fixture(t);
+    await db.update(entries).set({ reelTag: "CONTINUATION-CATALOG" }).where(eq(entries.id, f.entryId));
     const extraDetails = await db.insert(photos).values([
       {
         sessionId: f.sessionId, userId: f.userId,
@@ -293,34 +552,44 @@ export function registerPdfPhotoTests(build: () => Promise<Context>) {
     } while (!progress.complete && Date.now() < deadline);
     assert.equal(progress.complete, true);
     assert.equal(progress.error, undefined);
-    assert.equal(progress.total, 3, "four detail photos use two pages, followed by the standalone photo");
-    assert.equal(progress.done, 3);
+    assert.ok(progress.total > 3, "cover, inventory, flagged and summary pages expand the photo-only report");
+    assert.equal(progress.done, progress.total);
 
     const download = await fetchPdf(`${base}/download/${jobId}`);
     assert.equal(download.status, 200);
     assert.match(download.headers.get("content-disposition") ?? "", /Exploded_Photo_Report\.pdf/);
     const pdf = drawnImages(Buffer.from(await download.arrayBuffer()));
+    assert.equal(pdf.text.slice(0, pdf.text.indexOf("Summary Totals")).split("CONTINUATION-CATALOG").length - 1, 1,
+      "repeating a parent on a detail continuation never repeats its inventory row");
     assert.equal(pdf.drawn.filter(image => image.width === 41 && image.height === 73).length, 2,
       "the parent overview is repeated on its continuation page");
     assert.equal(pdf.drawn.filter(image => image.width === 67).length, 1);
     assert.equal(pdf.drawn.filter(image => image.width === 59).length, 1);
     assert.equal(pdf.drawn.filter(image => image.width === 57).length, 1);
     assert.equal(pdf.drawn.filter(image => image.width === 29 && image.height === 53).length, 1);
-    assert.equal(pdf.drawn.filter(image => image.width === 61).length, 1,
-      "the unrelated standalone photo remains included as its own parent page");
-    assert.ok(pdf.drawn.some(image => image.width === 67 && image.page === 1));
-    assert.ok(pdf.drawn.some(image => image.width === 29 && image.page === 2));
-    assert.ok(pdf.drawn.some(image => image.width === 61 && image.page === 3));
+    assert.equal(pdf.pages.length, progress.total);
+    assert.equal(pdf.drawn.filter(image => image.width === 61).length, 2,
+      "the standalone photo remains included and is reused in ordinary Flagged Reels");
+    const firstPhotoPage = pdf.drawn.find(image => image.width === 67)!.page;
+    assert.ok(firstPhotoPage > 1, "opening session summary and contents precede photo evidence");
+    assert.ok(pdf.drawn.some(image => image.width === 29 && image.page === firstPhotoPage + 1));
     for (const label of [
       "PARENT PIN P0001",
       "PIN REF UNAVAILABLE",
       "P099 NOT FOUND",
       "No pin reference was saved.",
       "DETAIL 04",
-      "PAGE 1 OF 3",
-      "PAGE 2 OF 3",
-      "PAGE 3 OF 3",
+      `PAGE 1 OF ${progress.total}`,
+      `PAGE ${progress.total} OF ${progress.total}`,
+      "Master Reel Counter",
+      "Table of Contents",
+      "Found Reels",
+      "Summary Totals",
+      "Audit Trail:",
     ]) assert.ok(pdf.text.includes(label), `report should contain ${label}`);
+    for (const removed of ["No linked detail photos", "This parent photo is included without child photos."]) {
+      assert.ok(!pdf.text.includes(removed));
+    }
     const parentImages = pdf.drawn.filter(image => image.width === 41);
     for (const image of parentImages) {
       assertPinAt(pdf, image, "P0001", 0.7, 0.2); // parent rotation 90
@@ -334,15 +603,19 @@ export function registerPdfPhotoTests(build: () => Promise<Context>) {
     assertPinAt(pdf, standalone, "P0001", 0.8, 0.2); // same label on another parent
     assertPinAt(pdf, standalone, "P099", 0.1, 0.7); // cannot resolve first parent's missing reference
     const expected = [
-      { page: 1, x: parentImages[0].x + parentImages[0].widthPoints * 0.7, y: parentImages[0].y + parentImages[0].heightPoints * 0.2, endY: 204 },
-      { page: 1, x: parentImages[0].x + parentImages[0].widthPoints, y: 330, endY: 341 },
-      { page: 1, x: parentImages[0].x + parentImages[0].widthPoints, y: 330, endY: 478 },
-      { page: 2, x: parentImages[1].x + parentImages[1].widthPoints * 0.7, y: parentImages[1].y + parentImages[1].heightPoints * 0.2, endY: 204 },
+      { page: firstPhotoPage, x: parentImages[0].x + parentImages[0].widthPoints * 0.7, y: parentImages[0].y + parentImages[0].heightPoints * 0.2, endY: 204 },
+      { page: firstPhotoPage, x: parentImages[0].x + parentImages[0].widthPoints, y: 330, endY: 341 },
+      { page: firstPhotoPage, x: parentImages[0].x + parentImages[0].widthPoints, y: 330, endY: 478 },
+      { page: firstPhotoPage + 1, x: parentImages[1].x + parentImages[1].widthPoints * 0.7, y: parentImages[1].y + parentImages[1].heightPoints * 0.2, endY: 204 },
     ];
     assertConnectors(pdf, expected);
     // Isolated old-behavior controls: omission, wrong photo origin, segmented or dashed paths must fail.
     assert.throws(() => assertPinAt({ ...pdf, paths: [] }, standalone, "P0001", 0.8, 0.2), /marker/);
     assert.throws(() => assertPinAt({ ...pdf, textRuns: [] }, standalone, "P0001", 0.8, 0.2), /legible/);
+    assert.throws(() => assertPinAt({ ...pdf, paths: pdf.paths.map(p => ({ ...p, paint: "f" })) },
+      standalone, "P0001", 0.8, 0.2), /marker/, "former filled marker cannot pass");
+    assert.throws(() => assertPinAt({ ...pdf, textRuns: pdf.textRuns.map(run => ({ ...run, font: "Helvetica-Bold" })) },
+      standalone, "P0001", 0.8, 0.2), /legible/, "former bold label cannot pass");
     assert.throws(() => assertConnectors(pdf, [{ ...expected[0], x: standalone.x }, ...expected.slice(1)]), /start/);
     assert.throws(() => assertConnectors({ ...pdf, paths: pdf.paths.map(p => ({
       ...p, ops: p.ops.map(op => op.command === "c" ? { command: "l", values: op.values.slice(4) } : op),
@@ -351,7 +624,7 @@ export function registerPdfPhotoTests(build: () => Promise<Context>) {
     assert.throws(() => assertConnectors({ ...pdf, paths: pdf.paths.filter(p => p.stroke !== ORANGE_STROKE) }, expected));
     assert.deepEqual(await db.select().from(pins).where(eq(pins.photoId, f.parent.id)), savedPins,
       "export does not rewrite stored coordinates or labels");
-    assert.equal(reads.length, 6, "the parent image is loaded once and only the six session photos are read");
+    assert.equal(reads.length, 7, "parent loaded once, six session photos plus the flagged reuse");
     } catch (error) {
       // The guarded retry reporter can omit imported-case assertion details.
       // Keep a fixture-only diagnostic, with no user content or credentials.

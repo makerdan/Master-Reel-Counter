@@ -17,3 +17,14 @@ This is distinct from an incomplete Node event stream or skipped test body.
 and `executed` fields before diagnosing test failures. A module filename outside
 the literal registered-file selection explains this limitation; full-tier
 evidence remains required.
+
+Do not infer body execution from human-readable `test:pass` event lines in a
+filtered diagnostic: filtered cases can emit those lines too. Use the structured
+case outcome and `executed` flag together.
+
+**Why:** Focused Node diagnostics can print passing event names for skipped
+cases while the structured report correctly distinguishes filtered from executed
+cases. Reading the tail alone can therefore overstate coverage.
+
+**How to apply:** Report raw executed-case observations separately from the
+diagnostic's accepted result, and obtain the required whole-step or tier result.

@@ -1,3 +1,5 @@
+import { PDF_REPORT_THEME as theme } from "./pdfReportTheme";
+
 export type ExplodedPdfPhoto = {
   id: number;
   originalFilename?: string | null;
@@ -38,19 +40,19 @@ export type ExplodedPdfPageInput = {
   details: ExplodedPdfDetail[];
   detailOffset: number;
   totalDetails: number;
+  reportPageLabels?: boolean;
 };
 
 const PAGE_WIDTH = 792;
 const PAGE_HEIGHT = 612;
 const MARGIN = 32;
-const TEAL = "#26796e";
-const TEAL_DARK = "#1d5f57";
-const AMBER = "#a86a23";
-const INK = "#233432";
-const MUTED = "#64726c";
-const BORDER = "#d7ded8";
-const PAPER = "#fbfaf6";
-const CARD = "#fffefa";
+const ACCENT = theme.accent;
+const AMBER = theme.warning;
+const INK = theme.text;
+const MUTED = theme.muted;
+const BORDER = theme.border;
+const PAPER = theme.background;
+const CARD = theme.header;
 const LEFT_X = MARGIN;
 const LEFT_WIDTH = 320;
 const RIGHT_X = 380;
@@ -73,7 +75,7 @@ function photoName(photo: ExplodedPdfPhoto): string {
   return photo.originalFilename?.trim() || `Photo ${photo.id}`;
 }
 
-function pinLabel(value: string): string {
+export function explodedPinLabel(value: string): string {
   if (/^\d+$/.test(value)) return `P${value.padStart(3, "0")}`;
   const match = value.match(/^(\d+)(d\d*)?$/);
   return match ? `P${match[1].padStart(3, "0")}${match[2] || ""}` : `P${value}`;
@@ -113,13 +115,13 @@ function connector(
 }
 
 function pinMarker(doc: PDFKit.PDFDocument, x: number, y: number, label: string): void {
-  const text = pinLabel(label);
+  const text = explodedPinLabel(label);
   doc.save();
-  doc.font("Helvetica-Bold").fontSize(7);
-  const radius = Math.max(9, doc.widthOfString(text) / 2 + 3);
-  doc.circle(x, y, radius).fill(TEAL);
-  doc.fillColor("#ffffff")
-    .text(text, x - radius, y - 3.3, { width: radius * 2, align: "center", lineBreak: false });
+  doc.font("Helvetica").fontSize(7);
+  const width = Math.max(18, doc.widthOfString(text) + 6);
+  doc.rect(x - width / 2, y - 7, width, 14).lineWidth(0.6).strokeColor(ACCENT).stroke();
+  doc.fillColor(ACCENT)
+    .text(text, x - width / 2, y - 3.3, { width, align: "center", lineBreak: false });
   doc.restore();
 }
 
@@ -138,7 +140,7 @@ function pinPosition(photo: ExplodedPdfPhoto, pin: ExplodedPdfPin, box: ImageBox
   return { x: box.x + x * box.width, y: box.y + y * box.height };
 }
 
-function drawPins(doc: PDFKit.PDFDocument, photo: ExplodedPdfPhoto, pins: ExplodedPdfPin[], box: ImageBox) {
+export function drawExplodedPins(doc: PDFKit.PDFDocument, photo: ExplodedPdfPhoto, pins: ExplodedPdfPin[], box: ImageBox) {
   for (const pin of pins) {
     if (pin.label == null || !pin.label.trim()) continue;
     const position = pinPosition(photo, pin, box);
@@ -148,9 +150,8 @@ function drawPins(doc: PDFKit.PDFDocument, photo: ExplodedPdfPhoto, pins: Explod
 
 function drawPageHeader(doc: PDFKit.PDFDocument, input: ExplodedPdfPageInput): void {
   doc.rect(0, 0, PAGE_WIDTH, PAGE_HEIGHT).fill(PAPER);
-  doc.rect(0, 0, PAGE_WIDTH * 0.72, 5).fill(TEAL);
-  doc.rect(PAGE_WIDTH * 0.72, 0, PAGE_WIDTH * 0.28, 5).fill("#d3a052");
-  doc.font("Helvetica-Bold").fontSize(7).fillColor(TEAL_DARK)
+  doc.rect(0, 0, PAGE_WIDTH, 5).fill(ACCENT);
+  doc.font("Helvetica-Bold").fontSize(7).fillColor(ACCENT)
     .text("FIELD RECORD / PHOTO EVIDENCE", MARGIN, 21, { lineBreak: false });
   doc.font("Helvetica-Bold").fontSize(18).fillColor(INK)
     .text(clipped(input.sessionName || "Photo evidence report", 65), MARGIN, 35, {
@@ -171,12 +172,18 @@ function drawPageHeader(doc: PDFKit.PDFDocument, input: ExplodedPdfPageInput): v
       lineBreak: false,
     });
   doc.text(`INSPECTION  ${input.dateLabel}`, 382, 63, { width: 170, lineBreak: false });
-  doc.text(`PHOTO GROUP  ${input.pageNumber} / ${input.totalPages}`, 558, 63, {
+  doc.text(input.reportPageLabels ? "PHOTO EVIDENCE" : `PHOTO GROUP  ${input.pageNumber} / ${input.totalPages}`, 558, 63, {
     width: PAGE_WIDTH - MARGIN - 558,
     align: "right",
     lineBreak: false,
   });
   doc.moveTo(MARGIN, 82).lineTo(PAGE_WIDTH - MARGIN, 82).lineWidth(0.7).strokeColor(BORDER).stroke();
+  if (input.parent) {
+    doc.font("Helvetica-Bold").fontSize(10).fillColor(ACCENT)
+      .text(`Aisle ${input.parent.aisle || "—"} / Section ${input.parent.section || "—"}`, MARGIN, 95, {
+        width: PAGE_WIDTH - MARGIN * 2, lineBreak: false,
+      });
+  }
 }
 
 function drawParent(
@@ -188,7 +195,7 @@ function drawParent(
   doc.font("Helvetica-Bold").fontSize(8).fillColor(INK)
     .text("PARENT PHOTOGRAPH", LEFT_X, 119, { lineBreak: false });
   if (!parent) {
-    doc.rect(LEFT_X, IMAGE_TOP, LEFT_WIDTH, IMAGE_HEIGHT).fill("#f1f4ef").strokeColor(BORDER).stroke();
+    doc.rect(LEFT_X, IMAGE_TOP, LEFT_WIDTH, IMAGE_HEIGHT).fill(CARD).strokeColor(BORDER).stroke();
     doc.font("Helvetica-Bold").fontSize(12).fillColor(INK)
       .text("No photos in this session", LEFT_X + 16, IMAGE_TOP + 140, { width: LEFT_WIDTH - 32, align: "center" });
     doc.font("Helvetica").fontSize(8).fillColor(MUTED)
@@ -199,11 +206,11 @@ function drawParent(
     return;
   }
 
-  doc.rect(LEFT_X, IMAGE_TOP, LEFT_WIDTH, IMAGE_HEIGHT).fill("#e5e6dc").strokeColor(BORDER).stroke();
+  doc.rect(LEFT_X, IMAGE_TOP, LEFT_WIDTH, IMAGE_HEIGHT).fill(CARD).strokeColor(BORDER).stroke();
   const imageBox = fittedImage(doc, parent, LEFT_X + 1, IMAGE_TOP + 1, LEFT_WIDTH - 2, IMAGE_HEIGHT - 2);
   if (imageBox) {
     doc.save().rect(LEFT_X, IMAGE_TOP, LEFT_WIDTH, IMAGE_HEIGHT).clip();
-    doc.rect(LEFT_X, IMAGE_BOTTOM - 20, LEFT_WIDTH, 20).fillOpacity(0.58).fill("#172522").fillOpacity(1);
+    doc.rect(LEFT_X, IMAGE_BOTTOM - 20, LEFT_WIDTH, 20).fillOpacity(0.58).fill(INK).fillOpacity(1);
     doc.font("Helvetica").fontSize(6.5).fillColor("#ffffff")
       .text(clipped(photoName(parent), 52), LEFT_X + 8, IMAGE_BOTTOM - 12, {
         width: LEFT_WIDTH - 16,
@@ -223,7 +230,7 @@ function drawParent(
     connector(doc, start.x, start.y, RIGHT_X, rowCenterY);
   }
 
-  drawPins(doc, parent, parentPins, imageBox);
+  drawExplodedPins(doc, parent, parentPins, imageBox);
 }
 
 function drawDetailCard(
@@ -238,26 +245,26 @@ function drawDetailCard(
 
   const imageX = x + 9;
   const imageY = y + 12;
-  doc.rect(imageX, imageY, DETAIL_IMAGE_WIDTH, DETAIL_IMAGE_HEIGHT).fill("#e6e6da").strokeColor(BORDER).stroke();
+  doc.rect(imageX, imageY, DETAIL_IMAGE_WIDTH, DETAIL_IMAGE_HEIGHT).fill(CARD).strokeColor(BORDER).stroke();
   const photo = detail.photo;
   const imageBox = fittedImage(doc, photo, imageX + 1, imageY + 1, DETAIL_IMAGE_WIDTH - 2, DETAIL_IMAGE_HEIGHT - 2);
-  doc.rect(imageX + 4, imageY + DETAIL_IMAGE_HEIGHT - 14, DETAIL_IMAGE_WIDTH - 8, 10).fillOpacity(0.68).fill("#172522").fillOpacity(1);
+  doc.rect(imageX + 4, imageY + DETAIL_IMAGE_HEIGHT - 14, DETAIL_IMAGE_WIDTH - 8, 10).fillOpacity(0.68).fill(INK).fillOpacity(1);
   doc.font("Helvetica-Bold").fontSize(5).fillColor("#ffffff")
     .text(`DETAIL ${String(detailNumber).padStart(2, "0")}`, imageX + 8, imageY + DETAIL_IMAGE_HEIGHT - 11, {
       width: DETAIL_IMAGE_WIDTH - 16,
       lineBreak: false,
     });
-  if (imageBox) drawPins(doc, photo, photo.pins || [], imageBox);
+  if (imageBox) drawExplodedPins(doc, photo, photo.pins || [], imageBox);
 
   const textX = imageX + DETAIL_IMAGE_WIDTH + 12;
   const textWidth = RIGHT_X + RIGHT_WIDTH - 10 - textX;
   const matchedPin = detail.pin;
   const reference = matchedPin
-    ? `PARENT PIN ${pinLabel(detail.pinReference!)}`
+    ? `PARENT PIN ${explodedPinLabel(detail.pinReference!)}`
     : detail.pinReference
-      ? `${pinLabel(detail.pinReference)} NOT FOUND`
+      ? `${explodedPinLabel(detail.pinReference)} NOT FOUND`
       : "PIN REF UNAVAILABLE";
-  const referenceColor = matchedPin ? TEAL_DARK : AMBER;
+  const referenceColor = matchedPin ? ACCENT : AMBER;
   doc.font("Helvetica").fontSize(5.8).fillColor(referenceColor)
     .text(reference, textX, y + 13, { width: textWidth, lineBreak: false });
   const title = clipped(photo.linkReason?.trim() || "Close-up detail", 55);
@@ -267,7 +274,7 @@ function drawDetailCard(
   const caption = note
     ? clipped(note, 120)
     : matchedPin
-      ? `Detail photo linked to ${pinLabel(detail.pinReference!)} on the parent image.`
+      ? `Detail photo linked to ${explodedPinLabel(detail.pinReference!)} on the parent image.`
       : detail.pinReference
         ? "Pin label was saved, but no matching pin is present on the parent image."
         : "This detail remains grouped with its parent photo; no pin reference was saved.";
@@ -287,17 +294,6 @@ function* explodedPageSteps(doc: PDFKit.PDFDocument, input: ExplodedPdfPageInput
   } else if (input.totalDetails === 0) {
     doc.font("Helvetica-Bold").fontSize(8).fillColor(INK)
       .text("DETAIL PHOTOGRAPHS", RIGHT_X, 119, { lineBreak: false });
-    doc.rect(RIGHT_X, DETAIL_TOP, RIGHT_WIDTH, DETAIL_CARD_HEIGHT).fill(CARD).strokeColor(BORDER).stroke();
-    doc.font("Helvetica-Bold").fontSize(10).fillColor(INK)
-      .text("No linked detail photos", RIGHT_X + 16, DETAIL_TOP + 37, {
-        width: RIGHT_WIDTH - 32,
-        align: "center",
-      });
-    doc.font("Helvetica").fontSize(7).fillColor(MUTED)
-      .text("This parent photo is included without child photos.", RIGHT_X + 16, DETAIL_TOP + 59, {
-        width: RIGHT_WIDTH - 32,
-        align: "center",
-      });
   } else {
     const start = input.detailOffset + 1;
     const end = input.detailOffset + input.details.length;
@@ -313,7 +309,7 @@ function* explodedPageSteps(doc: PDFKit.PDFDocument, input: ExplodedPdfPageInput
   doc.moveTo(MARGIN, 555).lineTo(PAGE_WIDTH - MARGIN, 555).lineWidth(0.7).strokeColor(BORDER).stroke();
   doc.font("Helvetica").fontSize(6.4).fillColor(MUTED)
     .text(clipped(footer, 125), MARGIN, 566, { width: PAGE_WIDTH - MARGIN * 2 - 70, lineBreak: false });
-  doc.font("Helvetica").fontSize(6.4).fillColor(MUTED)
+  if (!input.reportPageLabels) doc.font("Helvetica").fontSize(6.4).fillColor(MUTED)
     .text(`PAGE ${input.pageNumber} OF ${input.totalPages}`, PAGE_WIDTH - MARGIN - 70, 566, {
       width: 70,
       align: "right",
