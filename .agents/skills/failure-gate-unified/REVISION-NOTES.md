@@ -1,3 +1,13 @@
+# Observed long runs revision
+
+Builds on single-intermittent-failure. Adds "Observed long runs": long bound-tier
+runs start in the background with keep-awake, arm one check-in, and report their
+own result when they finish, so the owner no longer has to ask for status.
+A check-in that finds no new output stops the run as stalled and records it
+INCOMPLETE. Every validating turn first reports orphaned running records as
+INTERRUPTED. Uses only the agent's own background tools; no watcher, recurring
+AI check-in or notification service. A pointer was added under Bounded execution.
+
 # Single intermittent failure revision
 
 Builds on task-sync-boundary. Adds "Single intermittent failure" under Failure

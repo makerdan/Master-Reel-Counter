@@ -341,6 +341,8 @@ silently move historical seals to the current policy.
   serializing independent checks or requiring another skill by default.
 - **Honest reporting:** A command that was skipped, interrupted, timed out, or
   could not be observed to completion is not a passing check.
+- **Observed runs:** Long bound-tier runs follow
+  [Observed long runs](#observed-long-runs) so results reach the owner unasked.
 - **Resumable runs (optional):** Before adopting, maintaining or using resumable
   validation, or resuming or reattaching to an interrupted run, read
   [Resumable validation](references/resumable-validation.md) in full. Without that
@@ -372,6 +374,37 @@ tier to evade admission. Separately authorized independent checks may inform
 diagnosis, but cannot substitute for assigned-tier validation or establish its PASS.
 No separate reviewer or independent-verifier task is required unless explicitly
 selected or already required by an identifiable applicable requirement.
+
+### Observed long runs
+
+A bound-tier run that may outlast a few minutes must report back without the
+owner asking. Use the agent's own background tools; add no watcher process,
+recurring AI check-in or notification service. Where the tools provide them
+(for example ShellExec `run_in_background` and `keep_alive`, Monitor
+`check_after_ms`, ShellKill):
+
+1. **Start observed.** Run the tier's supported command itself in the background
+   with keep-awake enabled, not inside a wrapper loop. Keep-awake ends with the
+   command.
+2. **Arm one check-in** at about 1.5 times the tier's usual duration from past
+   runs or its time budget, at least the tool's minimum.
+3. **Report and wait.** Tell the owner the run is underway and that the result
+   will follow, then end the turn. Do not poll, sleep or schedule repeated checks.
+4. **On completion,** read the result, classify failures under this skill and
+   report the outcome without being asked.
+5. **On check-in while still running,** compare the newest output with the
+   previous check. If it advanced, arm one more check-in. If nothing new appeared,
+   the run is stalled: stop it with the tool's stop operation, report the last
+   output lines and record the run INCOMPLETE. Its locks then follow standing
+   lock recovery; resumable runs may resume.
+6. **Orphan check.** At the start of any turn that validates, resumes or reports
+   on a task, a run or attempt record still marked running whose owner is gone
+   (different boot ID, or process absent) is reported INTERRUPTED with its last
+   progress before anything else happens. Never treat it as running or passed.
+
+If a tool is unavailable, say so when starting and rely on the orphan check.
+The platform can still stop a workspace despite keep-awake; the orphan check
+makes the next turn report it.
 
 ## Failure classification and evidence gate
 
