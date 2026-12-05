@@ -245,13 +245,22 @@ export function useUndoRedo(sessionId: number) {
         type WirePin = { draftClientId?: string; label?: string; [k: string]: unknown };
         const targetPins: WirePin[] = action.previousData.pins || [];
         const currentPins: WirePin[] = action.data?.pins || [];
+        const currentByClientId = new Map(currentPins.map(pin => [pin.draftClientId, pin]));
         const targetClientIds = new Set(targetPins.map(p => p.draftClientId).filter(Boolean));
         const deletedClientIds = currentPins
           .filter(p => p.draftClientId && !targetClientIds.has(p.draftClientId))
           .map(p => p.draftClientId as string);
+        const restoreDeletedClientIds = targetPins
+          .filter(pin => pin.draftClientId && !currentByClientId.has(pin.draftClientId))
+          .map(pin => pin.draftClientId as string);
+        // Restore only what this action deliberately removed. Unchanged snapshot
+        // rows may have been edited/deleted by another user since the action.
+        const changedPins = targetPins.filter(pin =>
+          JSON.stringify(currentByClientId.get(pin.draftClientId)) !== JSON.stringify(pin));
         await apiRequest("PUT", `/api/photos/${action.previousData.photoId}/draft-pins`, {
-          pins: targetPins,
+          pins: changedPins,
           deletedClientIds,
+          restoreDeletedClientIds,
         });
         return { type: "restore-draft-pins", sessionId: action.sessionId, entityId: action.entityId, data: action.previousData, previousData: action.data };
       }

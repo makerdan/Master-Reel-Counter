@@ -1,10 +1,13 @@
 import sharp from "sharp";
+import type { StickerRect } from "../../shared/greenStickerGeometry";
 
 interface CropRequest {
   pinId: number;
   x: number;
   y: number;
   zoomLevel: number;
+  sourceRect?: StickerRect;
+  rotationDegrees?: number;
 }
 
 interface CropResult {
@@ -39,6 +42,39 @@ export async function cropPhoto(
   let truncated = false;
 
   for (const pin of pins) {
+    if (pin.sourceRect) {
+      const rect = pin.sourceRect;
+      if (![rect.left, rect.top, rect.width, rect.height].every(Number.isFinite) ||
+          rect.width < 1 || rect.height < 1) {
+        throw new Error("Invalid calibrated reading region.");
+      }
+      // Intersect the intended centered region with the image. Do not shift its
+      // center to compensate for clipping: the missing field of view stays missing.
+      const left = Math.max(0, Math.floor(rect.left));
+      const top = Math.max(0, Math.floor(rect.top));
+      const right = Math.min(imgWidth, Math.ceil(rect.left + rect.width));
+      const bottom = Math.min(imgHeight, Math.ceil(rect.top + rect.height));
+      const width = right - left;
+      const height = bottom - top;
+      if (width < 1 || height < 1) throw new Error("Calibrated reading region does not intersect the photo.");
+      let pipeline = sharp(photoBuffer, { limitInputPixels: MAX_INPUT_PIXELS })
+        .extract({ left, top, width, height });
+      const rotation = ((Math.round((pin.rotationDegrees ?? 0) / 90) * 90) % 360 + 360) % 360;
+      if (rotation) pipeline = pipeline.rotate(rotation);
+      const croppedBuffer = await pipeline
+        .resize(MAX_CROP_PX, MAX_CROP_PX, { fit: "inside", withoutEnlargement: true })
+        .jpeg({ quality: 85 })
+        .timeout({ seconds: 10 })
+        .toBuffer();
+      accumulatedBytes += croppedBuffer.length;
+      results.push({ pinId: pin.pinId, base64: croppedBuffer.toString("base64") });
+      if (accumulatedBytes >= MAX_OUTPUT_BYTES) {
+        truncated = true;
+        break;
+      }
+      continue;
+    }
+
     const fraction = Math.max(MIN_ZOOM, Math.min(MAX_ZOOM, pin.zoomLevel));
 
     let cropW = Math.round(imgWidth * fraction);

@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import type { RequestListener, Server } from "node:http";
 import { test } from "node:test";
 import { PdfExportJobStore, PDF_EXPORT_LIMITS, PdfExportBusyError } from "../lib/pdfExportCapacity";
 import { storage } from "../storage";
@@ -209,7 +210,7 @@ test("PDF capacity independently enforces active and retained-byte budgets and s
   bytes.clear();
 });
 
-type Context = { baseUrl: string; userId: string; photoId: number; cleanup(): Promise<void> };
+type Context = { baseUrl: string; userId: string; photoId: number; server: Server; cleanup(): Promise<void> };
 export function registerPdfCapacityTests(buildContext: () => Promise<Context>) {
   for (const layout of ["standard", "exploded"] as const) {
     test(`PDF capacity distinguishes admission 503 from terminal size failure with Standard control (${layout})`,
@@ -415,4 +416,95 @@ export function registerPdfCapacityTests(buildContext: () => Promise<Context>) {
     assert.equal(afterDownload.status, 200);
     await fetch(`${context.baseUrl}/api/sessions/${control.id}`, { method: "DELETE", headers });
   });
+
+  for (const kind of ["trash", "permanent"] as const) {
+    test(`PDF session ${kind} deletion waits for durable invalidation before releasing queued capacity`, { timeout: 30_000 }, async t => {
+      const context = await buildContext();
+      const sessionId = (await storage.getPhoto(context.photoId))!.sessionId;
+      const headers = { "x-replit-e2e": "1" };
+      const request = (id: number, path: string, method: string) =>
+        fetch(`${context.baseUrl}/api/sessions/${id}${path}`, {
+          method, headers, signal: AbortSignal.timeout(10_000),
+        });
+      const originalInvalidate = pdfJobRepository.invalidate.bind(pdfJobRepository);
+      let release!: () => void;
+      let entered!: () => void;
+      const held = new Promise<void>(resolve => { release = resolve; });
+      const reached = new Promise<void>(resolve => { entered = resolve; });
+      const invalidations: Promise<void>[] = [];
+      let deletion: Promise<Response> | undefined;
+      let replacementSession: number | undefined;
+      const path = kind === "trash" ? "" : "/permanent";
+      let responseFinished = false;
+      const observeResponse: RequestListener = (req, res) => {
+        if (req.method === "DELETE" && req.url === `/api/sessions/${sessionId}${path}`) {
+          res.once("finish", () => { responseFinished = true; });
+        }
+      };
+      // Attach before Express can temporarily strip middleware mount prefixes.
+      context.server.prependListener("request", observeResponse);
+      t.after(async () => {
+        release();
+        await deletion?.catch(() => undefined);
+        await Promise.all(invalidations.map(work => work.catch(() => undefined)));
+        context.server.off("request", observeResponse);
+        t.mock.restoreAll();
+        if (replacementSession !== undefined) {
+          await request(replacementSession, "", "DELETE");
+          await originalInvalidate(replacementSession);
+        }
+        await originalInvalidate(sessionId);
+        await context.cleanup();
+      });
+      // These tests cover cancellation, not blob deletion; the fixture has no
+      // real private object to remove through the permanent-deletion route.
+      if (kind === "permanent") t.mock.method(storage, "getSessionPhotos", async () => []);
+      for (const suffix of ["/export/pdf/start", "/export/pdf/exploded/start"]) {
+        const started = await request(sessionId, suffix, "POST");
+        assert.equal(started.status, 200, await started.text());
+      }
+      t.mock.method(pdfJobRepository, "invalidate", (id: number | undefined, userId?: string) => {
+        entered();
+        const work = held.then(() => originalInvalidate(id, userId));
+        invalidations.push(work);
+        return work;
+      });
+      deletion = request(sessionId, path, "DELETE");
+      await reached;
+      // Observe the actual server finish event, not client network timing.
+      // A full event-loop turn exposes the old fire-and-forget response.
+      await new Promise<void>(resolve => setImmediate(resolve));
+      assert.equal(responseFinished, false, "deletion must not report success while durable cancellation is held");
+      release();
+      const deleted = await deletion;
+      assert.equal(deleted.status, 200, await deleted.text());
+      assert.equal(responseFinished, true);
+      const replacement = await storage.createSession({ userId: context.userId, name: "PDF cancellation barrier recovery" });
+      replacementSession = replacement.id;
+      for (const suffix of ["/export/pdf/start", "/export/pdf/exploded/start"]) {
+        const started = await request(replacement.id, suffix, "POST");
+        assert.equal(started.status, 200, "both queued account slots are reusable immediately after deletion");
+      }
+    });
+
+    test(`PDF session ${kind} deletion does not report success when durable invalidation fails`, { timeout: 30_000 }, async t => {
+      const context = await buildContext();
+      const sessionId = (await storage.getPhoto(context.photoId))!.sessionId;
+      const originalInvalidate = pdfJobRepository.invalidate.bind(pdfJobRepository);
+      t.after(async () => {
+        t.mock.restoreAll();
+        await originalInvalidate(sessionId);
+        await context.cleanup();
+      });
+      if (kind === "permanent") t.mock.method(storage, "getSessionPhotos", async () => []);
+      t.mock.method(pdfJobRepository, "invalidate", async () => {
+        throw new Error("private PDF cancellation persistence fixture");
+      });
+      const deleted = await fetch(`${context.baseUrl}/api/sessions/${sessionId}${kind === "permanent" ? "/permanent" : ""}`, {
+        method: "DELETE", headers: { "x-replit-e2e": "1" }, signal: AbortSignal.timeout(10_000),
+      });
+      assert.equal(deleted.status, 500);
+      assert.doesNotMatch(await deleted.text(), /private PDF cancellation/);
+    });
+  }
 }

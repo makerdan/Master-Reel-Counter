@@ -24,6 +24,7 @@ import { committedPinFootagePatch } from "../../shared/committed-pin-footage";
 import { diagnosePhotoStorageTimeouts } from "./photo-storage-timeout-diagnosis.test";
 import { registerPdfCapacityTests } from "./pdf-capacity-cases";
 import "./large-pdf-cases";
+import "./green-sticker-geometry.test";
 import { pdfOutputStorage } from "../lib/pdfOutput";
 import { pdfJobRepository } from "../lib/pdfJobRepository";
 import { Writable } from "node:stream";
@@ -194,6 +195,8 @@ import { registerEntryConflictTests } from "./entry-conflict-cases";
 import { pdfCloudPhotos } from "../lib/pdfCloudPhoto";
 import { taskTracker } from "../lib/taskTracker";
 import { authorizeLabelScanPins } from "../lib/labelScanAuthorization";
+
+import { registerGreenStickerRouteTests } from "./green-sticker-route-cases";
 
 test("label scan identifiers reject malformed and duplicate inputs before lookups", async () => {
   const valid = { pinId: 1, photoId: 2 };
@@ -3456,6 +3459,7 @@ registerPdfCapacityTests(() => buildProductionPatchRouteContext(false, false, (r
 ));
 registerSamplePixelTests(buildProductionPatchRouteContext);
 registerDetectReceivedTests(buildProductionPatchRouteContext);
+registerGreenStickerRouteTests(buildProductionPatchRouteContext);
 registerSharedWireCatalogTests(createIsolatedPatchTestSchema);
 registerRealtimeAuthAdapterTests(createIsolatedPatchTestSchema);
 registerGuestSessionTests(() => buildProductionPatchRouteContext(false, false, () => null));

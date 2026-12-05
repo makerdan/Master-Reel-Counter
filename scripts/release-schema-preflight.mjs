@@ -94,6 +94,28 @@ export const REVIEWED_GUEST_SESSION_PUBLICATION_TRANSITION = Object.freeze({
   candidateFingerprint: "3dca06e36a06d91bc3da02ca61c4f5ba53e15704e291125f06a28ca0439eac15",
 });
 
+// Preserve the reviewed pre-rebase sticker-only pair unchanged.
+// Provenance: docs/validation/green-sticker-scan-delivery.md
+export const REVIEWED_GREEN_STICKER_PUBLICATION_TRANSITION = Object.freeze({
+  schemaName: "public",
+  legacyFingerprint: "fe35208d9f888fec8283e0235b8efc13dc829fec78685a2778ea662114c0f329",
+  candidateFingerprint: "870bdc63c4e5c4d254214f6e751d152afd05d2622a518186908bf9599634d9af",
+});
+
+// The rebase adds guests/detail-photo disposition to the sticker candidate.
+// Both exact paths are reconstructed in the owned PostgreSQL migration test;
+// none of the historical pairs above is changed or generalized.
+export const REVIEWED_GUEST_GREEN_STICKER_PUBLICATION_TRANSITION = Object.freeze({
+  schemaName: "public",
+  legacyFingerprint: "3dca06e36a06d91bc3da02ca61c4f5ba53e15704e291125f06a28ca0439eac15",
+  candidateFingerprint: "2ddf9f7790abdaed252bb4195d77cfecb995c57698da8413f11e037deaa19385",
+});
+export const REVIEWED_STICKER_GUEST_PUBLICATION_TRANSITION = Object.freeze({
+  schemaName: "public",
+  legacyFingerprint: "870bdc63c4e5c4d254214f6e751d152afd05d2622a518186908bf9599634d9af",
+  candidateFingerprint: "2ddf9f7790abdaed252bb4195d77cfecb995c57698da8413f11e037deaa19385",
+});
+
 export class ReleaseSchemaPreflightError extends Error {
   constructor(classification, message, options = {}) {
     super(`${message} [classification: ${classification}]`, options);
@@ -443,6 +465,9 @@ export async function assertPublicationSchema(
         REVIEWED_PDF_JOB_PUBLICATION_TRANSITION,
         REVIEWED_DETAIL_PHOTO_DISPOSITION_PUBLICATION_TRANSITION,
         REVIEWED_GUEST_SESSION_PUBLICATION_TRANSITION,
+        REVIEWED_GREEN_STICKER_PUBLICATION_TRANSITION,
+        REVIEWED_GUEST_GREEN_STICKER_PUBLICATION_TRANSITION,
+        REVIEWED_STICKER_GUEST_PUBLICATION_TRANSITION,
       ]
     : [transition];
   if (
@@ -491,6 +516,9 @@ export async function assertPublicationSchema(
           || pair === REVIEWED_PDF_JOB_PUBLICATION_TRANSITION
           || pair === REVIEWED_DETAIL_PHOTO_DISPOSITION_PUBLICATION_TRANSITION
           || pair === REVIEWED_GUEST_SESSION_PUBLICATION_TRANSITION
+          || pair === REVIEWED_GREEN_STICKER_PUBLICATION_TRANSITION
+          || pair === REVIEWED_GUEST_GREEN_STICKER_PUBLICATION_TRANSITION
+          || pair === REVIEWED_STICKER_GUEST_PUBLICATION_TRANSITION
           ? "reviewed-additive" : "reviewed-legacy",
         schema: actual,
       };

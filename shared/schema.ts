@@ -20,6 +20,7 @@ import {
 } from "drizzle-orm/pg-core";
 import { createInsertSchema } from "drizzle-zod";
 import { z } from "zod";
+import type { GreenStickerGeometry } from "./greenStickerGeometry";
 
 // ─── Table relationships overview ────────────────────────────────────────────
 //
@@ -191,6 +192,7 @@ export const pins = pgTable("pins", {
   flagged: boolean("flagged").default(false),
   flagReason: text("flag_reason"),
   draftClientId: text("draft_client_id"),
+  stickerGeometry: jsonb("sticker_geometry").$type<GreenStickerGeometry>(),
   updatedAt: timestamp("updated_at").defaultNow().notNull(),
 }, (table) => [
   index("pins_photo_id_idx").on(table.photoId),
@@ -447,6 +449,7 @@ export const scanResults = pgTable("scan_results", {
   rawText: text("raw_text"),
   readable: boolean("readable").default(false),
   scannedBy: varchar("scanned_by"),
+  geometryRevision: text("geometry_revision"),
   createdAt: timestamp("created_at").defaultNow().notNull(),
   updatedAt: timestamp("updated_at").defaultNow().notNull(),
 }, (table) => [

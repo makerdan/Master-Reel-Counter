@@ -67,7 +67,13 @@ function saveSelectionState(sessionId: number, pinId: number, included: boolean)
 }
 
 
-function isIncompleteCard(card: { matchResult?: LabelMatchResult }): boolean {
+function isIncompleteCard(card: {
+  matchResult?: LabelMatchResult;
+  result?: AnalysisResult;
+  notAnalyzedReason?: NotAnalyzedReason;
+}): boolean {
+  if (card.notAnalyzedReason === "needs-correction") return true;
+  if (card.result?.stale) return true;
   const match = card.matchResult?.match;
   if (!match) return false;
   return !match.wireType || !match.wireSize || !match.color;
@@ -218,9 +224,11 @@ interface AnalysisResult {
   pinLabel: string;
   rawText: string | null;
   readable: boolean;
+  geometryRevision?: string | null;
+  stale?: boolean;
 }
 
-type NotAnalyzedReason = "excluded" | "cancelled" | "failed" | "save-failed" | "new";
+type NotAnalyzedReason = "excluded" | "cancelled" | "failed" | "save-failed" | "needs-correction" | "new";
 
 interface PinCard {
   pin: Pin;
@@ -246,6 +254,7 @@ function notAnalyzedCopy(reason: NotAnalyzedReason | undefined): string {
     case "cancelled": return "Cancelled before this photo was scanned";
     case "failed": return "Analysis failed — tap Retry";
     case "save-failed": return "Results not saved — tap Retry";
+    case "needs-correction": return "Correct the sticker box before reading";
     case "new":
     default: return "Not analyzed yet";
   }
@@ -555,6 +564,7 @@ export default function LabelScannerTab({
   const { data: serverScanResults = [] } = useQuery<Array<{
     id: number; sessionId: number; photoId: number; pinId: number;
     pinLabel: string | null; rawText: string | null; readable: boolean | null;
+    geometryRevision: string | null;
     scannedBy: string | null; createdAt: string; updatedAt: string;
   }>>({
     queryKey: ["/api/sessions", String(sessionId), "scan-results"],
@@ -677,7 +687,7 @@ export default function LabelScannerTab({
   }, [photoUrl, batchMode, isReceiving, pooledPins, allSessionActivePins, currentPhotoId, photos, getPhotoUrl]);
 
   const serverScanResultsKey = useMemo(() => {
-    return serverScanResults.map((r) => `${r.pinId}:${r.updatedAt || r.createdAt}`).join(",");
+    return serverScanResults.map((r) => `${r.pinId}:${r.geometryRevision ?? "legacy"}:${r.updatedAt || r.createdAt}`).join(",");
   }, [serverScanResults]);
 
   useLayoutEffect(() => {
@@ -791,7 +801,13 @@ export default function LabelScannerTab({
         pinCountByPhoto.set(p.photoId, (pinCountByPhoto.get(p.photoId) || 0) + 1);
       }
 
-      function buildResultFromServer(sr: Pick<typeof serverScanResults[0], "rawText" | "readable" | "pinLabel">, pin: Pin) {
+      function buildResultFromServer(sr: {
+        rawText: string | null;
+        readable: boolean | null;
+        pinLabel: string | null;
+        geometryRevision?: string | null;
+      }, pin: Pin) {
+        const stale = !!pin.stickerGeometry && sr.geometryRevision !== pin.stickerGeometry.revision;
         const matchResult = sr.rawText ? matchLabelText(sr.rawText, userParsedCatalog) : undefined;
         const parsed = matchResult?.match;
         let vendor = parsed?.vendor ?? "";
@@ -804,7 +820,14 @@ export default function LabelScannerTab({
           vendor = "ALU";
         }
         return {
-          result: { pinId: pin.id, pinLabel: sr.pinLabel || pin.label || "", rawText: sr.rawText, readable: !!sr.readable } as AnalysisResult,
+          result: {
+            pinId: pin.id,
+            pinLabel: sr.pinLabel || pin.label || "",
+            rawText: sr.rawText,
+            readable: !!sr.readable,
+            geometryRevision: sr.geometryRevision,
+            stale,
+          } as AnalysisResult,
           matchResult,
           editCatalog: catalogCode,
           editFootage: parsed?.footage ? String(toDisplayUnit(parsed.footage, currentUnit)) : "",
@@ -836,8 +859,14 @@ export default function LabelScannerTab({
           if (sr) {
             const serverTime = new Date(sr.updatedAt || sr.createdAt).getTime();
             const hasNewerServer = !ex.result || serverTime > (ex._serverTs ?? 0);
-            if (hasNewerServer) {
-              return { ...ex, pin, isDraft: !pin.entryId, _serverTs: serverTime, ...applyPinSeed(buildResultFromServer(sr, pin), pin) };
+            const serverResultStale = !!pin.stickerGeometry && sr.geometryRevision !== pin.stickerGeometry.revision;
+            const existingResultStale = !!pin.stickerGeometry &&
+              ex.result?.geometryRevision !== pin.stickerGeometry.revision;
+            if (hasNewerServer || serverResultStale || existingResultStale) {
+              const seeded = applyPinSeed(buildResultFromServer(sr, pin), pin);
+              return ex._catalogEdited
+                ? { ...ex, pin, isDraft: !pin.entryId, result: seeded.result, matchResult: seeded.matchResult, _serverTs: serverTime }
+                : { ...ex, pin, isDraft: !pin.entryId, _serverTs: serverTime, ...seeded };
             }
           }
           // Supplemental data may finish loading after analysis/rehydration.
@@ -865,7 +894,13 @@ export default function LabelScannerTab({
               editFootage: local.editFootage ?? "",
               editVendor: local.editVendor ?? "",
             }, pin),
-            result: { pinId: pin.id, pinLabel: pin.label || "", rawText: local.rawText, readable: local.readable } as AnalysisResult,
+            result: {
+              pinId: pin.id,
+              pinLabel: pin.label || "",
+              rawText: local.rawText,
+              readable: local.readable,
+              stale: !!pin.stickerGeometry,
+            } as AnalysisResult,
             matchResult: local.rawText ? matchLabelText(local.rawText, userParsedCatalog) : undefined,
             _catalogSource: userParsedCatalog,
             _catalogEdited: Boolean(local.editCatalog),
@@ -882,7 +917,7 @@ export default function LabelScannerTab({
       return builtHasResults ? sortCardsByCatalog(built) : built;
     });
     if (builtHasResults) setPhase("results");
-  }, [effectivePins.map((p) => p.id).join(","), currentPhotoId, isReceiving, batchMode, serverScanResultsKey, currentUnit, userParsedCatalog]);
+  }, [effectivePins.map((p) => `${p.id}:${p.stickerGeometry?.revision ?? ""}`).join(","), currentPhotoId, isReceiving, batchMode, serverScanResultsKey, currentUnit, userParsedCatalog]);
 
   useEffect(() => {
     if (cachedResults?.results && phase === "preview" && useCachedResults) {
@@ -1020,6 +1055,16 @@ export default function LabelScannerTab({
         const result = results.find((r) => r.pinId === card.pin.id);
         if (!result) return card;
         const matchResult = result.rawText ? matchLabelText(result.rawText, userParsedCatalog) : undefined;
+        const stale = !!card.pin.stickerGeometry &&
+          result.geometryRevision !== card.pin.stickerGeometry.revision;
+        if (stale || card._catalogEdited) {
+          return {
+            ...card,
+            result: { ...result, stale },
+            matchResult: stale ? card.matchResult : matchResult,
+            notAnalyzedReason: undefined,
+          };
+        }
         const parsed = matchResult?.match;
         let vendor = parsed?.vendor ?? "";
         const catalogCode = parsed?.catalog ?? "";
@@ -1217,8 +1262,11 @@ export default function LabelScannerTab({
       x: c.pin.xPercent,
       y: c.pin.yPercent,
       zoomLevel: c.zoomLevel,
+      geometryRevision: c.pin.stickerGeometry?.revision,
     }));
-    const MAX_ATTEMPTS = 3;
+    // Sticker scans may have reached the AI provider before a network failure.
+    // Do not replay those ambiguous requests automatically.
+    const MAX_ATTEMPTS = photoCards.some((card) => card.pin.stickerGeometry) ? 1 : 3;
     let lastErr: unknown;
     for (let attempt = 0; attempt < MAX_ATTEMPTS; attempt++) {
       if (cancelRequested.current) {
@@ -1242,6 +1290,21 @@ export default function LabelScannerTab({
 
   async function runAnalyze(targets: PinCard[], opts: { isRetry: boolean }) {
     if (!targets.length) return;
+    const correctionIds = new Set(targets
+      .filter((card) => card.pin.stickerGeometry?.needsCorrection)
+      .map((card) => card.pin.id));
+    if (correctionIds.size > 0) {
+      setCards((prev) => {
+        const updated = prev.map((card) => correctionIds.has(card.pin.id)
+          ? { ...card, notAnalyzedReason: "needs-correction" as const }
+          : card);
+        saveAnalysisResults(sessionId, updated);
+        return updated;
+      });
+      targets = targets.filter((card) => !correctionIds.has(card.pin.id));
+      setPhase("results");
+      if (!targets.length) return;
+    }
     cancelRequested.current = false;
     setAnalyzing(true);
 
@@ -2109,12 +2172,30 @@ export default function LabelScannerTab({
                         )}
                         {card.result && phase === "results" && (
                           <div className="space-y-2 pt-1 border-t border-[hsl(215_30%_50%/0.15)]">
+                            {card.result.stale && (
+                              <div className="rounded border border-amber-500/40 bg-amber-950/30 px-2 py-1 text-[11px] text-amber-200" role="alert" data-testid={`stale-ocr-${card.pin.id}`}>
+                                Sticker box changed. This OCR is stale; correct the box and scan again before applying suggestions.
+                              </div>
+                            )}
                             <div className="rounded bg-black/30 px-2 py-1" data-testid={`raw-text-${card.pin.id}`}>
                               <span className="text-[10px] text-white/30 uppercase tracking-wider" style={{ fontFamily: "'JetBrains Mono', monospace" }}>AI Raw</span>
                               <p className="text-[11px] text-white/50 break-words whitespace-pre-wrap" style={{ fontFamily: "'JetBrains Mono', monospace" }}>
                                 {card.result.rawText ? card.result.rawText : <em className="text-white/30">unreadable</em>}
                               </p>
                             </div>
+                              {!card.result.rawText || !card.result.readable ? (
+                                <Badge className="bg-zinc-800 text-zinc-300 border-zinc-700" data-testid={`ocr-unreadable-${card.pin.id}`}>
+                                  Text unreadable — review the crop
+                                </Badge>
+                              ) : card.matchResult?.confidence === "none" || !card.matchResult ? (
+                                <Badge className="bg-amber-950/40 text-amber-200 border-amber-700/50" data-testid={`catalog-unmatched-${card.pin.id}`}>
+                                  No existing catalog match — review raw text
+                                </Badge>
+                              ) : card.matchResult.confidence === "medium" ? (
+                                <Badge className="bg-amber-950/40 text-amber-200 border-amber-700/50" data-testid={`catalog-ambiguous-${card.pin.id}`}>
+                                  Possible catalog match — review before applying
+                                </Badge>
+                              ) : null}
                             {card.matchResult && card.matchResult.confidence !== "none" ? (
                               <div className={`rounded-md border px-2 py-1 ${
                                 card.matchResult.confidence === "high" ? "bg-green-900/50 border-green-700/40" : card.matchResult.confidence === "medium" ? "bg-amber-900/50 border-amber-700/40" : "bg-red-900/50 border-red-700/40"
@@ -2445,6 +2526,11 @@ export default function LabelScannerTab({
 
               {card.result && phase === "results" && (
                 <div className="space-y-2 pt-1 border-t border-[hsl(215_30%_50%/0.15)]">
+                  {card.result.stale && (
+                    <div className="rounded border border-amber-500/40 bg-amber-950/30 px-2 py-1 text-[11px] text-amber-200" role="alert" data-testid={`stale-ocr-${card.pin.id}`}>
+                      Sticker box changed. This OCR is stale; correct the box and scan again before applying suggestions.
+                    </div>
+                  )}
                   <div className="rounded bg-black/30 px-2 py-1" data-testid={`raw-text-${card.pin.id}`}>
                     <span className="text-[10px] text-white/30 uppercase tracking-wider" style={{ fontFamily: "'JetBrains Mono', monospace" }}>AI Raw</span>
                     <p
@@ -2454,6 +2540,19 @@ export default function LabelScannerTab({
                       {card.result.rawText ? card.result.rawText : <em className="text-white/30">unreadable</em>}
                     </p>
                   </div>
+                  {!card.result.rawText || !card.result.readable ? (
+                    <Badge className="bg-zinc-800 text-zinc-300 border-zinc-700" data-testid={`ocr-unreadable-${card.pin.id}`}>
+                      Text unreadable — review the crop
+                    </Badge>
+                  ) : card.matchResult?.confidence === "none" || !card.matchResult ? (
+                    <Badge className="bg-amber-950/40 text-amber-200 border-amber-700/50" data-testid={`catalog-unmatched-${card.pin.id}`}>
+                      No existing catalog match — review raw text
+                    </Badge>
+                  ) : card.matchResult.confidence === "medium" ? (
+                    <Badge className="bg-amber-950/40 text-amber-200 border-amber-700/50" data-testid={`catalog-ambiguous-${card.pin.id}`}>
+                      Possible catalog match — review before applying
+                    </Badge>
+                  ) : null}
                   {card.matchResult && card.matchResult.confidence !== "none" ? (
                     <div className={`rounded-md border px-2 py-1 ${
                       card.matchResult.confidence === "high"

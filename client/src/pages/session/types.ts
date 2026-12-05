@@ -1,4 +1,5 @@
 import type { Session, Entry, Photo, Pin, Collaborator, InviteLink } from "@shared/schema";
+import type { GreenStickerGeometry } from "@shared/greenStickerGeometry";
 
 export type { Session, Entry, Photo, Pin, Collaborator, InviteLink };
 
@@ -17,6 +18,9 @@ export interface LocalPin {
   /** Stable client-generated UUID persisted on the server so concurrent draft-pin
    *  writes can be merged per-row instead of last-write-wins for the whole set. */
   draftClientId?: string;
+  /** Server identity for legacy drafts that predate stable client IDs. */
+  pinId?: number;
+  stickerGeometry?: GreenStickerGeometry;
 }
 
 export interface SessionWithRole extends Session {

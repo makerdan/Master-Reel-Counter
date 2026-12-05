@@ -15,3 +15,15 @@ a changed input fingerprint despite unchanged application and test sources.
 mapping and command changes. Finish configuration and handoff edits before the
 bound run, preserve the observed drift when it occurs, and rerun from settled
 inputs rather than treating the earlier result as a validation PASS.
+
+An early failed run can leave a temporary exposure flag behind even though a
+complete lifecycle later removes it.
+
+**Why:** Starting from that leftover flag made every workload pass but changed
+the final fingerprint when shutdown removed it. Starting the next complete run
+from the original, inactive-port metadata produced matching targets.
+
+**How to apply:** Do not assume metadata left by an early exit is settled. Let
+owned listeners shut down and the host restore inactive-port metadata before
+dispatch; do not preserve an active-port flag merely because the prior short run
+left it present.

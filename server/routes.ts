@@ -10,6 +10,7 @@ import {
   getPinRetryBuckets,
   InvalidPhotoUploadIntentError,
   PhotoRegistrationAccessError,
+  DraftPinRestoreConflictError,
   consumePhotoUploadIntent,
 } from "./storage";
 import { getTimezoneConsistentStats } from "./activity-statistics";
@@ -82,6 +83,7 @@ import {
   guestBoundary, registerGuestRoutes, findLiveGuest, guestCookie,
   guestProjection, reserveGuestUpload, expireGuestCredentials, createCollisionSafeInvite, GuestAccessError, type Guest,
 } from "./guest-sessions";
+import { validateGreenStickerGeometry, type GreenStickerGeometry } from "@shared/greenStickerGeometry";
 
 // A guest may only reach these adapters after the explicit resource allowlist
 // has authorized this request. Imported account guards remain unchanged.
@@ -246,12 +248,16 @@ function removePdfJobs<T extends PdfExportJob>(
   return removed;
 }
 
-function invalidatePdfJobs(sessionId: number, userId?: string): void {
-  void pdfJobRepository.invalidate(sessionId, userId).catch(() => console.error("[pdf] Could not persist invalidation"));
+function invalidatePdfJobs(sessionId: number, userId?: string): Promise<void> {
+  const persisted = pdfJobRepository.invalidate(sessionId, userId);
+  // Keep fire-and-forget callers handled, but let deletion await the original
+  // promise so success cannot race durable capacity release or hide failure.
+  void persisted.catch(() => console.error("[pdf] Could not persist invalidation"));
   removePdfJobs(
     pdfJobs,
     (job) => job.sessionId === sessionId && (!userId || job.userId === userId),
   );
+  return persisted;
 }
 
 export function invalidatePdfJobsForUser(
@@ -788,6 +794,45 @@ const samplePixelProtection = createResourceProtection(resolveUserId, 10, 2);
 const detectReceivedProtection = createResourceProtection(resolveUserId, 5, 1);
 
 const MAX_PINS_PER_CROP_REQUEST = 50;
+class StaleStickerGeometryError extends Error {}
+class StickerNeedsCorrectionError extends Error {}
+
+async function resolveStickerScanPins(
+  pinData: any[],
+  forcedPhotoId?: number,
+  expectedSessionId?: number,
+) {
+  const resolved = [];
+  for (const pin of pinData) {
+    const pinId = Number(pin?.pinId);
+    const stored = Number.isInteger(pinId) ? await storage.getPin(pinId) : undefined;
+    const photoId = forcedPhotoId ?? Number(pin?.photoId);
+    const storedPhoto = stored ? await storage.getPhoto(stored.photoId) : undefined;
+    const inScope = !!stored && stored.photoId === photoId &&
+      (!expectedSessionId || storedPhoto?.sessionId === expectedSessionId);
+    let geometry: GreenStickerGeometry | null = null;
+    if (inScope && stored?.stickerGeometry) {
+      geometry = validateGreenStickerGeometry(stored.stickerGeometry);
+      if (pin.geometryRevision !== undefined && pin.geometryRevision !== geometry.revision) {
+        throw new StaleStickerGeometryError("Sticker region changed. Refresh it before scanning.");
+      }
+      if (geometry.needsCorrection) {
+        throw new StickerNeedsCorrectionError("Sticker calibration is uncertain. Correct its box before scanning.");
+      }
+    } else if (inScope && pin.geometryRevision !== undefined && pin.geometryRevision !== null) {
+      throw new StaleStickerGeometryError("Sticker region was removed. Refresh it before scanning.");
+    }
+    resolved.push({
+      ...pin,
+      photoId,
+      sourceRect: geometry?.reading,
+      sourceWidth: geometry?.sourceWidth,
+      sourceHeight: geometry?.sourceHeight,
+      geometryRevision: geometry?.revision ?? null,
+    });
+  }
+  return resolved;
+}
 
 const cropAiRateLimiter = rateLimit({
   windowMs: 60 * 1000,
@@ -1733,8 +1778,9 @@ export async function registerRoutes(
       if (!access) return res.status(404).json({ message: "Session not found" });
       if (!isOwner(access.role)) return res.status(403).json({ message: "Only the session owner can delete sessions" });
       await storage.softDeleteSession(access.session.id);
-      invalidatePdfJobs(access.session.id);
+      const invalidation = invalidatePdfJobs(access.session.id);
       evictAllSessionSockets(access.session.id, "Session deleted");
+      await invalidation;
       res.json({ success: true });
     } catch (error) {
       res.status(500).json({ message: "Failed to delete session" });
@@ -1765,8 +1811,9 @@ export async function registerRoutes(
         recordStorageCleanupRetry: (key) => storage.recordStorageCleanupRetry(key),
       });
       await storage.deleteSession(access.session.id);
-      invalidatePdfJobs(access.session.id);
+      const invalidation = invalidatePdfJobs(access.session.id);
       evictAllSessionSockets(access.session.id, "Session deleted");
+      await invalidation;
       res.json({ success: true });
     } catch (error) {
       res.status(500).json({ message: "Failed to permanently delete session" });
@@ -2126,7 +2173,17 @@ export async function registerRoutes(
     try {
       const access = await verifySessionAccess(parseInt(req.params.sessionId), (req as AuthenticatedRequest).user.claims.sub, getTesterOwner(req as AuthenticatedRequest));
       if (!access) return res.status(404).json({ message: "Session not found" });
-      if (req.query.limit !== undefined || req.query.offset !== undefined) {
+      if (req.query.scanPage === "1") {
+        const limit = Math.min(100, Math.max(1, parseInt(req.query.limit) || 50));
+        const afterId = Math.max(0, parseInt(req.query.afterId) || 0);
+        const requestedMaxId = req.query.snapshotMaxId === undefined
+          ? undefined
+          : parseInt(req.query.snapshotMaxId);
+        const page = await storage.getStickerScanPhotoPage(
+          access.session.id, limit, afterId, requestedMaxId,
+        );
+        res.json({ ...page, limit, afterId });
+      } else if (req.query.limit !== undefined || req.query.offset !== undefined) {
         const limit = Math.max(1, parseInt(req.query.limit) || 50);
         const offset = Math.max(0, parseInt(req.query.offset) || 0);
         const { photos, total } = await storage.getSessionPhotosPaginated(access.session.id, limit, offset);
@@ -3143,13 +3200,70 @@ export async function registerRoutes(
       if (!canEdit(access.role)) return res.status(403).json({ message: "You don't have permission to edit pins" });
       { const lockMsg = checkLocked(access.session, access.role); if (lockMsg) return res.status(403).json({ message: lockMsg }); }
 
-      const { pins: pinData, deletedClientIds } = (req.body ?? {}) as any;
+      const { pins: pinData, deletedClientIds, stickerPreparation, restoreDeletedClientIds } = (req.body ?? {}) as any;
       if (!Array.isArray(pinData)) return res.status(400).json({ message: "pins must be an array" });
+      if (stickerPreparation !== undefined && typeof stickerPreparation !== "boolean") {
+        return res.status(400).json({ message: "Sticker preparation mode is invalid." });
+      }
+      if (restoreDeletedClientIds !== undefined &&
+          (!Array.isArray(restoreDeletedClientIds) || restoreDeletedClientIds.length > 500 ||
+            restoreDeletedClientIds.some((id: unknown) => typeof id !== "string" || !id || id.length > 128))) {
+        return res.status(400).json({ message: "Draft restoration identities are invalid." });
+      }
+      if (restoreDeletedClientIds?.length && (stickerPreparation ||
+          restoreDeletedClientIds.some((id: string) =>
+            !pinData.some((pin: any) => pin?.draftClientId === id) ||
+            (Array.isArray(deletedClientIds) && deletedClientIds.includes(id))))) {
+        return res.status(400).json({ message: "Draft restoration requires stable draft identities and cannot prepare stickers." });
+      }
+      if (stickerPreparation && (deletedClientIds?.length ||
+          pinData.some((pin: any) => !pin?.stickerGeometry || !pin?.draftClientId))) {
+        return res.status(400).json({ message: "Sticker preparation requires identified regions and cannot delete drafts." });
+      }
+      if (pinData.length > 500) return res.status(413).json({ message: "Too many draft pins in one request." });
+      if (deletedClientIds !== undefined &&
+          (!Array.isArray(deletedClientIds) || deletedClientIds.length > 500 ||
+            deletedClientIds.some((id: unknown) => typeof id !== "string" || id.length > 128))) {
+        return res.status(400).json({ message: "Deleted draft pin IDs are invalid." });
+      }
+      try {
+        for (const pin of pinData) {
+          if (pin?.pinId !== undefined && (!Number.isSafeInteger(pin.pinId) || pin.pinId < 1)) {
+            return res.status(400).json({ message: "Draft pin ID is invalid." });
+          }
+          if (restoreDeletedClientIds?.length && pin?.pinId !== undefined) {
+            const surviving = await storage.getPin(pin.pinId);
+            if (surviving && surviving.photoId !== photo.id) {
+              return res.status(400).json({ message: "Draft pin does not belong to this photo." });
+            }
+          }
+          if (pin?.stickerGeometry != null) {
+            pin.stickerGeometry = validateGreenStickerGeometry(pin.stickerGeometry);
+            if (!Number.isFinite(pin.xPercent) || !Number.isFinite(pin.yPercent) ||
+                Math.abs(pin.xPercent - (pin.stickerGeometry.sticker.left + pin.stickerGeometry.sticker.width / 2) /
+                  pin.stickerGeometry.sourceWidth * 100) > 0.1 ||
+                Math.abs(pin.yPercent - (pin.stickerGeometry.sticker.top + pin.stickerGeometry.sticker.height / 2) /
+                  pin.stickerGeometry.sourceHeight * 100) > 0.1) {
+              return res.status(400).json({ message: "Sticker pin center must match its saved geometry." });
+            }
+          }
+        }
+      } catch (error) {
+        return res.status(400).json({
+          message: error instanceof Error ? error.message : "Sticker geometry is invalid.",
+        });
+      }
       // replaceDraftPins uses per-row upsert by draftClientId and only deletes
       // pins explicitly listed in deletedClientIds — never by absence from the set.
-      const saved = await storage.replaceDraftPins(photo.id, pinData, Array.isArray(deletedClientIds) ? deletedClientIds : undefined);
+      const saved = await storage.replaceDraftPins(
+        photo.id, pinData, Array.isArray(deletedClientIds) ? deletedClientIds : undefined,
+        { stickerPreparation: stickerPreparation === true, restoreDeletedClientIds },
+      );
       res.json(saved);
     } catch (error) {
+      if (error instanceof DraftPinRestoreConflictError) {
+        return res.status(409).json({ message: error.message });
+      }
       console.error("Error saving draft pins:", error);
       res.status(500).json({ message: "Failed to save draft pins" });
     }
@@ -3204,7 +3318,11 @@ export async function registerRoutes(
         return res.status(400).json({ message: `Too many pins: maximum ${MAX_PINS_PER_CROP_REQUEST} per request.` });
       }
 
-      const scanPins = pinData.map((pin: any) => ({ ...pin, photoId }));
+      const scanPins = await resolveStickerScanPins(pinData, photoId, photo.sessionId);
+      if (scanPins.some((pin: any) => pin.sourceRect)) {
+        const lockMsg = checkLocked(access.session, access.role);
+        if (lockMsg) return res.status(403).json({ message: lockMsg });
+      }
       await authorizeLabelScanPins(photo.sessionId, scanPins,
         (id) => storage.getPin(id), (id) => storage.getPhoto(id));
       releaseScan = acquireLabelScanSlot();
@@ -3269,10 +3387,14 @@ export async function registerRoutes(
         }
       }
 
-      const cacheEntry = { results: allResults };
+      const resultsWithGeometry = allResults.map((result) => ({
+        ...result,
+        geometryRevision: scanPins.find((pin: any) => pin.pinId === result.pinId)?.geometryRevision ?? null,
+      }));
+      const cacheEntry = { results: resultsWithGeometry };
 
       try {
-        const scanResultRows = allResults.map((r) => ({
+        const scanResultRows = resultsWithGeometry.map((r) => ({
           sessionId: photo.sessionId,
           photoId,
           pinId: r.pinId,
@@ -3280,17 +3402,26 @@ export async function registerRoutes(
           rawText: r.rawText,
           readable: r.readable,
           scannedBy: (req as AuthenticatedRequest).user?.claims?.sub || null,
+          geometryRevision: r.geometryRevision,
         }));
         await storage.upsertScanResults(scanResultRows);
         labelResultsCache.set(photoId, cacheEntry);
         broadcastToSession(photo.sessionId, { type: "sync", entity: "scan_results", sessionId: photo.sessionId });
       } catch (e) {
+        if (e instanceof Error && e.message === "Sticker region changed while scan was running") {
+          return res.status(409).json({ message: "Sticker region changed during analysis. The old result was not saved." });
+        }
         console.error("[analyze-labels] Failed to persist scan results:", e);
         return respondWithScanResultsPersistenceFailure(res);
       }
 
       res.json({ ...cacheEntry, truncated: anyTruncated, truncatedCount: totalSkipped });
     } catch (error) {
+      if (error instanceof StaleStickerGeometryError) return res.status(409).json({ message: error.message });
+      if (error instanceof StickerNeedsCorrectionError) return res.status(422).json({ message: error.message });
+      if (error instanceof Error && /Sticker geometry|Sticker bounds/.test(error.message)) {
+        return res.status(400).json({ message: error.message });
+      }
       if (error instanceof LabelScanResourceError) {
         if (error.statusCode === 429) res.setHeader("Retry-After", "5");
         return res.status(error.statusCode).json({ message: error.message });
@@ -3326,10 +3457,15 @@ export async function registerRoutes(
         return res.status(400).json({ message: `Too many pins: maximum ${MAX_PINS_PER_CROP_REQUEST} per request.` });
       }
 
-      await authorizeLabelScanPins(sessionId, pinData,
+      const scanPins = await resolveStickerScanPins(pinData, undefined, sessionId);
+      if (scanPins.some((pin: any) => pin.sourceRect)) {
+        const lockMsg = checkLocked(access.session, access.role);
+        if (lockMsg) return res.status(403).json({ message: lockMsg });
+      }
+      await authorizeLabelScanPins(sessionId, scanPins,
         (id) => storage.getPin(id), (id) => storage.getPhoto(id));
       releaseScan = acquireLabelScanSlot();
-      const prepared = await prepareLabelScan(sessionId, pinData, (id) => storage.getPhoto(id), loadPhotoBuffer);
+      const prepared = await prepareLabelScan(sessionId, scanPins, (id) => storage.getPhoto(id), loadPhotoBuffer);
       const allCropRequests = prepared.requests;
 
       const MAX_BATCH = 20;
@@ -3386,8 +3522,12 @@ export async function registerRoutes(
         broadcastToSession(sessionId, { type: "label_progress", sessionId, done: batchIndex, total: totalBatches });
       }
 
+      const resultsWithGeometry = allResults.map((result) => ({
+        ...result,
+        geometryRevision: allCropRequests.find((pin) => pin.pinId === result.pinId)?.geometryRevision ?? null,
+      }));
       try {
-        const scanResultRows = allResults.map((r) => {
+        const scanResultRows = resultsWithGeometry.map((r) => {
           const pinEntry = allCropRequests.find((p) => p.pinId === r.pinId)!;
           return {
             sessionId,
@@ -3397,17 +3537,26 @@ export async function registerRoutes(
             rawText: r.rawText,
             readable: r.readable,
             scannedBy: (req as AuthenticatedRequest).user?.claims?.sub || null,
+            geometryRevision: r.geometryRevision,
           };
         });
         await storage.upsertScanResults(scanResultRows);
         broadcastToSession(sessionId, { type: "sync", entity: "scan_results", sessionId });
       } catch (e) {
+        if (e instanceof Error && e.message === "Sticker region changed while scan was running") {
+          return res.status(409).json({ message: "Sticker region changed during analysis. The old result was not saved." });
+        }
         console.error("[session-analyze-labels] Failed to persist scan results:", e);
         return respondWithScanResultsPersistenceFailure(res);
       }
 
-      res.json({ results: allResults, totalBatches, truncated: anyTruncated, truncatedCount: totalSkipped });
+      res.json({ results: resultsWithGeometry, totalBatches, truncated: anyTruncated, truncatedCount: totalSkipped });
     } catch (error) {
+      if (error instanceof StaleStickerGeometryError) return res.status(409).json({ message: error.message });
+      if (error instanceof StickerNeedsCorrectionError) return res.status(422).json({ message: error.message });
+      if (error instanceof Error && /Sticker geometry|Sticker bounds/.test(error.message)) {
+        return res.status(400).json({ message: error.message });
+      }
       if (error instanceof LabelScanResourceError) {
         if (error.statusCode === 429) res.setHeader("Retry-After", "5");
         return res.status(error.statusCode).json({ message: error.message });
@@ -3496,11 +3645,16 @@ export async function registerRoutes(
 
       let pipeline = sharp(photoBuffer, { limitInputPixels: IMAGE_DECODE_MAX_PIXELS }).rotate();
       const manualRotation = (photo.rotation ?? 0) % 360;
-      if (manualRotation !== 0) pipeline = pipeline.rotate(manualRotation);
+      const calibrated = req.query.calibrated === "1";
+      if (!calibrated && manualRotation !== 0) pipeline = pipeline.rotate(manualRotation);
       pipeline = pipeline.resize(1200, 1200, { fit: "inside", withoutEnlargement: true });
 
       const { data, info } = await pipeline.timeout({ seconds: IMAGE_DECODE_TIMEOUT_SECONDS }).raw().toBuffer({ resolveWithObject: true });
       const { width, height, channels } = info;
+      const rawMetadata = await sharp(photoBuffer, { limitInputPixels: IMAGE_DECODE_MAX_PIXELS }).metadata();
+      const isExifQuarterTurn = rawMetadata.orientation != null && rawMetadata.orientation >= 5 && rawMetadata.orientation <= 8;
+      const sourceWidth = isExifQuarterTurn ? rawMetadata.height! : rawMetadata.width!;
+      const sourceHeight = isExifQuarterTurn ? rawMetadata.width! : rawMetadata.height!;
 
       // --- HSV green detection on raw pixels (hue ~90–160°, sat >40%, val >25%) ---
       const totalPixels = width * height;
@@ -3557,7 +3711,10 @@ export async function registerRoutes(
       }
 
       const visited = new Uint8Array(gridW * gridH);
-      const blobs: Array<{ count: number; sumX: number; sumY: number; minX: number; maxX: number; minY: number; maxY: number }> = [];
+      const blobs: Array<{
+        count: number; sumX: number; sumY: number; minX: number; maxX: number; minY: number; maxY: number;
+        minPixelX: number; maxPixelX: number; minPixelY: number; maxPixelY: number;
+      }> = [];
 
       for (let cy = 0; cy < gridH; cy++) {
         for (let cx = 0; cx < gridW; cx++) {
@@ -3567,6 +3724,7 @@ export async function registerRoutes(
           visited[idx] = 1;
           let count = 0, sumX = 0, sumY = 0;
           let minX = cx, maxX = cx, minY = cy, maxY = cy;
+          let minPixelX = width, maxPixelX = -1, minPixelY = height, maxPixelY = -1;
           while (queue.length > 0) {
             const cur = queue.shift()!;
             count++;
@@ -3578,6 +3736,15 @@ export async function registerRoutes(
             if (curX > maxX) maxX = curX;
             if (curY < minY) minY = curY;
             if (curY > maxY) maxY = curY;
+            for (let py = curY * CELL; py < Math.min((curY + 1) * CELL, height); py++) {
+              for (let px = curX * CELL; px < Math.min((curX + 1) * CELL, width); px++) {
+                if (!greenMask[py * width + px]) continue;
+                minPixelX = Math.min(minPixelX, px);
+                maxPixelX = Math.max(maxPixelX, px);
+                minPixelY = Math.min(minPixelY, py);
+                maxPixelY = Math.max(maxPixelY, py);
+              }
+            }
             const neighbors = [
               curY > 0 ? (curY - 1) * gridW + curX : -1,
               curY < gridH - 1 ? (curY + 1) * gridW + curX : -1,
@@ -3591,7 +3758,7 @@ export async function registerRoutes(
               }
             }
           }
-          blobs.push({ count, sumX, sumY, minX, maxX, minY, maxY });
+          blobs.push({ count, sumX, sumY, minX, maxX, minY, maxY, minPixelX, maxPixelX, minPixelY, maxPixelY });
         }
       }
 
@@ -3600,26 +3767,39 @@ export async function registerRoutes(
       const MIN_ASPECT = 0.4;
       const MAX_ASPECT = 4.5;
 
-      const detections = blobs
+      const orderedCandidates = blobs
         .filter(b => {
-          if (b.count < 2) return false;
-          const blobW = (b.maxX - b.minX + 1) * CELL;
-          const blobH = (b.maxY - b.minY + 1) * CELL;
+          if (b.count < 1 || b.maxPixelX < b.minPixelX || b.maxPixelY < b.minPixelY) return false;
+          const blobW = b.maxPixelX - b.minPixelX + 1;
+          const blobH = b.maxPixelY - b.minPixelY + 1;
           const aspect = blobW / blobH;
           return aspect >= MIN_ASPECT && aspect <= MAX_ASPECT;
         })
-        .sort((a, b) => b.count - a.count)
-        .slice(0, 10)
+        .sort((a, b) => b.count - a.count);
+      const MAX_DETECTIONS = 500;
+      const detectionScaleX = sourceWidth / width;
+      const detectionScaleY = sourceHeight / height;
+      const detections = orderedCandidates
+        .slice(0, MAX_DETECTIONS)
         .map(b => ({
-          xPercent: Math.max(1, Math.min(99, ((b.sumX / b.count * CELL + CELL / 2) / width) * 100)),
-          yPercent: Math.max(1, Math.min(99, ((b.sumY / b.count * CELL + CELL / 2) / height) * 100)),
-          x1Percent: Math.max(0, (b.minX * CELL / width) * 100),
-          y1Percent: Math.max(0, (b.minY * CELL / height) * 100),
-          x2Percent: Math.min(100, ((b.maxX + 1) * CELL / width) * 100),
-          y2Percent: Math.min(100, ((b.maxY + 1) * CELL / height) * 100),
+          xPercent: ((b.minPixelX + b.maxPixelX + 1) / 2) * detectionScaleX / sourceWidth * 100,
+          yPercent: ((b.minPixelY + b.maxPixelY + 1) / 2) * detectionScaleY / sourceHeight * 100,
+          x1Percent: b.minPixelX / width * 100,
+          y1Percent: b.minPixelY / height * 100,
+          x2Percent: (b.maxPixelX + 1) / width * 100,
+          y2Percent: (b.maxPixelY + 1) / height * 100,
+          leftPx: b.minPixelX * detectionScaleX,
+          topPx: b.minPixelY * detectionScaleY,
+          widthPx: (b.maxPixelX + 1 - b.minPixelX) * detectionScaleX,
+          heightPx: (b.maxPixelY + 1 - b.minPixelY) * detectionScaleY,
         }));
 
-      res.json({ detections });
+      res.json({
+        detections,
+        sourceWidth,
+        sourceHeight,
+        overflowCount: Math.max(0, orderedCandidates.length - detections.length),
+      });
     } catch (error) {
       if (error instanceof LabelScanResourceError) {
         if (error.statusCode === 429 || error.statusCode === 503) res.setHeader("Retry-After", "5");
@@ -3661,6 +3841,23 @@ export async function registerRoutes(
       res.json(results);
     } catch (error) {
       res.status(500).json({ message: "Failed to fetch scan results" });
+    }
+  });
+
+  app.get("/api/photos/:photoId/scan-results", isAuthenticated, async (req: any, res) => {
+    try {
+      const photoId = parseInt(req.params.photoId);
+      const photo = await storage.getPhoto(photoId);
+      if (!photo) return res.status(404).json({ message: "Photo not found" });
+      const access = await verifySessionAccess(
+        photo.sessionId,
+        (req as AuthenticatedRequest).user.claims.sub,
+        getTesterOwner(req as AuthenticatedRequest),
+      );
+      if (!access) return res.status(404).json({ message: "Photo not found" });
+      res.json(await storage.getPhotoScanResults(photoId));
+    } catch {
+      res.status(500).json({ message: "Failed to fetch photo scan results" });
     }
   });
 

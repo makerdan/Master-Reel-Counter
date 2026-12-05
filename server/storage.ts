@@ -2,7 +2,7 @@ import { db } from "./db";
 import { findLiveGuest } from "./guest-sessions";
 import { IMAGE_UPLOAD_MAX_BYTES } from "./lib/imageUpload";
 import { calculateActivityStreaks, dateKeyInTimezone, localActivityDate, localActivityTimestamp } from "./activity-statistics";
-import { eq, and, desc, asc, inArray, notInArray, sql, count, sum, min, max, ilike, or, isNull, isNotNull, lt } from "drizzle-orm";
+import { eq, and, desc, asc, inArray, notInArray, sql, count, sum, min, max, ilike, or, isNull, isNotNull, lt, gt, lte } from "drizzle-orm";
 import { canonicalPhysicalObjectKey } from "./replit_integrations/object_storage/objectStorageClient.mjs";
 import { users } from "@shared/models/auth";
 import {
@@ -186,6 +186,13 @@ export class InvalidPhotoUploadIntentError extends Error {
   }
 }
 
+export class DraftPinRestoreConflictError extends Error {
+  constructor() {
+    super("A newer draft uses this label. The deleted draft could not be restored.");
+    this.name = "DraftPinRestoreConflictError";
+  }
+}
+
 export class PhotoRegistrationAccessError extends Error {
   constructor(public readonly reason: "session_not_found" | "forbidden" | "locked") {
     super(reason === "session_not_found" ? "Session not found"
@@ -226,6 +233,9 @@ export interface IStorage {
   getPhotoByStorageKey(key: string): Promise<Photo | undefined>;
   getSessionPhotos(sessionId: number): Promise<Photo[]>;
   getSessionPhotosPaginated(sessionId: number, limit: number, offset: number): Promise<{ photos: Photo[]; total: number }>;
+  getStickerScanPhotoPage(sessionId: number, limit: number, afterId?: number, snapshotMaxId?: number): Promise<{
+    photos: Photo[]; total: number; snapshotMaxId: number;
+  }>;
   updatePhoto(
     id: number,
     data: Partial<Photo>,
@@ -280,11 +290,13 @@ export interface IStorage {
    * requests cannot observe a partially-deleted intermediate state.
    */
   replaceDraftPins(photoId: number, newPins: Array<{
+    pinId?: number;
     xPercent: number; yPercent: number; label?: string | null;
     reelCount?: number; wireDetails?: string | null; vendorCode?: string | null;
     footage?: number | null; flagged?: boolean; flagReason?: string | null;
     draftClientId?: string | null;
-  }>, deletedClientIds?: string[]): Promise<Pin[]>;
+    stickerGeometry?: Pin["stickerGeometry"];
+  }>, deletedClientIds?: string[], options?: { stickerPreparation?: boolean; restoreDeletedClientIds?: string[] }): Promise<Pin[]>;
   getPin(id: number): Promise<Pin | undefined>;
   getPhotoPins(photoId: number): Promise<Pin[]>;
   getSessionPins(sessionId: number): Promise<Pin[]>;
@@ -408,6 +420,7 @@ export interface IStorage {
   listFeedback(): Promise<Feedback[]>;
 
   upsertScanResults(results: InsertScanResult[]): Promise<ScanResult[]>;
+  getPhotoScanResults(photoId: number): Promise<ScanResult[]>;
   getSessionScanResults(sessionId: number): Promise<ScanResult[]>;
   deleteSessionScanResults(sessionId: number): Promise<void>;
 
@@ -802,6 +815,29 @@ export class DatabaseStorage implements IStorage {
     return { photos: result, total };
   }
 
+  async getStickerScanPhotoPage(
+    sessionId: number,
+    limit: number,
+    afterId = 0,
+    requestedMaxId?: number,
+  ): Promise<{ photos: Photo[]; total: number; snapshotMaxId: number }> {
+    const [maximum] = await db.select({ value: max(photos.id) }).from(photos)
+      .where(eq(photos.sessionId, sessionId));
+    const snapshotMaxId = requestedMaxId ?? maximum?.value ?? 0;
+    if (!Number.isSafeInteger(snapshotMaxId) || snapshotMaxId < 0 ||
+        !Number.isSafeInteger(afterId) || afterId < 0 ||
+        !Number.isInteger(limit) || limit < 1 || limit > 100) {
+      throw new Error("Invalid sticker-scan photo page.");
+    }
+    const scope = and(eq(photos.sessionId, sessionId), lte(photos.id, snapshotMaxId));
+    const [totalRow] = await db.select({ value: count() }).from(photos).where(scope);
+    const rows = await db.select().from(photos)
+      .where(and(scope, gt(photos.id, afterId)))
+      .orderBy(asc(photos.id))
+      .limit(limit);
+    return { photos: rows, total: totalRow?.value ?? 0, snapshotMaxId };
+  }
+
   async updatePhoto(
     id: number,
     data: Partial<Photo>,
@@ -1060,11 +1096,13 @@ export class DatabaseStorage implements IStorage {
   }
 
   async replaceDraftPins(photoId: number, newPins: Array<{
+    pinId?: number;
     xPercent: number; yPercent: number; label?: string | null;
     reelCount?: number; wireDetails?: string | null; vendorCode?: string | null;
     footage?: number | null; flagged?: boolean; flagReason?: string | null;
     draftClientId?: string | null;
-  }>, deletedClientIds?: string[]): Promise<Pin[]> {
+    stickerGeometry?: Pin["stickerGeometry"];
+  }>, deletedClientIds?: string[], options?: { stickerPreparation?: boolean; restoreDeletedClientIds?: string[] }): Promise<Pin[]> {
     return db.transaction(async (tx) => {
       // Step 1: Explicitly delete only pins the client intentionally removed.
       // We NEVER delete based on absence from the incoming set — the client may
@@ -1083,10 +1121,6 @@ export class DatabaseStorage implements IStorage {
 
       // Step 2: Upsert incoming pins.
       // Pins are batched by key type so each group can target the right unique index.
-      const withClientId = newPins.filter(p => p.draftClientId);
-      const labeledLegacy = newPins.filter(p => !p.draftClientId && p.label);
-      const unlabeledLegacy = newPins.filter(p => !p.draftClientId && !p.label);
-
       const updateSet = {
         xPercent: sql`excluded.x_percent`,
         yPercent: sql`excluded.y_percent`,
@@ -1097,14 +1131,101 @@ export class DatabaseStorage implements IStorage {
         footage: sql`excluded.footage`,
         flagged: sql`excluded.flagged`,
         flagReason: sql`excluded.flag_reason`,
+        stickerGeometry: sql`COALESCE(excluded.sticker_geometry, pins.sticker_geometry)`,
+      };
+      const preparationUpdate = {
+        xPercent: sql`CASE WHEN pins.sticker_geometry IS NULL THEN excluded.x_percent ELSE pins.x_percent END`,
+        yPercent: sql`CASE WHEN pins.sticker_geometry IS NULL THEN excluded.y_percent ELSE pins.y_percent END`,
+        stickerGeometry: sql`COALESCE(pins.sticker_geometry, excluded.sticker_geometry)`,
       };
 
       const results: Pin[] = [];
 
+      const byId = newPins.filter(p => Number.isInteger(p.pinId));
+      for (const p of byId) {
+        if (options?.stickerPreparation) {
+          const [current] = await tx.select().from(pins).where(and(
+            eq(pins.id, p.pinId!),
+            eq(pins.photoId, photoId),
+            isNull(pins.entryId),
+          )).for("update");
+          if (!current) continue;
+          if (current.stickerGeometry) {
+            results.push(current);
+            continue;
+          }
+          const [prepared] = await tx.update(pins).set({
+            xPercent: p.xPercent,
+            yPercent: p.yPercent,
+            stickerGeometry: p.stickerGeometry,
+            updatedAt: new Date(),
+          }).where(eq(pins.id, current.id)).returning();
+          results.push(prepared);
+          continue;
+        }
+        const update: Partial<Pin> = {
+          xPercent: p.xPercent,
+          yPercent: p.yPercent,
+          updatedAt: new Date(),
+        };
+        if (p.draftClientId !== undefined) update.draftClientId = p.draftClientId;
+        if (p.label !== undefined) update.label = p.label;
+        if (p.reelCount !== undefined) update.reelCount = p.reelCount;
+        if (p.wireDetails !== undefined) update.wireDetails = p.wireDetails;
+        if (p.vendorCode !== undefined) update.vendorCode = p.vendorCode;
+        if (p.footage !== undefined) update.footage = p.footage;
+        if (p.flagged !== undefined) update.flagged = p.flagged;
+        if (p.flagReason !== undefined) update.flagReason = p.flagReason;
+        if (p.stickerGeometry != null) update.stickerGeometry = p.stickerGeometry;
+        const [updated] = await tx.update(pins).set(update).where(and(
+          eq(pins.id, p.pinId!),
+          eq(pins.photoId, photoId),
+          isNull(pins.entryId),
+        )).returning();
+        if (updated) {
+          results.push(updated);
+        } else if (p.draftClientId && options?.restoreDeletedClientIds?.includes(p.draftClientId)) {
+          // Undo is explicit creation of editable draft metadata in this photo,
+          // not resurrection by an ordinary stale autosave. Never reuse the old
+          // server ID, restore entry/result references, or overwrite a surviving
+          // committed/recreated row. A conflicting client identity wins unchanged.
+          const [surviving] = await tx.select({ id: pins.id }).from(pins)
+            .where(eq(pins.id, p.pinId!));
+          if (surviving) continue;
+          const restored = await tx.insert(pins).values({
+            photoId,
+            draftClientId: p.draftClientId,
+            xPercent: p.xPercent,
+            yPercent: p.yPercent,
+            label: p.label ?? null,
+            reelCount: p.reelCount ?? 1,
+            wireDetails: p.wireDetails ?? null,
+            vendorCode: p.vendorCode ?? null,
+            footage: p.footage ?? null,
+            flagged: p.flagged ?? false,
+            flagReason: p.flagReason ?? null,
+            stickerGeometry: p.stickerGeometry ?? null,
+          }).onConflictDoNothing().returning();
+          if (restored.length > 0) {
+            results.push(...restored);
+          } else {
+            const [current] = await tx.select().from(pins).where(and(
+              eq(pins.photoId, photoId), eq(pins.draftClientId, p.draftClientId),
+            ));
+            if (!current) throw new DraftPinRestoreConflictError();
+            results.push(current);
+          }
+        }
+      }
+
       // Client-ID pins: atomic per-row upsert keyed by (photoId, draftClientId).
       // The unique index pins_photo_draft_client_id_unique enforces the constraint.
-      if (withClientId.length > 0) {
-        const rows = await tx.insert(pins).values(withClientId.map(p => ({
+      const withoutPinId = newPins.filter(p => !Number.isInteger(p.pinId));
+      const byClientId = withoutPinId.filter(p => p.draftClientId);
+      const byLabel = withoutPinId.filter(p => !p.draftClientId && p.label);
+      const withoutStableKey = withoutPinId.filter(p => !p.draftClientId && !p.label);
+      if (byClientId.length > 0) {
+        const rows = await tx.insert(pins).values(byClientId.map(p => ({
           photoId,
           draftClientId: p.draftClientId,
           xPercent: p.xPercent,
@@ -1116,9 +1237,10 @@ export class DatabaseStorage implements IStorage {
           footage: p.footage || null,
           flagged: p.flagged || false,
           flagReason: p.flagReason || null,
+          stickerGeometry: p.stickerGeometry ?? null,
         }))).onConflictDoUpdate({
           target: [pins.photoId, pins.draftClientId],
-          set: updateSet,
+          set: options?.stickerPreparation ? preparationUpdate : updateSet,
           // Only update rows that are still draft — never overwrite a committed pin.
           setWhere: isNull(pins.entryId),
         }).returning();
@@ -1129,8 +1251,8 @@ export class DatabaseStorage implements IStorage {
       // Uses the existing pins_photo_label_unique index.
       // setWhere restricts updates to draft rows — a stale draft write that conflicts
       // with an already-committed pin label is silently ignored (DO NOTHING behavior).
-      if (labeledLegacy.length > 0) {
-        const rows = await tx.insert(pins).values(labeledLegacy.map(p => ({
+      if (byLabel.length > 0) {
+        const rows = await tx.insert(pins).values(byLabel.map(p => ({
           photoId,
           xPercent: p.xPercent,
           yPercent: p.yPercent,
@@ -1141,6 +1263,7 @@ export class DatabaseStorage implements IStorage {
           footage: p.footage || null,
           flagged: p.flagged || false,
           flagReason: p.flagReason || null,
+          stickerGeometry: p.stickerGeometry ?? null,
         }))).onConflictDoUpdate({
           target: [pins.photoId, pins.label],
           set: updateSet,
@@ -1151,8 +1274,8 @@ export class DatabaseStorage implements IStorage {
       }
 
       // Unlabeled legacy pins: no stable merge key; just insert.
-      if (unlabeledLegacy.length > 0) {
-        const rows = await tx.insert(pins).values(unlabeledLegacy.map(p => ({
+      if (withoutStableKey.length > 0) {
+        const rows = await tx.insert(pins).values(withoutStableKey.map(p => ({
           photoId,
           xPercent: p.xPercent,
           yPercent: p.yPercent,
@@ -1163,6 +1286,7 @@ export class DatabaseStorage implements IStorage {
           footage: p.footage || null,
           flagged: p.flagged || false,
           flagReason: p.flagReason || null,
+          stickerGeometry: p.stickerGeometry ?? null,
         }))).returning();
         results.push(...rows);
       }
@@ -3007,13 +3131,17 @@ export class DatabaseStorage implements IStorage {
         // Recheck ownership after the potentially long AI call. Hold both
         // records stable until commit so a concurrent move/delete cannot
         // invalidate the relationship between this check and the write.
-        const [scope] = await tx.select({ pinId: pins.id })
+        const [scope] = await tx.select({ pinId: pins.id, stickerGeometry: pins.stickerGeometry })
           .from(pins)
           .innerJoin(photos, eq(pins.photoId, photos.id))
           .where(and(eq(pins.id, r.pinId), eq(pins.photoId, r.photoId),
             eq(photos.sessionId, r.sessionId)))
           .for("share");
         if (!scope) throw new Error("Scan result ownership mismatch");
+        if (r.geometryRevision !== null && r.geometryRevision !== undefined &&
+            scope.stickerGeometry?.revision !== r.geometryRevision) {
+          throw new Error("Sticker region changed while scan was running");
+        }
         const [row] = await tx.insert(scanResults)
           .values(r)
           .onConflictDoUpdate({
@@ -3024,6 +3152,7 @@ export class DatabaseStorage implements IStorage {
               readable: r.readable,
               pinLabel: r.pinLabel,
               scannedBy: r.scannedBy,
+              geometryRevision: r.geometryRevision,
               updatedAt: new Date(),
             },
           })
@@ -3038,6 +3167,12 @@ export class DatabaseStorage implements IStorage {
   async getSessionScanResults(sessionId: number): Promise<ScanResult[]> {
     return db.select().from(scanResults)
       .where(eq(scanResults.sessionId, sessionId))
+      .orderBy(desc(scanResults.createdAt));
+  }
+
+  async getPhotoScanResults(photoId: number): Promise<ScanResult[]> {
+    return db.select().from(scanResults)
+      .where(eq(scanResults.photoId, photoId))
       .orderBy(desc(scanResults.createdAt));
   }
 

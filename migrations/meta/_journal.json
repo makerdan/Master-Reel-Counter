@@ -299,6 +299,13 @@
       "when": 1796486400000,
       "tag": "0036_session_guest_credentials",
       "breakpoints": true
+    },
+    {
+      "idx": 40,
+      "version": "7",
+      "when": 1796423075857,
+      "tag": "0040_green_sticker_scan_regions",
+      "breakpoints": true
     }
   ]
 }

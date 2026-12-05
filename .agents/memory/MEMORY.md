@@ -40,6 +40,7 @@
 - [Release schema export owns enum DDL](release-schema-export-enum.md) — Drizzle PostgreSQL export already creates account_role; do not prepend duplicate enum creation.
 - [Auth storage integration isolation](auth-storage-integration-isolation.md) — use temporary PostgreSQL schemas for auth storage concurrency tests when dev schema may lag reviewed auth migrations.
 - [Drizzle push EOF prompts](drizzle-push-eof-prompts.md) — a schema ambiguity prompt can exit 0 on closed stdin without applying changes; verify schema state, not only process success.
+- [Drizzle custom migration prefixes](drizzle-custom-migration-prefixes.md) — `--prefix none` still adds an underscore; use the generated indexed identity after accepting an incoming journal.
 - [Destructive SQL needs execution tests](destructive-sql-execution-tests.md) — static source checks miss PostgreSQL planning errors and driver type coercion at safety-critical invariants.
 - [Object-key ownership comparisons](object-key-ownership-comparisons.md) — normalize legacy object-path aliases before deciding whether a blob is exclusively owned.
 - [Nested validation reentrancy](nested-validation-reentrancy.md) — preserve only the active resource's lock marker; independent collision harnesses must clear inherited markers.
@@ -62,7 +63,7 @@
 - [Process-fixture zombie detection](process-fixture-zombie-detection.md) — on minimal Linux containers, a killed orphan can remain as a zombie; distinguish that from a live process and check its port separately.
 - [Validation document fingerprints](validation-document-fingerprints.md) — finish handoff documents before validation; documentation edits during a run invalidate its target fingerprint.
 - [Validation cancellation](validation-cancellation.md) — stopping a background shell may leave its validation record unresolved; respect the recorded cleanup deadline and recovery route.
-- [Task checkout merge visibility](task-checkout-merge-visibility.md) — merged-task notifications do not prove the assigned checkout includes those fixes; inspect source and lockfile before retrying.
+- [Task checkout merge visibility](task-checkout-merge-visibility.md) — syncing with main does not prove source, installed packages or development schema are current.
 - [Gate history read errors](gate-history-read-errors.md) — a generic Git show failure can be buffered-output exhaustion, not damaged history; preserve records when diagnosing.
 - [Duplicate managed services](duplicate-managed-services.md) — a named stop can leave another instance alive; verify listeners before restarting.
 - [Bounded maintenance progress](bounded-maintenance-progress.md) — advance past failed attempts without losing retryability; batch success is not global completion.

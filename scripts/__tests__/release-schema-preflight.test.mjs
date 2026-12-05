@@ -21,6 +21,9 @@ import {
   REVIEWED_PDF_JOB_PUBLICATION_TRANSITION,
   REVIEWED_DETAIL_PHOTO_DISPOSITION_PUBLICATION_TRANSITION,
   REVIEWED_GUEST_SESSION_PUBLICATION_TRANSITION,
+  REVIEWED_GREEN_STICKER_PUBLICATION_TRANSITION,
+  REVIEWED_GUEST_GREEN_STICKER_PUBLICATION_TRANSITION,
+  REVIEWED_STICKER_GUEST_PUBLICATION_TRANSITION,
 } from "../release-schema-preflight.mjs";
 import {
   validateMigrationSet,
@@ -672,6 +675,9 @@ test("release-critical migration SQL executes against an isolated PostgreSQL tar
       await client.connect();
       await client.query(bootstrap.stdout);
       await executeReviewedMigrations(client);
+      const combinedStickerGuestCandidate = await assertReleaseSchema(client);
+      await client.query('ALTER TABLE "pins" DROP COLUMN "sticker_geometry"');
+      await client.query('ALTER TABLE "scan_results" DROP COLUMN "geometry_revision"');
       const guestCandidate = await assertReleaseSchema(client);
       console.info("Guest candidate fingerprint:", releaseSchemaFingerprint(guestCandidate));
       await client.query("DROP TABLE session_guests");
@@ -939,6 +945,59 @@ test("release-critical migration SQL executes against an isolated PostgreSQL tar
       driftedGuestSchema.schemaState.columns.find(c => c.table_name === "session_guests" && c.column_name === "credential_hash").is_nullable = "NO";
       await assert.rejects(assertPublicationSchema(readOnlySchemaClient(rebuiltDetailPhotoCandidate), { expectedSchema: driftedGuestSchema }),
         error => error.classification === "target-drift");
+      await client.query(await readFile(resolve(root, "migrations/0040_green_sticker_scan_regions.sql"), "utf8"));
+      assert.deepEqual(compareReleaseSchema(combinedStickerGuestCandidate, await readReleaseSchema(client)), []);
+      // Reapplying the renamed branch migration preserves any existing columns.
+      await client.query(await readFile(resolve(root, "migrations/0040_green_sticker_scan_regions.sql"), "utf8"));
+      assert.deepEqual(compareReleaseSchema(combinedStickerGuestCandidate, await readReleaseSchema(client)), []);
+      console.info("Combined sticker/guest candidate fingerprint:", releaseSchemaFingerprint(combinedStickerGuestCandidate));
+      assert.equal(releaseSchemaFingerprint(combinedStickerGuestCandidate), REVIEWED_GUEST_GREEN_STICKER_PUBLICATION_TRANSITION.candidateFingerprint);
+      assert.equal(releaseSchemaFingerprint(guestCandidate), REVIEWED_GUEST_GREEN_STICKER_PUBLICATION_TRANSITION.legacyFingerprint);
+      let stickerOnly;
+      await client.query("BEGIN");
+      try {
+        await client.query("DROP TABLE session_guests");
+        await client.query("ALTER TABLE upload_intents DROP COLUMN guest_id, DROP COLUMN session_id, DROP COLUMN reserved_bytes, DROP COLUMN expires_at");
+        await client.query("ALTER TABLE photos DROP COLUMN intentional_unassigned");
+        stickerOnly = await readReleaseSchema(client);
+        assert.equal(releaseSchemaFingerprint(stickerOnly), REVIEWED_GREEN_STICKER_PUBLICATION_TRANSITION.candidateFingerprint);
+        assert.equal(releaseSchemaFingerprint(stickerOnly), REVIEWED_STICKER_GUEST_PUBLICATION_TRANSITION.legacyFingerprint);
+        // Reconstruct the combined candidate from the opposite branch as well.
+        await client.query(await readFile(resolve(root, "migrations/0035_intentional_detail_photo_unassigned.sql"), "utf8"));
+        await client.query(await readFile(resolve(root, "migrations/0036_session_guest_credentials.sql"), "utf8"));
+        assert.deepEqual(compareReleaseSchema(combinedStickerGuestCandidate, await readReleaseSchema(client)), []);
+        await client.query("DROP TABLE session_guests");
+        await client.query("ALTER TABLE upload_intents DROP COLUMN guest_id, DROP COLUMN session_id, DROP COLUMN reserved_bytes, DROP COLUMN expires_at");
+        await client.query("ALTER TABLE photos DROP COLUMN intentional_unassigned");
+        await client.query('ALTER TABLE "pins" DROP COLUMN "sticker_geometry"');
+        await client.query('ALTER TABLE "scan_results" DROP COLUMN "geometry_revision"');
+        assert.equal(releaseSchemaFingerprint(await readReleaseSchema(client)), REVIEWED_GREEN_STICKER_PUBLICATION_TRANSITION.legacyFingerprint);
+      } finally {
+        await client.query("ROLLBACK");
+      }
+      for (const publication of [guestCandidate, stickerOnly, rebuiltDetailPhotoCandidate, pdfCandidate, schema, legacy, reviewedAdditivePublicationFixture(schema)]) {
+        assert.equal((await assertPublicationSchema(readOnlySchemaClient(publication), {
+          expectedSchema: combinedStickerGuestCandidate,
+        })).mode, "reviewed-additive");
+        await assert.rejects(assertPublicationSchema(readOnlySchemaClient(publication), {
+          expectedSchema: combinedStickerGuestCandidate,
+          transition: REVIEWED_PDF_JOB_PUBLICATION_TRANSITION,
+        }), error => error.classification === "target-drift", "an explicit older pair cannot authorize the combined candidate");
+        for (const mutate of mutations) {
+          const badSource = structuredClone(publication);
+          mutate(badSource);
+          await assert.rejects(assertPublicationSchema(readOnlySchemaClient(badSource), {
+            expectedSchema: combinedStickerGuestCandidate,
+          }), error => error.classification === "target-drift");
+        }
+      }
+      for (const [table, column] of [["pins", "sticker_geometry"], ["scan_results", "geometry_revision"], ["session_guests", "credential_hash"]]) {
+        const drifted = structuredClone(combinedStickerGuestCandidate);
+        drifted.schemaState.columns.find(c => c.table_name === table && c.column_name === column).udt_name = "unreviewed_type";
+        await assert.rejects(assertPublicationSchema(readOnlySchemaClient(guestCandidate), {
+          expectedSchema: drifted,
+        }), error => error.classification === "target-drift");
+      }
     } finally {
       await client.end();
     }

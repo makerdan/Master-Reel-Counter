@@ -35,6 +35,11 @@ import type { UploadResponse } from "@/hooks/use-upload";
 import { useToast } from "@/hooks/use-toast";
 import { useAuth } from "@/hooks/use-auth";
 import { lookupCatalog, type ParsedCatalogEntry } from "@/lib/wireReference";
+import {
+  createGreenStickerGeometry,
+  type GreenStickerGeometry,
+  type StickerRect,
+} from "@shared/greenStickerGeometry";
 import { toDisplayUnit, toBaseFeet, unitLabel } from "@/lib/unit-conversion";
 import type { UnitType } from "@/lib/unit-conversion";
 import { useEffectiveWireCatalog } from "@/hooks/use-effective-wire-catalog";
@@ -42,6 +47,15 @@ import { SharedWireCatalogStatus } from "@/components/SharedWireCatalogStatus";
 import type { Photo, Pin, Entry } from "@shared/schema";
 import ReelCropPreview from "./ReelCropPreview";
 import type { LocalPin } from "./types";
+import GreenStickerOverlay from "./GreenStickerOverlay";
+import GreenStickerDrawLayer from "./GreenStickerDrawLayer";
+import {
+  fetchStickerPhotoSnapshot,
+  runGreenStickerScan,
+  type StickerScanProgress,
+  type StickerPhotoSnapshot,
+  type StickerScanRun,
+} from "./greenStickerScan";
 import { deriveVendorCode, formatPinLabel, generateDetailPinLabel } from "./utils";
 import { useVendorCodes } from "@/hooks/use-vendor-codes";
 import { useTimezone } from "@/hooks/use-timezone";
@@ -323,6 +337,46 @@ export default function PhotoMode({ sessionId, photos, navigateToPhotoId, naviga
   const [rotation, setRotation] = useState(0);
   const [panMode, setPanMode] = useState(false);
   const [isDetectingReceived, setIsDetectingReceived] = useState(false);
+  const [stickerScanProgress, setStickerScanProgress] = useState<StickerScanProgress | null>(null);
+  const [stickerConfirmPhotos, setStickerConfirmPhotos] = useState<StickerPhotoSnapshot | null>(null);
+  const [stickerConfirmOpen, setStickerConfirmOpen] = useState(false);
+  const [stickerQueueLoading, setStickerQueueLoading] = useState(false);
+  const [stickerScanActive, setStickerScanActive] = useState(false);
+  const [stickerEditMode, setStickerEditMode] = useState(false);
+  const [manualStickerDraw, setManualStickerDraw] = useState(false);
+  const [stickerSourceDimensionsByPhoto, setStickerSourceDimensionsByPhoto] = useState<Record<number, {
+    photoId: number; width: number; height: number;
+  }>>({});
+  const stickerScanRunRef = useRef<StickerScanRun | null>(null);
+  useEffect(() => {
+    const activeRun = stickerScanRunRef.current;
+    if (activeRun &&
+        (activeRun.sessionId !== sessionId || activeRun.identityId !== identityId)) {
+      activeRun.cancelled = true;
+      stickerScanRunRef.current = null;
+    }
+    setStickerScanActive(false);
+    setStickerQueueLoading(false);
+    setStickerScanProgress(null);
+    setStickerConfirmPhotos(null);
+    setStickerConfirmOpen(false);
+    setStickerSourceDimensionsByPhoto({});
+  }, [sessionId, identityId]);
+  useEffect(() => {
+    const cancelLeavingPage = () => {
+      if (stickerScanRunRef.current) {
+        stickerScanRunRef.current.cancelled = true;
+        stickerScanRunRef.current = null;
+      }
+    };
+    window.addEventListener("beforeunload", cancelLeavingPage);
+    window.addEventListener("pagehide", cancelLeavingPage);
+    return () => {
+      window.removeEventListener("beforeunload", cancelLeavingPage);
+      window.removeEventListener("pagehide", cancelLeavingPage);
+      cancelLeavingPage();
+    };
+  }, []);
   const [colorPickMode, setColorPickMode] = useState(false);
   const [, setDetectedBoxes] = useState<{ x1: number; y1: number; x2: number; y2: number }[]>([]);
   const [pinScale, setPinScale] = useState(1);
@@ -374,6 +428,16 @@ export default function PhotoMode({ sessionId, photos, navigateToPhotoId, naviga
   const currentPhoto = uploadedPhotos[currentPhotoIdx];
   activePinPhotoIdRef.current = currentPhoto?.dbId;
   const pinsLoaded = currentPhoto?.dbId != null && pinsLoadedPhotoId === currentPhoto.dbId;
+  const savedStickerGeometry = pinsLoaded
+    ? localPins.find((pin) => pin.stickerGeometry)?.stickerGeometry : undefined;
+  const stickerSourceDimensions = currentPhoto?.dbId
+    ? stickerSourceDimensionsByPhoto[currentPhoto.dbId] ??
+      (savedStickerGeometry ? {
+        photoId: currentPhoto.dbId,
+        width: savedStickerGeometry.sourceWidth,
+        height: savedStickerGeometry.sourceHeight,
+      } : undefined)
+    : undefined;
   const pinLoadError = currentPhoto?.dbId != null && pinLoadErrorPhotoId === currentPhoto.dbId;
   const effectiveCanEdit = canEdit;
   const otherPhotosIncompleteCount = totalIncompletePins - (currentPhoto?.dbId ? (incompletePinsMap.get(currentPhoto.dbId) || 0) : 0);
@@ -569,6 +633,7 @@ export default function PhotoMode({ sessionId, photos, navigateToPhotoId, naviga
       try {
         await apiRequest("PUT", `/api/photos/${photoDbId}/draft-pins`, {
           pins: pins.map(p => ({
+            pinId: p.pinId,
             xPercent: p.x,
             yPercent: p.y,
             label: p.label,
@@ -579,6 +644,7 @@ export default function PhotoMode({ sessionId, photos, navigateToPhotoId, naviga
             flagged: p.flagged || false,
             flagReason: p.flagReason || null,
             draftClientId: p.draftClientId || p.id,
+            stickerGeometry: p.stickerGeometry || null,
           })),
           deletedClientIds: deletedIds,
         });
@@ -649,6 +715,7 @@ export default function PhotoMode({ sessionId, photos, navigateToPhotoId, naviga
       try {
         await apiRequest("PUT", `/api/photos/${photoId}/draft-pins`, {
           pins: merged.map(p => ({
+            pinId: p.pinId,
             xPercent: p.x,
             yPercent: p.y,
             label: p.label,
@@ -659,6 +726,7 @@ export default function PhotoMode({ sessionId, photos, navigateToPhotoId, naviga
             flagged: p.flagged || false,
             flagReason: p.flagReason || null,
             draftClientId: p.draftClientId || p.id,
+            stickerGeometry: p.stickerGeometry || null,
           })),
           deletedClientIds: deletedIds,
         });
@@ -678,6 +746,307 @@ export default function PhotoMode({ sessionId, photos, navigateToPhotoId, naviga
       setIsDetectingReceived(false);
     }
   }, [currentPhoto?.dbId, isDetectingReceived, pinsLoaded, setLocalPins, toast]);
+
+  const savePendingPinsBeforeStickerScan = async (photoId: number) => {
+    if (activePinPhotoIdRef.current !== photoId || pinsLoadedPhotoId !== photoId) return;
+    const deletedIds = [...deletedDraftClientIdsRef.current];
+    const pending = localPinsRef.current;
+    try {
+      await apiRequest("PUT", `/api/photos/${photoId}/draft-pins`, {
+        pins: pending.map((pin) => ({
+          pinId: pin.pinId,
+          xPercent: pin.x,
+          yPercent: pin.y,
+          label: pin.label,
+          reelCount: pin.reelCount,
+          wireDetails: pin.wireDetails || null,
+          vendorCode: pin.vendorCode || null,
+          footage: pin.footage || null,
+          flagged: pin.flagged || false,
+          flagReason: pin.flagReason || null,
+          draftClientId: pin.draftClientId || pin.id,
+          stickerGeometry: pin.stickerGeometry || null,
+        })),
+        deletedClientIds: deletedIds,
+      });
+      for (const id of deletedIds) deletedDraftClientIdsRef.current.delete(id);
+    } catch (error) {
+      for (const id of deletedIds) deletedDraftClientIdsRef.current.add(id);
+      throw error;
+    }
+  };
+
+  const handleStickerPinsSaved = (photoId: number, savedPins: Pin[]) => {
+    invalidatePinFetch(photoId);
+    queryClient.setQueryData<Pin[]>(["/api/photos", String(photoId), "pins"], (previous = []) => {
+      const byId = new Map(previous.map((pin) => [pin.id, pin]));
+      for (const pin of savedPins) {
+        const prior = byId.get(pin.id);
+        if (!prior?.entryId) byId.set(pin.id, pin);
+      }
+      return [...byId.values()];
+    });
+    queryClient.invalidateQueries({ queryKey: ["/api/sessions", String(sessionId), "pins"] });
+    queryClient.invalidateQueries({ queryKey: ["/api/sessions", sessionId.toString(), "incomplete-pins"] });
+    // The saved rows are merged below. A full own-photo reload here can race
+    // the next correction and re-enable hydration-only autosave suppression.
+
+    if (activePinPhotoIdRef.current !== photoId) return;
+    setLocalPins((previous) => {
+      const previousByClient = new Map(previous.map((pin) => [pin.draftClientId || pin.id, pin]));
+      const savedIds = new Set(savedPins.map((pin) => pin.id));
+      const savedClients = new Set(savedPins.map((pin) => pin.draftClientId).filter(Boolean));
+      const untouched = previous.filter((pin) =>
+        !(pin.pinId && savedIds.has(pin.pinId)) && !savedClients.has(pin.draftClientId || pin.id));
+      return [...untouched, ...savedPins.filter((pin) => !pin.entryId).map((pin) => {
+        const clientId = pin.draftClientId || `pin-${pin.id}`;
+        const local = previousByClient.get(clientId) ?? previous.find((localPin) => localPin.pinId === pin.id);
+        return {
+          ...(local ?? {
+            id: clientId,
+            label: pin.label || "001",
+            reelCount: pin.reelCount || 1,
+          }),
+          label: pin.label || "001",
+          reelCount: pin.reelCount || 1,
+          wireDetails: pin.wireDetails || undefined,
+          vendorCode: pin.vendorCode || undefined,
+          footage: pin.footage ?? undefined,
+          flagged: pin.flagged || false,
+          flagReason: pin.flagReason || undefined,
+          ...local,
+          pinId: pin.id,
+          draftClientId: pin.draftClientId || local?.draftClientId,
+          x: local?.stickerGeometry ? local.x : pin.xPercent,
+          y: local?.stickerGeometry ? local.y : pin.yPercent,
+          stickerGeometry: local?.stickerGeometry ?? pin.stickerGeometry ?? undefined,
+        };
+      })];
+    });
+  };
+
+  const startStickerScan = async (
+    scope: "photo" | "all",
+    targetPhotos: Array<Pick<Photo, "id" | "rotation" | "originalFilename">>,
+  ) => {
+    if (!effectiveCanEdit || stickerScanRunRef.current || targetPhotos.length === 0) return;
+    const run: StickerScanRun = {
+      id: crypto.randomUUID(),
+      sessionId,
+      identityId,
+      cancelled: false,
+    };
+    stickerScanRunRef.current = run;
+    setStickerScanActive(true);
+    setStickerScanProgress({
+      scope,
+      status: "running",
+      done: 0,
+      total: targetPhotos.length,
+      summary: { completed: 0, noStickerOrSkipped: 0, needsReview: 0, failed: 0 },
+    });
+    try {
+      if (currentPhoto?.dbId && pinsLoadedPhotoId === currentPhoto.dbId) {
+        await savePendingPinsBeforeStickerScan(currentPhoto.dbId);
+      }
+      if (run.cancelled) return;
+      const result = await runGreenStickerScan({
+        sessionId,
+        photos: targetPhotos,
+        scope,
+        run,
+        getLocalPins: (photoId) =>
+          activePinPhotoIdRef.current === photoId ? localPinsRef.current : [],
+        onPinsSaved: handleStickerPinsSaved,
+        onSourceDimensions: (photoId, width, height) =>
+          setStickerSourceDimensionsByPhoto((previous) => ({
+            ...previous, [photoId]: { photoId, width, height },
+          })),
+        onResultsSaved: () => {
+          queryClient.invalidateQueries({ queryKey: ["/api/sessions", String(sessionId), "scan-results"] });
+        },
+        catalogSuggestionCount: (rawText) => lookupCatalog(rawText, userParsedCatalog).length,
+        onProgress: (progress) => {
+          if (stickerScanRunRef.current === run &&
+              run.sessionId === sessionId && run.identityId === identityId) {
+            setStickerScanProgress(progress);
+          }
+        },
+      });
+      if (stickerScanRunRef.current === run &&
+          run.sessionId === sessionId && run.identityId === identityId) {
+        setStickerScanProgress(result);
+        if (result.summary.completed > 0 || result.summary.needsReview > 0) {
+          setScanPanelOpen(true);
+          try { localStorage.setItem(scanPanelOpenKey(sessionId), "true"); } catch {}
+        }
+      }
+    } catch (error) {
+      if (stickerScanRunRef.current === run &&
+          run.sessionId === sessionId && run.identityId === identityId) {
+        setStickerScanProgress({
+          scope,
+          status: run.cancelled ? "cancelled" : "complete",
+          done: 0,
+          total: targetPhotos.length,
+          summary: {
+            completed: 0,
+            noStickerOrSkipped: 0,
+            needsReview: 0,
+            failed: run.cancelled ? 0 : targetPhotos.length,
+          },
+        });
+        if (!run.cancelled) {
+          toast({
+            title: "Green sticker scan failed",
+            description: error instanceof Error ? error.message : "Could not prepare the scan.",
+            variant: "destructive",
+          });
+        }
+      }
+    } finally {
+      if (stickerScanRunRef.current === run) {
+        stickerScanRunRef.current = null;
+        setStickerScanActive(false);
+      }
+    }
+  };
+
+  const scanThisPhotoForGreenStickers = () => {
+    if (!currentPhoto?.dbId) {
+      toast({ title: "No photo selected", description: "Select a saved photo to scan." });
+      return;
+    }
+    void startStickerScan("photo", [{
+      id: currentPhoto.dbId,
+      rotation: currentPhoto.rotation ?? 0,
+      originalFilename: currentPhoto.filename ?? `Photo ${currentPhoto.dbId}`,
+    }]);
+  };
+
+  const prepareAllPhotosStickerScan = async () => {
+    if (!effectiveCanEdit || stickerScanActive || stickerQueueLoading || stickerScanRunRef.current) return;
+    setStickerQueueLoading(true);
+    const run: StickerScanRun = {
+      id: crypto.randomUUID(),
+      sessionId,
+      identityId,
+      cancelled: false,
+    };
+    stickerScanRunRef.current = run;
+    try {
+      const snapshot = await fetchStickerPhotoSnapshot(sessionId, run);
+      if (run.cancelled || stickerScanRunRef.current !== run ||
+          identityId !== run.identityId || sessionId !== run.sessionId) return;
+      if (snapshot.photos.length === 0) {
+        setStickerScanProgress({
+          scope: "all",
+          status: "complete",
+          done: 0,
+          total: 0,
+          summary: { completed: 0, noStickerOrSkipped: 0, needsReview: 0, failed: 0 },
+        });
+        toast({ title: "No photos to scan", description: "This session has no saved photos." });
+        return;
+      }
+      setStickerConfirmPhotos(snapshot);
+      setStickerConfirmOpen(true);
+    } catch (error) {
+      if (!run.cancelled) {
+        toast({
+          title: "Could not list session photos",
+          description: error instanceof Error ? error.message : "Please try again.",
+          variant: "destructive",
+        });
+      }
+    } finally {
+      if (stickerScanRunRef.current === run) {
+        stickerScanRunRef.current = null;
+        setStickerQueueLoading(false);
+      }
+    }
+  };
+
+  const cancelStickerScan = () => {
+    const run = stickerScanRunRef.current;
+    if (!run) return;
+    run.cancelled = true;
+    setStickerScanProgress((current) => current ? { ...current, status: "cancelled" } : current);
+  };
+
+  const updateStickerGeometry = (pinId: string, edited: GreenStickerGeometry) => {
+    try {
+      const geometry = createGreenStickerGeometry(
+        edited.sticker,
+        edited.sourceWidth,
+        edited.sourceHeight,
+        edited.regionId,
+        crypto.randomUUID(),
+        rotation,
+      );
+      skipAutoSave.current = false;
+      setLocalPins((previous) => previous.map((pin) => pin.id === pinId ? {
+        ...pin,
+        x: (geometry.sticker.left + geometry.sticker.width / 2) / geometry.sourceWidth * 100,
+        y: (geometry.sticker.top + geometry.sticker.height / 2) / geometry.sourceHeight * 100,
+        stickerGeometry: geometry,
+      } : pin));
+    } catch (error) {
+      toast({
+        title: "Sticker bounds are invalid",
+        description: error instanceof Error ? error.message : "Adjust the box and try again.",
+        variant: "destructive",
+      });
+    }
+  };
+
+  const addManuallyDrawnSticker = (sticker: StickerRect) => {
+    const photoId = currentPhoto?.dbId;
+    const dimensions = stickerSourceDimensions?.photoId === photoId
+      ? stickerSourceDimensions
+      : null;
+    if (!photoId || !dimensions || !pinsLoaded) {
+      setManualStickerDraw(false);
+      toast({
+        title: "Photo dimensions are unavailable",
+        description: "Run sticker detection first, then draw the missed box.",
+        variant: "destructive",
+      });
+      return;
+    }
+    try {
+      const id = `green-sticker:${crypto.randomUUID()}`;
+      const geometry = createGreenStickerGeometry(
+        sticker,
+        dimensions.width,
+        dimensions.height,
+        crypto.randomUUID(),
+        crypto.randomUUID(),
+        rotation,
+      );
+      const nextNumber = ++globalMaxPinRef.current;
+      // An explicit edit must not be lost inside the initial hydration's
+      // short autosave suppression window.
+      skipAutoSave.current = false;
+      setLocalPins((previous) => [...previous, {
+        id,
+        draftClientId: id,
+        x: (geometry.sticker.left + geometry.sticker.width / 2) / geometry.sourceWidth * 100,
+        y: (geometry.sticker.top + geometry.sticker.height / 2) / geometry.sourceHeight * 100,
+        label: String(nextNumber).padStart(3, "0"),
+        reelCount: 1,
+        stickerGeometry: geometry,
+      }]);
+      setStickerEditMode(true);
+      setManualStickerDraw(false);
+    } catch (error) {
+      toast({
+        title: "Sticker box is invalid",
+        description: error instanceof Error ? error.message : "Draw a larger box within the photo.",
+        variant: "destructive",
+      });
+    }
+  };
 
   const applyPins = useCallback((dbPins: Pin[]) => {
     const draftPins = dbPins.filter(p => !p.entryId);
@@ -702,6 +1071,7 @@ export default function PhotoMode({ sessionId, photos, navigateToPhotoId, naviga
       resetLocalPins(draftPins.map(p => ({
         id: p.draftClientId || `pin-${p.id}`,
         draftClientId: p.draftClientId || undefined,
+        pinId: p.id,
         x: p.xPercent,
         y: p.yPercent,
         label: p.label || "001",
@@ -711,6 +1081,7 @@ export default function PhotoMode({ sessionId, photos, navigateToPhotoId, naviga
         footage: p.footage || undefined,
         flagged: p.flagged || false,
         flagReason: p.flagReason || undefined,
+        stickerGeometry: p.stickerGeometry ?? undefined,
       })).sort((a, b) => a.label.localeCompare(b.label, undefined, { numeric: true })));
     } else {
       resetLocalPins([]);
@@ -881,6 +1252,7 @@ export default function PhotoMode({ sessionId, photos, navigateToPhotoId, naviga
       try {
         await apiRequest("PUT", `/api/photos/${currentPhoto.dbId}/draft-pins`, {
           pins: localPins.map(p => ({
+            pinId: p.pinId,
             xPercent: p.x,
             yPercent: p.y,
             label: p.label,
@@ -891,9 +1263,12 @@ export default function PhotoMode({ sessionId, photos, navigateToPhotoId, naviga
             flagged: p.flagged || false,
             flagReason: p.flagReason || null,
             draftClientId: p.draftClientId || p.id,
+            stickerGeometry: p.stickerGeometry || null,
           })),
           deletedClientIds: deletedIds,
         });
+        queryClient.invalidateQueries({ queryKey: ["/api/sessions", sessionId.toString(), "pins"] });
+        queryClient.invalidateQueries({ queryKey: ["/api/sessions", String(sessionId), "scan-results"] });
         queryClient.invalidateQueries({ queryKey: ["/api/sessions", sessionId.toString(), "incomplete-pins"] });
       } catch {
         // Restore pending deletes so they're retried on the next auto-save.
@@ -904,6 +1279,7 @@ export default function PhotoMode({ sessionId, photos, navigateToPhotoId, naviga
       if (autoSaveTimer.current) clearTimeout(autoSaveTimer.current);
     };
   }, [localPins, currentPhoto?.dbId, pinsLoaded]);
+
 
   useEffect(() => {
     if (noteSaveTimer.current) {
@@ -1064,6 +1440,11 @@ export default function PhotoMode({ sessionId, photos, navigateToPhotoId, naviga
 
   const lastTouchPanRef = useRef(false);
   const handleContainerClick = (e: React.MouseEvent) => {
+    if (stickerEditMode || manualStickerDraw) {
+      e.preventDefault();
+      e.stopPropagation();
+      return;
+    }
     if (isPanning || panMode) return;
     if (lastTouchPanRef.current) { lastTouchPanRef.current = false; return; }
     if (viewingNearbyIdx !== null && viewingNearbyIdx !== currentPhotoIdx) return;
@@ -1155,6 +1536,11 @@ export default function PhotoMode({ sessionId, photos, navigateToPhotoId, naviga
   };
 
   const handleMouseDown = (e: React.MouseEvent) => {
+    if (stickerEditMode || manualStickerDraw) {
+      e.preventDefault();
+      e.stopPropagation();
+      return;
+    }
     if (e.button !== 0) return;
     if ((e.target as HTMLElement).closest(".pin-marker")) return;
     if (!panMode && scale <= 1) return;
@@ -1355,6 +1741,10 @@ export default function PhotoMode({ sessionId, photos, navigateToPhotoId, naviga
   const startPinDrag = useCallback((e: React.MouseEvent | React.TouchEvent, pinId: string) => {
     e.preventDefault();
     e.stopPropagation();
+    if (localPinsRef.current.find(pin => pin.id === pinId)?.stickerGeometry) {
+      toast({ title: "Move the sticker box instead", description: "Use Edit Sticker Boxes to keep the calibrated pin and reading square aligned." });
+      return;
+    }
     const clientX = "touches" in e ? e.touches[0].clientX : e.clientX;
     const clientY = "touches" in e ? e.touches[0].clientY : e.clientY;
     dragRef.current = { isDragging: true, pinId, startX: clientX, startY: clientY, moved: false };
@@ -1387,6 +1777,7 @@ export default function PhotoMode({ sessionId, photos, navigateToPhotoId, naviga
 
       if (pos && dragRef.current.moved) {
         justDraggedRef.current = true;
+        skipAutoSave.current = false;
         setLocalPins((prev) =>
           prev.map((p) => p.id === pinId ? { ...p, x: pos.x, y: pos.y } : p)
         );
@@ -1402,7 +1793,7 @@ export default function PhotoMode({ sessionId, photos, navigateToPhotoId, naviga
     document.addEventListener("mouseup", endHandler);
     document.addEventListener("touchmove", moveHandler, { passive: false });
     document.addEventListener("touchend", endHandler);
-  }, [screenToImagePercent]);
+  }, [screenToImagePercent, toast]);
 
   const openRelabel = useCallback((pinId: string) => {
     const localPin = localPins.find((p) => p.id === pinId);
@@ -1512,6 +1903,7 @@ export default function PhotoMode({ sessionId, photos, navigateToPhotoId, naviga
   }, [editingCommittedPinId, committedPins, committedEditState, currentUnit, sessionId, toast, onPinDataChanged]);
 
   const updatePinField = useCallback((pinId: string, field: keyof LocalPin, value: any) => {
+    skipAutoSave.current = false;
     setLocalPins((prev) =>
       prev.map((p) => {
         if (p.id !== pinId) return p;
@@ -1534,11 +1926,13 @@ export default function PhotoMode({ sessionId, photos, navigateToPhotoId, naviga
     );
     if (onPushUndo && currentPhoto?.dbId) {
       const toWire = (arr: typeof beforePins) => arr.map(p => ({
+        pinId: p.pinId,
         xPercent: p.x, yPercent: p.y, label: p.label,
         reelCount: p.reelCount, wireDetails: p.wireDetails || null,
         vendorCode: p.vendorCode || null, footage: p.footage || null,
         flagged: p.flagged || false, flagReason: p.flagReason || null,
         draftClientId: p.draftClientId || p.id,
+        stickerGeometry: p.stickerGeometry || null,
       }));
       onPushUndo({
         type: "restore-draft-pins",
@@ -1757,6 +2151,7 @@ export default function PhotoMode({ sessionId, photos, navigateToPhotoId, naviga
         try {
           await apiRequest("PUT", `/api/photos/${pinPhotoId}/draft-pins`, {
             pins: remainingDraftPins.map(p => ({
+              pinId: p.pinId,
               xPercent: p.x,
               yPercent: p.y,
               label: p.label,
@@ -1767,6 +2162,7 @@ export default function PhotoMode({ sessionId, photos, navigateToPhotoId, naviga
               flagged: p.flagged || false,
               flagReason: p.flagReason || null,
               draftClientId: p.draftClientId || p.id,
+              stickerGeometry: p.stickerGeometry || null,
             })),
             deletedClientIds: [...deletedDraftClientIdsRef.current],
           });
@@ -2234,6 +2630,119 @@ export default function PhotoMode({ sessionId, photos, navigateToPhotoId, naviga
             </div>
           )}
 
+          <section
+            className="rounded-md border border-emerald-500/25 bg-emerald-950/10 p-3 space-y-2"
+            aria-label="Green sticker scanning"
+            data-testid="green-sticker-scan-controls"
+          >
+            <div className="flex flex-wrap items-center gap-2">
+              <Button
+                type="button"
+                size="sm"
+                onClick={scanThisPhotoForGreenStickers}
+                disabled={!effectiveCanEdit || !currentPhoto?.dbId || !pinsLoaded || stickerScanActive || stickerQueueLoading || isDetectingReceived}
+                data-testid="button-scan-green-stickers-this-photo"
+              >
+                {stickerScanActive && stickerScanProgress?.scope === "photo"
+                  ? <Loader2 className="mr-1.5 h-4 w-4 animate-spin" />
+                  : <ScanLine className="mr-1.5 h-4 w-4" />}
+                Scan Green Stickers — This Photo
+              </Button>
+              <Button
+                type="button"
+                size="sm"
+                variant="outline"
+                onClick={prepareAllPhotosStickerScan}
+                disabled={!effectiveCanEdit || uploadedPhotos.length === 0 || stickerScanActive || stickerQueueLoading || isDetectingReceived}
+                data-testid="button-scan-green-stickers-all-photos"
+              >
+                {stickerQueueLoading || (stickerScanActive && stickerScanProgress?.scope === "all")
+                  ? <Loader2 className="mr-1.5 h-4 w-4 animate-spin" />
+                  : <ScanLine className="mr-1.5 h-4 w-4" />}
+                Scan Green Stickers — All Photos
+              </Button>
+              {localPins.some((pin) => pin.stickerGeometry) && (
+                <Button
+                  type="button"
+                  size="sm"
+                  variant={stickerEditMode ? "default" : "outline"}
+                  onClick={() => setStickerEditMode((editing) => !editing)}
+                  disabled={!effectiveCanEdit || stickerScanActive}
+                  data-testid="button-edit-green-sticker-boxes"
+                >
+                  {stickerEditMode ? "Finish Editing Boxes" : "Edit Sticker Boxes"}
+                </Button>
+              )}
+              {stickerSourceDimensions?.photoId === currentPhoto?.dbId && (
+                <Button
+                  type="button"
+                  size="sm"
+                  variant={manualStickerDraw ? "default" : "outline"}
+                  onClick={() => setManualStickerDraw((drawing) => !drawing)}
+                  disabled={!effectiveCanEdit || stickerScanActive || !pinsLoaded}
+                  data-testid="button-add-missed-green-sticker"
+                >
+                  {manualStickerDraw ? "Cancel Drawing" : "Add Missed Sticker"}
+                </Button>
+              )}
+              {stickerScanActive && (
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="destructive"
+                  onClick={cancelStickerScan}
+                  data-testid="button-cancel-green-sticker-scan"
+                >
+                  Stop After Current Request
+                </Button>
+              )}
+            </div>
+            {!effectiveCanEdit && (
+              <p className="text-xs text-muted-foreground" data-testid="green-sticker-permission-state">
+                You can view this photo, but only session editors can create sticker drafts or run AI reading.
+              </p>
+            )}
+            {uploadedPhotos.length === 0 && (
+              <p className="text-xs text-muted-foreground" data-testid="green-sticker-empty-state">
+                Add a saved photo to scan green stickers.
+              </p>
+            )}
+            {stickerScanActive && stickerScanProgress?.status === "running" && (
+              <div className="space-y-1" role="status" aria-live="polite" data-testid="green-sticker-scan-progress">
+                <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                  <span>
+                    Photo {stickerScanProgress.done} of {stickerScanProgress.total}
+                    {stickerScanProgress.currentPhoto ? ` — ${stickerScanProgress.currentPhoto}` : ""}
+                  </span>
+                  <span>AI reads sticker regions for review; nothing is committed automatically.</span>
+                </div>
+                <Progress
+                  value={stickerScanProgress.total
+                    ? stickerScanProgress.done / stickerScanProgress.total * 100
+                    : 0}
+                  aria-label="Green sticker scan progress"
+                />
+              </div>
+            )}
+            {stickerScanProgress && stickerScanProgress.status !== "running" && (
+              <div
+                className="text-xs text-muted-foreground"
+                role="status"
+                aria-live="polite"
+                data-testid="green-sticker-scan-summary"
+              >
+                <strong>{stickerScanProgress.status === "cancelled" ? "Scan stopped." : "Scan finished."}</strong>{" "}
+                {stickerScanProgress.summary.completed} completed ·{" "}
+                {stickerScanProgress.summary.noStickerOrSkipped} no-sticker/skipped ·{" "}
+                {stickerScanProgress.summary.needsReview} need review ·{" "}
+                {stickerScanProgress.summary.failed} failed
+                {stickerScanProgress.warnings?.map((warning) => (
+                  <span className="block text-amber-200" key={warning}>{warning}</span>
+                ))}
+              </div>
+            )}
+          </section>
+
           {currentPhoto && (
             <div className="relative flex items-stretch">
               {uploadedPhotos.length > 1 && (
@@ -2296,6 +2805,27 @@ export default function PhotoMode({ sessionId, photos, navigateToPhotoId, naviga
                 onLoad={() => { setPhotoLoadedKey(displayedPhoto?.url || currentPhoto?.url || ""); setPhotoErrorKey(""); }}
                 onError={() => setPhotoErrorKey(displayedPhoto?.url || currentPhoto?.url || "")}
               />
+              {photoLoaded && pinsLoaded && (viewingNearbyIdx === null || viewingNearbyIdx === currentPhotoIdx) &&
+                localPins.filter((pin) => pin.stickerGeometry).map((pin) => (
+                  <GreenStickerOverlay
+                    key={`sticker-geometry-${pin.id}`}
+                    geometry={pin.stickerGeometry!}
+                    editing={stickerEditMode && effectiveCanEdit && !stickerScanActive}
+                    onChange={(geometry) => updateStickerGeometry(pin.id, geometry)}
+                    onRemove={() => {
+                      skipAutoSave.current = false;
+                      setLocalPins((previous) => previous.filter((item) => item.id !== pin.id));
+                    }}
+                  />
+                ))}
+              {photoLoaded && manualStickerDraw && !stickerScanActive && stickerSourceDimensions?.photoId === currentPhoto?.dbId && (
+                <GreenStickerDrawLayer
+                  sourceWidth={stickerSourceDimensions!.width}
+                  sourceHeight={stickerSourceDimensions!.height}
+                  onDraw={addManuallyDrawnSticker}
+                  onCancel={() => setManualStickerDraw(false)}
+                />
+              )}
               {viewingNearbyIdx !== null && viewingNearbyIdx !== currentPhotoIdx &&
                 nearbyPinLoad !== null && nearbyPinLoad.photoId === displayedPhoto?.dbId && nearbyPinLoad.status !== "success" && (
                 <div
@@ -2354,8 +2884,16 @@ export default function PhotoMode({ sessionId, photos, navigateToPhotoId, naviga
                     <div
                       key={pin.id}
                       className={`pin-marker ${selectedPinId === pin.id ? "selected" : ""} ${pin.flagged ? "flagged" : ""}`}
-                      style={{ left: `${pin.x}%`, top: `${pin.y}%` }}
+                      style={{ left: `${pin.x}%`, top: `${pin.y}%`, cursor: pin.stickerGeometry ? "default" : undefined }}
                       data-pin-id={pin.id}
+                      title={pin.stickerGeometry ? "Move this calibrated pin using Edit Sticker Boxes" : undefined}
+                      onPointerDown={(e) => {
+                        if (!pin.stickerGeometry ||
+                            (e.target as HTMLElement).closest(".pin-label, .pin-delete-btn, .pin-count-btn")) return;
+                        // Keep the release/click on this marker: a rejected drag
+                        // must not turn into a new pin on the underlying photo.
+                        e.currentTarget.setPointerCapture(e.pointerId);
+                      }}
                       onMouseDown={(e) => {
                         if ((e.target as HTMLElement).closest(".pin-label, .pin-delete-btn, .pin-count-btn")) return;
                         startPinDrag(e, pin.id);
@@ -2376,11 +2914,13 @@ export default function PhotoMode({ sessionId, photos, navigateToPhotoId, naviga
                             const afterPins = beforePins.filter(p => p.id !== pin.id);
                             if (onPushUndo && currentPhoto?.dbId) {
                               const toWire = (arr: typeof beforePins) => arr.map(p => ({
+                                pinId: p.pinId,
                                 xPercent: p.x, yPercent: p.y, label: p.label,
                                 reelCount: p.reelCount, wireDetails: p.wireDetails || null,
                                 vendorCode: p.vendorCode || null, footage: p.footage || null,
                                 flagged: p.flagged || false, flagReason: p.flagReason || null,
                                 draftClientId: p.draftClientId || p.id,
+                                stickerGeometry: p.stickerGeometry || null,
                               }));
                               onPushUndo({
                                 type: "restore-draft-pins",
@@ -2390,6 +2930,9 @@ export default function PhotoMode({ sessionId, photos, navigateToPhotoId, naviga
                                 previousData: { photoId: currentPhoto.dbId, pins: toWire(beforePins) },
                               });
                             }
+                            // A deliberate edit must save even during the short
+                            // post-hydration autosave-suppression window.
+                            skipAutoSave.current = false;
                             setLocalPins(afterPins);
                             if (detectedPinIdsRef.current.size > 0) {
                               const remaining = afterPins.filter(p => detectedPinIdsRef.current.has(p.id));
@@ -2418,6 +2961,7 @@ export default function PhotoMode({ sessionId, photos, navigateToPhotoId, naviga
                           className="pin-count-btn minus"
                           onClick={(e) => {
                             e.stopPropagation();
+                            skipAutoSave.current = false;
                             setLocalPins((prev) =>
                               prev.map((p) => p.id === pin.id ? { ...p, reelCount: Math.max(1, p.reelCount - 1) } : p)
                             );
@@ -2432,6 +2976,7 @@ export default function PhotoMode({ sessionId, photos, navigateToPhotoId, naviga
                           className="pin-count-btn plus"
                           onClick={(e) => {
                             e.stopPropagation();
+                            skipAutoSave.current = false;
                             setLocalPins((prev) =>
                               prev.map((p) => p.id === pin.id ? { ...p, reelCount: Math.min(99, p.reelCount + 1) } : p)
                             );
@@ -3467,6 +4012,42 @@ export default function PhotoMode({ sessionId, photos, navigateToPhotoId, naviga
               data-testid="button-detail-warn-go-to-detail"
             >
               Go to detail shot
+            </AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
+
+      <AlertDialog
+        open={stickerConfirmOpen}
+        onOpenChange={(open) => {
+          setStickerConfirmOpen(open);
+          if (!open) setStickerConfirmPhotos(null);
+        }}
+      >
+        <AlertDialogContent data-testid="green-sticker-all-photos-confirm">
+          <AlertDialogHeader>
+            <AlertDialogTitle>Scan all {stickerConfirmPhotos?.total ?? 0} photos in this session?</AlertDialogTitle>
+            <AlertDialogDescription>
+              The scan checks every saved, non-deleted photo in this session, including photos on later pages.
+              Green sticker regions are sent for AI text reading. Results and catalog suggestions stay review-only;
+              no inventory entry or catalog item is created. You can stop after the current request, and completed
+              results will remain saved.
+            </AlertDialogDescription>
+          </AlertDialogHeader>
+          <AlertDialogFooter>
+            <AlertDialogCancel data-testid="button-cancel-all-green-sticker-scan">Cancel</AlertDialogCancel>
+            <AlertDialogAction
+              disabled={!stickerConfirmPhotos || stickerScanActive}
+              onClick={(event) => {
+                event.preventDefault();
+                const snapshot = stickerConfirmPhotos;
+                setStickerConfirmOpen(false);
+                setStickerConfirmPhotos(null);
+                if (snapshot) void startStickerScan("all", snapshot.photos);
+              }}
+              data-testid="button-confirm-all-green-sticker-scan"
+            >
+              Start Scan
             </AlertDialogAction>
           </AlertDialogFooter>
         </AlertDialogContent>

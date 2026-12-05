@@ -56,6 +56,22 @@ reporter output, so the last printed case would have been a false hang diagnosis
 it to the last printed test. Use the owned process tree and final TAP summary, if
 available, to identify actual execution progress.
 
+When a workflow combines an editable visual model and autosave, distinguish the
+rendered model revision, outgoing mutation revision, and reloaded server revision.
+Do not diagnose pointer conversion from a missing persisted edit alone.
+
+**Why:** A rotated drag visibly changed its geometry while a boolean save
+assertion depended on response-body listeners that recorded only preparation
+writes. A bounded trace showed later autosave dispatch and HTTP 200 responses.
+Recording outgoing mutations directly and polling the stored revision resolved
+the false failure; the listener's absence was not evidence of no server write.
+
+**How to apply:** Retain bounded, test-owned revision/status evidence at each
+boundary. If different proposed fixes leave the same save boundary failing, stop
+repeating the suite and propose a focused autosave trace. Use request events for
+dispatch facts and independent API readback for persistence, rather than awaiting
+every observed response body.
+
 A failed Node case recorded as `executed: false` can be a teardown-hook failure,
 not evidence that the test body never ran.
 
@@ -64,3 +80,37 @@ body followed by cleanup against an already-disposed schema produced this form.
 
 **How to apply:** Inspect setup and cleanup ordering as well as body assertions.
 Temporary body-only error capture cannot catch failures raised by `after` hooks.
+
+Reporter output can be part of nested fixture contracts; a global reporter
+override is not necessarily safe even when an isolated unit step accepts it.
+
+**Why:** The startup safety harness inspects structured timeout failure fields
+emitted by Node's normal TAP reporter. Spec reporting omitted those fields and
+made the harness fail without changing the application or cleanup behavior.
+
+**How to apply:** Keep the original reporter for complete tier runs. Confine
+alternative reporting to supported diagnostics, and use test-owned bounded
+failure artifacts when retained output omits an assertion.
+
+Node's structured failure event may wrap the useful assertion in `error.cause`.
+
+**Why:** The outer `ERR_TEST_FAILURE` stack omitted the assertion location, while
+its nested `AssertionError` retained the exact source line and actual/expected
+values. A bounded side recorder could preserve those fields while delegating all
+events to the native TAP formatter.
+
+**How to apply:** Capture a bounded, redacted cause level as well as the outer
+error; do not serialize arbitrary error object graphs or change native output
+merely to expose the failure.
+
+Partial-object assertion diffs can omit diagnostic properties not named in the
+expected shape, even when the callback actually returned them.
+
+**Why:** Partial-object matchers report compared fields, not every property
+returned by a diagnostic callback. Missing fields in the diff do not establish
+that the corresponding request or response was absent.
+
+**How to apply:** Keep assertions focused, but retain bounded nonsecret boundary
+evidence in failure messages or run-owned artifacts rather than extra actual-only
+matcher properties. Read response bodies only when needed; use API readback to
+establish persisted state.

@@ -43,3 +43,14 @@ When legitimate task completion or another documented platform operation request
 conflict resolution, follow that supported route and preserve both sides. Do not
 claim it is unavailable based only on SSH, or mark unfinished work complete merely
 to force synchronization.
+
+A completed source rebase does not prove the task's development database has
+received newly merged main migrations.
+
+**Why:** Rebased ORM inserts referenced new columns absent from development.
+Photo integration tests using that database, or cloning its tables, failed even
+though the owned-database schema reconstruction and TypeScript checks passed.
+
+**How to apply:** Inspect missing-column metadata in the explicitly development
+database and apply the reviewed development migrations when appropriate. Keep
+production untouched; do not weaken assertions or excuse failures as flaky.
