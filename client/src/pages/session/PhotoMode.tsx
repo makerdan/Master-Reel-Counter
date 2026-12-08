@@ -7,6 +7,7 @@ import {
   ScanLine, X as PanelCloseX, Pipette, Link2,
 } from "lucide-react";
 import { Button } from "@/components/ui/button";
+import { PullToRefresh } from "@/components/PullToRefresh";
 import { Skeleton } from "@/components/ui/skeleton";
 import { ToastAction } from "@/components/ui/toast";
 import { Input } from "@/components/ui/input";
@@ -78,7 +79,7 @@ const BLUE_SHADES_CSS = [
 
 type OnlineUser = { userId: string; username: string };
 
-export default function PhotoMode({ sessionId, photos, navigateToPhotoId, navigateAisle, navigateSection, navigateToPinId, onNavigated, canEdit = true, initialPhotoIndex = 0, onPushUndo, onClearUndoHistory, undoRedoSignal, onDraftPinsHint, pinRefreshSignal, onCurrentPhotoChange, isAdmin = false, onPinDataChanged, onlineUsers = [], initialScanPanelOpen = false, onJumpToStripPhoto, flushRef, onScanApplied, onPanStateChange, onTriggerUndo }: { sessionId: number; photos: Photo[]; navigateToPhotoId?: number | null; navigateAisle?: string; navigateSection?: string; navigateToPinId?: number | null; onNavigated?: () => void; canEdit?: boolean; initialPhotoIndex?: number; onPushUndo?: (action: any) => void; onClearUndoHistory?: () => void; undoRedoSignal?: number; onDraftPinsHint?: (aisle: string, section: string) => void; pinRefreshSignal?: number; onCurrentPhotoChange?: (photoId: number | null) => void; isAdmin?: boolean; onPinDataChanged?: () => void; onlineUsers?: OnlineUser[]; initialScanPanelOpen?: boolean; onJumpToStripPhoto?: (photoId: number) => void; flushRef?: React.MutableRefObject<(() => Promise<void>) | null>; onScanApplied?: (sectionKey: string) => void; onPanStateChange?: (active: boolean) => void; onTriggerUndo?: () => void }) {
+export default function PhotoMode({ sessionId, photos, navigateToPhotoId, navigateAisle, navigateSection, navigateToPinId, onNavigated, canEdit = true, initialPhotoIndex = 0, onPushUndo, onClearUndoHistory, undoRedoSignal, onDraftPinsHint, pinRefreshSignal, onCurrentPhotoChange, isAdmin = false, onPinDataChanged, onlineUsers = [], initialScanPanelOpen = false, onJumpToStripPhoto, flushRef, onScanApplied, onPanStateChange, onTriggerUndo, refreshDisabled = false }: { sessionId: number; photos: Photo[]; navigateToPhotoId?: number | null; navigateAisle?: string; navigateSection?: string; navigateToPinId?: number | null; onNavigated?: () => void; canEdit?: boolean; initialPhotoIndex?: number; onPushUndo?: (action: any) => void; onClearUndoHistory?: () => void; undoRedoSignal?: number; onDraftPinsHint?: (aisle: string, section: string) => void; pinRefreshSignal?: number; onCurrentPhotoChange?: (photoId: number | null) => void; isAdmin?: boolean; onPinDataChanged?: () => void; onlineUsers?: OnlineUser[]; initialScanPanelOpen?: boolean; onJumpToStripPhoto?: (photoId: number) => void; flushRef?: React.MutableRefObject<(() => Promise<void>) | null>; onScanApplied?: (sectionKey: string) => void; onPanStateChange?: (active: boolean) => void; onTriggerUndo?: () => void; refreshDisabled?: boolean }) {
   const tz = useTimezone();
   const { identityId, isGuest } = useAuth();
   const { toast } = useToast();
@@ -2279,7 +2280,53 @@ export default function PhotoMode({ sessionId, photos, navigateToPhotoId, naviga
     }
   }, [previewHeight]);
 
+  const refreshPhotoMode = async () => {
+    const sessionRefreshKeys = new Set(["photos", "pins", "entries", "incomplete-pins"]);
+    const sharedRefreshKeys = new Set(["/api/settings", "/api/wire-catalogs", "/api/shared-wire-catalogs"]);
+    await queryClient.refetchQueries({
+      type: "active",
+      predicate: ({ queryKey }) => {
+        if (sharedRefreshKeys.has(String(queryKey[0])) && queryKey.length === 1) return true;
+        if (queryKey[0] !== "/api/sessions" || queryKey[1] !== sessionId.toString()) return false;
+        if (queryKey.length === 2) return true;
+        return queryKey.length === 3 && sessionRefreshKeys.has(String(queryKey[2]));
+      },
+    }, { throwOnError: true });
+    if (currentPhoto?.dbId && !autoSaveTimer.current && deletedDraftClientIdsRef.current.size === 0) {
+      invalidatePinFetch(currentPhoto.dbId);
+      setPinLoadKey((k) => k + 1);
+    }
+  };
+
+  const photoModeRefreshDisabled = Boolean(
+    refreshDisabled ||
+    isUploading ||
+    isPanning ||
+    panMode ||
+    scale > 1 ||
+    editingCommittedPinId !== null ||
+    relabelPinId !== null ||
+    flagPopoverPinId !== null ||
+    conflictDialog !== null ||
+    showQuickEntry ||
+    stickerScanActive ||
+    stickerQueueLoading ||
+    stickerConfirmOpen ||
+    isDetectingReceived ||
+    stickerEditMode ||
+    manualStickerDraw ||
+    colorPickMode ||
+    batchProgress !== null ||
+    customCodePinId !== null ||
+    photoInputValue !== null
+  );
+
   return (
+    <PullToRefresh
+      onRefresh={refreshPhotoMode}
+      disabled={photoModeRefreshDisabled}
+      testId="button-refresh-photo"
+    >
     <div className="rounded-lg border border-blue-500 sm:!border-blue-600/50 bg-[hsl(210_10%_96%)] dark:bg-[hsl(215_10%_13%)] p-4 overflow-hidden">
       <div className="space-y-4 min-w-0">
       <SharedWireCatalogStatus error={sharedError} retry={retryShared} />
@@ -2761,6 +2808,7 @@ export default function PhotoMode({ sessionId, photos, navigateToPhotoId, naviga
               style={{ cursor: panMode ? "grab" : (viewingNearbyIdx !== null && viewingNearbyIdx !== currentPhotoIdx) ? "default" : colorPickMode ? "cell" : effectiveCanEdit ? "crosshair" : "not-allowed" }}
               onMouseDown={handleMouseDown}
               onClick={handleContainerClick}
+              data-pull-to-refresh-ignore
               data-testid="photo-viewer"
             >
               {showLinkedBanner && (
@@ -4260,5 +4308,6 @@ export default function PhotoMode({ sessionId, photos, navigateToPhotoId, naviga
         ))}
       </datalist>
     </div>
+    </PullToRefresh>
   );
 }

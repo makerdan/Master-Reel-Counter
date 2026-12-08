@@ -154,6 +154,7 @@ export const ZoomablePhoto = forwardRef<ZoomablePhotoHandle, {
       onMouseMove={handleMouseMove}
       onMouseUp={handleMouseUp}
       onMouseLeave={handleMouseUp}
+      data-pull-to-refresh-ignore
       data-testid="review-photo-viewer"
     >
       <div

@@ -6,6 +6,7 @@ import {
   DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
 import { Button } from "@/components/ui/button";
+import { PullToRefresh } from "@/components/PullToRefresh";
 import { Input } from "@/components/ui/input";
 import { Textarea } from "@/components/ui/textarea";
 import { Skeleton } from "@/components/ui/skeleton";
@@ -137,6 +138,7 @@ function PhotoCard({
   onClearUndoHistory,
   onPushUndo,
   openLinkPickerInitially,
+  onBusyChange,
 }: {
   photo: Photo;
   sessionId: number;
@@ -149,6 +151,7 @@ function PhotoCard({
   onClearUndoHistory?: () => void;
   onPushUndo?: (action: any) => void;
   openLinkPickerInitially?: boolean;
+  onBusyChange?: (photoId: number, busy: boolean) => void;
 }) {
   const { toast } = useToast();
   const [imgNaturalSize, setImgNaturalSize] = useState<{ w: number; h: number } | null>(null);
@@ -480,6 +483,26 @@ function PhotoCard({
   });
 
   const isSaving = locationMutation.isPending || notesMutation.isPending || unlinkMutation.isPending || linkMutation.isPending;
+  const isCardBusy =
+    linkPickerOpen ||
+    customReasonOpen ||
+    confirmDelete ||
+    confirmDuplicate ||
+    relabelLinkDialog !== null ||
+    relabelUnlinkDialog !== null ||
+    isSaving ||
+    duplicateMutation.isPending ||
+    deleteMutation.isPending ||
+    aisle !== (photo.aisle || "") ||
+    section !== (photo.section || "") ||
+    notes !== (photo.notes || "");
+
+  useEffect(() => {
+    onBusyChange?.(photo.id, isCardBusy);
+    return () => {
+      onBusyChange?.(photo.id, false);
+    };
+  }, [onBusyChange, photo.id, isCardBusy]);
   const hasNotes = notes.trim().length > 0;
 
   const parentPhoto = parentId !== null ? allPhotos.find(p => p.id === parentId) : null;
@@ -1243,6 +1266,9 @@ function Lightbox({
   return (
     <div
       className="fixed inset-0 z-50 flex flex-col items-center justify-center bg-black/90"
+      role="dialog"
+      aria-modal="true"
+      data-pull-to-refresh-ignore
       onClick={onClose}
       onTouchStart={handleTouchStart}
       onTouchEnd={handleTouchEnd}
@@ -1407,6 +1433,7 @@ export default function PhotoStrip({
   onScrolled,
   onAddPhoto,
   openLinkPhotoId,
+  refreshDisabled = false,
 }: {
   sessionId: number;
   canEdit: boolean;
@@ -1417,8 +1444,34 @@ export default function PhotoStrip({
   onScrolled?: () => void;
   onAddPhoto?: () => void;
   openLinkPhotoId?: number | null;
+  refreshDisabled?: boolean;
 }) {
   const [lightbox, setLightbox] = useState<{ photos: LightboxPhoto[]; index: number } | null>(null);
+  const [busyPhotoIds, setBusyPhotoIds] = useState<Set<number>>(() => new Set());
+  const handleCardBusyChange = useCallback((photoId: number, busy: boolean) => {
+    setBusyPhotoIds((prev) => {
+      const has = prev.has(photoId);
+      if (has === busy) return prev;
+      const next = new Set(prev);
+      if (busy) next.add(photoId);
+      else next.delete(photoId);
+      return next;
+    });
+  }, []);
+
+  const refreshPhotoStrip = async () => {
+    const sessionRefreshKeys = new Set(["photos", "pins", "entries"]);
+    await queryClient.refetchQueries({
+      type: "active",
+      predicate: ({ queryKey }) => {
+        if (queryKey[0] === "/api/settings" && queryKey.length === 1) return true;
+        if (queryKey[0] !== "/api/sessions" || queryKey[1] !== sessionId.toString()) return false;
+        if (queryKey.length === 2) return true;
+        return queryKey.length === 3 && sessionRefreshKeys.has(String(queryKey[2]));
+      },
+    }, { throwOnError: true });
+  };
+  const stripRefreshDisabled = refreshDisabled || lightbox !== null || busyPhotoIds.size > 0;
 
   useEffect(() => {
     if (!scrollToPhotoId) return;
@@ -1452,16 +1505,19 @@ export default function PhotoStrip({
 
   if (isLoading) {
     return (
+      <PullToRefresh onRefresh={refreshPhotoStrip} disabled={stripRefreshDisabled} testId="button-refresh-strip">
       <div className="p-4 grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-3 gap-3" data-testid="strip-loading">
         {Array.from({ length: 8 }).map((_, i) => (
           <Skeleton key={i} className="aspect-square lg:aspect-video rounded-md" />
         ))}
       </div>
+      </PullToRefresh>
     );
   }
 
   if (photos.length === 0) {
     return (
+      <PullToRefresh onRefresh={refreshPhotoStrip} disabled={stripRefreshDisabled} testId="button-refresh-strip">
       <div className="flex flex-col items-center justify-center gap-4 py-20 text-center px-6" data-testid="strip-empty">
         <div className="flex h-16 w-16 items-center justify-center rounded-full bg-muted">
           <Camera className="h-8 w-8 text-muted-foreground/50" />
@@ -1482,6 +1538,7 @@ export default function PhotoStrip({
           </Button>
         )}
       </div>
+      </PullToRefresh>
     );
   }
 
@@ -1511,6 +1568,7 @@ export default function PhotoStrip({
   }
 
   return (
+    <PullToRefresh onRefresh={refreshPhotoStrip} disabled={stripRefreshDisabled} testId="button-refresh-strip">
     <div className="p-4 space-y-6" data-testid="photo-strip">
       <h2 className="sm:hidden text-lg font-bold underline flex items-center justify-center gap-2 -mb-2">
         <LayoutGrid className="h-5 w-5" />
@@ -1628,6 +1686,7 @@ export default function PhotoStrip({
                             onClearUndoHistory={onClearUndoHistory}
                             onPushUndo={onPushUndo}
                             openLinkPickerInitially={photo.id === openLinkPhotoId}
+                            onBusyChange={handleCardBusyChange}
                           />
                         ))}
                       </div>
@@ -1650,5 +1709,6 @@ export default function PhotoStrip({
         />
       )}
     </div>
+    </PullToRefresh>
   );
 }

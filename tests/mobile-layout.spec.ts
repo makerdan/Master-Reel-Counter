@@ -1104,6 +1104,298 @@ test.describe("mobile layout parity @mobile", () => {
     await expect(page.getByTestId("tab-review-mode")).toHaveAttribute("aria-selected", "true");
     expect(flaggedReads, "a horizontal tab swipe must not refresh Flagged data").toBe(beforeSwipe);
   });
+
+  test("iOS standalone pull-to-refresh works across all Session tabs and ignores excluded gestures", async ({
+    page, request, cleanupIds,
+  }) => {
+    await page.addInitScript(() => {
+      Object.defineProperty(window.navigator, "standalone", { value: true, configurable: true });
+    });
+    const session = await createSessionViaApi(request, `Standalone Session PTR ${Date.now()}`);
+    cleanupIds.push(session.id);
+    const photo = await uploadTestPhoto(request, session.id);
+    const entryRes = await request.post(`/api/sessions/${session.id}/entries`, {
+      data: {
+        aisle: "A",
+        section: "1",
+        reelTag: "12-2 MC",
+        manufacturer: "SWR",
+        reelCount: 1,
+        footage: 250,
+        photoId: photo.id,
+      },
+    });
+    expect(entryRes.ok()).toBe(true);
+    const entry = await entryRes.json() as { id: number };
+    const pinRes = await request.post(`/api/photos/${photo.id}/pins`, {
+      data: {
+        sessionId: session.id,
+        entryId: entry.id,
+        xPercent: 45,
+        yPercent: 45,
+        label: "001",
+        reelCount: 1,
+        wireDetails: "12-2 MC",
+        vendorCode: "SWR",
+        footage: 250,
+      },
+    });
+    expect(pinRes.ok()).toBe(true);
+
+    const counts = {
+      photos: 0,
+      pins: 0,
+      entries: 0,
+      reviewResponses: 0,
+      incompletePins: 0,
+      dashboardList: 0,
+      stats: 0,
+    };
+    let failNextReviewRead = false;
+
+    await page.route(`**/api/sessions/${session.id}/photos`, async (route) => {
+      if (route.request().method() === "GET") counts.photos++;
+      await route.continue();
+    });
+    await page.route(`**/api/sessions/${session.id}/pins`, async (route) => {
+      if (route.request().method() === "GET") counts.pins++;
+      await route.continue();
+    });
+    await page.route(`**/api/sessions/${session.id}/entries`, async (route) => {
+      if (route.request().method() === "GET") counts.entries++;
+      await route.continue();
+    });
+    await page.route(`**/api/sessions/${session.id}/review-responses`, async (route) => {
+      if (route.request().method() === "GET") {
+        counts.reviewResponses++;
+        if (failNextReviewRead) {
+          failNextReviewRead = false;
+          await route.fulfill({ status: 503, body: "temporary review failure" });
+          return;
+        }
+      }
+      await route.continue();
+    });
+    await page.route(`**/api/sessions/${session.id}/incomplete-pins`, async (route) => {
+      if (route.request().method() === "GET") counts.incompletePins++;
+      await route.continue();
+    });
+    await page.route("**/api/stats", async (route) => {
+      if (route.request().method() === "GET") counts.stats++;
+      await route.continue();
+    });
+    await page.route("**/api/sessions?*", async (route) => {
+      if (route.request().method() === "GET") counts.dashboardList++;
+      await route.continue();
+    });
+
+    await page.goto(`/session/${session.id}?tab=strip`);
+    const welcomeDialog = page.getByRole("dialog", { name: "Welcome to Master Reel Counter" });
+    if (await welcomeDialog.isVisible({ timeout: 2000 }).catch(() => false)) {
+      await welcomeDialog.getByRole("button", { name: "Not now", exact: true }).click();
+    }
+    await page.getByTestId("button-toggle-mobile").click();
+
+    // ── Photos Reel tab: standalone indicator + pull progress + exclusions ──
+    const area = page.getByTestId("pull-to-refresh-area");
+    await expect(area).toHaveAttribute("data-standalone", "true");
+    await expect(page.getByTestId("button-refresh-strip")).toBeVisible();
+    await expect(page.getByTestId(`strip-card-${photo.id}`)).toBeVisible();
+
+    const beforeStripPull = counts.photos;
+    await area.evaluate((el) => {
+      const start = new Touch({ identifier: 7, target: el, clientX: 120, clientY: 40 });
+      el.dispatchEvent(new TouchEvent("touchstart", { bubbles: true, cancelable: true, touches: [start], changedTouches: [start] }));
+      const mid = new Touch({ identifier: 7, target: el, clientX: 120, clientY: 80 });
+      el.dispatchEvent(new TouchEvent("touchmove", { bubbles: true, cancelable: true, touches: [mid], changedTouches: [mid] }));
+    });
+    await expect(page.getByTestId("pull-to-refresh-indicator")).toHaveText("Pull to refresh");
+    await expect(page.getByTestId("pull-to-refresh-indicator")).toHaveAttribute("data-pull-state", "pulling");
+
+    await area.evaluate((el) => {
+      const ready = new Touch({ identifier: 7, target: el, clientX: 120, clientY: 135 });
+      el.dispatchEvent(new TouchEvent("touchmove", { bubbles: true, cancelable: true, touches: [ready], changedTouches: [ready] }));
+    });
+    await expect(page.getByTestId("pull-to-refresh-indicator")).toHaveText("Release to refresh");
+    await expect(page.getByTestId("pull-to-refresh-indicator")).toHaveAttribute("data-pull-state", "ready");
+
+    await area.evaluate((el) => {
+      const end = new Touch({ identifier: 7, target: el, clientX: 120, clientY: 135 });
+      el.dispatchEvent(new TouchEvent("touchend", { bubbles: true, cancelable: true, touches: [], changedTouches: [end] }));
+    });
+    await expect.poll(() => counts.photos).toBeGreaterThan(beforeStripPull);
+    await expect(page.getByTestId("button-refresh-strip")).toBeEnabled();
+    expect(counts.stats, "Session tab refresh must not refetch Stats").toBe(0);
+    expect(counts.dashboardList, "Session tab refresh must not refetch Dashboard list").toBe(0);
+
+    // Multi-touch pinch gesture must never trigger pull-to-refresh
+    const beforePinch = counts.photos;
+    await area.evaluate((el) => {
+      const t1 = new Touch({ identifier: 1, target: el, clientX: 100, clientY: 40 });
+      const t2 = new Touch({ identifier: 2, target: el, clientX: 200, clientY: 40 });
+      el.dispatchEvent(new TouchEvent("touchstart", { bubbles: true, cancelable: true, touches: [t1, t2], changedTouches: [t1, t2] }));
+      const t1m = new Touch({ identifier: 1, target: el, clientX: 100, clientY: 150 });
+      const t2m = new Touch({ identifier: 2, target: el, clientX: 200, clientY: 150 });
+      el.dispatchEvent(new TouchEvent("touchmove", { bubbles: true, cancelable: true, touches: [t1m, t2m], changedTouches: [t1m, t2m] }));
+      el.dispatchEvent(new TouchEvent("touchend", { bubbles: true, cancelable: true, touches: [], changedTouches: [t1m, t2m] }));
+    });
+    expect(counts.photos, "two-finger pinch must not trigger pull-to-refresh").toBe(beforePinch);
+
+    // Mid-scroll pull must never trigger pull-to-refresh
+    await page.evaluate(() => {
+      const spacer = document.createElement("div");
+      spacer.id = "ptr-scroll-spacer";
+      spacer.style.height = "1400px";
+      document.body.appendChild(spacer);
+      window.scrollTo(0, 320);
+    });
+    const beforeMidScroll = counts.photos;
+    await dispatchTouchGesture(page, '[data-testid="pull-to-refresh-area"]', 0, 110);
+    expect(counts.photos, "mid-scroll pull must not trigger refresh").toBe(beforeMidScroll);
+    await page.evaluate(() => {
+      window.scrollTo(0, 0);
+      document.getElementById("ptr-scroll-spacer")?.remove();
+    });
+
+    // Horizontal swipe switches from Photos Reel to Reel IDs without triggering pull-to-refresh
+    const beforeSwipeToPhoto = counts.photos;
+    await dispatchTouchGesture(page, '[data-testid="tab-strip-mode"]', -100, 2);
+    await expect(page.getByTestId("tab-photo-mode")).toHaveAttribute("aria-selected", "true");
+    await expect(page.getByTestId("button-refresh-photo")).toBeVisible();
+    expect(counts.photos, "horizontal tab swipe must not trigger pull-to-refresh").toBe(beforeSwipeToPhoto);
+
+    // ── Reel IDs tab: canvas opt-out + eligible pull + Quick Entry exclusion ──
+    await expect(page.getByTestId("photo-viewer")).toBeVisible();
+    const beforeCanvasPull = counts.photos;
+    await dispatchTouchGesture(page, '[data-testid="photo-viewer"]', 0, 110);
+    expect(counts.photos, "pulling inside the photo canvas must not trigger refresh").toBe(beforeCanvasPull);
+
+    const beforePhotoPull = counts.incompletePins;
+    await dispatchTouchGesture(page, '[data-testid="pull-to-refresh-area"]', 0, 110);
+    await expect.poll(() => counts.incompletePins).toBeGreaterThan(beforePhotoPull);
+    await expect(page.getByTestId("button-refresh-photo")).toBeEnabled();
+
+    await page.getByTestId("button-quick-entry-toggle-mobile").click();
+    await expect(page.getByTestId("quick-entry-panel")).toBeVisible();
+    await expect(page.getByTestId("button-refresh-photo")).toBeDisabled();
+    const beforeQuickEntryPull = counts.photos;
+    await dispatchTouchGesture(page, '[data-testid="pull-to-refresh-area"]', 0, 110);
+    expect(counts.photos, "pulling while Quick Entry is open must not trigger refresh").toBe(beforeQuickEntryPull);
+    await page.getByTestId("button-quick-entry-close").click();
+
+    // ── Review tab: scrub-bar opt-out + eligible pull + error feedback ──
+    await page.getByTestId("tab-review-mode").click();
+    await expect(page.getByTestId("button-refresh-review")).toBeVisible();
+    await expect(page.getByTestId("scrub-bar-review")).toBeVisible();
+
+    const beforeScrubPull = counts.reviewResponses;
+    await dispatchTouchGesture(page, '[data-testid="scrub-bar-review"]', 0, 110);
+    expect(counts.reviewResponses, "dragging on the review scrub bar must not trigger refresh").toBe(beforeScrubPull);
+
+    const beforeReviewPull = counts.reviewResponses;
+    await dispatchTouchGesture(page, '[data-testid="pull-to-refresh-area"]', 0, 110);
+    await expect.poll(() => counts.reviewResponses).toBeGreaterThan(beforeReviewPull);
+    await expect(page.getByTestId("button-refresh-review")).toBeEnabled();
+
+    failNextReviewRead = true;
+    await page.getByTestId("button-refresh-review").click();
+    await expect(page.getByTestId("text-refresh-error")).toBeVisible();
+    await expect(page.getByTestId("heading-review")).toBeVisible();
+
+    // ── Final Results tab: eligible pull + parent modal exclusion ──
+    await page.getByTestId("tab-results-mode").click();
+    await expect(page.getByTestId("button-refresh-results")).toBeVisible();
+    const beforeResultsPull = counts.entries;
+    await dispatchTouchGesture(page, '[data-testid="pull-to-refresh-area"]', 0, 110);
+    await expect.poll(() => counts.entries).toBeGreaterThan(beforeResultsPull);
+    await expect(page.getByTestId("button-refresh-results")).toBeEnabled();
+
+    // Opening the parent Edit Entry modal disables pull-to-refresh
+    const editEntryBtn = page.getByTestId(`button-edit-entry-${entry.id}`);
+    if (await editEntryBtn.isVisible()) {
+      await editEntryBtn.click();
+      await expect(page.getByRole("dialog")).toBeVisible();
+      await expect(page.getByTestId("button-refresh-results")).toBeDisabled();
+      const beforeModalPull = counts.entries;
+      await dispatchTouchGesture(page, '[data-testid="pull-to-refresh-area"]', 0, 110);
+      expect(counts.entries, "pulling while Edit Entry dialog is open must not trigger refresh").toBe(beforeModalPull);
+      await page.keyboard.press("Escape");
+    }
+  });
+
+  test("Settings and Admin tabs support pull-to-refresh and preserve unsaved form edits", async ({
+    page,
+  }) => {
+    await page.addInitScript(() => {
+      Object.defineProperty(window.navigator, "standalone", { value: true, configurable: true });
+    });
+
+    const counts = {
+      settings: 0,
+      storageUsage: 0,
+      adminUsers: 0,
+      globalUsage: 0,
+    };
+    await page.route("**/api/settings", async (route) => {
+      if (route.request().method() === "GET") counts.settings++;
+      await route.continue();
+    });
+    await page.route("**/api/storage/usage", async (route) => {
+      if (route.request().method() === "GET") counts.storageUsage++;
+      await route.continue();
+    });
+    await page.route("**/api/admin/users", async (route) => {
+      if (route.request().method() === "GET") counts.adminUsers++;
+      await route.continue();
+    });
+    await page.route("**/api/storage/global-usage", async (route) => {
+      if (route.request().method() === "GET") counts.globalUsage++;
+      await route.continue();
+    });
+
+    await page.goto("/settings");
+    const welcomeDialog = page.getByRole("dialog", { name: "Welcome to Master Reel Counter" });
+    if (await welcomeDialog.isVisible()) {
+      await welcomeDialog.getByRole("button", { name: "Not now", exact: true }).click();
+    }
+
+    await expect(page.getByTestId("button-refresh-settings")).toBeVisible();
+    await expect(page.getByTestId("pull-to-refresh-area")).toHaveAttribute("data-standalone", "true");
+
+    const beforeSettingsPull = counts.settings;
+    const beforeStoragePull = counts.storageUsage;
+    const beforeAdminOnSettings = counts.adminUsers;
+    await dispatchTouchGesture(page, '[data-testid="pull-to-refresh-area"]', 0, 110);
+    await expect.poll(() => counts.settings).toBeGreaterThan(beforeSettingsPull);
+    await expect.poll(() => counts.storageUsage).toBeGreaterThan(beforeStoragePull);
+    expect(counts.adminUsers, "Settings tab refresh must not refetch Admin queries").toBe(beforeAdminOnSettings);
+    await expect(page.getByTestId("button-refresh-settings")).toBeEnabled();
+
+    // Unsaved form input in Settings disables pull-to-refresh and keeps user text intact
+    const feedbackBox = page.getByTestId("textarea-feedback-message");
+    await feedbackBox.fill("Unsaved feedback draft that must survive");
+    await expect(page.getByTestId("button-refresh-settings")).toBeDisabled();
+    const beforeUnsavedPull = counts.settings;
+    await page.evaluate(() => window.scrollTo(0, 0));
+    await dispatchTouchGesture(page, '[data-testid="pull-to-refresh-area"]', 0, 110);
+    expect(counts.settings, "pulling during unsaved Settings edit must not refetch").toBe(beforeUnsavedPull);
+    await expect(feedbackBox).toHaveValue("Unsaved feedback draft that must survive");
+    await feedbackBox.fill("");
+    await expect(page.getByTestId("button-refresh-settings")).toBeEnabled();
+
+    // Admin tab pull-to-refresh
+    await page.getByTestId("tab-trigger-admin").click();
+    await expect(page.getByTestId("button-refresh-admin")).toBeVisible();
+    await page.evaluate(() => window.scrollTo(0, 0));
+    const beforeAdminPull = counts.adminUsers;
+    const beforeGlobalUsagePull = counts.globalUsage;
+    const beforeSettingsOnAdmin = counts.settings;
+    await dispatchTouchGesture(page, '[data-testid="pull-to-refresh-area"]', 0, 110);
+    await expect.poll(() => counts.adminUsers).toBeGreaterThan(beforeAdminPull);
+    await expect.poll(() => counts.globalUsage).toBeGreaterThan(beforeGlobalUsagePull);
+    expect(counts.settings, "Admin tab refresh must not refetch personal Settings query").toBe(beforeSettingsOnAdmin);
+    await expect(page.getByTestId("button-refresh-admin")).toBeEnabled();
+  });
 });
 
 test.describe("room admission client contract", () => {

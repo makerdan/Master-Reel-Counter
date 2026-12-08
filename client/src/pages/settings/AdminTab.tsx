@@ -2,6 +2,7 @@ import { AlertTriangle, Loader2, Check, ChevronDown, FileText, Globe, Trash2, Re
 import { BarChart, Bar, XAxis, YAxis, Tooltip as RechartsTooltip, ResponsiveContainer, Cell } from "recharts";
 import { Avatar, AvatarImage, AvatarFallback } from "@/components/ui/avatar";
 import { Button } from "@/components/ui/button";
+import { PullToRefresh } from "@/components/PullToRefresh";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Separator } from "@/components/ui/separator";
 import { Badge } from "@/components/ui/badge";
@@ -33,7 +34,7 @@ const USER_CAPABILITY_LABELS: Record<UserCapability, string> = {
   account_settings: "Manage account settings",
 };
 
-export interface AdminTabProps { identityId: string | null | undefined; activeTab: string; isAdmin: boolean; }
+export interface AdminTabProps { identityId: string | null | undefined; activeTab: string; isAdmin: boolean; refreshDisabled?: boolean; }
 
 function formatAdminBytes(b: number) {
   if (b === 0) return "0 B";
@@ -555,6 +556,45 @@ export default function AdminTab(props: AdminTabProps) {
       toast({ title: "Failed to clear stalled intents", variant: "destructive" });
     },
   });
+
+  const refreshAdmin = async () => {
+    const adminRefreshKeys = new Set([
+      "/api/storage/global-usage",
+      "/api/admin/users",
+      "/api/admin/rejected-users/count",
+      "/api/admin/integrity-checks",
+      "/api/admin/crashes",
+      "/api/admin/summary",
+      "/api/admin/ai-usage",
+      "/api/admin/ai-health",
+      "/api/admin/page-views",
+      "/api/admin/feedback",
+      "/api/admin/pdf-jobs",
+      "/api/shared-wire-catalogs",
+    ]);
+    await queryClient.refetchQueries({
+      type: "active",
+      predicate: ({ queryKey }) => adminRefreshKeys.has(String(queryKey[0])),
+    }, { throwOnError: true });
+  };
+
+  const adminRefreshDisabled = Boolean(
+    props.refreshDisabled ||
+    confirmClearCrashesOpen ||
+    confirmClearIntent !== null ||
+    confirmClearRejectedOpen ||
+    confirmRemoveStaleJobsOpen ||
+    fixIntegrity.isPending ||
+    removeStaleJobs.isPending ||
+    clearCrashes.isPending ||
+    toggleApproval.isPending ||
+    updateCapabilities.isPending ||
+    rejectUser.isPending ||
+    clearRejected.isPending ||
+    sweepOrphans.isPending ||
+    clearStalledIntents.isPending
+  );
+
   return (
     <>
           {isOwnerUser && adminUsersLoading && (
@@ -565,7 +605,13 @@ export default function AdminTab(props: AdminTabProps) {
             </TabsContent>
           )}
           {isAdmin && (
-            <TabsContent value="admin" className="mt-6 space-y-6">
+            <TabsContent value="admin" className="mt-6">
+              <PullToRefresh
+                onRefresh={refreshAdmin}
+                disabled={adminRefreshDisabled}
+                testId="button-refresh-admin"
+              >
+              <div className="space-y-6">
               <p className="text-sm text-muted-foreground">
                 System health, user management, and storage operations.
               </p>
@@ -1536,6 +1582,8 @@ export default function AdminTab(props: AdminTabProps) {
                 </CardContent>
               </Card>
 
+              </div>
+              </PullToRefresh>
             </TabsContent>
           )}
           {isOwnerUser && isRetryableOwnerFailure(adminUsersError, isOwnerUser) && activeTab === "admin" && (

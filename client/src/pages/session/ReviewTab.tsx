@@ -6,6 +6,7 @@ import {
   ZoomIn, ZoomOut, RotateCw, RotateCcw, Move, CheckCircle2, Clock, X, Info, SkipForward,
 } from "lucide-react";
 import { Button } from "@/components/ui/button";
+import { PullToRefresh } from "@/components/PullToRefresh";
 import { Card, CardContent } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
 import { Badge } from "@/components/ui/badge";
@@ -122,6 +123,7 @@ function CropCanvas({
       style={{ width: size, height: size, cursor: dragRef.current ? "grabbing" : "grab", touchAction: "none" }}
       onMouseDown={handleDown} onMouseMove={handleMove} onMouseUp={handleUp} onMouseLeave={handleUp}
       onTouchStart={handleDown} onTouchMove={handleMove} onTouchEnd={handleUp} onTouchCancel={handleUp}
+      data-pull-to-refresh-ignore
       data-testid="canvas-review-thumbnail"
       data-photo-url={photoUrl}
       data-zoom={zoomLevel}
@@ -149,10 +151,10 @@ const lateJoinerQueueCache = new Map<string, number[]>();
 // ─── ReviewTab ────────────────────────────────────────────────────────────────
 
 export default function ReviewTab({
-  sessionId, entries, photos, onlineUsers = [], serverReviewCohort = null,
+  sessionId, entries, photos, onlineUsers = [], serverReviewCohort = null, refreshDisabled = false,
 }: {
   sessionId: number; entries: Entry[]; photos: Photo[]; onlineUsers?: OnlineUser[];
-  serverReviewCohort?: string | null;
+  serverReviewCohort?: string | null; refreshDisabled?: boolean;
 }) {
   const { toast } = useToast();
   const { user, identityId } = useAuth();
@@ -759,44 +761,71 @@ export default function ReviewTab({
   const existingResponse = currentEntry ? myResponses.get(currentEntry.id) : undefined;
   const isPinEntry = !!(currentPin && currentPin.xPercent !== undefined && currentPin.yPercent !== undefined);
 
+  const refreshReview = async () => {
+    const sessionRefreshKeys = new Set(["entries", "photos", "pins", "review-responses"]);
+    await queryClient.refetchQueries({
+      type: "active",
+      predicate: ({ queryKey }) => {
+        if (queryKey[0] !== "/api/sessions" || queryKey[1] !== sessionId.toString()) return false;
+        if (queryKey.length === 2) return true;
+        return queryKey.length === 3 && sessionRefreshKeys.has(String(queryKey[2]));
+      },
+    }, { throwOnError: true });
+  };
+  const reviewRefreshDisabled = Boolean(
+    refreshDisabled ||
+    showFlagInput ||
+    submitReview.isPending ||
+    removeApproval.isPending ||
+    panMode ||
+    photoScale > 1
+  );
+
   // ── Loading gate: wait for server-anchored cohort ─────────────────────────
   // Block all assignment rendering until we have the stable cohort from the
   // server, so entry→reviewer mappings are never based on ephemeral WS presence.
   if (cohortPending) {
     return (
+      <PullToRefresh onRefresh={refreshReview} disabled={reviewRefreshDisabled} testId="button-refresh-review">
       <Card>
         <CardContent className="py-8 text-center">
           <Loader2 className="h-6 w-6 mx-auto mb-2 animate-spin text-muted-foreground" />
           <p className="text-muted-foreground text-sm" data-testid="text-review-cohort-pending">Preparing review assignments…</p>
         </CardContent>
       </Card>
+      </PullToRefresh>
     );
   }
 
   // ── Empty states ───────────────────────────────────────────────────────────
   if (entries.length === 0) {
     return (
+      <PullToRefresh onRefresh={refreshReview} disabled={reviewRefreshDisabled} testId="button-refresh-review">
       <Card>
         <CardContent className="py-8 text-center">
           <AlertTriangle className="h-8 w-8 mx-auto mb-2 text-muted-foreground" />
           <p className="text-muted-foreground text-sm" data-testid="text-review-empty">No entries to review yet.</p>
         </CardContent>
       </Card>
+      </PullToRefresh>
     );
   }
   if (assignedEntries.length === 0) {
     return (
+      <PullToRefresh onRefresh={refreshReview} disabled={reviewRefreshDisabled} testId="button-refresh-review">
       <Card>
         <CardContent className="py-8 text-center">
           <p className="text-muted-foreground text-sm" data-testid="text-review-no-assignment">No entries assigned to you for review.</p>
         </CardContent>
       </Card>
+      </PullToRefresh>
     );
   }
 
   const thumbPercent = displayEntries.length > 1 ? (currentIndex / (displayEntries.length - 1)) * 100 : 0;
 
   return (
+    <PullToRefresh onRefresh={refreshReview} disabled={reviewRefreshDisabled} testId="button-refresh-review">
     <ErrorBoundary fallback={
       <div className="flex flex-col items-center justify-center p-8 gap-3 text-center text-sm">
         <AlertTriangle className="h-8 w-8 text-destructive" />
@@ -857,6 +886,7 @@ export default function ReviewTab({
         aria-valuemax={displayEntries.length - 1}
         aria-valuenow={currentIndex}
         className="relative h-5 flex items-center cursor-pointer select-none"
+        data-pull-to-refresh-ignore
         data-testid="scrub-bar-review"
         onMouseDown={handleScrubMouseDown}
         onTouchStart={handleScrubTouchStart}
@@ -1248,5 +1278,6 @@ export default function ReviewTab({
       </div>
     </div>
   </ErrorBoundary>
+  </PullToRefresh>
   );
 }

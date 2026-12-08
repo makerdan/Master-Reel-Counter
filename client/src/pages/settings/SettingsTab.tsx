@@ -1,6 +1,7 @@
 import { Shield, ShieldOff, AlertTriangle, Lock, Unlock, Loader2, Cable, LogOut, Info, Pencil, Check, X, Mail, Download, Camera, Keyboard, Sun, Moon, Monitor, Target, ChevronDown, FileText, Upload, Trash2, HardDrive, RefreshCw, Plus, Search, FileUp } from "lucide-react";
 import { Avatar, AvatarImage, AvatarFallback } from "@/components/ui/avatar";
 import { Button } from "@/components/ui/button";
+import { PullToRefresh } from "@/components/PullToRefresh";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
@@ -53,7 +54,7 @@ interface UserSettingsResponse {
   helpGuideVersion: number;
   helpGuideCompletedAt: string | null;
 }
-export interface SettingsTabProps { user: any; identityId: string | null | undefined; pendingCount: number; logout: () => void; setLogoutDialogOpen: (open: boolean) => void; setThemeMode: (mode: "light" | "dark" | "system") => void; }
+export interface SettingsTabProps { user: any; identityId: string | null | undefined; pendingCount: number; logout: () => void; setLogoutDialogOpen: (open: boolean) => void; setThemeMode: (mode: "light" | "dark" | "system") => void; refreshDisabled?: boolean; }
 
 type TextPreferenceField = "defaultAislePrefix" | "companyName" | "exportFooterText";
 type TextPreferenceDrafts = Record<TextPreferenceField, string>;
@@ -670,9 +671,64 @@ export default function SettingsTab(props: SettingsTabProps) {
 
 
   const encodingEnabled = settings?.encodingEnabled ?? false;
+
+  const refreshSettings = async () => {
+    const settingsRefreshKeys = new Set([
+      "/api/settings",
+      "/api/storage/usage",
+      "/api/auth/user",
+      "/api/wire-catalogs",
+      "/api/shared-wire-catalogs",
+    ]);
+    await queryClient.refetchQueries({
+      type: "active",
+      predicate: ({ queryKey }) =>
+        queryKey.length === 1 && settingsRefreshKeys.has(String(queryKey[0])),
+    }, { throwOnError: true });
+  };
+
+  const hasUnsavedTextPreferences = Boolean(
+    textPreferenceDraftsReady &&
+    settings &&
+    TEXT_PREFERENCE_FIELDS.some(
+      (field) => textPreferenceDrafts[field] !== (settings[field] ?? ""),
+    ),
+  );
+
+  const settingsRefreshDisabled = Boolean(
+    props.refreshDisabled ||
+    confirmEnableOpen ||
+    confirmDisableOpen ||
+    editingName ||
+    feedbackMessage.trim().length > 0 ||
+    showAddCatalogForm ||
+    showBulkImport ||
+    hasUnsavedTextPreferences ||
+    localPhotoQuality !== null ||
+    localReceivingQuality !== null ||
+    localOnFloorQuality !== null ||
+    updateName.isPending ||
+    uploadAvatar.isPending ||
+    removeAvatar.isPending ||
+    uploadLogo.isPending ||
+    removeLogo.isPending ||
+    backfillSizes.isPending ||
+    toggleEncoding.isPending ||
+    updateSetting.isPending ||
+    submitFeedback.isPending ||
+    isAddingCatalog ||
+    isBulkAdding
+  );
+
   return (
 <>
-          <TabsContent value="settings" className="mt-6 space-y-6">
+          <TabsContent value="settings" className="mt-6">
+            <PullToRefresh
+              onRefresh={refreshSettings}
+              disabled={settingsRefreshDisabled}
+              testId="button-refresh-settings"
+            >
+            <div className="space-y-6">
             <p className="text-sm text-muted-foreground">
               Manage your account preferences, display, and data options.
             </p>
@@ -2064,6 +2120,8 @@ export default function SettingsTab(props: SettingsTabProps) {
                 </div>
               </CardContent>
             </Card>
+            </div>
+            </PullToRefresh>
           </TabsContent>
       <AlertDialog open={confirmEnableOpen} onOpenChange={setConfirmEnableOpen}>
         <AlertDialogContent>

@@ -923,6 +923,15 @@ function SessionWorkspace({
     setTimeout(() => openQualityDialogDirect(layout), 0);
   };
 
+  const parentBlockingRefresh =
+    editingEntry !== null ||
+    unsavedChangesOpen ||
+    editSessionOpen ||
+    teamDialogOpen ||
+    exportWarningOpen ||
+    pdfQualityOpen ||
+    isMutating > 0;
+
   return (
     <div className="min-h-screen bg-background flex flex-col overflow-x-hidden">
       <header className="sticky top-0 z-50 border-b !border-b-[hsl(215_40%_35%)] bg-background/95 backdrop-blur">
@@ -1257,6 +1266,7 @@ function SessionWorkspace({
                   }}
                   onAddPhoto={() => setMode("photo")}
                   openLinkPhotoId={openLinkPhotoId}
+                  refreshDisabled={parentBlockingRefresh}
                 />
               </TabsContent>
 
@@ -1269,7 +1279,7 @@ function SessionWorkspace({
                     <button className="underline text-muted-foreground" onClick={() => window.location.reload()} data-testid="button-photo-mode-reload">Reload page</button>
                   </div>
                 }>
-                  <PhotoMode sessionId={sessionId} photos={photos} navigateToPhotoId={navigateToPhotoId} navigateAisle={navigateAisle} navigateSection={navigateSection} navigateToPinId={navigateToPinId} onNavigated={() => { setNavigateToPhotoId(null); setNavigateAisle(""); setNavigateSection(""); setNavigateToPinId(null); }} canEdit={canEditSession} initialPhotoIndex={session.lastPhotoIndex ?? 0} onPushUndo={pushUndo} onClearUndoHistory={clearHistory} undoRedoSignal={undoRedoSignal} onDraftPinsHint={(aisle, section) => setExclusiveExpandKey(`${aisle}-${section}`)} pinRefreshSignal={pinRefreshSignal} onCurrentPhotoChange={(photoId) => { lastPhotoModePhotoIdRef.current = photoId; }} isAdmin={isOwner} onPinDataChanged={triggerPinRefresh} onlineUsers={onlineUsers} initialScanPanelOpen={initialScanPanelOpen} onJumpToStripPhoto={(photoId) => { setStripScrollToPhotoId(photoId); setMode("strip"); }} flushRef={photoModeFlushRef} onScanApplied={(sectionKey) => { setExclusiveExpandKey(sectionKey); }} onPanStateChange={(active) => { panActiveRef.current = active; }} onTriggerUndo={() => undoWithSignalRef.current()} />
+                  <PhotoMode sessionId={sessionId} photos={photos} navigateToPhotoId={navigateToPhotoId} navigateAisle={navigateAisle} navigateSection={navigateSection} navigateToPinId={navigateToPinId} onNavigated={() => { setNavigateToPhotoId(null); setNavigateAisle(""); setNavigateSection(""); setNavigateToPinId(null); }} canEdit={canEditSession} initialPhotoIndex={session.lastPhotoIndex ?? 0} onPushUndo={pushUndo} onClearUndoHistory={clearHistory} undoRedoSignal={undoRedoSignal} onDraftPinsHint={(aisle, section) => setExclusiveExpandKey(`${aisle}-${section}`)} pinRefreshSignal={pinRefreshSignal} onCurrentPhotoChange={(photoId) => { lastPhotoModePhotoIdRef.current = photoId; }} isAdmin={isOwner} onPinDataChanged={triggerPinRefresh} onlineUsers={onlineUsers} initialScanPanelOpen={initialScanPanelOpen} onJumpToStripPhoto={(photoId) => { setStripScrollToPhotoId(photoId); setMode("strip"); }} flushRef={photoModeFlushRef} onScanApplied={(sectionKey) => { setExclusiveExpandKey(sectionKey); }} onPanStateChange={(active) => { panActiveRef.current = active; }} onTriggerUndo={() => undoWithSignalRef.current()} refreshDisabled={parentBlockingRefresh} />
                 </ErrorBoundary>
               </TabsContent>
 
@@ -1278,6 +1288,7 @@ function SessionWorkspace({
                   sessionId={sessionId}
                   onBack={() => setMode("photo")}
                   pushUndo={pushUndo}
+                  refreshDisabled={parentBlockingRefresh}
                   onReshoot={(aisleVal, sectionVal, parentPhotoId, pinContext) => {
                     setMobileFlowInitialAisle(aisleVal);
                     setMobileFlowInitialSection(sectionVal);
@@ -1302,6 +1313,7 @@ function SessionWorkspace({
                   photos={photos}
                   onlineUsers={onlineUsers}
                   serverReviewCohort={session?.reviewCohort ?? null}
+                  refreshDisabled={parentBlockingRefresh}
                 />
               </TabsContent>
 
@@ -1310,6 +1322,7 @@ function SessionWorkspace({
                   sessionId={sessionId}
                   entries={entries}
                   photos={photos}
+                  refreshDisabled={parentBlockingRefresh}
                   onJumpToPin={(photoId, pinId) => {
                     setNavigateToPhotoId(photoId);
                     setNavigateToPinId(pinId);

@@ -86,9 +86,9 @@ export default function SettingsPage() {
           </TabsList>
 
           {/* ── Settings Tab ── */}
-          <SettingsTab user={user} identityId={identityId} pendingCount={pendingCount} logout={logout} setLogoutDialogOpen={setLogoutDialogOpen} setThemeMode={setThemeMode} />
+          <SettingsTab user={user} identityId={identityId} pendingCount={pendingCount} logout={logout} setLogoutDialogOpen={setLogoutDialogOpen} setThemeMode={setThemeMode} refreshDisabled={logoutDialogOpen} />
 
-          <AdminTab identityId={identityId} activeTab={activeTab} isAdmin={isAdmin} />
+          <AdminTab identityId={identityId} activeTab={activeTab} isAdmin={isAdmin} refreshDisabled={logoutDialogOpen} />
 
         </Tabs>
       </main>

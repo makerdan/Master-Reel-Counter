@@ -69,6 +69,7 @@ interface FlaggedReelsProps {
   onReshoot?: (aisle: string, section: string, parentPhotoId: number, pinContext: FlaggedPinDetailContext) => void;
   onViewInPhoto?: (photoId: number, pinId?: number) => void;
   pushUndo?: (action: UndoAction) => void;
+  refreshDisabled?: boolean;
 }
 
 function photoUrl(key: string): string {
@@ -396,7 +397,7 @@ function DupPinTile({
   );
 }
 
-export default function FlaggedReels({ sessionId, onBack: _onBack, onReshoot, onViewInPhoto, pushUndo }: FlaggedReelsProps) {
+export default function FlaggedReels({ sessionId, onBack: _onBack, onReshoot, onViewInPhoto, pushUndo, refreshDisabled = false }: FlaggedReelsProps) {
   const { identityId } = useAuth();
   const { toast } = useToast();
   const { allCodes: vendorCodes } = useVendorCodes();
@@ -948,7 +949,7 @@ export default function FlaggedReels({ sessionId, onBack: _onBack, onReshoot, on
   return (
     <PullToRefresh
       onRefresh={refreshFlagged}
-      disabled={flaggedEditActive}
+      disabled={refreshDisabled || flaggedEditActive}
       testId="button-refresh-flagged"
     >
     <div className="space-y-4">

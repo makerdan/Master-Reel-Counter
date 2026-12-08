@@ -5,6 +5,8 @@ import {
 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
+import { PullToRefresh } from "@/components/PullToRefresh";
+import { queryClient } from "@/lib/queryClient";
 import { useToast } from "@/hooks/use-toast";
 import type { Entry, Photo, Pin, ReviewResponse } from "@shared/schema";
 import { toDisplayUnit, unitLabel } from "@/lib/unit-conversion";
@@ -191,7 +193,7 @@ function DropZone({ onFile }: { onFile: (file: File) => void }) {
 // ─── FinalResultsTab ─────────────────────────────────────────────────────────
 
 export default function FinalResultsTab({
-  sessionId, entries, photos, onJumpToPin, onSwitchToFlagged, onSwitchToReview,
+  sessionId, entries, photos, onJumpToPin, onSwitchToFlagged, onSwitchToReview, refreshDisabled = false,
 }: {
   sessionId: number;
   entries: Entry[];
@@ -199,6 +201,7 @@ export default function FinalResultsTab({
   onJumpToPin?: (photoId: number, pinId: number) => void;
   onSwitchToFlagged?: (section: "pins" | "review") => void;
   onSwitchToReview?: () => void;
+  refreshDisabled?: boolean;
 }) {
   const { toast } = useToast();
 
@@ -383,7 +386,25 @@ export default function FinalResultsTab({
   const [dismissedForCount, setDismissedForCount] = useState<number | null>(null);
   const incompleteNoticeDismissed = dismissedForCount === incompleteCount && incompleteCount > 0;
 
+  const refreshFinalResults = async () => {
+    const sessionRefreshKeys = new Set(["entries", "photos", "pins", "review-responses"]);
+    await queryClient.refetchQueries({
+      type: "active",
+      predicate: ({ queryKey }) => {
+        if (queryKey[0] === "/api/settings" && queryKey.length === 1) return true;
+        if (queryKey[0] !== "/api/sessions" || queryKey[1] !== sessionId.toString()) return false;
+        if (queryKey.length === 2) return true;
+        return queryKey.length === 3 && sessionRefreshKeys.has(String(queryKey[2]));
+      },
+    }, { throwOnError: true });
+  };
+
   return (
+    <PullToRefresh
+      onRefresh={refreshFinalResults}
+      disabled={refreshDisabled || parsing}
+      testId="button-refresh-results"
+    >
     <div className="p-3 sm:p-4 space-y-6" data-testid="final-results-tab">
       <h2 className="text-lg font-bold underline text-center" data-testid="heading-final-results">Final Results</h2>
 
@@ -640,5 +661,6 @@ export default function FinalResultsTab({
         )}
       </div>
     </div>
+    </PullToRefresh>
   );
 }

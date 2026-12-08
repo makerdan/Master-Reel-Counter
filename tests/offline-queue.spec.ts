@@ -1364,4 +1364,131 @@ test.describe("offline queue warning @offline-queue", () => {
       });
     }
   });
+
+  test("pull-to-refresh on a Session tab preserves pending offline queued entries and photos", async ({
+    page, request, cleanupIds,
+  }) => {
+    await page.setViewportSize({ width: 390, height: 844 });
+    const session = await createSessionViaApi(request, `Offline Session PTR ${Date.now()}`);
+    cleanupIds.push(session.id);
+
+    const userRes = await request.get("/api/auth/user");
+    expect(userRes.ok()).toBe(true);
+    const user = await userRes.json() as { id: string };
+    expect(typeof user.id).toBe("string");
+
+    await page.goto(`/session/${session.id}?tab=strip`);
+    const welcomeDialog = page.getByRole("dialog", { name: "Welcome to Master Reel Counter" });
+    if (await welcomeDialog.isVisible({ timeout: 2000 }).catch(() => false)) {
+      await welcomeDialog.getByRole("button", { name: "Not now", exact: true }).click();
+    }
+    await page.getByTestId("button-toggle-mobile").click();
+    await expect(page.getByTestId("button-refresh-strip")).toBeVisible();
+
+    let submittedQueueWork = 0;
+    await page.route(`**/api/sessions/${session.id}/entries`, (route) => {
+      if (route.request().method() === "POST") {
+        submittedQueueWork++;
+        return route.abort();
+      }
+      return route.fulfill({ status: 200, contentType: "application/json", body: "[]" });
+    });
+    await page.route(`**/api/sessions/${session.id}/photos`, (route) => {
+      if (route.request().method() === "POST") {
+        submittedQueueWork++;
+        return route.abort();
+      }
+      return route.fulfill({ status: 200, contentType: "application/json", body: "[]" });
+    });
+    await page.route(`**/api/sessions/${session.id}/pins`, (route) =>
+      route.fulfill({ status: 200, contentType: "application/json", body: "[]" }),
+    );
+    await page.route(`**/api/sessions/${session.id}`, (route) =>
+      route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify(session) }),
+    );
+    await page.route("**/api/settings", (route) =>
+      route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify({ defaultUnit: "feet" }) }),
+    );
+    await page.route("**/api/uploads/request-url", (route) => {
+      submittedQueueWork++;
+      return route.abort();
+    });
+
+    await page.context().setOffline(true);
+
+    const entryId = `session-ptr-pending-entry-${session.id}`;
+    const photoId = `session-ptr-pending-photo-${session.id}`;
+    const before = await page.evaluate(async ({ userId, sid, entryId, photoId }) => {
+      const modulePath = "/src/lib/offlineQueue.ts";
+      const queue = await import(modulePath) as typeof import("../client/src/lib/offlineQueue");
+      await queue.saveEntryToQueue({
+        id: entryId,
+        sessionId: sid,
+        userId,
+        data: { aisle: "B", section: "2", footage: 180 },
+        createdAt: Date.now(),
+      });
+      await queue.saveToQueue({
+        id: photoId,
+        registrationKey: `session-ptr-photo-reg-${sid}`,
+        sessionId: sid,
+        userId,
+        blob: new Blob(["pending session photo bytes"], { type: "image/jpeg" }),
+        originalFilename: "session-pending-photo.jpg",
+        aisle: "B",
+        section: "2",
+        notes: "Keep queued during session tab PTR",
+        isReceiving: false,
+        isOnFloor: false,
+        createdAt: Date.now(),
+      });
+      const entries = await queue.getQueuedEntries(sid, userId);
+      const photos = await queue.getQueuedPhotos(sid, userId);
+      return {
+        entries: entries.map(({ id, sessionId, userId: owner, data, createdAt, inFlight }) =>
+          ({ id, sessionId, userId: owner, data, createdAt, inFlight })),
+        photos: photos.map(({ id, registrationKey, sessionId, userId: owner, originalFilename,
+          aisle, section, notes, isReceiving, isOnFloor, createdAt, blob, inFlight }) =>
+          ({ id, registrationKey, sessionId, userId: owner, originalFilename, aisle, section,
+            notes, isReceiving, isOnFloor, createdAt, blobSize: blob.size, blobType: blob.type, inFlight })),
+      };
+    }, { userId: user.id, sid: session.id, entryId, photoId });
+
+    try {
+      await page.getByTestId("pull-to-refresh-area").evaluate((el) => {
+        const start = new Touch({ identifier: 1, target: el, clientX: 120, clientY: 40 });
+        el.dispatchEvent(new TouchEvent("touchstart", { bubbles: true, cancelable: true, touches: [start], changedTouches: [start] }));
+        const end = new Touch({ identifier: 1, target: el, clientX: 120, clientY: 150 });
+        el.dispatchEvent(new TouchEvent("touchmove", { bubbles: true, cancelable: true, touches: [end], changedTouches: [end] }));
+        el.dispatchEvent(new TouchEvent("touchend", { bubbles: true, cancelable: true, touches: [], changedTouches: [end] }));
+      });
+      await expect(page.getByTestId("button-refresh-strip")).toBeEnabled();
+      await expect(page.getByTestId("text-refresh-error")).toHaveCount(0);
+
+      const after = await page.evaluate(async ({ userId, sid }) => {
+        const modulePath = "/src/lib/offlineQueue.ts";
+        const queue = await import(modulePath) as typeof import("../client/src/lib/offlineQueue");
+        const entries = await queue.getQueuedEntries(sid, userId);
+        const photos = await queue.getQueuedPhotos(sid, userId);
+        return {
+          entries: entries.map(({ id, sessionId, userId: owner, data, createdAt, inFlight }) =>
+            ({ id, sessionId, userId: owner, data, createdAt, inFlight })),
+          photos: photos.map(({ id, registrationKey, sessionId, userId: owner, originalFilename,
+            aisle, section, notes, isReceiving, isOnFloor, createdAt, blob, inFlight }) =>
+            ({ id, registrationKey, sessionId, userId: owner, originalFilename, aisle, section,
+              notes, isReceiving, isOnFloor, createdAt, blobSize: blob.size, blobType: blob.type, inFlight })),
+        };
+      }, { userId: user.id, sid: session.id });
+      expect(after).toEqual(before);
+      expect(submittedQueueWork, "Session tab pull-to-refresh must not submit queued entries or photos").toBe(0);
+    } finally {
+      await page.context().setOffline(false);
+      await page.evaluate(async ({ entryId, photoId }) => {
+        const modulePath = "/src/lib/offlineQueue.ts";
+        const queue = await import(modulePath) as typeof import("../client/src/lib/offlineQueue");
+        await queue.removeEntryFromQueue(entryId);
+        await queue.removeFromQueue(photoId);
+      }, { entryId, photoId });
+    }
+  });
 });
