@@ -1,4 +1,4 @@
-import { useState, useRef, useEffect, useCallback, useMemo } from "react";
+import { Fragment, useState, useRef, useEffect, useCallback, useMemo } from "react";
 import { photoNotesDismissedKey } from "@/lib/storageKeys";
 import { useMutation, useQuery } from "@tanstack/react-query";
 import { Pencil, ExternalLink, Loader2, Link2, X, Copy, Trash2, LayoutGrid, ZoomIn, ZoomOut, RotateCcw, ChevronLeft, ChevronRight, MoreVertical, Camera, ImagePlus, ImageOff } from "lucide-react";
@@ -1486,7 +1486,11 @@ export default function PhotoStrip({
       {aisleGroups.map((aisleGroup) => {
         const totalPhotos = aisleGroup.sections.reduce((n, s) => n + s.photos.length, 0);
         return (
-          <div key={aisleGroup.aisle} className="border border-blue-500 sm:!border-blue-600/50 rounded-lg p-2">
+          <div
+            key={aisleGroup.aisle}
+            className="border border-blue-500 sm:!border-blue-600/50 rounded-lg p-2"
+            data-testid={`strip-aisle-group-${aisleGroup.aisle || "none"}`}
+          >
             <div className="mb-3 pb-1 border-b">
               <button
                 className="text-xs font-semibold uppercase tracking-wider text-orange-500 hover:text-orange-400 hover:underline transition-colors cursor-pointer"
@@ -1510,8 +1514,18 @@ export default function PhotoStrip({
             </div>
 
             <div className="space-y-4">
-              {aisleGroup.sections.map((sectionGroup) => (
-                <div key={sectionGroup.section} className="sm:border-0 border border-blue-400 rounded-md p-1.5 sm:p-0">
+              {aisleGroup.sections.map((sectionGroup, sectionIdx) => (
+                <Fragment key={sectionGroup.section}>
+                  {sectionIdx > 0 && (
+                    <hr
+                      className="border-0 border-t border-blue-500/40 sm:border-blue-600/50"
+                      data-testid={`divider-strip-section-${aisleGroup.aisle || "none"}-${sectionGroup.section || "none"}`}
+                    />
+                  )}
+                  <div
+                    className="sm:border-0 border border-blue-400 rounded-md p-1.5 sm:p-0"
+                    data-testid={`strip-section-${aisleGroup.aisle || "none"}-${sectionGroup.section || "none"}`}
+                  >
                   <div className="flex items-center gap-2 mb-2 border-l-2 border-muted-foreground/20 pl-2">
                     <button
                       className="text-xs font-medium text-orange-500 underline hover:text-orange-400 transition-colors cursor-pointer"
@@ -1580,6 +1594,7 @@ export default function PhotoStrip({
                     ))}
                   </div>
                 </div>
+                </Fragment>
               ))}
             </div>
           </div>
