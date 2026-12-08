@@ -40,6 +40,10 @@ const FIELD_LABELS: Record<string, string> = {
 // Fields that have a rendered input in SingleEntryMode and can be re-typed by the user
 const VISIBLE_ENCRYPTED_FIELDS = new Set(["reelTag", "manufacturer", "notes"]);
 
+function isReceivingAisle(aisle: string | null | undefined): boolean {
+  return aisle?.trim().toLowerCase() === "receiving";
+}
+
 function clearSentinel(val: string | null | undefined): string {
   return val === UNREADABLE_SENTINEL ? "" : (val || "");
 }
@@ -80,6 +84,12 @@ export default function SingleEntryMode({
   const [capturedPhoto, setCapturedPhoto] = useState<{ url: string; objectPath: string; photoId: number } | null>(null);
   const [keepLocation, setKeepLocation] = useState(false);
   const prevDefaultsRef = useRef({ aisle: defaultAisle || "", section: defaultSection || "" });
+  const mobileReceivingDefault = !editingEntry
+    && Boolean(getNextReceivingSection)
+    && isReceivingAisle(defaultAisle);
+  const defaultReceivingSection = mobileReceivingDefault
+    ? (defaultSection?.trim() ? defaultSection : getNextReceivingSection!())
+    : (defaultSection || "");
 
   const { supplementalCatalog: userParsedCatalog, catalog: effectiveCatalog, sharedError, retryShared } = useEffectiveWireCatalog();
 
@@ -101,7 +111,7 @@ export default function SingleEntryMode({
 
   const [form, setForm] = useState({
     aisle: editingEntry?.aisle || defaultAisle || "",
-    section: editingEntry?.section || defaultSection || "",
+    section: editingEntry?.section || defaultReceivingSection,
     position: editingEntry?.position || "",
     reelTag: editingEntry?.reelTag || "",
     wireType: editingEntry?.wireType || "",
@@ -116,7 +126,9 @@ export default function SingleEntryMode({
   const [onFloorInFront, setOnFloorInFront] = useState(
     (editingEntry?.notes?.includes("On the floor, in front of.") || editingEntry?.notes?.includes("On Floor") || editingEntry?.notes?.includes("In Front Of")) || false
   );
-  const [receivingChecked, setReceivingChecked] = useState(editingEntry?.aisle?.toLowerCase() === "receiving" || false);
+  const [receivingChecked, setReceivingChecked] = useState(
+    isReceivingAisle(editingEntry?.aisle) || mobileReceivingDefault,
+  );
   const [footageOverride, setFootageOverride] = useState(!!editingEntry);
   // Display-unit rounding must never become a new persisted total on an edit.
   const editTotalFeet = useRef<number | null>(editingEntry?.footage ?? null);
@@ -236,13 +248,21 @@ export default function SingleEntryMode({
         return prev;
       });
     }
-    if (defaultSection !== undefined) {
+    const effectiveDefaultSection = defaultSection?.trim()
+      ? defaultSection
+      : mobileReceivingDefault
+        ? getNextReceivingSection!()
+        : (defaultSection || "");
+    if (defaultSection !== undefined || mobileReceivingDefault) {
       setForm(prev => {
         if (!prev.section || prev.section === prevDefaultsRef.current.section) {
-          return { ...prev, section: defaultSection };
+          return { ...prev, section: effectiveDefaultSection };
         }
         return prev;
       });
+    }
+    if (defaultAisle !== undefined && getNextReceivingSection) {
+      setReceivingChecked(mobileReceivingDefault);
     }
     prevDefaultsRef.current = { aisle: defaultAisle || "", section: defaultSection || "" };
   }, [defaultAisle, defaultSection, editingEntry]);
@@ -528,7 +548,9 @@ export default function SingleEntryMode({
       const reelCount = Math.max(1, parseInt(form.reelCount) || 1);
       const displayFootage = form.footage ? parseInt(form.footage) : null;
       const totalFootage = editingEntry ? editTotalFeet.current : displayFootage !== null ? toBaseFeet(displayFootage, currentUnit) : null;
-      const sectionValue = isReceiving && !form.section.trim() ? "000" : form.section;
+      const sectionValue = isReceiving && !form.section.trim()
+        ? (getNextReceivingSection?.() ?? "000")
+        : form.section;
       const body: Record<string, unknown> = {
         aisle: form.aisle,
         section: sectionValue,
@@ -577,14 +599,23 @@ export default function SingleEntryMode({
       } else {
         const savedAisle = form.aisle;
         const savedSection = form.section;
+        const resetAisle = keepLocation ? savedAisle : (defaultAisle || "");
+        const resetSection = keepLocation
+          ? savedSection
+          : (defaultSection?.trim()
+            ? defaultSection
+            : (mobileReceivingDefault ? getNextReceivingSection!() : (defaultSection || "")));
         setForm({
-          aisle: keepLocation ? savedAisle : (defaultAisle || ""),
-          section: keepLocation ? savedSection : (defaultSection || ""),
+          aisle: resetAisle,
+          section: resetSection,
           position: "", reelTag: "", wireType: "", gauge: "",
           footage: "", color: "", manufacturer: "", notes: "", reelCount: "1", conductors: "",
         });
         setOnFloorInFront(false);
-        setReceivingChecked(false);
+        setReceivingChecked(
+          Boolean(getNextReceivingSection)
+          && isReceivingAisle(resetAisle),
+        );
         setFootageOverride(false);
         lastMatchedCatalog.current = null;
         userClearedFields.current.clear();

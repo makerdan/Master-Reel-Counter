@@ -482,6 +482,94 @@ test.describe("mobile layout parity @mobile", () => {
     await expect(quickEntryPanel).not.toBeVisible();
   });
 
+  test("Quick Entry preserves Receiving sections across queued captures and toggle changes @mobile-image-orientation", async ({
+    page,
+    request,
+    cleanupIds,
+  }) => {
+    const session = await createSessionViaApi(request, `Receiving Quick Entry ${Date.now()}`);
+    cleanupIds.push(session.id);
+    const settingsResponse = await request.get("/api/settings");
+    expect(settingsResponse.ok()).toBe(true);
+    const settings = await settingsResponse.json() as { sectionAdvanceStep: number };
+    const updateSettings = await request.patch("/api/settings", { data: { sectionAdvanceStep: 3 } });
+    expect(updateSettings.ok()).toBe(true);
+
+    try {
+      const identityResponse = await request.get("/api/auth/user");
+      expect(identityResponse.ok()).toBe(true);
+      const identity = await identityResponse.json() as { id: string };
+      await page.goto(`/session/${session.id}`);
+      await page.evaluate(async ({ sessionId, userId }) => {
+        const modulePath = "/src/lib/offlineQueue.ts";
+        const queue = await import(/* @vite-ignore */ modulePath);
+        await queue.saveToQueue({
+          id: "receiving-quick-entry-pending",
+          registrationKey: "receiving-quick-entry-pending",
+          sessionId,
+          userId,
+          blob: new Blob(["queued photo"], { type: "image/jpeg" }),
+          originalFilename: "queued-receiving.jpg",
+          uploadFilename: "queued-receiving.jpg",
+          photoQuality: 95,
+          aisle: "Receiving",
+          section: "012",
+          notes: "",
+          isReceiving: true,
+          isOnFloor: false,
+          createdAt: Date.now(),
+          inFlight: true,
+          claimedAt: Date.now(),
+        });
+      }, { sessionId: session.id, userId: identity.id });
+
+      const mobileToggle = page.getByTestId("button-toggle-mobile");
+      await expect(mobileToggle).toBeEnabled();
+      if ((await mobileToggle.textContent())?.trim() === "Mobile Flow") await mobileToggle.click();
+      await expect(page.getByTestId("header-mobile-flow")).toBeVisible();
+      await page.getByTestId("checkbox-receiving").click();
+      await expect(page.getByTestId("input-mobile-aisle")).toHaveValue("Receiving");
+      await expect(page.getByTestId("upload-queue-status")).toBeVisible();
+      await page.getByTestId("button-mobile-quick-entry-toggle").click();
+
+      const panel = page.getByTestId("mobile-quick-entry-panel");
+      const aisle = panel.getByTestId("input-aisle");
+      const section = panel.getByTestId("input-section");
+      const receiving = panel.getByTestId("checkbox-receiving");
+      await expect(receiving).toBeChecked();
+      await expect(aisle).toHaveValue("Receiving");
+      await expect(section).toHaveValue("015");
+
+      await receiving.click();
+      await aisle.fill("A-12");
+      await section.fill("7");
+      await receiving.click();
+      await expect(section).toHaveValue("015");
+      await receiving.click();
+      await expect(aisle).toHaveValue("A-12");
+      await expect(section).toHaveValue("7");
+      await receiving.click();
+      await expect(aisle).toHaveValue("Receiving");
+      await expect(section).toHaveValue("015");
+
+      const saved = page.waitForResponse(response =>
+        response.request().method() === "POST" &&
+        new URL(response.url()).pathname === `/api/sessions/${session.id}/entries`);
+      await panel.getByTestId("button-save-entry").click();
+      const savedResponse = await saved;
+      expect(savedResponse.ok()).toBe(true);
+      expect(savedResponse.request().postDataJSON()).toMatchObject({
+        aisle: "Receiving",
+        section: "015",
+      });
+    } finally {
+      const restoreSettings = await request.patch("/api/settings", {
+        data: { sectionAdvanceStep: settings.sectionAdvanceStep },
+      });
+      expect(restoreSettings.ok()).toBe(true);
+    }
+  });
+
   for (const width of [320, 359, 360, 375, 393]) {
   test(`Mobile Flow two-digit glyphs remain complete at ${width}px across rotation @mobile-image-orientation`, async ({
     page,

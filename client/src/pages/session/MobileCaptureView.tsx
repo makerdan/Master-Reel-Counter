@@ -1337,14 +1337,7 @@ function MobileCaptureView({ sessionId, photos, initialAisle, initialSection, de
                 canEdit={true}
                 defaultAisle={aisle || ""}
                 defaultSection={section || ""}
-                getNextReceivingSection={() => {
-                  const allSections = photos
-                    .filter(p => (p.aisle || "").toLowerCase() === "receiving")
-                    .map(p => parseInt(p.section || "0", 10))
-                    .filter(n => !isNaN(n));
-                  const max = allSections.length > 0 ? Math.max(...allSections) : 0;
-                  return String(max + 1);
-                }}
+                getNextReceivingSection={getNextReceivingSection}
               />
             </div>
           )}
