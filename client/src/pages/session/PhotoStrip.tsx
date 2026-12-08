@@ -76,6 +76,36 @@ function orderWithDetailShots(photos: Photo[]): Photo[] {
   return result;
 }
 
+function groupSectionPhotoRows(sectionPhotos: Photo[]): Photo[][] {
+  const rows: Photo[][] = [];
+  let currentParentId: number | null = null;
+  let currentOrphanParentId: number | null | undefined = undefined;
+
+  for (const photo of sectionPhotos) {
+    const isLinkedDetail = Boolean(photo.isDetailShot && photo.parentPhotoId != null);
+
+    if (!isLinkedDetail) {
+      rows.push([photo]);
+      currentParentId = photo.isDetailShot ? null : photo.id;
+      currentOrphanParentId = undefined;
+    } else if (currentParentId !== null && photo.parentPhotoId === currentParentId) {
+      rows[rows.length - 1].push(photo);
+    } else if (
+      currentParentId === null &&
+      currentOrphanParentId !== undefined &&
+      photo.parentPhotoId === currentOrphanParentId
+    ) {
+      rows[rows.length - 1].push(photo);
+    } else {
+      rows.push([photo]);
+      currentParentId = null;
+      currentOrphanParentId = photo.parentPhotoId;
+    }
+  }
+
+  return rows;
+}
+
 const PRESET_LINK_REASONS = ["Close-up", "Re-shoot for flag", "Better tag visibility", "Alternate View"];
 const sessionCustomLinkReasons: string[] = [];
 function addCustomLinkReason(reason: string) {
@@ -627,8 +657,11 @@ function PhotoCard({
         )}
       </div>
 
-      <div className="p-2 flex flex-col gap-1.5 flex-1">
-        <div className="text-[10px] font-mono font-bold text-muted-foreground tracking-wide">
+      <div className="p-2 flex flex-col gap-1.5 flex-1 min-w-0">
+        <div
+          className="text-[20px] leading-tight font-mono font-bold text-muted-foreground tracking-wide truncate"
+          data-testid={`strip-seq-${photo.id}`}
+        >
           {photoSeqLabel(photo)}
         </div>
         <div className="grid grid-cols-2 gap-1">
@@ -1544,53 +1577,60 @@ export default function PhotoStrip({
                       </span>
                     )}
                   </div>
-                  <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-3 gap-3">
-                    {sectionGroup.photos.map((photo) => (
-                      <PhotoCard
-                        key={photo.id}
-                        photo={photo}
-                        sessionId={sessionId}
-                        canEdit={canEdit}
-                        allPhotos={photos}
-                        pins={pinsByPhoto.get(photo.id) ?? []}
-                        allPins={allPins}
-                        onJumpToPhoto={onJumpToPhoto}
-                        onLightbox={() => {
-                          const sectionPhotos: LightboxPhoto[] = sectionGroup.photos.map(p => {
-                            const shadeMap = new Map<string, number>();
-                            const labels: string[] = [];
-                            for (const op of photos) {
-                              if (op.parentPhotoId === p.id && op.linkedPinLabel && !labels.includes(op.linkedPinLabel)) {
-                                labels.push(op.linkedPinLabel);
-                              }
-                            }
-                            labels.sort();
-                            labels.forEach((l, i) => shadeMap.set(l, i));
-                            let dsi = 0;
-                            if (p.isDetailShot && p.parentPhotoId && p.linkedPinLabel) {
-                              const sibs: string[] = [];
-                              for (const op of photos) {
-                                if (op.parentPhotoId === p.parentPhotoId && op.linkedPinLabel && !sibs.includes(op.linkedPinLabel)) sibs.push(op.linkedPinLabel);
-                              }
-                              sibs.sort();
-                              dsi = sibs.indexOf(p.linkedPinLabel);
-                            }
-                            return {
-                              url: photoUrl(p.objectStorageKey),
-                              label: (p.aisle || p.section) ? [p.aisle ? `A${p.aisle}` : null, p.section ? `S${p.section}` : null].filter(Boolean).join(" - ") : `Photo #${p.id}`,
-                              pins: pinsByPhoto.get(p.id) ?? [],
-                              linkedPinShadeMap: shadeMap,
-                              isDetailShot: p.isDetailShot || false,
-                              detailShadeIndex: dsi,
-                            };
-                          });
-                          const idx = sectionGroup.photos.findIndex(p => p.id === photo.id);
-                          setLightbox({ photos: sectionPhotos, index: idx >= 0 ? idx : 0 });
-                        }}
-                        onClearUndoHistory={onClearUndoHistory}
-                        onPushUndo={onPushUndo}
-                        openLinkPickerInitially={photo.id === openLinkPhotoId}
-                      />
+                  <div className="space-y-3">
+                    {groupSectionPhotoRows(sectionGroup.photos).map((rowPhotos) => (
+                      <div
+                        key={rowPhotos[0].id}
+                        className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-3 gap-3"
+                      >
+                        {rowPhotos.map((photo) => (
+                          <PhotoCard
+                            key={photo.id}
+                            photo={photo}
+                            sessionId={sessionId}
+                            canEdit={canEdit}
+                            allPhotos={photos}
+                            pins={pinsByPhoto.get(photo.id) ?? []}
+                            allPins={allPins}
+                            onJumpToPhoto={onJumpToPhoto}
+                            onLightbox={() => {
+                              const sectionPhotos: LightboxPhoto[] = sectionGroup.photos.map(p => {
+                                const shadeMap = new Map<string, number>();
+                                const labels: string[] = [];
+                                for (const op of photos) {
+                                  if (op.parentPhotoId === p.id && op.linkedPinLabel && !labels.includes(op.linkedPinLabel)) {
+                                    labels.push(op.linkedPinLabel);
+                                  }
+                                }
+                                labels.sort();
+                                labels.forEach((l, i) => shadeMap.set(l, i));
+                                let dsi = 0;
+                                if (p.isDetailShot && p.parentPhotoId && p.linkedPinLabel) {
+                                  const sibs: string[] = [];
+                                  for (const op of photos) {
+                                    if (op.parentPhotoId === p.parentPhotoId && op.linkedPinLabel && !sibs.includes(op.linkedPinLabel)) sibs.push(op.linkedPinLabel);
+                                  }
+                                  sibs.sort();
+                                  dsi = sibs.indexOf(p.linkedPinLabel);
+                                }
+                                return {
+                                  url: photoUrl(p.objectStorageKey),
+                                  label: (p.aisle || p.section) ? [p.aisle ? `A${p.aisle}` : null, p.section ? `S${p.section}` : null].filter(Boolean).join(" - ") : `Photo #${p.id}`,
+                                  pins: pinsByPhoto.get(p.id) ?? [],
+                                  linkedPinShadeMap: shadeMap,
+                                  isDetailShot: p.isDetailShot || false,
+                                  detailShadeIndex: dsi,
+                                };
+                              });
+                              const idx = sectionGroup.photos.findIndex(p => p.id === photo.id);
+                              setLightbox({ photos: sectionPhotos, index: idx >= 0 ? idx : 0 });
+                            }}
+                            onClearUndoHistory={onClearUndoHistory}
+                            onPushUndo={onPushUndo}
+                            openLinkPickerInitially={photo.id === openLinkPhotoId}
+                          />
+                        ))}
+                      </div>
                     ))}
                   </div>
                 </div>
