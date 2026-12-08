@@ -142,7 +142,7 @@ function FilterChipButton({ label, active, count, onClick, testId, warning }: {
 }
 
 function EntryTable({
-  entries, photos, onEdit, sessionId, totalFootage, onUndoableDelete, canEdit = true, forceExpandKey, exclusiveExpandKey, onJumpToPin, unitLabel: uLabel = "ft", currentUnit = "feet" as UnitType, onGoToPhotoMode, onTriggerUndo,
+  entries, photos, onEdit, sessionId, totalFootage, onUndoableDelete, canEdit = true, forceExpandKey, exclusiveExpandKey, collapseAllSignal, onJumpToPin, unitLabel: uLabel = "ft", currentUnit = "feet" as UnitType, onGoToPhotoMode, onTriggerUndo,
 }: {
   entries: Entry[];
   photos: Photo[];
@@ -153,6 +153,7 @@ function EntryTable({
   canEdit?: boolean;
   forceExpandKey?: string;
   exclusiveExpandKey?: string;
+  collapseAllSignal?: number;
   onJumpToPin?: (photoId: number, pinId: number) => void;
   unitLabel?: string;
   currentUnit?: UnitType;
@@ -378,6 +379,20 @@ function EntryTable({
       setExpandedSections({ [exclusiveExpandKey]: true });
     }
   }, [exclusiveExpandKey]);
+
+  const entriesRef = useRef(entries);
+  entriesRef.current = entries;
+  const lastCollapseAllSignalRef = useRef(collapseAllSignal ?? 0);
+  useEffect(() => {
+    if (!collapseAllSignal || collapseAllSignal === lastCollapseAllSignalRef.current) return;
+    lastCollapseAllSignalRef.current = collapseAllSignal;
+    const collapsed: Record<string, boolean> = {};
+    for (const entry of entriesRef.current) {
+      const key = `${entry.aisle || "—"}-${entry.section || "—"}`;
+      collapsed[key] = false;
+    }
+    setExpandedSections(collapsed);
+  }, [collapseAllSignal]);
 
   if (!entries || entries.length === 0) {
     return (

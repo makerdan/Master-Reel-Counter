@@ -347,6 +347,15 @@ function SessionWorkspace({
   const { pushUndo, clearHistory, undo, redo, canUndo, canRedo, undoPendingSync, redoPendingSync } = useUndoRedo(sessionId);
   const [undoRedoSignal, setUndoRedoSignal] = useState(0);
   const [exclusiveExpandKey, setExclusiveExpandKey] = useState<string | undefined>(undefined);
+  const [collapseAllSignal, setCollapseAllSignal] = useState(0);
+  const visitedResultsSessionRef = useRef<number | null>(null);
+  useEffect(() => {
+    if (mode === "results" && visitedResultsSessionRef.current !== sessionId) {
+      visitedResultsSessionRef.current = sessionId;
+      setExclusiveExpandKey(undefined);
+      setCollapseAllSignal((s) => s + 1);
+    }
+  }, [mode, sessionId]);
   const undoWithSignal = useCallback(async () => { await undo(); setUndoRedoSignal(s => s + 1); }, [undo]);
   const redoWithSignal = useCallback(async () => { await redo(); setUndoRedoSignal(s => s + 1); }, [redo]);
   const undoWithSignalRef = useRef(undoWithSignal);
@@ -1356,6 +1365,7 @@ function SessionWorkspace({
                 onTriggerUndo={undoWithSignal}
                 canEdit={canEditSession}
                 exclusiveExpandKey={exclusiveExpandKey}
+                collapseAllSignal={collapseAllSignal}
                 onJumpToPin={(photoId, pinId) => {
                   setNavigateToPhotoId(photoId);
                   setNavigateToPinId(pinId);
