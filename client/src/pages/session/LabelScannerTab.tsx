@@ -406,7 +406,7 @@ function CropCanvas({
       width={size}
       height={size}
       className="rounded border border-blue-600/30 bg-black"
-      style={{ width: size, height: size, maxWidth: "100%", aspectRatio: "1", cursor: dragRef.current ? "grabbing" : "grab", touchAction: "none" }}
+      style={{ width: size, height: "auto", maxWidth: "100%", aspectRatio: "1", cursor: dragRef.current ? "grabbing" : "grab", touchAction: "none" }}
       onMouseDown={handlePointerDown}
       onMouseMove={handlePointerMove}
       onMouseUp={handlePointerUp}
@@ -1702,39 +1702,53 @@ export default function LabelScannerTab({
   });
 
   const photoSelector = (
-    <div className="flex items-center gap-2 bg-[hsl(25_12%_16%)] dark:bg-[hsl(25_8%_13%)] rounded-lg p-3 border border-[hsl(215_30%_50%/0.25)]">
-      <ScanLine className="h-5 w-5 text-[hsl(18_85%_55%)]" />
-      <span className="font-semibold text-white text-sm">AI Scanner</span>
-      {!batchMode && (
-        <Select
-          value={currentPhotoId ? String(currentPhotoId) : ""}
-          onValueChange={(v) => {
-            setSelectedPhotoId(parseInt(v));
-            setPhase("preview");
-            setCards([]);
-          }}
+    <div className="flex flex-wrap items-center justify-between gap-2 min-w-0 bg-[hsl(25_12%_16%)] dark:bg-[hsl(25_8%_13%)] rounded-lg p-3 border border-[hsl(215_30%_50%/0.25)]">
+      <div className="flex items-center flex-wrap gap-2 min-w-0 flex-1">
+        <ScanLine className="h-5 w-5 shrink-0 text-[hsl(18_85%_55%)]" />
+        <span className="font-semibold text-white text-sm shrink-0">AI Scanner</span>
+        {!batchMode && (
+          <Select
+            value={currentPhotoId ? String(currentPhotoId) : ""}
+            onValueChange={(v) => {
+              setSelectedPhotoId(parseInt(v));
+              setPhase("preview");
+              setCards([]);
+            }}
+          >
+            <SelectTrigger className="w-full max-w-[260px] min-w-0 h-7 text-xs bg-[hsl(25_12%_20%)] border-[hsl(215_30%_50%/0.3)] text-white" data-testid="select-scanner-photo">
+              <SelectValue placeholder="Select a photo..." />
+            </SelectTrigger>
+            <SelectContent>
+              {availablePhotos.map((p, idx) => (
+                <SelectItem key={p.id} value={String(p.id)}>
+                  Photo {idx + 1}{p.aisle ? ` — ${p.aisle}` : ""}{p.section ? ` / ${p.section}` : ""}
+                </SelectItem>
+              ))}
+            </SelectContent>
+          </Select>
+        )}
+      </div>
+      {onClose && (
+        <button
+          type="button"
+          onClick={onClose}
+          className="p-1.5 rounded text-white/85 hover:text-white hover:bg-white/15 transition-colors shrink-0"
+          aria-label="Close Scan Panel"
+          title="Close Scan Panel"
+          data-testid="btn-scanner-close"
         >
-          <SelectTrigger className="w-[300px] h-7 text-xs bg-[hsl(25_12%_20%)] border-[hsl(215_30%_50%/0.3)] text-white" data-testid="select-scanner-photo">
-            <SelectValue placeholder="Select a photo..." />
-          </SelectTrigger>
-          <SelectContent>
-            {availablePhotos.map((p, idx) => (
-              <SelectItem key={p.id} value={String(p.id)}>
-                Photo {idx + 1}{p.aisle ? ` — ${p.aisle}` : ""}{p.section ? ` / ${p.section}` : ""}
-              </SelectItem>
-            ))}
-          </SelectContent>
-        </Select>
+          <X className="h-4 w-4" />
+        </button>
       )}
     </div>
   );
 
   if (!availablePhotos.length) {
     return (
-      <div className="space-y-4" data-testid="scanner-no-photos">
+      <div className="space-y-4 min-w-0 max-w-full" data-testid="scanner-no-photos">
         {photoSelector}
-        <div className="p-6 text-center text-muted-foreground">
-          <ScanLine className="h-10 w-10 mx-auto mb-3 opacity-40" />
+        <div className="p-6 text-center text-white/75">
+          <ScanLine className="h-10 w-10 mx-auto mb-3 opacity-60" />
           <p>{photos.length > 0 ? "All photos have been fully scanned and applied." : "No photos in this session yet. Upload photos in the Reel IDs tab first."}</p>
         </div>
       </div>
@@ -1743,10 +1757,10 @@ export default function LabelScannerTab({
 
   if (!batchMode && (!photo || !currentPhotoId)) {
     return (
-      <div className="space-y-4" data-testid="scanner-no-photo">
+      <div className="space-y-4 min-w-0 max-w-full" data-testid="scanner-no-photo">
         {photoSelector}
-        <div className="p-6 text-center text-muted-foreground">
-          <ScanLine className="h-10 w-10 mx-auto mb-3 opacity-40" />
+        <div className="p-6 text-center text-white/75">
+          <ScanLine className="h-10 w-10 mx-auto mb-3 opacity-60" />
           <p>Select a photo above to scan its labels.</p>
         </div>
       </div>
@@ -1755,11 +1769,11 @@ export default function LabelScannerTab({
 
   if (!batchMode && pinsLoading) {
     return (
-      <div className="space-y-4" data-testid="scanner-loading">
+      <div className="space-y-4 min-w-0 max-w-full" data-testid="scanner-loading">
         {photoSelector}
-        <div className="p-6 text-center">
-          <Loader2 className="h-6 w-6 animate-spin mx-auto mb-2" />
-          <p className="text-muted-foreground">Loading pins...</p>
+        <div className="p-6 text-center text-white/75">
+          <Loader2 className="h-6 w-6 animate-spin mx-auto mb-2 text-white/80" />
+          <p className="text-white/75">Loading pins...</p>
         </div>
       </div>
     );
@@ -1769,10 +1783,10 @@ export default function LabelScannerTab({
     const idx = availablePhotos.findIndex((p) => p.id === currentPhotoId);
     const next = idx >= 0 && idx < availablePhotos.length - 1 ? availablePhotos[idx + 1] : null;
     return (
-      <div className="space-y-4" data-testid="scanner-no-pins">
+      <div className="space-y-4 min-w-0 max-w-full" data-testid="scanner-no-pins">
         {photoSelector}
-        <div className="p-6 text-center text-muted-foreground">
-          <ScanLine className="h-10 w-10 mx-auto mb-3 opacity-40" />
+        <div className="p-6 text-center text-white/75">
+          <ScanLine className="h-10 w-10 mx-auto mb-3 opacity-60" />
           <p>No active pins on this photo. Place pins in the Reel IDs tab to use the AI scanner.</p>
           {next && (
             <Button
@@ -1808,19 +1822,34 @@ export default function LabelScannerTab({
 
   return (
     <ErrorBoundary fallback={(onReset) => (
-      <div className="flex flex-col items-center justify-center p-8 gap-3 text-center text-sm">
+      <div className="flex flex-col items-center justify-center p-8 gap-3 text-center text-sm text-white/90">
         <AlertTriangle className="h-8 w-8 text-destructive" />
-        <p className="font-medium">Scanner encountered an error — tap to reload the tab.</p>
-        <button className="underline text-muted-foreground" onClick={onReset}>Reload tab</button>
+        <p className="font-medium text-white">Scanner encountered an error — tap to reload the tab.</p>
+        <div className="flex items-center gap-3">
+          <button type="button" className="underline text-white/75 hover:text-white" onClick={onReset}>Reload tab</button>
+          {onClose && (
+            <button
+              type="button"
+              onClick={onClose}
+              className="inline-flex items-center gap-1 rounded px-2 py-1 text-white/85 hover:text-white hover:bg-white/15 transition-colors"
+              aria-label="Close Scan Panel"
+              title="Close Scan Panel"
+              data-testid="btn-scanner-close"
+            >
+              <X className="h-4 w-4" />
+              <span>Close</span>
+            </button>
+          )}
+        </div>
       </div>
     )}>
-    <div className="space-y-4" data-testid="label-scanner-tab">
+    <div className="space-y-4 min-w-0 max-w-full" data-testid="label-scanner-tab">
       <SharedWireCatalogStatus error={sharedError} retry={retryShared} />
-      <div className="bg-[hsl(25_12%_16%)] dark:bg-[hsl(25_8%_13%)] rounded-lg p-3 border border-[hsl(215_30%_50%/0.25)] space-y-2">
-        <div className="flex items-center justify-between flex-wrap gap-2">
-          <div className="flex items-center gap-2">
-            <ScanLine className="h-5 w-5 text-[hsl(18_85%_55%)]" />
-            <span className="font-semibold text-white text-sm">
+      <div className="bg-[hsl(25_12%_16%)] dark:bg-[hsl(25_8%_13%)] rounded-lg p-3 border border-[hsl(215_30%_50%/0.25)] space-y-2 min-w-0">
+        <div className="flex items-start justify-between flex-wrap gap-2 min-w-0">
+          <div className="flex items-center flex-wrap gap-2 min-w-0 flex-1">
+            <ScanLine className="h-5 w-5 shrink-0 text-[hsl(18_85%_55%)]" />
+            <span className="font-semibold text-white text-sm shrink-0">
               AI Scanner
             </span>
             {!batchMode && (
@@ -1832,7 +1861,7 @@ export default function LabelScannerTab({
                   setCards([]);
                 }}
               >
-                <SelectTrigger className="w-[300px] h-7 text-xs bg-[hsl(25_12%_20%)] border-[hsl(215_30%_50%/0.3)] text-white" data-testid="select-scanner-photo">
+                <SelectTrigger className="w-full max-w-[240px] min-w-0 h-7 text-xs bg-[hsl(25_12%_20%)] border-[hsl(215_30%_50%/0.3)] text-white" data-testid="select-scanner-photo">
                   <SelectValue />
                 </SelectTrigger>
                 <SelectContent>
@@ -1848,28 +1877,30 @@ export default function LabelScannerTab({
               {effectivePins.length} active pin{effectivePins.length !== 1 ? "s" : ""}
             </Badge>
             {isReceiving && effectivePins.length > activePinsForPhoto.length && (
-              <Badge className="text-[10px] bg-purple-900/50 text-purple-300 border-purple-700/40" data-testid="badge-receiving-pooled">
+              <Badge className="text-[10px] whitespace-normal bg-purple-900/50 text-purple-300 border-purple-700/40" data-testid="badge-receiving-pooled">
                 Pooled from {new Set(effectivePins.map((p) => p.photoId)).size} photos
               </Badge>
             )}
           </div>
-          <div className="flex items-center gap-2">
+          <div className="flex items-center flex-wrap gap-2 shrink-0 max-w-full">
             {!batchMode && nextPhoto && (
               <Button
                 size="sm"
                 onClick={advanceToNextPhoto}
-                className="bg-[hsl(30_90%_45%)] text-white border border-[hsl(30_90%_35%)]"
+                className="bg-[hsl(30_90%_45%)] text-white border border-[hsl(30_90%_35%)] max-w-full"
                 data-testid="btn-next-photo"
               >
-                <AlertCircle className="h-3.5 w-3.5 mr-1" />
-                <span className="text-xs font-semibold">Go To Next Photo ({availablePhotos.length - currentPhotoIndex - 1})</span>
+                <AlertCircle className="h-3.5 w-3.5 mr-1 shrink-0" />
+                <span className="text-xs font-semibold truncate">Go To Next Photo ({availablePhotos.length - currentPhotoIndex - 1})</span>
               </Button>
             )}
             {onClose && (
               <button
+                type="button"
                 onClick={onClose}
-                className="p-1 rounded text-white/40 hover:text-white/80 hover:bg-white/10 transition-colors"
-                title="Close panel"
+                className="p-1.5 rounded text-white/85 hover:text-white hover:bg-white/15 transition-colors shrink-0"
+                aria-label="Close Scan Panel"
+                title="Close Scan Panel"
                 data-testid="btn-scanner-close"
               >
                 <X className="h-4 w-4" />
@@ -1921,7 +1952,7 @@ export default function LabelScannerTab({
           </div>
         )}
         {displayCards.length > 0 && (
-          <div className="pt-1 flex items-center justify-between gap-2">
+          <div className="pt-1 flex items-center justify-between flex-wrap gap-2 min-w-0">
             <label className="flex items-center gap-2 cursor-pointer select-none" data-testid="label-select-all">
               <Checkbox
                 checked={allChecked}
@@ -1957,9 +1988,9 @@ export default function LabelScannerTab({
           </div>
         )}
         {!batchMode && photo && (photo.aisle || photo.section) && (
-          <div className="flex items-center gap-3 pl-7" data-testid="text-aisle-section">
+          <div className="flex items-center flex-wrap gap-3 pl-7 min-w-0" data-testid="text-aisle-section">
             {photo.aisle && (
-              <span className="text-base font-bold text-[hsl(18_85%_55%)] font-mono" data-testid="text-aisle">
+              <span className="text-base font-bold text-[hsl(18_85%_55%)] font-mono break-words" data-testid="text-aisle">
                 Aisle {photo.aisle}
               </span>
             )}
@@ -1967,7 +1998,7 @@ export default function LabelScannerTab({
               <span className="text-white/30">/</span>
             )}
             {photo.section && (
-              <span className="text-base font-bold text-white/80 font-mono" data-testid="text-section">
+              <span className="text-base font-bold text-white/80 font-mono break-words" data-testid="text-section">
                 Section {photo.section}
               </span>
             )}
@@ -1975,8 +2006,8 @@ export default function LabelScannerTab({
         )}
       </div>
 
-      <div className="flex items-center gap-2" data-testid="batch-mode-toggle-row">
-        <div className="flex rounded-md border border-[hsl(215_30%_50%/0.3)] overflow-hidden">
+      <div className="flex items-center flex-wrap gap-2 min-w-0" data-testid="batch-mode-toggle-row">
+        <div className="flex flex-wrap max-w-full rounded-md border border-[hsl(215_30%_50%/0.3)] overflow-hidden">
           <button
             onClick={() => setBatchMode(false)}
             className={`flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium transition-colors ${
@@ -2031,7 +2062,7 @@ export default function LabelScannerTab({
                 {batchIdx > 0 && (
                   <div className="border-t border-[hsl(215_30%_50%/0.25)] my-4" />
                 )}
-                <div className={`sticky top-0 z-10 flex items-center gap-2 px-3 py-2 mb-3 border rounded-lg ${
+                <div className={`sticky top-0 z-10 flex items-center flex-wrap gap-2 px-3 py-2 mb-3 border rounded-lg min-w-0 ${
                   batchReadyStatus[batch.userId]
                     ? "bg-green-900/30 border-green-700/40"
                     : "bg-[hsl(25_15%_13%)] border-[hsl(215_30%_50%/0.25)]"
@@ -2041,18 +2072,18 @@ export default function LabelScannerTab({
                   ) : (
                     <Users className="h-3.5 w-3.5 text-[hsl(18_85%_55%)] flex-shrink-0" />
                   )}
-                  <span className="text-sm font-semibold text-white">Batch {batch.index} — {batch.name}</span>
+                  <span className="text-sm font-semibold text-white break-words min-w-0">Batch {batch.index} — {batch.name}</span>
                   {batchReadyStatus[batch.userId] && (
-                    <Badge className="text-[9px] bg-green-800/60 text-green-300 border-green-700/40 py-0 px-1.5" data-testid={`badge-batch-ready-${batchIdx}`}>
+                    <Badge className="text-[9px] whitespace-normal bg-green-800/60 text-green-300 border-green-700/40 py-0 px-1.5" data-testid={`badge-batch-ready-${batchIdx}`}>
                       {phase === "results" ? "Ready for Table Entry" : "Ready for Analysis"}
                     </Badge>
                   )}
-                  <div className="flex items-center gap-2 ml-auto">
+                  <div className="flex items-center gap-2 ml-auto shrink-0">
                     <Badge className="text-[9px] bg-white/10 text-white/60 border-0 py-0 px-1.5">{batchPhotoCount} photo{batchPhotoCount !== 1 ? "s" : ""}</Badge>
                     <Badge className="text-[9px] bg-white/10 text-white/60 border-0 py-0 px-1.5">{batchPinCount} pin{batchPinCount !== 1 ? "s" : ""}</Badge>
                   </div>
                 </div>
-                <div className={`grid gap-3 ${
+                <div className={`grid gap-3 min-w-0 ${
                   phase === "preview"
                     ? "grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 xl:grid-cols-5"
                     : "grid-cols-1 sm:grid-cols-2"
@@ -2067,15 +2098,15 @@ export default function LabelScannerTab({
                     return (
                       <div
                         key={card.pin.id}
-                        className={`rounded-lg border ${isBatch ? "p-2 space-y-1" : "p-3 space-y-2"} transition-colors ${
+                        className={`min-w-0 overflow-hidden rounded-lg border ${isBatch ? "p-2 space-y-1" : "p-3 space-y-2"} transition-colors ${
                           card.included
                             ? "bg-[hsl(25_12%_16%)] border-[hsl(215_30%_50%/0.3)]"
                             : "bg-[hsl(25_8%_14%)] border-[hsl(18_20%_25%/0.2)]"
                         }`}
                         data-testid={`card-pin-${card.pin.id}`}
                       >
-                        <div className="flex items-center justify-between">
-                          <div className="flex items-center gap-1.5 flex-wrap">
+                        <div className="flex items-center justify-between min-w-0">
+                          <div className="flex items-center gap-1.5 flex-wrap min-w-0">
                             <Checkbox
                               checked={card.included}
                               onCheckedChange={(v) => setCardIncluded(card.pin.id, !!v)}
@@ -2171,28 +2202,28 @@ export default function LabelScannerTab({
                           </div>
                         )}
                         {card.result && phase === "results" && (
-                          <div className="space-y-2 pt-1 border-t border-[hsl(215_30%_50%/0.15)]">
+                          <div className="space-y-2 pt-1 border-t border-[hsl(215_30%_50%/0.15)] min-w-0">
                             {card.result.stale && (
-                              <div className="rounded border border-amber-500/40 bg-amber-950/30 px-2 py-1 text-[11px] text-amber-200" role="alert" data-testid={`stale-ocr-${card.pin.id}`}>
+                              <div className="rounded border border-amber-500/40 bg-amber-950/30 px-2 py-1 text-[11px] text-amber-200 break-words" role="alert" data-testid={`stale-ocr-${card.pin.id}`}>
                                 Sticker box changed. This OCR is stale; correct the box and scan again before applying suggestions.
                               </div>
                             )}
-                            <div className="rounded bg-black/30 px-2 py-1" data-testid={`raw-text-${card.pin.id}`}>
+                            <div className="rounded bg-black/30 px-2 py-1 min-w-0 overflow-hidden" data-testid={`raw-text-${card.pin.id}`}>
                               <span className="text-[10px] text-white/30 uppercase tracking-wider" style={{ fontFamily: "'JetBrains Mono', monospace" }}>AI Raw</span>
                               <p className="text-[11px] text-white/50 break-words whitespace-pre-wrap" style={{ fontFamily: "'JetBrains Mono', monospace" }}>
                                 {card.result.rawText ? card.result.rawText : <em className="text-white/30">unreadable</em>}
                               </p>
                             </div>
                               {!card.result.rawText || !card.result.readable ? (
-                                <Badge className="bg-zinc-800 text-zinc-300 border-zinc-700" data-testid={`ocr-unreadable-${card.pin.id}`}>
+                                <Badge className="whitespace-normal break-words text-left max-w-full bg-zinc-800 text-zinc-300 border-zinc-700" data-testid={`ocr-unreadable-${card.pin.id}`}>
                                   Text unreadable — review the crop
                                 </Badge>
                               ) : card.matchResult?.confidence === "none" || !card.matchResult ? (
-                                <Badge className="bg-amber-950/40 text-amber-200 border-amber-700/50" data-testid={`catalog-unmatched-${card.pin.id}`}>
+                                <Badge className="whitespace-normal break-words text-left max-w-full bg-amber-950/40 text-amber-200 border-amber-700/50" data-testid={`catalog-unmatched-${card.pin.id}`}>
                                   No existing catalog match — review raw text
                                 </Badge>
                               ) : card.matchResult.confidence === "medium" ? (
-                                <Badge className="bg-amber-950/40 text-amber-200 border-amber-700/50" data-testid={`catalog-ambiguous-${card.pin.id}`}>
+                                <Badge className="whitespace-normal break-words text-left max-w-full bg-amber-950/40 text-amber-200 border-amber-700/50" data-testid={`catalog-ambiguous-${card.pin.id}`}>
                                   Possible catalog match — review before applying
                                 </Badge>
                               ) : null}
@@ -2224,7 +2255,7 @@ export default function LabelScannerTab({
                             )}
                             {isIncompleteCard(card) && (
                               <Badge
-                                className="py-1 px-2 text-[11px] bg-amber-900/40 text-amber-300 border-amber-700/50 w-full justify-center"
+                                className="py-1 px-2 text-[11px] whitespace-normal break-words text-center bg-amber-900/40 text-amber-300 border-amber-700/50 w-full justify-center"
                                 data-testid={`badge-incomplete-${card.pin.id}`}
                               >
                                 Incomplete — fill in wire type, gauge, color
@@ -2243,14 +2274,14 @@ export default function LabelScannerTab({
                           </div>
                         )}
                         {!card.result && phase === "results" && (
-                          <div className="space-y-2 pt-1 border-t border-[hsl(215_30%_50%/0.15)]">
-                            <div className="flex items-center gap-2 flex-wrap">
+                          <div className="space-y-2 pt-1 border-t border-[hsl(215_30%_50%/0.15)] min-w-0">
+                            <div className="flex items-center gap-2 flex-wrap min-w-0">
                               {(() => {
                                 const isRetrying = retryingPhotoIds.has(card.pin.photoId);
                                 return (
                                   <>
                                     <Badge
-                                      className={`py-1 px-2 text-wrap text-[11px] ${
+                                      className={`py-1 px-2 whitespace-normal break-words text-left max-w-full text-[11px] ${
                                         isRetrying
                                           ? "bg-blue-900/40 text-blue-300 border-blue-700/50"
                                           : card.notAnalyzedReason === "failed" || card.notAnalyzedReason === "save-failed"
@@ -2349,9 +2380,11 @@ export default function LabelScannerTab({
           })}
         </>
       ) : (
-        <div className={`grid gap-3 ${
+        <div className={`grid gap-3 min-w-0 ${
           batchMode && phase === "preview"
             ? "grid-cols-2 sm:grid-cols-3 lg:grid-cols-5"
+            : onClose && !batchMode
+            ? "grid-cols-1"
             : "grid-cols-1 sm:grid-cols-2"
         }`}>
         {displayCards.map((card, cardIdx) => {
@@ -2374,10 +2407,10 @@ export default function LabelScannerTab({
             <Fragment key={card.pin.id}>
               {isFirstInPhotoGroup && (
                 <div
-                  className="col-span-full flex items-center gap-2 px-3 py-2 border rounded-lg bg-[hsl(25_15%_13%)] border-[hsl(215_30%_50%/0.25)]"
+                  className="col-span-full flex items-center flex-wrap gap-2 px-3 py-2 border rounded-lg bg-[hsl(25_15%_13%)] border-[hsl(215_30%_50%/0.25)] min-w-0"
                   data-testid={`batch-photo-header-${card.pin.photoId}`}
                 >
-                  <span className="text-xs font-semibold text-white/70">
+                  <span className="text-xs font-semibold text-white/70 break-words min-w-0">
                     {pinPhotoObj?.aisle ? `Aisle ${pinPhotoObj.aisle}` : `Photo ${photos.findIndex(p => p.id === card.pin.photoId) + 1}`}
                     {pinPhotoObj?.section ? ` / Section ${pinPhotoObj.section}` : ""}
                   </span>
@@ -2404,15 +2437,15 @@ export default function LabelScannerTab({
                 </div>
               )}
             <div
-              className={`rounded-lg border ${isBatch ? "p-2 space-y-1" : "p-3 space-y-2"} transition-colors ${
+              className={`min-w-0 overflow-hidden rounded-lg border ${isBatch ? "p-2 space-y-1" : "p-3 space-y-2"} transition-colors ${
                 card.included
                   ? "bg-[hsl(25_12%_16%)] border-[hsl(215_30%_50%/0.3)]"
                   : "bg-[hsl(25_8%_14%)] border-[hsl(18_20%_25%/0.2)]"
               }`}
               data-testid={`card-pin-${card.pin.id}`}
             >
-              <div className="flex items-center justify-between">
-                <div className="flex items-center gap-1.5 flex-wrap">
+              <div className="flex items-center justify-between min-w-0">
+                <div className="flex items-center gap-1.5 flex-wrap min-w-0">
                   <Checkbox
                     checked={card.included}
                     onCheckedChange={(v) => setCardIncluded(card.pin.id, !!v)}
@@ -2525,13 +2558,13 @@ export default function LabelScannerTab({
               )}
 
               {card.result && phase === "results" && (
-                <div className="space-y-2 pt-1 border-t border-[hsl(215_30%_50%/0.15)]">
+                <div className="space-y-2 pt-1 border-t border-[hsl(215_30%_50%/0.15)] min-w-0">
                   {card.result.stale && (
-                    <div className="rounded border border-amber-500/40 bg-amber-950/30 px-2 py-1 text-[11px] text-amber-200" role="alert" data-testid={`stale-ocr-${card.pin.id}`}>
+                    <div className="rounded border border-amber-500/40 bg-amber-950/30 px-2 py-1 text-[11px] text-amber-200 break-words" role="alert" data-testid={`stale-ocr-${card.pin.id}`}>
                       Sticker box changed. This OCR is stale; correct the box and scan again before applying suggestions.
                     </div>
                   )}
-                  <div className="rounded bg-black/30 px-2 py-1" data-testid={`raw-text-${card.pin.id}`}>
+                  <div className="rounded bg-black/30 px-2 py-1 min-w-0 overflow-hidden" data-testid={`raw-text-${card.pin.id}`}>
                     <span className="text-[10px] text-white/30 uppercase tracking-wider" style={{ fontFamily: "'JetBrains Mono', monospace" }}>AI Raw</span>
                     <p
                       className="text-[11px] text-white/50 break-words whitespace-pre-wrap"
@@ -2541,15 +2574,15 @@ export default function LabelScannerTab({
                     </p>
                   </div>
                   {!card.result.rawText || !card.result.readable ? (
-                    <Badge className="bg-zinc-800 text-zinc-300 border-zinc-700" data-testid={`ocr-unreadable-${card.pin.id}`}>
+                    <Badge className="whitespace-normal break-words text-left max-w-full bg-zinc-800 text-zinc-300 border-zinc-700" data-testid={`ocr-unreadable-${card.pin.id}`}>
                       Text unreadable — review the crop
                     </Badge>
                   ) : card.matchResult?.confidence === "none" || !card.matchResult ? (
-                    <Badge className="bg-amber-950/40 text-amber-200 border-amber-700/50" data-testid={`catalog-unmatched-${card.pin.id}`}>
+                    <Badge className="whitespace-normal break-words text-left max-w-full bg-amber-950/40 text-amber-200 border-amber-700/50" data-testid={`catalog-unmatched-${card.pin.id}`}>
                       No existing catalog match — review raw text
                     </Badge>
                   ) : card.matchResult.confidence === "medium" ? (
-                    <Badge className="bg-amber-950/40 text-amber-200 border-amber-700/50" data-testid={`catalog-ambiguous-${card.pin.id}`}>
+                    <Badge className="whitespace-normal break-words text-left max-w-full bg-amber-950/40 text-amber-200 border-amber-700/50" data-testid={`catalog-ambiguous-${card.pin.id}`}>
                       Possible catalog match — review before applying
                     </Badge>
                   ) : null}
@@ -2586,7 +2619,7 @@ export default function LabelScannerTab({
 
                   {isIncompleteCard(card) && (
                     <Badge
-                      className="py-1 px-2 text-[11px] bg-amber-900/40 text-amber-300 border-amber-700/50 w-full justify-center"
+                      className="py-1 px-2 text-[11px] whitespace-normal break-words text-center bg-amber-900/40 text-amber-300 border-amber-700/50 w-full justify-center"
                       data-testid={`badge-incomplete-${card.pin.id}`}
                     >
                       Incomplete — fill in wire type, gauge, color
@@ -2607,14 +2640,14 @@ export default function LabelScannerTab({
               )}
 
               {!card.result && phase === "results" && (
-                <div className="space-y-2 pt-1 border-t border-[hsl(215_30%_50%/0.15)]">
-                  <div className="flex items-center gap-2 flex-wrap">
+                <div className="space-y-2 pt-1 border-t border-[hsl(215_30%_50%/0.15)] min-w-0">
+                  <div className="flex items-center gap-2 flex-wrap min-w-0">
                     {(() => {
                       const isRetrying = retryingPhotoIds.has(card.pin.photoId);
                       return (
                         <>
                           <Badge
-                            className={`py-1 px-2 text-wrap text-[11px] ${
+                            className={`py-1 px-2 whitespace-normal break-words text-left max-w-full text-[11px] ${
                               isRetrying
                                 ? "bg-blue-900/40 text-blue-300 border-blue-700/50"
                                 : card.notAnalyzedReason === "failed" || card.notAnalyzedReason === "save-failed"

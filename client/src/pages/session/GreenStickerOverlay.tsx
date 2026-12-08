@@ -5,7 +5,7 @@ import {
   type StickerRect,
 } from "@shared/greenStickerGeometry";
 import { screenToSvgPoint } from "@/lib/screenToSvgPoint";
-import { AlertTriangle, Crosshair, X } from "lucide-react";
+import { X } from "lucide-react";
 
 interface GreenStickerOverlayProps {
   geometry: GreenStickerGeometry;
@@ -186,15 +186,6 @@ export default function GreenStickerOverlay({
     { handle: "sw", x: sticker.left, y: sticker.top + sticker.height, cursor: "nesw-resize" },
     { handle: "se", x: sticker.left + sticker.width, y: sticker.top + sticker.height, cursor: "nwse-resize" },
   ];
-  const edgeNames = [
-    geometry.clippedEdges.top && "top",
-    geometry.clippedEdges.right && "right",
-    geometry.clippedEdges.bottom && "bottom",
-    geometry.clippedEdges.left && "left",
-  ].filter(Boolean);
-  const scaleLabel = geometry.scalePixelsPerInch > 0
-    ? `${(geometry.scalePixelsPerInch * 30).toFixed(0)} px ≈ 30 in`
-    : "Scale unavailable";
 
   return (
     <div
@@ -235,49 +226,21 @@ export default function GreenStickerOverlay({
           vectorEffect="non-scaling-stroke"
           pointerEvents="none"
         />
-        <text
-          x={Math.max(12, geometry.reading.left + 12)}
-          y={Math.max(28, geometry.reading.top + 34)}
-          fill="#ffe7b4"
-          fontSize={Math.max(20, sourceWidth * 0.018)}
-          fontFamily="ui-monospace, monospace"
-          paintOrder="stroke"
-          stroke="#493b26"
-          strokeWidth={Math.max(4, sourceWidth * 0.004)}
-          strokeLinejoin="round"
-          pointerEvents="none"
-        >
-          APPROX. 30 × 30 IN READING AREA
-        </text>
 
-        <rect
-          x={sticker.left}
-          y={sticker.top}
-          width={sticker.width}
-          height={sticker.height}
-          fill="rgba(88, 196, 126, 0.18)"
-          stroke="#72e49a"
-          strokeWidth={Math.max(4, sourceWidth * 0.003)}
-          vectorEffect="non-scaling-stroke"
-          className={editing ? "pointer-events-auto cursor-move" : "pointer-events-none"}
-          onPointerDown={startMove}
-        />
-        <text
-          x={sticker.left + sticker.width / 2}
-          y={sticker.top + sticker.height / 2}
-          textAnchor="middle"
-          dominantBaseline="middle"
-          fill="#e4ffe9"
-          fontSize={Math.max(18, sourceWidth * 0.014)}
-          fontFamily="ui-monospace, monospace"
-          paintOrder="stroke"
-          stroke="#153c27"
-          strokeWidth={Math.max(5, sourceWidth * 0.004)}
-          strokeLinejoin="round"
-          pointerEvents="none"
-        >
-          3 × 5 IN STICKER
-        </text>
+        {editing && (
+          <rect
+            x={sticker.left}
+            y={sticker.top}
+            width={sticker.width}
+            height={sticker.height}
+            fill="rgba(88, 196, 126, 0.18)"
+            stroke="#72e49a"
+            strokeWidth={Math.max(4, sourceWidth * 0.003)}
+            vectorEffect="non-scaling-stroke"
+            className="pointer-events-auto cursor-move"
+            onPointerDown={startMove}
+          />
+        )}
 
         {editing && corners.map(({ handle, x, y, cursor }) => (
           <g key={handle} className="pointer-events-auto" onPointerDown={(event) => startResize(event, handle)}>
@@ -287,31 +250,6 @@ export default function GreenStickerOverlay({
           </g>
         ))}
       </svg>
-
-      <div className="pointer-events-none absolute left-3 top-3 flex max-w-[min(25rem,calc(100%-5.5rem))] flex-col gap-2 sm:left-4 sm:top-4">
-        <div className={`flex items-center gap-2 rounded-md border px-3 py-2 text-xs font-semibold shadow-lg backdrop-blur-md ${
-          geometry.calibrationConfidence === "uncertain"
-            ? "border-amber-300/60 bg-[#332719]/90 text-amber-100"
-            : "border-emerald-200/50 bg-[#172c22]/90 text-emerald-50"
-        }`}>
-          {geometry.calibrationConfidence === "uncertain"
-            ? <AlertTriangle className="h-4 w-4 shrink-0" aria-hidden="true" />
-            : <Crosshair className="h-4 w-4 shrink-0" aria-hidden="true" />}
-          <span>{geometry.calibrationConfidence === "uncertain" ? "Calibration uncertain" : "Approximate scale"}</span>
-          <span className="font-mono font-medium opacity-80">{scaleLabel}</span>
-        </div>
-        <div className="rounded-md border border-[#f1d7a6]/35 bg-[#2d291f]/85 px-3 py-2 text-[11px] leading-relaxed text-[#f8e9ca] shadow-lg backdrop-blur-md">
-          Sticker size estimates scale only. Perspective and depth can change the real reading area.
-          {edgeNames.length > 0 && (
-            <span className="ml-1 font-semibold text-amber-200">Reading area clipped: {edgeNames.join(", ")} edge{edgeNames.length > 1 ? "s" : ""}.</span>
-          )}
-        </div>
-        {editing && (
-          <div className="rounded bg-[#15251c]/85 px-2.5 py-1.5 text-[10px] font-medium tracking-wide text-emerald-50/85">
-            Drag sticker to move · drag a corner to resize · drag elsewhere to redraw bounds
-          </div>
-        )}
-      </div>
 
       {editing && (
         <button

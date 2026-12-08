@@ -204,6 +204,20 @@ test.describe("calibrated green sticker scanning", () => {
 
     await page.getByTestId("button-scan-panel-toggle").click();
     await expect(page.getByTestId("scan-panel-desktop")).toHaveCount(0);
+    const regionInViewMode = page.getByTestId(`green-sticker-region-${savedPin.stickerGeometry.regionId}`);
+    await expect(regionInViewMode).toBeVisible();
+    // Normal viewing mode keeps the dashed reading-area box but omits reading-area text,
+    // top-left corner overlay sections, and the per-pin green sticker panel/label.
+    await expect(regionInViewMode.locator('svg rect[stroke-dasharray]')).toHaveCount(1);
+    await expect(regionInViewMode.locator('svg rect[fill="rgba(88, 196, 126, 0.18)"]')).toHaveCount(0);
+    await expect(regionInViewMode.locator("svg text")).toHaveCount(0);
+    await expect(regionInViewMode).not.toContainText("APPROX. 30 × 30 IN READING AREA");
+    await expect(regionInViewMode).not.toContainText("3 × 5 IN STICKER");
+    await expect(regionInViewMode).not.toContainText("Approximate scale");
+    await expect(regionInViewMode).not.toContainText("Calibration uncertain");
+    await expect(regionInViewMode).not.toContainText("Sticker size estimates scale only");
+    await expect(regionInViewMode).not.toContainText("Drag sticker to move");
+
     await page.getByTestId("button-rotate-cw").click();
     await page.getByTestId("button-zoom-in").click();
     const alignment = await page.evaluate((regionId) => {
@@ -218,6 +232,11 @@ test.describe("calibrated green sticker scanning", () => {
     expect(alignment.transform).not.toBe("none");
 
     await page.getByTestId("button-edit-green-sticker-boxes").click();
+    await expect(regionInViewMode).not.toContainText("APPROX. 30 × 30 IN READING AREA");
+    await expect(regionInViewMode).not.toContainText("3 × 5 IN STICKER");
+    await expect(regionInViewMode).not.toContainText("Approximate scale");
+    await expect(regionInViewMode).not.toContainText("Drag sticker to move");
+    await expect(regionInViewMode.locator("svg g.pointer-events-auto")).toHaveCount(4);
     const stickerRect = page
       .getByTestId(`green-sticker-region-${savedPin.stickerGeometry.regionId}`)
       .locator("svg rect.cursor-move");

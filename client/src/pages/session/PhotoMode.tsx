@@ -3183,18 +3183,20 @@ export default function PhotoMode({ sessionId, photos, navigateToPhotoId, naviga
                 </button>
               )}
               {scanPanelOpen && (
-                <div className={`hidden sm:flex flex-col gap-0 absolute top-0 right-0 ${scanBatchMode ? "w-full" : "w-1/2"} h-full z-[25] overflow-y-auto bg-[hsl(25_8%_13%)] border-l border-[hsl(280_50%_30%/0.4)] p-4`} data-testid="scan-panel-desktop">
+                <div className={`hidden sm:flex flex-col gap-0 absolute top-0 right-0 ${scanBatchMode ? "w-full" : "w-1/2"} h-full z-[25] overflow-y-auto overflow-x-hidden bg-[hsl(25_8%_13%)] border-l border-[hsl(280_50%_30%/0.4)] p-4`} data-testid="scan-panel-desktop">
                   {!scanBatchMode && (
-                    <div className="flex items-center justify-between mb-3">
-                      <div className="flex items-center gap-2">
-                        <ScanLine className="h-4 w-4 text-[hsl(280_60%_55%)]" />
-                        <span className="text-sm font-semibold text-[hsl(280_60%_70%)]">Scan Panel</span>
+                    <div className="flex items-center justify-between gap-2 mb-3 min-w-0">
+                      <div className="flex items-center gap-2 min-w-0">
+                        <ScanLine className="h-4 w-4 shrink-0 text-[hsl(280_60%_55%)]" />
+                        <span className="text-sm font-semibold text-[hsl(280_60%_70%)] truncate">Scan Panel</span>
                       </div>
                       <Button
                         variant="ghost"
                         size="icon"
-                        className="h-6 w-6 text-muted-foreground hover:text-foreground"
+                        className="h-7 w-7 shrink-0 text-white/85 hover:text-white hover:bg-white/15"
                         onClick={toggleScanPanel}
+                        aria-label="Close Scan Panel"
+                        title="Close Scan Panel"
                         data-testid="button-scan-panel-close-desktop"
                       >
                         <PanelCloseX className="h-4 w-4" />
