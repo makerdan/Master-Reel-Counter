@@ -375,4 +375,171 @@ test.describe("mobile Flagged parent-photo cache @mobile-image-orientation", () 
       await context.close();
     }
   });
+
+  test("reloads flagged parent photo and pin marker from cached bytes after taking a detail photo", async ({
+    page,
+    request,
+    cleanupIds,
+  }) => {
+    const fixture = await makeFlaggedParent(request, cleanupIds, `Flagged Detail Return ${Date.now()}`);
+    const imageBody = await parentPhotoBytes();
+    let parentCacheFetches = 0;
+    page.on("request", browserRequest => {
+      if (
+        new URL(browserRequest.url()).pathname === fixture.photoUrl &&
+        browserRequest.resourceType() === "fetch"
+      ) {
+        parentCacheFetches++;
+      }
+    });
+    await page.route(`**${fixture.photoUrl}`, async route => {
+      await route.fulfill({
+        status: 200,
+        contentType: "image/png",
+        body: imageBody,
+        headers: { "Cache-Control": "no-store" },
+      });
+    });
+
+    await enterFlaggedTab(page, fixture.sessionId);
+    const parent = page.getByTestId(`flagged-parent-photo-${fixture.pinId}`);
+    const image = parent.locator("img");
+    const marker = parent.getByTestId(`flagged-parent-photo-${fixture.pinId}-pin-marker`);
+    await expect(image).toHaveAttribute("src", /^blob:/);
+    await expect(marker).toBeVisible();
+    await expect.poll(() => image.evaluate(el => (el as HTMLImageElement).naturalWidth)).toBeGreaterThan(0);
+    await expect.poll(() => parentCacheFetches).toBe(1);
+
+    const storedShape = await page.evaluate(() => new Promise<{ hasArrayBuffer: boolean; hasLegacyBlob: boolean; mimeType: string | null }>((resolve, reject) => {
+      const open = indexedDB.open("reel-counter-flagged-photos", 1);
+      open.onsuccess = () => {
+        const database = open.result;
+        const transaction = database.transaction("parent-photos", "readonly");
+        const getAll = transaction.objectStore("parent-photos").getAll();
+        getAll.onsuccess = () => {
+          const records = getAll.result as Array<Record<string, unknown>>;
+          const record = records[0];
+          resolve({
+            hasArrayBuffer: record?.bytes instanceof ArrayBuffer && (record.bytes as ArrayBuffer).byteLength > 0,
+            hasLegacyBlob: record?.blob instanceof Blob,
+            mimeType: typeof record?.mimeType === "string" ? record.mimeType : null,
+          });
+        };
+        getAll.onerror = () => reject(getAll.error);
+        transaction.oncomplete = () => database.close();
+      };
+      open.onerror = () => reject(open.error);
+    }));
+    expect(storedShape).toEqual({
+      hasArrayBuffer: true,
+      hasLegacyBlob: false,
+      mimeType: "image/png",
+    });
+
+    await page.getByTestId(`button-edit-mobile-${fixture.pinId}`).click();
+    await page.getByTestId(`button-reshoot-mobile-${fixture.pinId}`).click();
+    await expect(page.getByTestId("text-detail-shot-banner")).toBeVisible();
+    await page.getByTestId("input-mobile-camera").setInputFiles({
+      name: "detail-shot.png",
+      mimeType: "image/png",
+      buffer: imageBody,
+    });
+    await expect(page.getByTestId("text-detail-review-banner")).toBeVisible();
+    await page.getByTestId("button-detail-save-all").click();
+
+    await expect(image).toHaveAttribute("src", /^blob:/);
+    await expect(marker).toBeVisible();
+    await expect.poll(() => image.evaluate(el => (el as HTMLImageElement).naturalWidth)).toBeGreaterThan(0);
+    const detailContainer = page.getByTestId(`detail-photos-mobile-${fixture.pinId}`);
+    await expect(detailContainer).toBeVisible();
+    await expect.poll(() => detailContainer.locator("img").first().evaluate(el => (el as HTMLImageElement).naturalWidth)).toBeGreaterThan(0);
+    expect(parentCacheFetches, "returning from detail capture should reuse IndexedDB bytes without re-fetching").toBe(1);
+  });
+
+  test("evicts a corrupt cached record and falls back to the direct photo URL when blob decoding fails", async ({
+    page,
+    request,
+    cleanupIds,
+  }) => {
+    const fixture = await makeFlaggedParent(request, cleanupIds, `Flagged Corrupt Cache ${Date.now()}`);
+    const authResponse = await request.get("/api/auth/user");
+    expect(authResponse.ok(), await authResponse.text()).toBe(true);
+    const { id: identityId } = await authResponse.json() as { id: string };
+    await installParentPhotoRoute(page, await parentPhotoBytes());
+
+    await page.goto("/");
+    await page.evaluate(async ({ dbName, userId, photoPath }) => {
+      const canonicalUrl = new URL(photoPath, window.location.origin).href;
+      const cacheKey = `${encodeURIComponent(userId)}:${canonicalUrl}`;
+      const corruptBytes = new TextEncoder().encode("not-a-valid-image").buffer;
+      const database = await new Promise<IDBDatabase>((resolve, reject) => {
+        const open = indexedDB.open(dbName, 1);
+        open.onupgradeneeded = () => {
+          const db = open.result;
+          if (!db.objectStoreNames.contains("parent-photos")) {
+            db.createObjectStore("parent-photos", { keyPath: "cacheKey" });
+          }
+        };
+        open.onsuccess = () => resolve(open.result);
+        open.onerror = () => reject(open.error);
+      });
+      await new Promise<void>((resolve, reject) => {
+        const transaction = database.transaction("parent-photos", "readwrite");
+        const store = transaction.objectStore("parent-photos");
+        store.clear();
+        store.put({
+          cacheKey,
+          identityId: userId,
+          url: canonicalUrl,
+          bytes: corruptBytes,
+          mimeType: "image/png",
+          byteLength: corruptBytes.byteLength,
+          lastAccessedAt: Date.now(),
+        });
+        transaction.oncomplete = () => resolve();
+        transaction.onerror = () => reject(transaction.error);
+      });
+      database.close();
+    }, { dbName: CACHE_DB, userId: identityId, photoPath: fixture.photoUrl });
+    await expect.poll(() => cacheRecordCount(page)).toBe(1);
+
+    await enterFlaggedTab(page, fixture.sessionId);
+    const parent = page.getByTestId(`flagged-parent-photo-${fixture.pinId}`);
+    const image = parent.locator("img");
+    await expect(image).toHaveAttribute("src", fixture.photoUrl);
+    await expect(parent.getByTestId(`flagged-parent-photo-${fixture.pinId}-pin-marker`)).toBeVisible();
+    await expect.poll(() => image.evaluate(el => (el as HTMLImageElement).naturalWidth)).toBeGreaterThan(0);
+    await expect.poll(() => cacheRecordCount(page)).toBe(0);
+  });
+
+  test("falls back to the direct photo URL when indexedDB.open stalls past its timeout", async ({
+    page,
+    request,
+    cleanupIds,
+  }) => {
+    const fixture = await makeFlaggedParent(request, cleanupIds, `Flagged Stalled IDB ${Date.now()}`);
+    await page.addInitScript((databaseName) => {
+      const originalOpen = indexedDB.open.bind(indexedDB);
+      indexedDB.open = function (name: string, version?: number) {
+        if (name === databaseName) {
+          return {
+            onupgradeneeded: null,
+            onsuccess: null,
+            onerror: null,
+            onblocked: null,
+          } as unknown as IDBOpenDBRequest;
+        }
+        return version === undefined ? originalOpen(name) : originalOpen(name, version);
+      };
+    }, CACHE_DB);
+    const requests = await installParentPhotoRoute(page, await parentPhotoBytes());
+
+    await enterFlaggedTab(page, fixture.sessionId);
+    const parent = page.getByTestId(`flagged-parent-photo-${fixture.pinId}`);
+    const image = parent.locator("img");
+    await expect(image).toHaveAttribute("src", fixture.photoUrl, { timeout: 10000 });
+    await expect(parent.getByTestId(`flagged-parent-photo-${fixture.pinId}-pin-marker`)).toBeVisible();
+    await expect.poll(() => image.evaluate(el => (el as HTMLImageElement).naturalWidth)).toBeGreaterThan(0);
+    expect(requests.length).toBeGreaterThan(0);
+  });
 });

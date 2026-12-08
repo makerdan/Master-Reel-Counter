@@ -13,7 +13,7 @@ import { useAuth } from "@/hooks/use-auth";
 import type { Entry, Pin, Photo, ReviewResponse } from "@shared/schema";
 import { detectDuplicatePins, detectSameReelDuplicates, loadScannerResults, type DuplicateGroup, type DuplicatePinInfo } from "@/lib/duplicateDetector";
 import { disregardedDupsKey } from "@/lib/storageKeys";
-import { loadFlaggedParentPhoto } from "@/lib/flaggedPhotoCache";
+import { evictFlaggedParentPhoto, loadFlaggedParentPhoto } from "@/lib/flaggedPhotoCache";
 import { lookupCatalog, type ParsedCatalogEntry } from "@/lib/wireReference";
 import { toDisplayUnit, toBaseFeet, unitLabel } from "@/lib/unit-conversion";
 import type { UnitType } from "@/lib/unit-conversion";
@@ -72,7 +72,7 @@ interface FlaggedReelsProps {
 }
 
 function photoUrl(key: string): string {
-  return key.startsWith("/uploads/") ? key : `/uploads/${key}`;
+  return key.startsWith("/uploads/") || key.startsWith("/objects/") ? key : `/uploads/${key}`;
 }
 
 
@@ -109,9 +109,9 @@ function PinLocationPhoto({
     identityId?: string | null;
     src: string;
   } | null>(null);
+  const activeObjectUrlRef = useRef<string | null>(null);
   useEffect(() => {
     let active = true;
-    let objectUrl: string | null = null;
     setLoaded(false);
     if (cacheIdentityId) {
       setResolvedPhoto({ photoUrl, identityId: cacheIdentityId, src: "" });
@@ -126,21 +126,37 @@ function PinLocationPhoto({
         setResolvedPhoto({ photoUrl, identityId: cacheIdentityId, src: photoUrl });
         return;
       }
-      objectUrl = URL.createObjectURL(blob);
+      const nextObjectUrl = URL.createObjectURL(blob);
+      activeObjectUrlRef.current = nextObjectUrl;
       setLoaded(false);
-      setResolvedPhoto({ photoUrl, identityId: cacheIdentityId, src: objectUrl });
+      setResolvedPhoto({ photoUrl, identityId: cacheIdentityId, src: nextObjectUrl });
     }).catch(() => {
       if (active) setResolvedPhoto({ photoUrl, identityId: cacheIdentityId, src: photoUrl });
     });
     return () => {
       active = false;
-      if (objectUrl) URL.revokeObjectURL(objectUrl);
+      if (activeObjectUrlRef.current) {
+        URL.revokeObjectURL(activeObjectUrlRef.current);
+        activeObjectUrlRef.current = null;
+      }
     };
   }, [photoUrl, cacheIdentityId]);
   const imageSrc = resolvedPhoto?.photoUrl === photoUrl &&
       resolvedPhoto.identityId === cacheIdentityId
     ? resolvedPhoto.src || null
     : cacheIdentityId ? null : photoUrl;
+  const handleImageError = useCallback(() => {
+    if (!imageSrc || !imageSrc.startsWith("blob:")) {
+      return;
+    }
+    if (activeObjectUrlRef.current === imageSrc) {
+      activeObjectUrlRef.current = null;
+    }
+    URL.revokeObjectURL(imageSrc);
+    void evictFlaggedParentPhoto(cacheIdentityId, photoUrl);
+    setLoaded(false);
+    setResolvedPhoto({ photoUrl, identityId: cacheIdentityId, src: photoUrl });
+  }, [cacheIdentityId, imageSrc, photoUrl]);
   const isInteractive = !!onClick;
   return (
     <div
@@ -162,6 +178,7 @@ function PinLocationPhoto({
           className={imgClass ?? "w-full h-full object-cover"}
           loading={loading ?? "eager"}
           onLoad={() => setLoaded(true)}
+          onError={handleImageError}
         />
       )}
       {loaded && (
