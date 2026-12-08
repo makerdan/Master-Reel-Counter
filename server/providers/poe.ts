@@ -167,13 +167,119 @@ export function selectPoeModel(
   return match;
 }
 
-export function validateVisionLabels(content: string, expectedCount: number): string[] {
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(content);
-  } catch {
+const MAX_JSON_OBJECT_SCAN_FAILURES = 64;
+
+function isPlainJsonObject(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
+function findMatchingBraceEnd(text: string, startIndex: number): number {
+  let depth = 0;
+  let inString = false;
+  let escaped = false;
+  for (let i = startIndex; i < text.length; i++) {
+    const ch = text[i];
+    if (inString) {
+      if (escaped) {
+        escaped = false;
+      } else if (ch === "\\") {
+        escaped = true;
+      } else if (ch === "\"") {
+        inString = false;
+      }
+      continue;
+    }
+    if (ch === "\"") {
+      inString = true;
+    } else if (ch === "{") {
+      depth++;
+    } else if (ch === "}") {
+      depth--;
+      if (depth === 0) return i;
+    }
+  }
+  return -1;
+}
+
+function extractBalancedJsonObjects(text: string): unknown[] {
+  const candidates: unknown[] = [];
+  let failedStarts = 0;
+  let index = 0;
+  while (index < text.length) {
+    const start = text.indexOf("{", index);
+    if (start === -1) break;
+    const end = findMatchingBraceEnd(text, start);
+    if (end !== -1) {
+      try {
+        const parsed: unknown = JSON.parse(text.slice(start, end + 1));
+        if (isPlainJsonObject(parsed)) {
+          candidates.push(parsed);
+          if (candidates.length > 1) return candidates;
+          index = end + 1;
+          continue;
+        }
+      } catch {
+        // Not valid JSON; advance past this opening brace below.
+      }
+    }
+    failedStarts++;
+    if (failedStarts >= MAX_JSON_OBJECT_SCAN_FAILURES) break;
+    index = start + 1;
+  }
+  return candidates;
+}
+
+function extractVisionLabelsPayload(content: string): unknown {
+  const trimmed = content.trim();
+  if (!trimmed) {
     throw new PoeProviderError("validation", "Poe returned invalid structured output.", 502);
   }
+  try {
+    return JSON.parse(trimmed);
+  } catch {
+    // Fall through to markdown-fence and prose-wrapped JSON extraction.
+  }
+
+  const fencePattern = /```(?:[a-zA-Z0-9_-]+)?[ \t]*(?:\r?\n)?([\s\S]*?)```/g;
+  const fencedCandidates: unknown[] = [];
+  let outsideFences = "";
+  let lastIndex = 0;
+  for (const match of trimmed.matchAll(fencePattern)) {
+    const matchIndex = match.index ?? 0;
+    outsideFences += `${trimmed.slice(lastIndex, matchIndex)}\n`;
+    lastIndex = matchIndex + match[0].length;
+    const block = match[1]?.trim() ?? "";
+    if (!block) continue;
+    try {
+      const parsed: unknown = JSON.parse(block);
+      if (isPlainJsonObject(parsed)) {
+        fencedCandidates.push(parsed);
+      }
+    } catch {
+      // Ignore non-JSON fenced blocks; balanced-object scan below handles remaining text.
+    }
+  }
+  outsideFences += trimmed.slice(lastIndex);
+
+  if (fencedCandidates.length > 1) {
+    throw new PoeProviderError("validation", "Poe returned invalid structured output.", 502);
+  }
+  if (fencedCandidates.length === 1) {
+    if (extractBalancedJsonObjects(outsideFences).length > 0) {
+      throw new PoeProviderError("validation", "Poe returned invalid structured output.", 502);
+    }
+    return fencedCandidates[0];
+  }
+
+  const candidates = extractBalancedJsonObjects(trimmed);
+  if (candidates.length === 1) {
+    return candidates[0];
+  }
+  throw new PoeProviderError("validation", "Poe returned invalid structured output.", 502);
+}
+
+export function validateVisionLabels(content: string, expectedCount: number): string[] {
+  const parsed = extractVisionLabelsPayload(content);
   // Enforce the existing exact-count contract before allocating per-label
   // validation issues. Do not rely on Zod's internal early-abort parse option.
   const labels = parsed && typeof parsed === "object"
@@ -615,11 +721,15 @@ class PoeProviderImpl implements PoeProvider {
           if (authorized.endpoint !== `${POE_ENDPOINT}/chat/completions`) {
             throw new PoeProviderError("capability", "The configured Poe endpoint is not approved.", 503);
           }
-          return this.getClient().chat.completions.create({
+          const requestBody: OpenAI.Chat.Completions.ChatCompletionCreateParamsNonStreaming & {
+            extra_body: { web_search: false };
+          } = {
             model: authorized.id,
             messages: args.messages as never,
             max_tokens: args.maxTokens,
-          }, { signal, maxRetries: 0 });
+            extra_body: { web_search: false },
+          };
+          return this.getClient().chat.completions.create(requestBody, { signal, maxRetries: 0 });
         },
         args.signal,
         "scanTimeoutMs" in model.limits ? model.limits.scanTimeoutMs : REQUEST_TIMEOUT_MS,

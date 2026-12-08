@@ -166,6 +166,8 @@ describe("Poe static model registry", () => {
     assert.ok(requests.every(({ auth }) => auth === "Bearer fake-poe-key"));
     assert.equal(requests[0].body.model, "Claude-Sonnet-4.5");
     assert.equal(requests[1].body.model, "Claude-Sonnet-4.5");
+    assert.equal("extra_body" in requests[0].body, false);
+    assert.deepEqual(requests[1].body.extra_body, { web_search: false });
     assert.equal("response_format" in requests[1].body, false);
     assert.equal(usageEvents.length, 2);
     assert.ok(usageEvents.every((event) => event.provider === "poe" && event.status === "success"));
@@ -299,12 +301,95 @@ describe("Poe response and error contracts", () => {
     assert.deepEqual(validateVisionLabels('{"labels":["A",""]}', 2), ["A", ""]);
     assert.throws(
       () => validateVisionLabels('{"labels":["A"]}', 2),
-      (error: unknown) => error instanceof PoeProviderError && error.code === "validation",
+      (error: unknown) => error instanceof PoeProviderError && error.code === "validation" && error.statusCode === 502,
     );
     assert.throws(
       () => validateVisionLabels('{"labels":[{"raw":"A"}]}', 1),
-      (error: unknown) => error instanceof PoeProviderError && error.code === "validation",
+      (error: unknown) => error instanceof PoeProviderError && error.code === "validation" && error.statusCode === 502,
     );
+  });
+
+  test("extracts valid vision labels from markdown fences and prose-wrapped single JSON objects", () => {
+    assert.deepEqual(
+      validateVisionLabels('```json\n{"labels":["12/2 NM-B",""]}\n```', 2),
+      ["12/2 NM-B", ""],
+    );
+    assert.deepEqual(
+      validateVisionLabels('```\n{"labels":["A"]}\n```', 1),
+      ["A"],
+    );
+    assert.deepEqual(
+      validateVisionLabels(
+        'Here are the labels from the wire reel images:\n```json\n{\n  "labels": ["14/2 UF-B", null]\n}\n```\n\nLearn more:\n- [Wire types](https://example.com)',
+        2,
+      ),
+      ["14/2 UF-B", ""],
+    );
+    assert.deepEqual(
+      validateVisionLabels(
+        'Looking at the image, the label reads {"labels":["12/2 {NM-B} \\"250FT\\""]}.\nLearn more: https://example.com',
+        1,
+      ),
+      ['12/2 {NM-B} "250FT"'],
+    );
+  });
+
+  test("fails closed with 502 validation error on malformed, ambiguous, or schema-invalid vision outputs", () => {
+    const invalidInputs: Array<[string, number]> = [
+      ["", 1],
+      ["No readable label was found in the image.", 1],
+      ['{"labels":["A"', 1],
+      ['["A"]', 1],
+      ['{"labels":["A"]} {"labels":["B"]}', 1],
+      ['```json\n{"labels":["A"]}\n```\n```json\n{"labels":["B"]}\n```', 1],
+      ['{"labels":["A"]}\n```json\n{"labels":["B"]}\n```', 1],
+      ['Metadata: {"count":1} Result: {"labels":["A"]}', 1],
+      ['{"labels":["A"],"extra":true}', 1],
+      ['```json\n{"labels":["A"],"extra":true}\n```', 1],
+      ['```json\n{"labels":[123]}\n```', 1],
+      ['```json\n{"labels":["A"]}\n```', 2],
+    ];
+    for (const [payload, expectedCount] of invalidInputs) {
+      assert.throws(
+        () => validateVisionLabels(payload, expectedCount),
+        (error: unknown) => error instanceof PoeProviderError && error.code === "validation" && error.statusCode === 502,
+        `expected 502 validation error for: ${payload}`,
+      );
+    }
+  });
+
+  test("completeVision accepts fenced JSON with citations and sends web_search: false", async () => {
+    process.env.POE_API_KEY_001 = "fake-poe-key";
+    let sentBody: Record<string, unknown> | undefined;
+    globalThis.fetch = async (_input, init) => {
+      sentBody = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
+      return Response.json({
+        choices: [{
+          message: {
+            role: "assistant",
+            content: 'Here are the labels:\n```json\n{"labels":["REEL-42"]}\n```\nLearn more: https://example.com',
+          },
+          finish_reason: "stop",
+        }],
+        usage: { prompt_tokens: 10, completion_tokens: 8 },
+      });
+    };
+    const provider = createPoeProvider({ recordUsage: async () => {} });
+    const vision = await provider.completeVision({
+      messages: [{
+        role: "user",
+        content: [
+          { type: "text", text: "Read one label." },
+          { type: "image_url", image_url: { url: "data:image/jpeg;base64,/9j/AA==", detail: "high" } },
+        ],
+      }],
+      expectedLabels: 1,
+      useCase: "label-scan",
+      maxTokens: 64,
+      userId: null,
+    });
+    assert.deepEqual(vision.labels, ["REEL-42"]);
+    assert.deepEqual(sentBody?.extra_body, { web_search: false });
   });
 
   test("marks only confirmed eligible Poe responses as fallback candidates", () => {

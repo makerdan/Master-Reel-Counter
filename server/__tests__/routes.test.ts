@@ -5306,6 +5306,52 @@ describe("label scan object authorization — production HTTP and PostgreSQL", (
     assert.equal(imageReads.mock.callCount(), 3);
     await assertVictimUnchanged();
   });
+
+  test("both scan routes log only the bounded Poe error code on provider failure", async (t) => {
+    const image = await sharp({ create: {
+      width: 100, height: 100, channels: 3, background: "white",
+    } }).jpeg().toBuffer();
+    t.mock.method(objectStorageClient, "bucket", (() => ({
+      file: () => ({
+        exists: async () => [true],
+        createReadStream: () => Readable.from([image]),
+      }),
+    })) as any);
+    const provider = t.mock.method(getPoeProvider(), "completeVision", (async () => {
+      throw new PoeProviderError("validation", "private model text secret-payload", 502);
+    }) as any);
+    const loggedCalls: unknown[][] = [];
+    t.mock.method(console, "error", (...args: unknown[]) => {
+      loggedCalls.push(args);
+    });
+
+    const valid = { photoId: localPhoto.id, pinId: context.pinId, pinLabel: "own-label", x: 50, y: 50 };
+    const photoResponse = await request(`/api/photos/${localPhoto.id}/analyze-labels`, [valid]);
+    assert.equal(photoResponse.status, 502);
+    assert.deepEqual(await photoResponse.json(), {
+      message: "Label analysis is temporarily unavailable",
+      code: "validation",
+    });
+
+    const sessionResponse = await request(`/api/sessions/${localPhoto.sessionId}/analyze-labels`, [valid]);
+    assert.equal(sessionResponse.status, 502);
+    assert.deepEqual(await sessionResponse.json(), {
+      message: "Label analysis is temporarily unavailable",
+      code: "validation",
+    });
+
+    assert.equal(provider.mock.callCount(), 2);
+    const serializedLogs = JSON.stringify(loggedCalls);
+    assert.ok(
+      loggedCalls.some((args) => args[0] === "[analyze-labels] Poe provider error:" && args[1] === "validation"),
+      `expected [analyze-labels] error-code log, got: ${serializedLogs}`,
+    );
+    assert.ok(
+      loggedCalls.some((args) => args[0] === "[session-analyze-labels] Poe provider error:" && args[1] === "validation"),
+      `expected [session-analyze-labels] error-code log, got: ${serializedLogs}`,
+    );
+    assert.doesNotMatch(serializedLogs, /secret-payload|data:image|wire reel label/);
+  });
 });
 
 registerSessionAuthorizationTests(() => buildProductionPatchRouteContext(false, true));

@@ -20,8 +20,8 @@ locally without provider traffic.
 
 The Poe help-chat request uses `model`, bounded `messages`, `stream: true`, and
 `max_tokens: 512`. Scanner requests use `model`, the server-cropped
-image/text `messages`, and bounded `max_tokens`; they do not send
-`response_format`.
+image/text `messages`, bounded `max_tokens`, and
+`extra_body: { web_search: false }`; they do not send `response_format`.
 
 | Model | Enabled routes | Verified capabilities | Data sent |
 | --- | --- | --- | --- |
@@ -73,11 +73,15 @@ Label and session scans continue to use Poe only; there is no Replit vision
 fallback. Only authorized, server-cropped image data is sent. The selected
 model must have verified image-input support. Image count, decoded input bytes,
 prompt size, output tokens, total deadline, response bytes, and retry count are
-bounded. Poe's documented `response_format` is ignored, so scanner output is
-prompted as JSON and locally validated as a strict `labels` array with exactly
-one entry per image, preserving the existing pin ordering and authorization
-contracts. Scanner calls may make at most three attempts within a 15-second
-total deadline, retrying only confirmed rate-limit responses.
+bounded. Scanner requests pass `extra_body: { web_search: false }` to disable
+Poe's default web search so label scans avoid extra search latency and
+web-search narration. Poe's documented `response_format` is ignored, so scanner
+output is prompted as raw JSON, unwrapped if enclosed in markdown code fences
+or surrounding prose/citations around a single JSON object, and locally
+validated as a strict `labels` array with exactly one entry per image,
+preserving the existing pin ordering and authorization contracts. Scanner calls
+may make at most three attempts within a 15-second total deadline, retrying
+only confirmed rate-limit responses.
 
 ## Admin health and evidence
 

@@ -3355,7 +3355,7 @@ export async function registerRoutes(
                 content: [
                   {
                     type: "text",
-                    text: `Read the text on each of these ${crops.length} wire reel label images. Return a JSON object with a "labels" array in the same order. Use an empty string when a label is unreadable.`,
+                    text: `Read the text on each of these ${crops.length} wire reel label images. Respond with ONLY raw JSON matching {"labels":[...]} with exactly ${crops.length} strings in the same order. Do not include markdown code fences, prose, or extra text. Use an empty string when a label is unreadable.`,
                   },
                   ...imageMessages,
                 ],
@@ -3427,6 +3427,7 @@ export async function registerRoutes(
         return res.status(error.statusCode).json({ message: error.message });
       }
       if (error instanceof PoeProviderError) {
+        console.error("[analyze-labels] Poe provider error:", error.code);
         return res.status(error.statusCode).json({ message: "Label analysis is temporarily unavailable", code: error.code });
       }
       console.error("Error analyzing labels:", error instanceof Error ? error.message : "unknown error");
@@ -3491,7 +3492,7 @@ export async function registerRoutes(
               content: [
                 {
                   type: "text",
-                  text: `Read the text on each of these ${orderedCrops.length} wire reel label images. Return a JSON object with a "labels" array in the same order. Use an empty string when a label is unreadable.`,
+                  text: `Read the text on each of these ${orderedCrops.length} wire reel label images. Respond with ONLY raw JSON matching {"labels":[...]} with exactly ${orderedCrops.length} strings in the same order. Do not include markdown code fences, prose, or extra text. Use an empty string when a label is unreadable.`,
                 },
                 ...imageMessages,
               ],
@@ -3562,6 +3563,7 @@ export async function registerRoutes(
         return res.status(error.statusCode).json({ message: error.message });
       }
       if (error instanceof PoeProviderError) {
+        console.error("[session-analyze-labels] Poe provider error:", error.code);
         return res.status(error.statusCode).json({ message: "Label analysis is temporarily unavailable", code: error.code });
       }
       console.error("Error analyzing session labels:", error instanceof Error ? error.message : "unknown error");
