@@ -29,11 +29,30 @@ import {
   formatBlockedApplySummary,
   type BlockedApplyCard,
 } from "@/lib/scannerCardCompleteness";
-import { toDisplayUnit, toBaseFeet } from "@/lib/unit-conversion";
+import { toDisplayUnit } from "@/lib/unit-conversion";
 import type { UnitType } from "@/lib/unit-conversion";
 import { formatPinLabel } from "./utils";
 import type { Photo, Pin } from "@shared/schema";
-import { scannerZoomKey, scannerSelectKey, scannerResultsKey, scannerBatchKey } from "@/lib/storageKeys";
+import {
+  isScannerApplyJobActive,
+  isScannerApplyJobTerminal,
+  type ScannerApplyJobSummary,
+} from "@shared/scannerApply";
+import {
+  buildScannerApplyPayload,
+  pruneAppliedPinIdsFromLocalResults,
+  reconcileScannerApplyCards,
+  shouldAcceptScannerApplyJobUpdate,
+} from "@/lib/scannerApplyClient";
+import {
+  scannerZoomKey,
+  scannerSelectKey,
+  scannerResultsKey,
+  scannerApplyAckKey,
+  scannerBatchKey,
+  readKey,
+  writeKey,
+} from "@/lib/storageKeys";
 
 const ZOOM_MIN = 0.005;
 const ZOOM_MAX = 1.0;
@@ -459,12 +478,63 @@ export default function LabelScannerTab({
   const [analyzeProgress, setAnalyzeProgress] = useState<{ done: number; total: number } | null>(null);
   const analyzingRef = useRef(false);
   const cancelRequested = useRef(false);
+  const [activeApplyJob, setActiveApplyJob] = useState<ScannerApplyJobSummary | null>(null);
+  const isApplyJobActive = isScannerApplyJobActive(activeApplyJob?.status);
+  const pendingPrimarySectionKeyRef = useRef<string | null>(null);
+  const pendingBlockedCardsRef = useRef<BlockedApplyCard[]>([]);
+  const reconciledApplyJobIdsRef = useRef<Set<string>>(new Set());
+
+  const applyJobUpdate = useCallback((incoming: ScannerApplyJobSummary) => {
+    setActiveApplyJob((prev) => (shouldAcceptScannerApplyJobUpdate(prev, incoming) ? incoming : prev));
+  }, []);
+
   useEffect(() => { analyzingRef.current = analyzing; }, [analyzing]);
-  useSessionWebSocket(analyzing ? sessionId : null, useCallback((msg: any) => {
+  useSessionWebSocket((analyzing || isApplyJobActive) ? sessionId : null, useCallback((msg: any) => {
     if (msg.type === "label_progress" && analyzingRef.current) {
       setAnalyzeProgress({ done: msg.done, total: msg.total });
+    } else if (msg.type === "scanner_apply_progress" && msg.sessionId === sessionId && msg.job) {
+      applyJobUpdate(msg.job as ScannerApplyJobSummary);
     }
-  }, []));
+  }, [sessionId, applyJobUpdate]));
+
+  const { data: latestApplyJob } = useQuery<ScannerApplyJobSummary | null>({
+    queryKey: ["/api/sessions", String(sessionId), "scanner-apply-jobs", "latest"],
+    queryFn: async () => {
+      const res = await fetch(`/api/sessions/${sessionId}/scanner-apply-jobs/latest`, {
+        credentials: "include",
+      });
+      if (!res.ok) return null;
+      return (await res.json()) as ScannerApplyJobSummary | null;
+    },
+    enabled: sessionId > 0,
+    refetchOnWindowFocus: true,
+  });
+
+  const { data: polledApplyJob } = useQuery<ScannerApplyJobSummary | null>({
+    queryKey: ["/api/sessions", String(sessionId), "scanner-apply-jobs", activeApplyJob?.id ?? "none"],
+    queryFn: async () => {
+      if (!activeApplyJob?.id) return null;
+      const res = await fetch(`/api/sessions/${sessionId}/scanner-apply-jobs/${activeApplyJob.id}`, {
+        credentials: "include",
+      });
+      if (!res.ok) return null;
+      return (await res.json()) as ScannerApplyJobSummary | null;
+    },
+    enabled: sessionId > 0 && !!activeApplyJob?.id && isApplyJobActive,
+    refetchInterval: isApplyJobActive ? 1500 : false,
+  });
+
+  useEffect(() => {
+    if (latestApplyJob) {
+      applyJobUpdate(latestApplyJob);
+    }
+  }, [latestApplyJob, applyJobUpdate]);
+
+  useEffect(() => {
+    if (polledApplyJob) {
+      applyJobUpdate(polledApplyJob);
+    }
+  }, [polledApplyJob, applyJobUpdate]);
   const { data: serverActiveTasks } = useQuery<{ pdf: boolean; excel: boolean; scan: boolean }>({
     queryKey: ["/api/sessions", sessionId.toString(), "active-tasks"],
     enabled: sessionId > 0,
@@ -1465,240 +1535,204 @@ export default function LabelScannerTab({
     }
   }, [cards]);
 
-  // Only GET requests are safe to retry (idempotent).  POST / PATCH / DELETE
-  // requests must NOT be retried by default because the server may have already
-  // processed the first attempt — retrying a successful-but-lost POST would
-  // create a duplicate resource (e.g. a second pin at the same position).
-  const retryRequest = async (method: string, url: string, body: any, retries = method === "GET" ? 2 : 0): Promise<any> => {
-    for (let attempt = 0; attempt <= retries; attempt++) {
-      try {
-        const res = await apiRequest(method, url, body);
-        try {
-          return await res.json();
-        } catch {
-          return undefined;
-        }
-      } catch (err) {
-        if (attempt === retries) throw err;
-        await new Promise((r) => setTimeout(r, 500));
-      }
+  const reconcileFinishedApplyJob = useCallback((job: ScannerApplyJobSummary) => {
+    if (!isScannerApplyJobTerminal(job.status)) return;
+    if (reconciledApplyJobIdsRef.current.has(job.id)) return;
+    if (readKey(scannerApplyAckKey(sessionId)) === job.id) {
+      reconciledApplyJobIdsRef.current.add(job.id);
+      return;
     }
-  };
 
-  const applyMutation = useMutation({
-    mutationFn: async (cardsToApply: PinCard[]) => {
-      const failures: string[] = [];
-      const blocked: BlockedApplyCard[] = [];
-      const succeededPinIds: number[] = [];
-      const draftSuccessByPhoto = new Map<number, Set<string>>();
+    reconciledApplyJobIdsRef.current.add(job.id);
+    writeKey(scannerApplyAckKey(sessionId), job.id);
 
-      for (const card of cardsToApply) {
-        if (!card.included) continue;
-        const hasData = !!(card.result || card.editCatalog || card.editVendor);
-        if (!hasData) continue;
+    const photoIdsToInvalidate = new Set<number>(job.photoIds);
+    if (currentPhotoId) photoIdsToInvalidate.add(currentPhotoId);
+    if (isReceiving || batchMode) {
+      for (const c of cards) photoIdsToInvalidate.add(c.pin.photoId);
+    }
+    photoIdsToInvalidate.forEach((pid) => {
+      queryClient.invalidateQueries({ queryKey: ["/api/photos", String(pid), "pins"] });
+    });
+    queryClient.invalidateQueries({ queryKey: ["/api/sessions", String(sessionId), "pins"] });
+    queryClient.invalidateQueries({ queryKey: ["/api/sessions", String(sessionId), "entries"] });
+    queryClient.invalidateQueries({ queryKey: ["/api/sessions", String(sessionId), "incomplete-pins"] });
+    onPinDataChanged?.();
 
-        const blockReason = getCardApplyBlockReason(card);
-        if (blockReason) {
-          blocked.push({
-            label: card.pin.label || `Pin ${card.pin.id}`,
-            reason: blockReason,
-          });
-          continue;
-        }
+    const pendingKey = pendingPrimarySectionKeyRef.current;
+    pendingPrimarySectionKeyRef.current = null;
+    if (onApplied && job.successCount > 0 && pendingKey) {
+      onApplied(pendingKey);
+    }
 
-        try {
-          if (card.isDraft) {
-            const cardPhoto = photos.find((p) => p.id === card.pin.photoId);
-            const aisle = cardPhoto?.aisle || "";
-            const section = cardPhoto?.section || "";
-            const displayFootage = card.editFootage ? (parseInt(card.editFootage) || null) : null;
-            const footage = displayFootage != null ? toBaseFeet(displayFootage, currentUnit) : null;
-            const reelCount = card.pin.reelCount ?? 1;
-            const computedFootage = footage && reelCount > 1 ? footage * reelCount : footage;
-
-            const entryData: Record<string, any> = {
-              aisle,
-              section,
-              position: card.pin.label != null ? String(card.pin.label) : "",
-              reelTag: card.editCatalog ? card.editCatalog.toUpperCase() : "",
-              manufacturer: card.editVendor ? card.editVendor.toUpperCase() : "",
-              footage: computedFootage,
-              reelCount,
-              photoId: card.pin.photoId,
-            };
-            if (card.matchResult?.match) {
-              if (card.matchResult.match.wireType) entryData.wireType = card.matchResult.match.wireType;
-              if (card.matchResult.match.wireSize) entryData.gauge = card.matchResult.match.wireSize;
-              if (card.matchResult.match.color) entryData.color = card.matchResult.match.color;
-              if (card.matchResult.match.conductors) entryData.conductors = card.matchResult.match.conductors;
-            }
-
-            const entry = await retryRequest("POST", `/api/sessions/${sessionId}/entries`, entryData);
-
-            try {
-              await retryRequest("POST", `/api/photos/${card.pin.photoId}/pins`, {
-                xPercent: card.pin.xPercent,
-                yPercent: card.pin.yPercent,
-                label: card.pin.label,
-                reelCount,
-                entryId: entry.id,
-                wireDetails: card.editCatalog ? card.editCatalog.toUpperCase() : undefined,
-                vendorCode: card.editVendor ? card.editVendor.toUpperCase() : undefined,
-                footage,
-                flagged: card.pin.flagged || false,
-              });
-            } catch (pinErr) {
-              try { await apiRequest("DELETE", `/api/entries/${entry.id}`); } catch {}
-              throw pinErr;
-            }
-
-            const pinKey = `${card.pin.xPercent.toFixed(5)}_${card.pin.yPercent.toFixed(5)}_${card.pin.label}`;
-            if (!draftSuccessByPhoto.has(card.pin.photoId)) draftSuccessByPhoto.set(card.pin.photoId, new Set());
-            draftSuccessByPhoto.get(card.pin.photoId)!.add(pinKey);
-
-            succeededPinIds.push(card.pin.id);
-          } else {
-            const updates: Record<string, any> = {};
-            if (card.editCatalog) updates.wireDetails = card.editCatalog.toUpperCase();
-            if (card.editVendor) updates.vendorCode = card.editVendor.toUpperCase();
-            if (card.editFootage) {
-              const df = parseInt(card.editFootage) || null;
-              updates.footage = df != null ? toBaseFeet(df, currentUnit) : null;
-            }
-
-            if (Object.keys(updates).length > 0) {
-              await retryRequest("PATCH", `/api/pins/${card.pin.id}`, updates);
-
-              if (card.pin.entryId) {
-                const entryUpdates: Record<string, any> = {};
-                if (card.editCatalog) entryUpdates.reelTag = card.editCatalog.toUpperCase();
-                if (card.editVendor) entryUpdates.manufacturer = card.editVendor.toUpperCase();
-                if (card.editFootage) {
-                  const df2 = parseInt(card.editFootage) || null;
-                  const rc = card.pin.reelCount ?? 1;
-                  entryUpdates.footage = df2 != null ? toBaseFeet(df2, currentUnit) * rc : null;
-                }
-                entryUpdates.reelCount = card.pin.reelCount ?? 1;
-                if (card.matchResult?.match) {
-                  if (card.matchResult.match.wireType) entryUpdates.wireType = card.matchResult.match.wireType;
-                  if (card.matchResult.match.wireSize) entryUpdates.gauge = card.matchResult.match.wireSize;
-                  if (card.matchResult.match.color) entryUpdates.color = card.matchResult.match.color;
-                  if (card.matchResult.match.conductors) entryUpdates.conductors = card.matchResult.match.conductors;
-                }
-                if (Object.keys(entryUpdates).length > 0) {
-                  await retryRequest("PATCH", `/api/entries/${card.pin.entryId}`, entryUpdates);
-                }
-              }
-              succeededPinIds.push(card.pin.id);
-            }
-          }
-        } catch (err: any) {
-          const msg: string = err?.message || "";
-          if (/already exists/i.test(msg)) {
-            failures.push(`${card.pin.label || `Pin ${card.pin.id}`} (label already taken)`);
-          } else {
-            failures.push(card.pin.label || `Pin ${card.pin.id}`);
-          }
-        }
-      }
-
-      for (const [photoId, succeededKeys] of draftSuccessByPhoto) {
-        try {
-          const allPhotoPins = await (await fetch(`/api/photos/${photoId}/pins`, { credentials: "include" })).json();
-          const remainingDrafts = allPhotoPins.filter((p: Pin) => {
-            if (p.entryId) return false;
-            const pinKey = `${p.xPercent.toFixed(5)}_${p.yPercent.toFixed(5)}_${p.label}`;
-            return !succeededKeys.has(pinKey);
-          });
-          // Explicitly delete draft pins that are no longer in the remaining set.
-          // With upsert-only semantics, absence from the pins array no longer removes
-          // rows — we must send a deletedClientIds list instead.
-          const remainingDraftIds = new Set(remainingDrafts.map((p: Pin) => p.id));
-          const deletedClientIds = (allPhotoPins as Pin[])
-            .filter(p => !p.entryId && !remainingDraftIds.has(p.id) && p.draftClientId)
-            .map(p => p.draftClientId!);
-          await retryRequest("PUT", `/api/photos/${photoId}/draft-pins`, {
-            pins: remainingDrafts.map((p: Pin) => ({
-              xPercent: p.xPercent,
-              yPercent: p.yPercent,
-              label: p.label,
-              reelCount: p.reelCount ?? 1,
-              wireDetails: p.wireDetails || "",
-              vendorCode: p.vendorCode || "",
-              footage: p.footage,
-              flagged: p.flagged || false,
-              draftClientId: p.draftClientId || undefined,
-            })),
-            deletedClientIds,
-          });
-        } catch {}
-      }
-
-      return { successCount: succeededPinIds.length, failures, blocked, succeededPinIds };
-    },
-    onSuccess: (data, cardsToApply) => {
-      if (currentPhotoId) {
-        queryClient.invalidateQueries({ queryKey: ["/api/photos", String(currentPhotoId), "pins"] });
-      }
-      if (isReceiving || batchMode) {
-        const involvedPhotoIds = new Set(cards.map((c) => c.pin.photoId));
-        involvedPhotoIds.forEach((pid) => {
-          if (pid !== currentPhotoId) {
-            queryClient.invalidateQueries({ queryKey: ["/api/photos", String(pid), "pins"] });
-          }
-        });
-      }
-      queryClient.invalidateQueries({ queryKey: ["/api/sessions", String(sessionId), "pins"] });
-      queryClient.invalidateQueries({ queryKey: ["/api/sessions", String(sessionId), "entries"] });
-      onPinDataChanged?.();
-      if (onApplied && data.successCount > 0) {
-        const sectionCounts = new Map<string, number>();
-        for (const card of cardsToApply) {
-          if (!card.included) continue;
-          const cardPhoto = photos.find((p) => p.id === card.pin.photoId);
-          const key = `${cardPhoto?.aisle || "—"}-${cardPhoto?.section || "—"}`;
-          sectionCounts.set(key, (sectionCounts.get(key) || 0) + 1);
-        }
-        let primaryKey = "";
-        let maxCount = 0;
-        for (const [key, count] of sectionCounts) {
-          if (count > maxCount) { maxCount = count; primaryKey = key; }
-        }
-        if (primaryKey) onApplied(primaryKey);
-      }
-      if (data.blocked.length > 0) {
-        const summary = formatBlockedApplySummary(data.blocked);
+    const pendingBlockedCards = pendingBlockedCardsRef.current;
+    pendingBlockedCardsRef.current = [];
+    if (job.blocked.length > 0) {
+      if (pendingBlockedCards.length > 0) {
+        const summary = formatBlockedApplySummary(pendingBlockedCards);
         toast({
           title: summary.title,
           description: summary.description,
           variant: "destructive",
         });
-      }
-      if (data.failures.length > 0) {
+      } else {
         toast({
-          title: `Applied ${data.successCount} of ${data.successCount + data.failures.length}`,
-          description: `Failed: ${data.failures.join(", ")}`,
+          title: `${job.blocked.length} reel(s) skipped — review before applying`,
+          description: `Review or rescan these cards before applying: ${job.blocked.join(", ")}`,
           variant: "destructive",
         });
-      } else if (data.successCount > 0) {
-        toast({ title: "Applied", description: `Updated ${data.successCount} pin(s) successfully` });
       }
-      const successSet = new Set(data.succeededPinIds);
-      setCards((prev) => {
-        const remaining = prev.filter((c) => !successSet.has(c.pin.id));
-        // Clear localStorage entries for applied pins so they don't linger as
-        // "failed" ghosts if the same pin is somehow re-created later.
-        saveAnalysisResults(sessionId, remaining);
-        if (remaining.length === 0) {
+    }
+    if (job.status === "failed") {
+      toast({
+        title: "Apply failed",
+        description: job.errorMessage || (job.failures.length > 0 ? `Failed: ${job.failures.join(", ")}` : "Server apply job failed"),
+        variant: "destructive",
+      });
+    } else if (job.failures.length > 0) {
+      toast({
+        title: `Applied ${job.successCount} of ${job.successCount + job.failures.length}`,
+        description: `Failed: ${job.failures.join(", ")}`,
+        variant: "destructive",
+      });
+    } else if (job.successCount > 0) {
+      toast({ title: "Applied", description: `Updated ${job.successCount} pin(s) successfully` });
+    }
+
+    if (job.succeededPinIds.length > 0) {
+      // Prune only succeeded pin IDs from persisted local results so unapplied/failed
+      // cards and other photos' saved results survive reconnect before hydration.
+      try {
+        const raw = readKey(scannerResultsKey(sessionId));
+        if (raw) {
+          const parsed = JSON.parse(raw) as SavedCardResult[];
+          if (Array.isArray(parsed)) {
+            const pruned = pruneAppliedPinIdsFromLocalResults(parsed, job.succeededPinIds);
+            writeKey(scannerResultsKey(sessionId), JSON.stringify(pruned));
+          }
+        }
+      } catch {}
+
+      if (cards.length > 0) {
+        const { clearedAll } = reconcileScannerApplyCards(cards, job.succeededPinIds);
+        setCards((prev) =>
+          prev.length === 0 ? prev : reconcileScannerApplyCards(prev, job.succeededPinIds).remaining,
+        );
+        if (clearedAll) {
           setPhase("preview");
         }
-        return remaining.map((c) => ({ ...c, included: false }));
+      }
+    }
+  }, [sessionId, currentPhotoId, isReceiving, batchMode, cards, onPinDataChanged, onApplied, toast]);
+
+  useEffect(() => {
+    if (activeApplyJob && isScannerApplyJobTerminal(activeApplyJob.status)) {
+      reconcileFinishedApplyJob(activeApplyJob);
+    }
+  }, [activeApplyJob, reconcileFinishedApplyJob]);
+
+  const applyMutation = useMutation({
+    mutationFn: async (cardsToApply: PinCard[]) => {
+      const blockedCards: BlockedApplyCard[] = [];
+      for (const card of cardsToApply) {
+        if (!card.included) continue;
+        const hasData = !!(card.result || card.editCatalog || card.editVendor);
+        if (!hasData) continue;
+        const blockReason = getCardApplyBlockReason(card);
+        if (blockReason) {
+          blockedCards.push({
+            label: card.pin.label || `Pin ${card.pin.id}`,
+            reason: blockReason,
+          });
+        }
+      }
+
+      const { items, blocked } = buildScannerApplyPayload(
+        cardsToApply,
+        currentUnit,
+        (card) => getCardApplyBlockReason(card) !== null,
+      );
+      if (items.length === 0 && blocked.length === 0) {
+        return { kind: "empty" as const };
+      }
+      if (items.length === 0 && blocked.length > 0) {
+        return { kind: "blocked_only" as const, blockedCards };
+      }
+
+      const sectionCounts = new Map<string, number>();
+      for (const card of cardsToApply) {
+        if (!card.included) continue;
+        const cardPhoto = photos.find((p) => p.id === card.pin.photoId);
+        const key = `${cardPhoto?.aisle || "—"}-${cardPhoto?.section || "—"}`;
+        sectionCounts.set(key, (sectionCounts.get(key) || 0) + 1);
+      }
+      let primaryKey = "";
+      let maxCount = 0;
+      for (const [key, count] of sectionCounts) {
+        if (count > maxCount) { maxCount = count; primaryKey = key; }
+      }
+      pendingPrimarySectionKeyRef.current = primaryKey || null;
+      pendingBlockedCardsRef.current = blockedCards;
+
+      const idempotencyKey =
+        typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
+          ? crypto.randomUUID()
+          : `apply-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+
+      const res = await fetch(`/api/sessions/${sessionId}/scanner-apply-jobs`, {
+        method: "POST",
+        credentials: "include",
+        headers: {
+          "Content-Type": "application/json",
+          "Idempotency-Key": idempotencyKey,
+        },
+        body: JSON.stringify({ items, blocked }),
       });
+
+      const payload = await res.json().catch(() => ({}));
+      if (res.status === 409 && payload?.job) {
+        return { kind: "conflict" as const, job: payload.job as ScannerApplyJobSummary, message: payload.message as string | undefined };
+      }
+      if (!res.ok) {
+        throw new Error(payload?.message || `Failed to start apply job (${res.status})`);
+      }
+      return { kind: "started" as const, job: payload as ScannerApplyJobSummary };
+    },
+    onSuccess: (result) => {
+      if (result.kind === "blocked_only") {
+        const summary = formatBlockedApplySummary(result.blockedCards);
+        toast({
+          title: summary.title,
+          description: summary.description,
+          variant: "destructive",
+        });
+        return;
+      }
+      if (result.kind === "conflict") {
+        pendingBlockedCardsRef.current = [];
+        applyJobUpdate(result.job);
+        toast({
+          title: "Apply already in progress",
+          description: result.message || "Reconnected to the active server apply job.",
+        });
+        return;
+      }
+      if (result.kind === "started") {
+        applyJobUpdate(result.job);
+      }
     },
     onError: (error: any) => {
+      pendingPrimarySectionKeyRef.current = null;
+      pendingBlockedCardsRef.current = [];
       toast({ title: "Apply failed", description: error.message, variant: "destructive" });
     },
   });
+
+  const isApplying = applyMutation.isPending || isApplyJobActive;
+  const applyProgressLabel =
+    activeApplyJob && isApplyJobActive && activeApplyJob.totalItems > 0
+      ? `Applying ${activeApplyJob.processedItems}/${activeApplyJob.totalItems}...`
+      : "Applying...";
 
   const photoSelector = (
     <div className="flex flex-wrap items-center justify-between gap-2 min-w-0 bg-[hsl(25_12%_16%)] dark:bg-[hsl(25_8%_13%)] rounded-lg p-3 border border-[hsl(215_30%_50%/0.25)]">
@@ -1783,6 +1817,17 @@ export default function LabelScannerTab({
     const next = idx >= 0 && idx < availablePhotos.length - 1 ? availablePhotos[idx + 1] : null;
     return (
       <div className="space-y-4 min-w-0 max-w-full" data-testid="scanner-no-pins">
+        {isApplyJobActive && activeApplyJob && (
+          <div
+            className="flex items-center gap-2 rounded-lg border border-green-500/40 bg-green-950/60 px-3 py-2 text-xs text-green-100"
+            data-testid="scanner-apply-progress-banner"
+          >
+            <Loader2 className="h-4 w-4 shrink-0 animate-spin text-green-400" />
+            <span>
+              Applying pins on server ({activeApplyJob.processedItems}/{activeApplyJob.totalItems}) — safe to navigate away or close the browser.
+            </span>
+          </div>
+        )}
         {photoSelector}
         <div className="p-6 text-center text-white/75">
           <ScanLine className="h-10 w-10 mx-auto mb-3 opacity-60" />
@@ -1844,6 +1889,17 @@ export default function LabelScannerTab({
     )}>
     <div className="space-y-4 min-w-0 max-w-full" data-testid="label-scanner-tab">
       <SharedWireCatalogStatus error={sharedError} retry={retryShared} />
+      {isApplyJobActive && activeApplyJob && (
+        <div
+          className="flex items-center gap-2 rounded-lg border border-green-500/40 bg-green-950/60 px-3 py-2 text-xs text-green-100"
+          data-testid="scanner-apply-progress-banner"
+        >
+          <Loader2 className="h-4 w-4 shrink-0 animate-spin text-green-400" />
+          <span>
+            Applying pins on server ({activeApplyJob.processedItems}/{activeApplyJob.totalItems}) — safe to navigate away or close the browser.
+          </span>
+        </div>
+      )}
       <div className="bg-[hsl(25_12%_16%)] dark:bg-[hsl(25_8%_13%)] rounded-lg p-3 border border-[hsl(215_30%_50%/0.25)] space-y-2 min-w-0">
         <div className="flex items-start justify-between flex-wrap gap-2 min-w-0">
           <div className="flex items-center flex-wrap gap-2 min-w-0 flex-1">
@@ -1967,14 +2023,14 @@ export default function LabelScannerTab({
               <Button
                 size="sm"
                 onClick={() => applyMutation.mutate(displayCards)}
-                disabled={applyMutation.isPending || !selectedForApply.length}
+                disabled={isApplying || !selectedForApply.length}
                 className="gap-2 bg-green-800 hover:bg-green-700 text-white"
                 data-testid="btn-apply-labels-top"
               >
-                {applyMutation.isPending ? (
+                {isApplying ? (
                   <>
                     <Loader2 className="h-4 w-4 animate-spin" />
-                    Applying...
+                    {applyProgressLabel}
                   </>
                 ) : (
                   <>
@@ -2779,14 +2835,14 @@ export default function LabelScannerTab({
             </div>
             <Button
               onClick={() => applyMutation.mutate(displayCards)}
-              disabled={applyMutation.isPending || !selectedForApply.length}
+              disabled={isApplying || !selectedForApply.length}
               className="gap-2 bg-green-800 hover:bg-green-700 text-white"
               data-testid="btn-apply-labels"
             >
-              {applyMutation.isPending ? (
+              {isApplying ? (
                 <>
                   <Loader2 className="h-4 w-4 animate-spin" />
-                  Applying...
+                  {applyProgressLabel}
                 </>
               ) : (
                 <>

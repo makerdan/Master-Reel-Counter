@@ -675,6 +675,14 @@ test("release-critical migration SQL executes against an isolated PostgreSQL tar
       await client.connect();
       await client.query(bootstrap.stdout);
       await executeReviewedMigrations(client);
+      const scannerApplyCandidate = await assertReleaseSchema(client);
+      assert.ok(
+        scannerApplyCandidate.schemaState.columns.some(
+          (c) => c.table_name === "scanner_apply_jobs" && c.column_name === "id",
+        ),
+        "0041_scanner_apply_jobs.sql must create scanner_apply_jobs",
+      );
+      await client.query("DROP TABLE scanner_apply_jobs");
       const combinedStickerGuestCandidate = await assertReleaseSchema(client);
       await client.query('ALTER TABLE "pins" DROP COLUMN "sticker_geometry"');
       await client.query('ALTER TABLE "scan_results" DROP COLUMN "geometry_revision"');

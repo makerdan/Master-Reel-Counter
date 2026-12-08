@@ -21,6 +21,7 @@ import {
 import { createInsertSchema } from "drizzle-zod";
 import { z } from "zod";
 import type { GreenStickerGeometry } from "./greenStickerGeometry";
+import type { ScannerApplyJobItem } from "./scannerApply";
 
 // ─── Table relationships overview ────────────────────────────────────────────
 //
@@ -615,6 +616,39 @@ export const pdfExportJobs = pgTable("pdf_export_jobs", {
   index("pdf_export_jobs_expiry_idx").on(table.expiresAt),
   index("pdf_export_jobs_owner_idx").on(table.userId),
 ]);
+
+export const scannerApplyJobs = pgTable("scanner_apply_jobs", {
+  id: text("id").primaryKey(),
+  sessionId: integer("session_id").notNull().references(() => countingSessions.id, { onDelete: "cascade" }),
+  userId: varchar("user_id").notNull(),
+  username: text("username"),
+  idempotencyKey: varchar("idempotency_key", { length: 128 }),
+  status: text("status").notNull().default("queued"),
+  totalItems: integer("total_items").notNull().default(0),
+  processedItems: integer("processed_items").notNull().default(0),
+  successCount: integer("success_count").notNull().default(0),
+  items: jsonb("items").$type<ScannerApplyJobItem[]>().notNull().default([]),
+  succeededPinIds: jsonb("succeeded_pin_ids").$type<number[]>().notNull().default([]),
+  failures: jsonb("failures").$type<string[]>().notNull().default([]),
+  blocked: jsonb("blocked").$type<string[]>().notNull().default([]),
+  errorMessage: text("error_message"),
+  createdAt: timestamp("created_at").defaultNow().notNull(),
+  startedAt: timestamp("started_at"),
+  completedAt: timestamp("completed_at"),
+  updatedAt: timestamp("updated_at").defaultNow().notNull(),
+  expiresAt: timestamp("expires_at").notNull(),
+}, (table) => [
+  index("scanner_apply_jobs_session_created_idx").on(table.sessionId, table.createdAt),
+  index("scanner_apply_jobs_expires_at_idx").on(table.expiresAt),
+  uniqueIndex("scanner_apply_jobs_session_user_idempotency_unique").on(
+    table.sessionId,
+    table.userId,
+    table.idempotencyKey,
+  ),
+  check("scanner_apply_jobs_status_check", sql`${table.status} IN ('queued', 'running', 'completed', 'failed')`),
+]);
+
+export type ScannerApplyJob = typeof scannerApplyJobs.$inferSelect;
 
 export const profileImageRevisions = pgTable("profile_image_revisions", {
   userId: varchar("user_id").notNull().references(() => authUsers.id, { onDelete: "cascade" }),

@@ -30,6 +30,7 @@ import { currentGuestIdentity } from "./guest-runtime";
  * session-progress-collapsed        LS     global   (never — UI preference)
  * session-tab-{sid}                 LS     session  delete / permanentDelete / restore
  * scanner-results-{sid}             LS     session  delete / permanentDelete / restore / reset
+ * scanner-apply-ack-{sid}           LS     session  delete / permanentDelete / restore / reset
  * scanner-zoom-{sid}                LS     session  delete / permanentDelete / restore / reset
  * scanner-select-{sid}              LS     session  delete / permanentDelete / restore / reset
  * scan-panel-open-{sid}             LS     session  delete / permanentDelete / restore
@@ -195,6 +196,9 @@ export const sessionTabKey = (sid: number) => `session-tab-${sid}${guestSessionS
 /** Persisted AI scanner results for a session (JSON array, 24-hour TTL). */
 export const scannerResultsKey = (sid: number) => `scanner-results-${sid}`;
 
+/** Last acknowledged server-side AI Scan apply job ID for a session. */
+export const scannerApplyAckKey = (sid: number) => `scanner-apply-ack-${sid}`;
+
 /** Per-pin crop zoom levels saved in the AI scanner panel. */
 export const scannerZoomKey = (sid: number) => `scanner-zoom-${sid}`;
 
@@ -296,6 +300,7 @@ export function clearIdentityScopedBrowserState(): void {
 export function clearSessionKeys(sid: number): void {
   clearKey(sessionTabKey(sid));
   clearKey(scannerResultsKey(sid));
+  clearKey(scannerApplyAckKey(sid));
   clearKey(scannerZoomKey(sid));
   clearKey(scannerSelectKey(sid));
   clearKey(scanPanelOpenKey(sid));
@@ -329,6 +334,7 @@ export function clearSessionKeys(sid: number): void {
  */
 export function clearSessionResetKeys(sid: number): void {
   clearKey(scannerResultsKey(sid));
+  clearKey(scannerApplyAckKey(sid));
   clearKey(scannerZoomKey(sid));
   clearKey(scannerSelectKey(sid));
   clearKey(undoStackKey(sid));

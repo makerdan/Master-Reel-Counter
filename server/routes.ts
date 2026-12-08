@@ -66,6 +66,15 @@ import {
 import { LargePdfDocument as PDFDocument } from "./lib/largePdfDocument";
 import { pdfGenerationOutput } from "./lib/pdfGenerationOutput";
 import { pdfJobRepository, PDF_GENERATION_MS } from "./lib/pdfJobRepository";
+import {
+  scannerApplyJobRepository,
+  toScannerApplyJobSummary,
+} from "./lib/scannerApplyJobRepository";
+import { startScannerApplyJobInBackground } from "./lib/scannerApplyRunner";
+import {
+  createScannerApplyJobSchema,
+  SCANNER_APPLY_IDEMPOTENCY_KEY_REGEX,
+} from "@shared/scannerApply";
 import { pdfOutputStorage, PdfOutputError } from "./lib/pdfOutput";
 import { loadPdfPhoto, PdfPhotoError, readPdfPhoto } from "./lib/pdfPhoto";
 import {
@@ -330,8 +339,10 @@ const pdfCleanupTimer = setInterval(() => {
   pdfJobs.expire();
   if (pdfCleanupRunning) return;
   pdfCleanupRunning = true;
-  void pdfJobRepository.cleanup().catch(() => console.error("[pdf] Cleanup pass unavailable"))
-    .finally(() => { pdfCleanupRunning = false; });
+  void Promise.all([
+    pdfJobRepository.cleanup().catch(() => console.error("[pdf] Cleanup pass unavailable")),
+    scannerApplyJobRepository.pruneExpired().catch(() => console.error("[scanner-apply] Cleanup pass unavailable")),
+  ]).finally(() => { pdfCleanupRunning = false; });
 }, 60 * 1000);
 pdfCleanupTimer.unref();
 
@@ -3875,6 +3886,122 @@ export async function registerRoutes(
       res.json({ success: true });
     } catch (error) {
       res.status(500).json({ message: "Failed to delete scan results" });
+    }
+  });
+
+  app.post("/api/sessions/:sessionId/scanner-apply-jobs", isAuthenticated, async (req: any, res) => {
+    const r = req as AuthenticatedRequest;
+    try {
+      const sessionId = Number.parseInt(r.params.sessionId as string, 10);
+      if (!Number.isSafeInteger(sessionId) || sessionId < 1) {
+        return res.status(400).json({ message: "Invalid session ID" });
+      }
+      const userId = resolveUserId(r);
+      const access = await verifySessionAccess(sessionId, userId, getTesterOwner(r));
+      if (!access) return res.status(404).json({ message: "Session not found" });
+      if (!canEdit(access.role)) {
+        return res.status(403).json({ message: "You don't have permission to apply scanner results" });
+      }
+      const lockMsg = checkLocked(access.session, access.role);
+      if (lockMsg) return res.status(403).json({ message: lockMsg });
+
+      const headerKey = r.get("Idempotency-Key");
+      if (headerKey !== undefined && !SCANNER_APPLY_IDEMPOTENCY_KEY_REGEX.test(headerKey)) {
+        return res.status(400).json({ message: "Invalid Idempotency-Key" });
+      }
+
+      const parsed = createScannerApplyJobSchema.safeParse(r.body);
+      if (!parsed.success) {
+        return res.status(400).json({
+          message: "Invalid scanner apply payload",
+          errors: parsed.error.flatten().fieldErrors,
+        });
+      }
+
+      const idempotencyKey = headerKey ?? parsed.data.idempotencyKey ?? null;
+      const username = r.user.claims.first_name || r.user.claims.email || userId;
+      const { job, created, conflict } = await scannerApplyJobRepository.createOrReuse({
+        sessionId: access.session.id,
+        userId,
+        username,
+        idempotencyKey,
+        items: parsed.data.items,
+        blocked: parsed.data.blocked,
+      });
+
+      const summary = toScannerApplyJobSummary(job);
+      if (conflict) {
+        return res.status(409).json({
+          message: "An AI Scan apply job is already running for this session",
+          job: summary,
+        });
+      }
+
+      if (created && job.status === "queued") {
+        startScannerApplyJobInBackground(
+          {
+            job,
+            sessionOwnerUserId: access.session.userId,
+            actorRole: access.role,
+          },
+          {
+            deriveAdvisoryLockKeys,
+            acquireSharedEncodingLock,
+            getEncryptionKey,
+            broadcastToSession,
+            logActivity,
+            touchSession: async (sid) => {
+              await storage.updateSession(sid, {});
+            },
+            checkLocked,
+          },
+        );
+      }
+
+      res.status(job.status === "queued" || job.status === "running" ? 202 : 200).json(summary);
+    } catch (error) {
+      console.error("Error creating scanner apply job:", error);
+      res.status(500).json({ message: "Failed to start apply job" });
+    }
+  });
+
+  app.get("/api/sessions/:sessionId/scanner-apply-jobs/latest", isAuthenticated, async (req: any, res) => {
+    const r = req as AuthenticatedRequest;
+    try {
+      const sessionId = Number.parseInt(r.params.sessionId as string, 10);
+      if (!Number.isSafeInteger(sessionId) || sessionId < 1) {
+        return res.status(400).json({ message: "Invalid session ID" });
+      }
+      const userId = resolveUserId(r);
+      const access = await verifySessionAccess(sessionId, userId, getTesterOwner(r));
+      if (!access) return res.status(404).json({ message: "Session not found" });
+
+      const job = await scannerApplyJobRepository.getLatestForSession(access.session.id);
+      if (!job) return res.json(null);
+      res.json(toScannerApplyJobSummary(job));
+    } catch (error) {
+      console.error("Error fetching latest scanner apply job:", error);
+      res.status(500).json({ message: "Failed to fetch apply job status" });
+    }
+  });
+
+  app.get("/api/sessions/:sessionId/scanner-apply-jobs/:jobId", isAuthenticated, async (req: any, res) => {
+    const r = req as AuthenticatedRequest;
+    try {
+      const sessionId = Number.parseInt(r.params.sessionId as string, 10);
+      if (!Number.isSafeInteger(sessionId) || sessionId < 1) {
+        return res.status(400).json({ message: "Invalid session ID" });
+      }
+      const userId = resolveUserId(r);
+      const access = await verifySessionAccess(sessionId, userId, getTesterOwner(r));
+      if (!access) return res.status(404).json({ message: "Session not found" });
+
+      const job = await scannerApplyJobRepository.getById(r.params.jobId as string, access.session.id);
+      if (!job) return res.status(404).json({ message: "Apply job not found" });
+      res.json(toScannerApplyJobSummary(job));
+    } catch (error) {
+      console.error("Error fetching scanner apply job:", error);
+      res.status(500).json({ message: "Failed to fetch apply job status" });
     }
   });
 

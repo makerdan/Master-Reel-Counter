@@ -2,8 +2,10 @@
   "extends": "./tsconfig.json",
   "include": [
     "client/src/lib/__tests__/scannerCardCompleteness.test.ts",
+    "client/src/lib/__tests__/scannerApplyClient.test.ts",
     "server/__tests__/dependency-network-security.test.ts",
     "server/__tests__/routes.test.ts",
+    "server/__tests__/scanner-apply-jobs.test.ts",
     "server/__tests__/photo-delete.test.ts",
     "server/__tests__/support-ops.test.ts",
     "server/__tests__/poe-provider.test.ts",

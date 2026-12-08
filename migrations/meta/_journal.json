@@ -306,6 +306,13 @@
       "when": 1796423075857,
       "tag": "0040_green_sticker_scan_regions",
       "breakpoints": true
+    },
+    {
+      "idx": 41,
+      "version": "7",
+      "when": 1796745600000,
+      "tag": "0041_scanner_apply_jobs",
+      "breakpoints": true
     }
   ]
 }
