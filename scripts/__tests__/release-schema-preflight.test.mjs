@@ -24,6 +24,7 @@ import {
   REVIEWED_GREEN_STICKER_PUBLICATION_TRANSITION,
   REVIEWED_GUEST_GREEN_STICKER_PUBLICATION_TRANSITION,
   REVIEWED_STICKER_GUEST_PUBLICATION_TRANSITION,
+  REVIEWED_SCANNER_APPLY_JOBS_PUBLICATION_TRANSITION,
 } from "../release-schema-preflight.mjs";
 import {
   validateMigrationSet,
@@ -1003,6 +1004,51 @@ test("release-critical migration SQL executes against an isolated PostgreSQL tar
         const drifted = structuredClone(combinedStickerGuestCandidate);
         drifted.schemaState.columns.find(c => c.table_name === table && c.column_name === column).udt_name = "unreviewed_type";
         await assert.rejects(assertPublicationSchema(readOnlySchemaClient(guestCandidate), {
+          expectedSchema: drifted,
+        }), error => error.classification === "target-drift");
+      }
+      await client.query(await readFile(resolve(root, "migrations/0041_scanner_apply_jobs.sql"), "utf8"));
+      assert.deepEqual(compareReleaseSchema(scannerApplyCandidate, await readReleaseSchema(client)), []);
+      // Reapplying the scanner apply jobs migration preserves the table and indexes.
+      await client.query(await readFile(resolve(root, "migrations/0041_scanner_apply_jobs.sql"), "utf8"));
+      assert.deepEqual(compareReleaseSchema(scannerApplyCandidate, await readReleaseSchema(client)), []);
+      assert.equal(
+        releaseSchemaFingerprint(scannerApplyCandidate),
+        REVIEWED_SCANNER_APPLY_JOBS_PUBLICATION_TRANSITION.candidateFingerprint,
+      );
+      assert.equal(
+        releaseSchemaFingerprint(combinedStickerGuestCandidate),
+        REVIEWED_SCANNER_APPLY_JOBS_PUBLICATION_TRANSITION.legacyFingerprint,
+      );
+      for (const publication of [
+        combinedStickerGuestCandidate,
+        guestCandidate,
+        stickerOnly,
+        rebuiltDetailPhotoCandidate,
+        pdfCandidate,
+        schema,
+        legacy,
+        reviewedAdditivePublicationFixture(schema),
+      ]) {
+        assert.equal((await assertPublicationSchema(readOnlySchemaClient(publication), {
+          expectedSchema: scannerApplyCandidate,
+        })).mode, "reviewed-additive");
+        await assert.rejects(assertPublicationSchema(readOnlySchemaClient(publication), {
+          expectedSchema: scannerApplyCandidate,
+          transition: REVIEWED_GUEST_GREEN_STICKER_PUBLICATION_TRANSITION,
+        }), error => error.classification === "target-drift", "an explicit older pair cannot authorize the scanner apply jobs candidate");
+        for (const mutate of mutations) {
+          const badSource = structuredClone(publication);
+          mutate(badSource);
+          await assert.rejects(assertPublicationSchema(readOnlySchemaClient(badSource), {
+            expectedSchema: scannerApplyCandidate,
+          }), error => error.classification === "target-drift");
+        }
+      }
+      for (const [table, column] of [["scanner_apply_jobs", "status"], ["scanner_apply_jobs", "idempotency_key"]]) {
+        const drifted = structuredClone(scannerApplyCandidate);
+        drifted.schemaState.columns.find(c => c.table_name === table && c.column_name === column).udt_name = "unreviewed_type";
+        await assert.rejects(assertPublicationSchema(readOnlySchemaClient(combinedStickerGuestCandidate), {
           expectedSchema: drifted,
         }), error => error.classification === "target-drift");
       }
