@@ -6,6 +6,7 @@ const MIN_ZOOM = 1;
 const MAX_ZOOM = 8;
 const BUTTON_ZOOM_STEP = 0.5;
 const WHEEL_ZOOM_FACTOR = 1.2;
+export const EDIT_ENTRY_PIN_HIGHLIGHT_DURATION_MS = 5000;
 
 export interface EditEntryPhotoViewerProps {
   entryId: number;
@@ -37,6 +38,7 @@ export default function EditEntryPhotoViewer({
   const [transform, setTransform] = useState<TransformState>(INITIAL_TRANSFORM);
   const transformRef = useRef<TransformState>(INITIAL_TRANSFORM);
   const [loaded, setLoaded] = useState(false);
+  const [showPinHighlight, setShowPinHighlight] = useState(false);
   const [isDragging, setIsDragging] = useState(false);
 
   const dragRef = useRef<{
@@ -132,6 +134,26 @@ export default function EditEntryPhotoViewer({
       setLoaded(false);
     }
   }, [entryId, photoUrl]);
+
+  const hasPin = Boolean(pin);
+
+  // Show the reel highlight for 5 seconds once the photo finishes loading,
+  // resetting cleanly whenever the dialog reopens or switches entries/photos.
+  useEffect(() => {
+    if (!loaded || !hasPin) {
+      setShowPinHighlight(false);
+      return;
+    }
+
+    setShowPinHighlight(true);
+    const timerId = window.setTimeout(() => {
+      setShowPinHighlight(false);
+    }, EDIT_ENTRY_PIN_HIGHLIGHT_DURATION_MS);
+
+    return () => {
+      window.clearTimeout(timerId);
+    };
+  }, [entryId, photoUrl, loaded, hasPin]);
 
   // Re-clamp pan if the viewport or image dimensions change while zoomed.
   useEffect(() => {
@@ -318,7 +340,7 @@ export default function EditEntryPhotoViewer({
             onLoad={() => setLoaded(true)}
             onError={() => setLoaded(false)}
           />
-          {loaded && pin && (
+          {loaded && pin && showPinHighlight && (
             <div
               className="absolute pointer-events-none"
               style={{

@@ -389,4 +389,150 @@ test.describe("Edit Entry photo zoom & pan @edit-entry-photo-zoom", () => {
     await expect(pin2).toBeVisible();
     await expectPinAligned(dialog2.getByTestId("img-edit-entry-photo"), pin2, 75, 80);
   });
+
+  test("auto-hides reel highlight 5 seconds after photo load and resets cleanly on reopen and entry switch", async ({
+    page,
+    request,
+  }) => {
+    test.setTimeout(90_000);
+    const session = await createSessionViaApi(request, `Edit Highlight Auto-Hide ${Date.now()}`);
+    const photo = await uploadSizedPhoto(request, session.id, 1000, 750, "highlight-autohide.png", {
+      r: 65,
+      g: 120,
+      b: 165,
+    });
+    const entry1 = await createPinnedEntry(request, session.id, photo.id, {
+      label: "1",
+      reelTag: "AUTOHIDE-1",
+      xPercent: 35,
+      yPercent: 45,
+    });
+    const entry2 = await createPinnedEntry(request, session.id, photo.id, {
+      label: "2",
+      reelTag: "AUTOHIDE-2",
+      xPercent: 70,
+      yPercent: 60,
+    });
+
+    await page.clock.install();
+    await page.goto(`/session/${session.id}`);
+    await dismissWelcome(page);
+    const sectionBtn = page.getByRole("button", {
+      name: "Aisle A - Section 1, 2 entries, collapsed",
+      exact: true,
+    });
+    if (await sectionBtn.isVisible().catch(() => false)) {
+      await sectionBtn.click();
+    }
+
+    const photoPath = photo.objectStorageKey.startsWith("/uploads/")
+      ? photo.objectStorageKey
+      : `/uploads/${photo.objectStorageKey}`;
+
+    // Hold the initial photo response so we can verify the highlight waits for photo load.
+    let releasePhotoLoad!: () => void;
+    const photoLoadGate = new Promise<void>((resolve) => {
+      releasePhotoLoad = resolve;
+    });
+    let photoRequested!: () => void;
+    const photoRequestedPromise = new Promise<void>((resolve) => {
+      photoRequested = resolve;
+    });
+
+    await page.route(`**${photoPath}`, async (route) => {
+      photoRequested();
+      await photoLoadGate;
+      await route.continue();
+    }, { times: 1 });
+
+    await page.getByTestId(`button-edit-entry-${entry1.id}`).click();
+    const dialog1 = page.getByRole("dialog", { name: `Edit Entry #${entry1.id}`, exact: true });
+    await expect(dialog1).toBeVisible();
+    await photoRequestedPromise;
+
+    await page.clock.pauseAt((await page.evaluate(() => Date.now())) + 1_000);
+
+    const pin1 = dialog1.getByTestId(`pin-highlight-edit-${entry1.id}`);
+    const img1 = dialog1.getByTestId("img-edit-entry-photo");
+    await expect(pin1).toHaveCount(0);
+
+    // Waiting while the photo is still loading must not start or consume the 5-second window.
+    await page.clock.runFor(3_000);
+    await expect(pin1).toHaveCount(0);
+
+    // Release the photo load and wait for the image and highlight to appear.
+    releasePhotoLoad();
+    await expect.poll(() =>
+      img1.evaluate((el: HTMLImageElement) => el.complete && el.naturalWidth > 0),
+    ).toBe(true);
+    await expect(pin1).toBeVisible();
+
+    // Highlight stays visible for the full 5 seconds after load, then disappears automatically.
+    await page.clock.runFor(4_900);
+    await expect(pin1).toBeVisible();
+
+    await page.clock.runFor(150);
+    await expect(pin1).toHaveCount(0);
+    await expect(img1).toBeVisible();
+
+    // Close and reopen the same entry after auto-hide: highlight appears again.
+    await page.keyboard.press("Escape");
+    await expect(dialog1).not.toBeVisible();
+
+    await page.getByTestId(`button-edit-entry-${entry1.id}`).click();
+    const reopened1 = page.getByRole("dialog", { name: `Edit Entry #${entry1.id}`, exact: true });
+    await expect(reopened1).toBeVisible();
+    const reopenedPin1 = reopened1.getByTestId(`pin-highlight-edit-${entry1.id}`);
+    await expect(reopenedPin1).toBeVisible();
+
+    // Close mid-window (3s in) and immediately reopen the same entry:
+    // the previous timer must be cancelled so it does not hide the new highlight early.
+    await page.clock.runFor(3_000);
+    await expect(reopenedPin1).toBeVisible();
+    await page.keyboard.press("Escape");
+    await expect(reopened1).not.toBeVisible();
+
+    await page.getByTestId(`button-edit-entry-${entry1.id}`).click();
+    const reopened1Again = page.getByRole("dialog", { name: `Edit Entry #${entry1.id}`, exact: true });
+    await expect(reopened1Again).toBeVisible();
+    const reopenedPin1Again = reopened1Again.getByTestId(`pin-highlight-edit-${entry1.id}`);
+    await expect(reopenedPin1Again).toBeVisible();
+
+    // 2.5s later (5.5s since previous open): still visible.
+    await page.clock.runFor(2_500);
+    await expect(reopenedPin1Again).toBeVisible();
+
+    // 4.9s total on this open: still visible; 5.05s total: hidden.
+    await page.clock.runFor(2_400);
+    await expect(reopenedPin1Again).toBeVisible();
+    await page.clock.runFor(150);
+    await expect(reopenedPin1Again).toHaveCount(0);
+
+    // Reopen entry 1, close mid-window (3s in), and open entry 2:
+    // entry 2 must get a fresh 5-second highlight window with no stale timer interference.
+    await page.keyboard.press("Escape");
+    await expect(reopened1Again).not.toBeVisible();
+
+    await page.getByTestId(`button-edit-entry-${entry1.id}`).click();
+    const beforeSwitch = page.getByRole("dialog", { name: `Edit Entry #${entry1.id}`, exact: true });
+    await expect(beforeSwitch.getByTestId(`pin-highlight-edit-${entry1.id}`)).toBeVisible();
+    await page.clock.runFor(3_000);
+    await expect(beforeSwitch.getByTestId(`pin-highlight-edit-${entry1.id}`)).toBeVisible();
+    await page.keyboard.press("Escape");
+    await expect(beforeSwitch).not.toBeVisible();
+
+    await page.getByTestId(`button-edit-entry-${entry2.id}`).click();
+    const dialog2 = page.getByRole("dialog", { name: `Edit Entry #${entry2.id}`, exact: true });
+    await expect(dialog2).toBeVisible();
+    const pin2 = dialog2.getByTestId(`pin-highlight-edit-${entry2.id}`);
+    await expect(pin2).toBeVisible();
+
+    await page.clock.runFor(2_500);
+    await expect(pin2).toBeVisible();
+    await page.clock.runFor(2_400);
+    await expect(pin2).toBeVisible();
+    await page.clock.runFor(150);
+    await expect(pin2).toHaveCount(0);
+    await expect(dialog2.getByTestId("img-edit-entry-photo")).toBeVisible();
+  });
 });
