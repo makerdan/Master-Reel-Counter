@@ -391,6 +391,79 @@ test.describe("dashboard session actions", () => {
     await expect(page.getByTestId(`badge-session-status-${session.id}`)).toHaveText("completed");
   });
 
+  test("Photos Reel child link picker supports Alternate View preset with and without a pin", async ({
+    page,
+    request,
+  }) => {
+    const session = await createSessionViaApi(request, `Photos Reel Alternate View ${Date.now()}`);
+    const parent = await uploadTestPhoto(request, session.id);
+    const childNoPin = await uploadTestPhoto(request, session.id);
+    const childWithPin = await uploadTestPhoto(request, session.id);
+    const pinResponse = await request.post(`/api/photos/${parent.id}/pins`, {
+      data: { xPercent: 25, yPercent: 35, label: "035" },
+    });
+    expect(pinResponse.ok(), await pinResponse.text()).toBe(true);
+
+    await page.goto(`/session/${session.id}?tab=strip`);
+
+    // Link without a pin using the "Alternate View" preset
+    await page.getByTestId(`button-strip-link-${childNoPin.id}`).click();
+    await page.getByTestId(`select-strip-link-${childNoPin.id}`).selectOption(String(parent.id));
+    const reasonSelectNoPin = page.getByTestId(`select-strip-reason-${childNoPin.id}`);
+    await expect(reasonSelectNoPin.locator("option")).toHaveText([
+      "No reason",
+      "Close-up",
+      "Re-shoot for flag",
+      "Better tag visibility",
+      "Alternate View",
+      "Custom…",
+    ]);
+    await reasonSelectNoPin.selectOption("Alternate View");
+    await page.getByTestId(`button-strip-confirm-link-${childNoPin.id}`).click();
+    await expect(page.getByTestId(`badge-link-info-${childNoPin.id}`)).toHaveText("Alternate View");
+    await expect(page.getByTestId(`badge-link-info-${childNoPin.id}`)).toHaveAttribute("title", /\(Alternate View\)$/);
+    await expect(page.getByTestId(`text-link-reason-${childNoPin.id}`)).toHaveText("Alternate View");
+
+    // Link with a pin using the "Alternate View" preset
+    await page.getByTestId(`button-strip-link-${childWithPin.id}`).click();
+    await page.getByTestId(`select-strip-link-${childWithPin.id}`).selectOption(String(parent.id));
+    await page.getByTestId(`select-strip-pin-${childWithPin.id}`).selectOption("035");
+    await page.getByTestId(`select-strip-reason-${childWithPin.id}`).selectOption("Alternate View");
+    await page.getByTestId(`button-strip-confirm-link-${childWithPin.id}`).click();
+    await expect(page.getByTestId(`badge-link-info-${childWithPin.id}`)).toHaveText("Alternate View · P035");
+    await expect(page.getByTestId(`badge-link-info-${childWithPin.id}`)).toHaveAttribute("title", /\(Alternate View\) · Pin P035$/);
+    await expect(page.getByTestId(`text-link-reason-${childWithPin.id}`)).toHaveText("Alternate View · Pin P035");
+
+    // Reload and verify persistence without duplicating "Alternate View" as a custom reason
+    await page.reload();
+    await expect(page.getByTestId(`badge-link-info-${childNoPin.id}`)).toHaveText("Alternate View");
+    await expect(page.getByTestId(`text-link-reason-${childNoPin.id}`)).toHaveText("Alternate View");
+    await expect(page.getByTestId(`badge-link-info-${childWithPin.id}`)).toHaveText("Alternate View · P035");
+    await expect(page.getByTestId(`text-link-reason-${childWithPin.id}`)).toHaveText("Alternate View · Pin P035");
+
+    await page.getByTestId(`button-strip-edit-link-${childWithPin.id}`).click();
+    const reopenedReasonSelect = page.getByTestId(`select-strip-reason-${childWithPin.id}`);
+    await expect(reopenedReasonSelect).toHaveValue("Alternate View");
+    await expect(reopenedReasonSelect.locator("option")).toHaveText([
+      "No reason",
+      "Close-up",
+      "Re-shoot for flag",
+      "Better tag visibility",
+      "Alternate View",
+      "Custom…",
+    ]);
+
+    const photosResponse = await request.get(`/api/sessions/${session.id}/photos`);
+    expect(photosResponse.ok()).toBe(true);
+    const savedPhotos = await photosResponse.json();
+    expect(savedPhotos).toContainEqual(expect.objectContaining({
+      id: childNoPin.id, parentPhotoId: parent.id, linkReason: "Alternate View", linkedPinLabel: null,
+    }));
+    expect(savedPhotos).toContainEqual(expect.objectContaining({
+      id: childWithPin.id, parentPhotoId: parent.id, linkReason: "Alternate View", linkedPinLabel: "035",
+    }));
+  });
+
   test("inline rename can be cancelled without changing the session", async ({ page, request }) => {
     const session = await createSessionViaApi(request, `Dashboard inline rename cancel ${Date.now()}`);
 

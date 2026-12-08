@@ -76,7 +76,7 @@ function orderWithDetailShots(photos: Photo[]): Photo[] {
   return result;
 }
 
-const PRESET_LINK_REASONS = ["Close-up", "Re-shoot for flag", "Better tag visibility"];
+const PRESET_LINK_REASONS = ["Close-up", "Re-shoot for flag", "Better tag visibility", "Alternate View"];
 const sessionCustomLinkReasons: string[] = [];
 function addCustomLinkReason(reason: string) {
   const trimmed = reason.trim();
