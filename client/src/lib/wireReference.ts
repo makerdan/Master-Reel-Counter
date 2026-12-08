@@ -42,6 +42,7 @@ export interface ParsedCatalogEntry extends CatalogEntry {
   footage?: number;
   conductors?: string;
   aliasLabel?: string;
+  isCustom?: boolean;
 }
 
 export interface CatalogAlias {
@@ -78,7 +79,7 @@ export function parseCatalogEntry(entry: CatalogEntry): ParsedCatalogEntry {
     }
   }
 
-  const sizeMatch = desc.match(/#?(\d+\/\d+|\d+)\s/);
+  const sizeMatch = desc.match(/#?(\d+\/\d+|\d+)[\s-]/);
   if (sizeMatch) {
     wireSize = sizeMatch[1];
   }
@@ -1197,20 +1198,35 @@ export function userWireCatalogToParsedEntry(cat: {
   groundSize?: string | null;
   wireType?: string | null;
 }): ParsedCatalogEntry {
+  const vendor = normalizeWireCode(cat.vendor);
+  const catalog = normalizeWireCode(cat.catalog);
   const parts: string[] = [];
   if (cat.description) parts.push(cat.description);
   if (cat.jacketType) parts.push(cat.jacketType);
   if (cat.groundSize) parts.push(`GND ${cat.groundSize}`);
   parts.push(`${cat.reelLength}'`);
   const description = parts.join(" ");
+
+  const parseParts: string[] = [];
+  if (cat.description) parseParts.push(cat.description);
+  if (cat.jacketType) parseParts.push(cat.jacketType);
+  parseParts.push(`${cat.reelLength}'`);
+  const parsed = parseCatalogEntry({
+    vendor,
+    catalog,
+    description: parseParts.join(" "),
+  });
+
   return {
-    vendor: normalizeWireCode(cat.vendor),
-    catalog: normalizeWireCode(cat.catalog),
+    vendor,
+    catalog,
     description,
     footage: cat.reelLength,
-    color: cat.color || undefined,
-    conductors: cat.conductors || undefined,
-    wireType: cat.wireType || undefined,
+    wireType: cat.wireType || parsed.wireType,
+    wireSize: parsed.wireSize,
+    color: cat.color || parsed.color,
+    conductors: cat.conductors || parsed.conductors,
+    isCustom: true,
   };
 }
 

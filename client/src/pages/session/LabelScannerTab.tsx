@@ -23,6 +23,12 @@ import { useEffectiveWireCatalog } from "@/hooks/use-effective-wire-catalog";
 import { SharedWireCatalogStatus } from "@/components/SharedWireCatalogStatus";
 import { lookupCatalog, type ParsedCatalogEntry } from "@/lib/wireReference";
 import { matchLabelText, type LabelMatchResult } from "@/lib/labelMatcher";
+import {
+  hasIncompleteWireDetails,
+  getCardApplyBlockReason,
+  formatBlockedApplySummary,
+  type BlockedApplyCard,
+} from "@/lib/scannerCardCompleteness";
 import { toDisplayUnit, toBaseFeet } from "@/lib/unit-conversion";
 import type { UnitType } from "@/lib/unit-conversion";
 import { formatPinLabel } from "./utils";
@@ -66,18 +72,6 @@ function saveSelectionState(sessionId: number, pinId: number, included: boolean)
   } catch {}
 }
 
-
-function isIncompleteCard(card: {
-  matchResult?: LabelMatchResult;
-  result?: AnalysisResult;
-  notAnalyzedReason?: NotAnalyzedReason;
-}): boolean {
-  if (card.notAnalyzedReason === "needs-correction") return true;
-  if (card.result?.stale) return true;
-  const match = card.matchResult?.match;
-  if (!match) return false;
-  return !match.wireType || !match.wireSize || !match.color;
-}
 
 function parseSortKey(catalog: string): { type: string; color: string; size: number; footage: number } {
   const s = (catalog || "").toUpperCase().replace(/[^A-Z0-9]/g, "");
@@ -1494,7 +1488,7 @@ export default function LabelScannerTab({
   const applyMutation = useMutation({
     mutationFn: async (cardsToApply: PinCard[]) => {
       const failures: string[] = [];
-      const blocked: string[] = [];
+      const blocked: BlockedApplyCard[] = [];
       const succeededPinIds: number[] = [];
       const draftSuccessByPhoto = new Map<number, Set<string>>();
 
@@ -1503,8 +1497,12 @@ export default function LabelScannerTab({
         const hasData = !!(card.result || card.editCatalog || card.editVendor);
         if (!hasData) continue;
 
-        if (isIncompleteCard(card)) {
-          blocked.push(card.pin.label || `Pin ${card.pin.id}`);
+        const blockReason = getCardApplyBlockReason(card);
+        if (blockReason) {
+          blocked.push({
+            label: card.pin.label || `Pin ${card.pin.id}`,
+            reason: blockReason,
+          });
           continue;
         }
 
@@ -1669,9 +1667,10 @@ export default function LabelScannerTab({
         if (primaryKey) onApplied(primaryKey);
       }
       if (data.blocked.length > 0) {
+        const summary = formatBlockedApplySummary(data.blocked);
         toast({
-          title: `${data.blocked.length} reel(s) skipped — wire type, gauge, or color could not be read`,
-          description: `Edit these cards before applying: ${data.blocked.join(", ")}`,
+          title: summary.title,
+          description: summary.description,
           variant: "destructive",
         });
       }
@@ -2253,7 +2252,7 @@ export default function LabelScannerTab({
                                 />
                               </div>
                             )}
-                            {isIncompleteCard(card) && (
+                            {hasIncompleteWireDetails(card) && (
                               <Badge
                                 className="py-1 px-2 text-[11px] whitespace-normal break-words text-center bg-amber-900/40 text-amber-300 border-amber-700/50 w-full justify-center"
                                 data-testid={`badge-incomplete-${card.pin.id}`}
@@ -2617,7 +2616,7 @@ export default function LabelScannerTab({
                     </div>
                   )}
 
-                  {isIncompleteCard(card) && (
+                  {hasIncompleteWireDetails(card) && (
                     <Badge
                       className="py-1 px-2 text-[11px] whitespace-normal break-words text-center bg-amber-900/40 text-amber-300 border-amber-700/50 w-full justify-center"
                       data-testid={`badge-incomplete-${card.pin.id}`}

@@ -1,6 +1,7 @@
 {
   "extends": "./tsconfig.json",
   "include": [
+    "client/src/lib/__tests__/scannerCardCompleteness.test.ts",
     "server/__tests__/dependency-network-security.test.ts",
     "server/__tests__/routes.test.ts",
     "server/__tests__/photo-delete.test.ts",
