@@ -352,3 +352,88 @@ test("Reel IDs opt-in ordering precedes limits and preserves default lookup, exa
   expect(result.empty).toEqual([]);
   expect(result.short).toEqual([]);
 });
+
+test("Edit Entry catalog suggestions support arrow navigation, Enter apply without submit, hover sync, scrolling, and Escape dismiss", async ({ page, request }) => {
+  test.setTimeout(90000);
+  const settings = await (await request.get("/api/settings")).json();
+  expect((await request.patch("/api/settings", { data: { defaultUnit: "feet" } })).ok()).toBe(true);
+  const session = await createSessionViaApi(request);
+  const entry = await createLinkedFootageEntry(request, session.id);
+  let patchCount = 0;
+  await page.route(`**/api/entries/${entry.id}`, async route => {
+    if (route.request().method() === "PATCH") patchCount++;
+    return route.fallback();
+  });
+  try {
+    const dialog = await openFootageEdit(page, session.id, entry.id);
+    await dialog.getByTestId("input-manufacturer").fill("");
+
+    const catalogInput = dialog.getByTestId("input-reel-tag");
+    const suggestions = dialog.getByTestId("catalog-suggestions");
+    const options = suggestions.getByRole("option");
+
+    await catalogInput.fill("THHN20YL");
+    await expect(suggestions).toBeVisible();
+    await expect(catalogInput).toHaveAttribute("aria-expanded", "true");
+    await expect(options).toHaveCount(4);
+    await expect(options.nth(0)).toHaveAttribute("aria-selected", "false");
+
+    await catalogInput.press("ArrowDown");
+    await expect(options.nth(0)).toHaveAttribute("aria-selected", "true");
+    await expect(options.nth(0)).toHaveClass(/bg-accent/);
+
+    await catalogInput.press("ArrowDown");
+    await expect(options.nth(1)).toHaveAttribute("aria-selected", "true");
+    const secondOptionId = await options.nth(1).getAttribute("id");
+    expect(secondOptionId).toBeTruthy();
+    await expect(catalogInput).toHaveAttribute("aria-activedescendant", secondOptionId!);
+
+    await catalogInput.press("ArrowUp");
+    await expect(options.nth(0)).toHaveAttribute("aria-selected", "true");
+
+    // Mouse hover stays synchronized with keyboard navigation.
+    await options.nth(2).hover();
+    await expect(options.nth(2)).toHaveAttribute("aria-selected", "true");
+    await catalogInput.press("ArrowUp");
+    await expect(options.nth(1)).toHaveAttribute("aria-selected", "true");
+
+    // Enter applies the highlighted suggestion without prematurely submitting or closing the dialog.
+    await catalogInput.press("Enter");
+    await expect(suggestions).toBeHidden();
+    await expect(dialog).toBeVisible();
+    expect(patchCount).toBe(0);
+    await expect(catalogInput).toHaveValue("THHN20YL2500");
+    await expect(dialog.getByTestId("input-manufacturer")).toHaveValue("COP");
+    await expect(dialog.getByTestId("input-footage")).toHaveValue("5000");
+
+    // Longer lists scroll the keyboard-highlighted option into view.
+    await catalogInput.fill("THHN");
+    await expect(suggestions).toBeVisible();
+    const scrollable = await suggestions.evaluate(el => el.scrollHeight > el.clientHeight);
+    expect(scrollable).toBe(true);
+    for (let i = 0; i < 8; i++) {
+      await catalogInput.press("ArrowDown");
+    }
+    await expect(options.nth(7)).toHaveAttribute("aria-selected", "true");
+    const inView = await suggestions.evaluate((list) => {
+      const active = list.querySelector('[aria-selected="true"]');
+      if (!active) return false;
+      const listRect = list.getBoundingClientRect();
+      const activeRect = active.getBoundingClientRect();
+      return activeRect.top >= listRect.top - 1 && activeRect.bottom <= listRect.bottom + 1;
+    });
+    expect(inView).toBe(true);
+
+    // Escape closes only the dropdown, leaving the Edit Entry dialog open.
+    await catalogInput.press("Escape");
+    await expect(suggestions).toBeHidden();
+    await expect(catalogInput).toHaveAttribute("aria-expanded", "false");
+    await expect(dialog).toBeVisible();
+
+    page.once("dialog", d => d.accept());
+    await dialog.getByTestId("button-cancel-edit").click();
+    await expect(dialog).toBeHidden();
+  } finally {
+    expect((await request.patch("/api/settings", { data: { defaultUnit: settings.defaultUnit } })).ok()).toBe(true);
+  }
+});

@@ -1,4 +1,4 @@
-import { useState, useRef, useEffect } from "react";
+import { useState, useRef, useEffect, useId } from "react";
 import { useQuery, useMutation } from "@tanstack/react-query";
 import { Camera, Save, X, Loader2, ImagePlus, Flag, AlertTriangle } from "lucide-react";
 import { toDisplayUnit, toBaseFeet, unitLabel } from "@/lib/unit-conversion";
@@ -136,8 +136,13 @@ export default function SingleEntryMode({
   const preReceivingSnapshot = useRef<{ aisle: string; section: string } | null>(null);
   const lastMatchedCatalog = useRef<string | null>(null);
   const userClearedFields = useRef<Set<string>>(new Set());
+  const catalogListboxId = useId();
   const [catalogSuggestions, setCatalogSuggestions] = useState<ParsedCatalogEntry[]>([]);
   const [showCatalogSuggestions, setShowCatalogSuggestions] = useState(false);
+  const [activeSuggestionIndex, setActiveSuggestionIndex] = useState(-1);
+  const suggestionItemRefs = useRef<(HTMLButtonElement | null)[]>([]);
+  const suggestionScrollFromKeyboard = useRef(false);
+  const catalogBlurTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const [errors, setErrors] = useState<Record<string, string>>({});
   const [touched, setTouched] = useState<Record<string, boolean>>({});
   const [corruptedFields, setCorruptedFields] = useState<Set<string>>(() =>
@@ -222,12 +227,46 @@ export default function SingleEntryMode({
       const reelTagClear = clearSentinel(editingEntry.reelTag);
       lastMatchedCatalog.current = reelTagClear ? reelTagClear.toUpperCase().replace(/[^A-Z0-9]/g, "") : null;
       setCapturedPhoto(null);
+      if (catalogBlurTimeoutRef.current) {
+        clearTimeout(catalogBlurTimeoutRef.current);
+        catalogBlurTimeoutRef.current = null;
+      }
+      setCatalogSuggestions([]);
+      setShowCatalogSuggestions(false);
+      setActiveSuggestionIndex(-1);
       setErrors({});
       setTouched({});
     } else if (entrySettings?.defaultAislePrefix && !form.aisle) {
       setForm(prev => ({ ...prev, aisle: entrySettings.defaultAislePrefix! }));
     }
   }, [editingEntry, entrySettings?.defaultAislePrefix]);
+
+  useEffect(() => {
+    return () => {
+      if (catalogBlurTimeoutRef.current) {
+        clearTimeout(catalogBlurTimeoutRef.current);
+      }
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!showCatalogSuggestions || catalogSuggestions.length === 0) return;
+    const handleWindowKeyDown = (e: KeyboardEvent) => {
+      if (e.key !== "Escape") return;
+      e.preventDefault();
+      e.stopPropagation();
+      setShowCatalogSuggestions(false);
+      setActiveSuggestionIndex(-1);
+    };
+    window.addEventListener("keydown", handleWindowKeyDown, { capture: true });
+    return () => window.removeEventListener("keydown", handleWindowKeyDown, { capture: true });
+  }, [showCatalogSuggestions, catalogSuggestions.length]);
+
+  useEffect(() => {
+    if (!showCatalogSuggestions || activeSuggestionIndex < 0 || !suggestionScrollFromKeyboard.current) return;
+    suggestionScrollFromKeyboard.current = false;
+    suggestionItemRefs.current[activeSuggestionIndex]?.scrollIntoView({ block: "nearest" });
+  }, [activeSuggestionIndex, showCatalogSuggestions]);
 
   useEffect(() => {
     if (editingEntry) {
@@ -527,8 +566,13 @@ export default function SingleEntryMode({
         notes,
       };
     });
+    if (catalogBlurTimeoutRef.current) {
+      clearTimeout(catalogBlurTimeoutRef.current);
+      catalogBlurTimeoutRef.current = null;
+    }
     setCatalogSuggestions([]);
     setShowCatalogSuggestions(false);
+    setActiveSuggestionIndex(-1);
   };
 
   const isReceiving = form.aisle.trim().toLowerCase() === "receiving";
@@ -828,9 +872,23 @@ export default function SingleEntryMode({
           </Label>
           <Input
             value={form.reelTag}
+            role="combobox"
+            aria-autocomplete="list"
+            aria-expanded={showCatalogSuggestions && catalogSuggestions.length > 0}
+            aria-controls={showCatalogSuggestions && catalogSuggestions.length > 0 ? catalogListboxId : undefined}
+            aria-activedescendant={
+              showCatalogSuggestions && activeSuggestionIndex >= 0 && activeSuggestionIndex < catalogSuggestions.length
+                ? `${catalogListboxId}-option-${activeSuggestionIndex}`
+                : undefined
+            }
             onChange={(e) => {
+              if (catalogBlurTimeoutRef.current) {
+                clearTimeout(catalogBlurTimeoutRef.current);
+                catalogBlurTimeoutRef.current = null;
+              }
               const val = e.target.value.toUpperCase();
               update("reelTag", val);
+              setActiveSuggestionIndex(-1);
               if (val.length >= 2) {
                 const matches = lookupCatalog(val, userParsedCatalog);
                 setCatalogSuggestions(matches);
@@ -841,6 +899,11 @@ export default function SingleEntryMode({
               }
             }}
             onFocus={() => {
+              if (catalogBlurTimeoutRef.current) {
+                clearTimeout(catalogBlurTimeoutRef.current);
+                catalogBlurTimeoutRef.current = null;
+              }
+              setActiveSuggestionIndex(-1);
               if (form.reelTag && form.reelTag.length >= 2) {
                 const matches = lookupCatalog(form.reelTag, userParsedCatalog);
                 setCatalogSuggestions(matches);
@@ -848,7 +911,14 @@ export default function SingleEntryMode({
               }
             }}
             onBlur={() => {
-              setTimeout(() => setShowCatalogSuggestions(false), 200);
+              if (catalogBlurTimeoutRef.current) {
+                clearTimeout(catalogBlurTimeoutRef.current);
+              }
+              catalogBlurTimeoutRef.current = setTimeout(() => {
+                catalogBlurTimeoutRef.current = null;
+                setShowCatalogSuggestions(false);
+                setActiveSuggestionIndex(-1);
+              }, 200);
               const match = getCatalogMatch(form.reelTag);
               if (match) {
                 applyCatalogMatch(match);
@@ -859,21 +929,56 @@ export default function SingleEntryMode({
                 }
               }
             }}
+            onKeyDown={(e) => {
+              if (!showCatalogSuggestions || catalogSuggestions.length === 0) return;
+              if (e.key === "ArrowDown") {
+                e.preventDefault();
+                suggestionScrollFromKeyboard.current = true;
+                setActiveSuggestionIndex((i) => Math.min(i + 1, catalogSuggestions.length - 1));
+              } else if (e.key === "ArrowUp") {
+                e.preventDefault();
+                suggestionScrollFromKeyboard.current = true;
+                setActiveSuggestionIndex((i) => Math.max(i - 1, 0));
+              } else if (e.key === "Enter") {
+                if (activeSuggestionIndex >= 0 && activeSuggestionIndex < catalogSuggestions.length) {
+                  e.preventDefault();
+                  applyCatalogMatch(catalogSuggestions[activeSuggestionIndex]);
+                }
+              } else if (e.key === "Escape") {
+                e.preventDefault();
+                e.stopPropagation();
+                setShowCatalogSuggestions(false);
+                setActiveSuggestionIndex(-1);
+              }
+            }}
             enterKeyHint="next"
             autoComplete="off"
             className={corruptedFields.has("reelTag") ? "border-destructive focus-visible:ring-destructive" : ""}
             data-testid="input-reel-tag"
           />
           {showCatalogSuggestions && catalogSuggestions.length > 0 && (
-            <div className="absolute z-50 w-full mt-1 bg-popover border border-border rounded-md shadow-lg max-h-48 overflow-y-auto" data-testid="catalog-suggestions">
-              {catalogSuggestions.map((s) => (
+            <div
+              id={catalogListboxId}
+              role="listbox"
+              className="absolute z-50 w-full mt-1 bg-popover border border-border rounded-md shadow-lg max-h-48 overflow-y-auto"
+              data-testid="catalog-suggestions"
+            >
+              {catalogSuggestions.map((s, idx) => (
                 <button
-                  key={s.catalog}
+                  key={`${s.catalog}-${s.vendor ?? ""}-${s.aliasLabel ?? ""}-${idx}`}
+                  id={`${catalogListboxId}-option-${idx}`}
+                  ref={(el) => { suggestionItemRefs.current[idx] = el; }}
                   type="button"
-                  className="w-full text-left px-3 py-2 text-sm hover:bg-accent hover:text-accent-foreground border-b border-border/30 last:border-0"
+                  role="option"
+                  aria-selected={idx === activeSuggestionIndex}
+                  className={`w-full text-left px-3 py-2 text-sm border-b border-border/30 last:border-0 ${idx === activeSuggestionIndex ? "bg-accent text-accent-foreground" : "hover:bg-accent hover:text-accent-foreground"}`}
                   onMouseDown={(e) => {
                     e.preventDefault();
                     applyCatalogMatch(s);
+                  }}
+                  onMouseEnter={() => {
+                    suggestionScrollFromKeyboard.current = false;
+                    setActiveSuggestionIndex(idx);
                   }}
                   data-testid={`suggestion-${s.catalog}`}
                 >
@@ -1036,6 +1141,13 @@ export default function SingleEntryMode({
                 lastMatchedCatalog.current = null;
                 userClearedFields.current.clear();
                 setCapturedPhoto(null);
+                if (catalogBlurTimeoutRef.current) {
+                  clearTimeout(catalogBlurTimeoutRef.current);
+                  catalogBlurTimeoutRef.current = null;
+                }
+                setCatalogSuggestions([]);
+                setShowCatalogSuggestions(false);
+                setActiveSuggestionIndex(-1);
                 setErrors({});
                 setTouched({});
               }}
