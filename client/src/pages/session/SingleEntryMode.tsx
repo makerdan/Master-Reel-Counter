@@ -1,8 +1,9 @@
-import { useState, useRef, useEffect, useId } from "react";
+import { useState, useRef, useEffect, useId, forwardRef, useImperativeHandle } from "react";
 import { useQuery, useMutation } from "@tanstack/react-query";
 import { Camera, Save, X, Loader2, ImagePlus, Flag, AlertTriangle } from "lucide-react";
 import { toDisplayUnit, toBaseFeet, unitLabel } from "@/lib/unit-conversion";
 import type { UnitType } from "@/lib/unit-conversion";
+import { UNREADABLE_SENTINEL, type EditEntryFocusField } from "@/lib/editEntryFocusTarget";
 
 import { ToastAction } from "@/components/ui/toast";
 import { Button } from "@/components/ui/button";
@@ -28,7 +29,6 @@ import { useEffectiveWireCatalog } from "@/hooks/use-effective-wire-catalog";
 import { SharedWireCatalogStatus } from "@/components/SharedWireCatalogStatus";
 import type { Entry, Pin } from "@shared/schema";
 
-const UNREADABLE_SENTINEL = "[unreadable]";
 const ENCRYPTED_ENTRY_FIELDS = [
   "reelTag", "wireType", "gauge", "color", "manufacturer", "notes", "palletId", "position", "conductors",
 ] as const;
@@ -56,9 +56,11 @@ function getCorruptedFields(entry: Entry): Set<string> {
   return out;
 }
 
-export default function SingleEntryMode({
-  sessionId, editingEntry, onDoneEditing, onSwitchToPhoto, onUndoableSave, canEdit = true, defaultAisle, defaultSection, getNextReceivingSection, onIsDirtyChange, onTriggerUndo,
-}: {
+export interface SingleEntryModeHandle {
+  focusField: (field: EditEntryFocusField) => boolean;
+}
+
+interface SingleEntryModeProps {
   sessionId: number;
   editingEntry: Entry | null;
   onDoneEditing: () => void;
@@ -70,7 +72,11 @@ export default function SingleEntryMode({
   getNextReceivingSection?: () => string;
   onIsDirtyChange?: (isDirty: boolean) => void;
   onTriggerUndo?: () => void;
-}) {
+}
+
+const SingleEntryMode = forwardRef<SingleEntryModeHandle, SingleEntryModeProps>(function SingleEntryMode({
+  sessionId, editingEntry, onDoneEditing, onSwitchToPhoto, onUndoableSave, canEdit = true, defaultAisle, defaultSection, getNextReceivingSection, onIsDirtyChange, onTriggerUndo,
+}, ref) {
   const { identityId, isGuest } = useAuth();
   const { toast } = useToast();
   const onTriggerUndoRef = useRef(onTriggerUndo);
@@ -79,6 +85,31 @@ export default function SingleEntryMode({
   const { allCodes: vendorCodes } = useVendorCodes();
   const singleFileRef = useRef<HTMLInputElement>(null);
   const singleCameraRef = useRef<HTMLInputElement>(null);
+  const aisleInputRef = useRef<HTMLInputElement>(null);
+  const sectionInputRef = useRef<HTMLInputElement>(null);
+  const reelTagInputRef = useRef<HTMLInputElement>(null);
+  const manufacturerInputRef = useRef<HTMLInputElement>(null);
+  const reelCountInputRef = useRef<HTMLInputElement>(null);
+  const footageInputRef = useRef<HTMLInputElement>(null);
+  const notesInputRef = useRef<HTMLTextAreaElement>(null);
+
+  useImperativeHandle(ref, () => ({
+    focusField(field: EditEntryFocusField): boolean {
+      const refMap: Record<EditEntryFocusField, HTMLInputElement | HTMLTextAreaElement | null> = {
+        aisle: aisleInputRef.current,
+        section: sectionInputRef.current,
+        reelTag: reelTagInputRef.current,
+        manufacturer: manufacturerInputRef.current,
+        reelCount: reelCountInputRef.current,
+        footage: footageInputRef.current,
+        notes: notesInputRef.current,
+      };
+      const el = refMap[field];
+      if (!el || el.disabled) return false;
+      el.focus();
+      return document.activeElement === el;
+    },
+  }), []);
   const pendingRegistrationKeysRef = useRef(new Map<string, string>());
   const pendingUploadResultsRef = useRef(new Map<string, UploadResponse>());
   const [capturedPhoto, setCapturedPhoto] = useState<{ url: string; objectPath: string; photoId: number } | null>(null);
@@ -788,6 +819,7 @@ export default function SingleEntryMode({
         <div className="space-y-1">
           <Label className="text-xs underline">Aisle: <span className="text-destructive">*</span></Label>
           <Input
+            ref={aisleInputRef}
             value={form.aisle}
             onChange={(e) => {
               const val = e.target.value;
@@ -809,6 +841,7 @@ export default function SingleEntryMode({
         <div className="space-y-1">
           <Label className="text-xs underline">Section:</Label>
           <Input
+            ref={sectionInputRef}
             value={form.section}
             onChange={(e) => update("section", e.target.value)}
             onBlur={() => markTouched("section")}
@@ -871,6 +904,7 @@ export default function SingleEntryMode({
             {corruptedFields.has("reelTag") && <AlertTriangle className="inline h-3.5 w-3.5 text-destructive ml-1" />}
           </Label>
           <Input
+            ref={reelTagInputRef}
             value={form.reelTag}
             role="combobox"
             aria-autocomplete="list"
@@ -1006,7 +1040,7 @@ export default function SingleEntryMode({
             Vendor Code:
             {corruptedFields.has("manufacturer") && <AlertTriangle className="inline h-3.5 w-3.5 text-destructive ml-1" />}
           </Label>
-          <Input value={form.manufacturer} onChange={(e) => {
+          <Input ref={manufacturerInputRef} value={form.manufacturer} onChange={(e) => {
             const val = e.target.value.toUpperCase();
             if (!val && form.manufacturer) {
               userClearedFields.current.add("manufacturer");
@@ -1027,6 +1061,7 @@ export default function SingleEntryMode({
         <div className="space-y-1">
           <Label className="text-xs underline">Number of Reels:</Label>
           <Input
+            ref={reelCountInputRef}
             type="number"
             value={form.reelCount}
             onChange={(e) => update("reelCount", e.target.value)}
@@ -1040,6 +1075,7 @@ export default function SingleEntryMode({
         <div className="space-y-1">
           <Label className="text-xs underline">Total Footage ({uLabel}):</Label>
           <Input
+            ref={footageInputRef}
             type="number"
             value={form.footage}
             onChange={(e) => {
@@ -1069,7 +1105,7 @@ export default function SingleEntryMode({
           Notes:
           {corruptedFields.has("notes") && <AlertTriangle className="inline h-3.5 w-3.5 text-destructive ml-1" />}
         </Label>
-        <Textarea value={form.notes} onChange={(e) => update("notes", e.target.value)} placeholder="Notes..." rows={2} enterKeyHint="done" className={corruptedFields.has("notes") ? "border-destructive focus-visible:ring-destructive" : ""} data-testid="input-notes" />
+        <Textarea ref={notesInputRef} value={form.notes} onChange={(e) => update("notes", e.target.value)} placeholder="Notes..." rows={2} enterKeyHint="done" className={corruptedFields.has("notes") ? "border-destructive focus-visible:ring-destructive" : ""} data-testid="input-notes" />
       </div>
 
       <div className="flex items-center justify-between gap-2 flex-wrap">
@@ -1221,4 +1257,6 @@ export default function SingleEntryMode({
     </AlertDialog>
     </>
   );
-}
+});
+
+export default SingleEntryMode;

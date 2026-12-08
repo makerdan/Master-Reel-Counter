@@ -45,7 +45,8 @@ import { ErrorBoundary } from "@/components/error-boundary";
 import TeamDialog from "./session/TeamDialog";
 import EntryTable from "./session/EntryTable";
 import EditEntryPhotoViewer from "./session/EditEntryPhotoViewer";
-import SingleEntryMode from "./session/SingleEntryMode";
+import SingleEntryMode, { type SingleEntryModeHandle } from "./session/SingleEntryMode";
+import { getEditEntryInitialFocusField } from "@/lib/editEntryFocusTarget";
 import MobileCaptureView from "./session/MobileCaptureView";
 import ActivityLog from "./session/ActivityLog";
 import FlaggedReels, { type FlaggedPinDetailContext } from "./session/FlaggedReels";
@@ -248,6 +249,7 @@ function SessionWorkspace({
   }, []);
   const [editingEntry, setEditingEntry] = useState<Entry | null>(null);
   const editingEntryDirtyRef = useRef(false);
+  const editEntryFormRef = useRef<SingleEntryModeHandle>(null);
   const [unsavedChangesOpen, setUnsavedChangesOpen] = useState(false);
   const pendingNavActionRef = useRef<(() => void) | null>(null);
 
@@ -1369,7 +1371,16 @@ function SessionWorkspace({
 
       {editingEntry && (
         <Dialog open={!!editingEntry} onOpenChange={(o) => { if (!o) confirmUnsavedNav(() => setEditingEntry(null)); }}>
-          <DialogContent className="max-w-lg max-h-[90vh] flex flex-col p-0">
+          <DialogContent
+            className="max-w-lg max-h-[90vh] flex flex-col p-0"
+            onOpenAutoFocus={(event) => {
+              if (!editingEntry) return;
+              const targetField = getEditEntryInitialFocusField(editingEntry);
+              if (editEntryFormRef.current?.focusField(targetField)) {
+                event.preventDefault();
+              }
+            }}
+          >
             <DialogHeader className="p-4 pb-2 shrink-0">
               <DialogTitle>Edit Entry #{editingEntry.id}</DialogTitle>
             </DialogHeader>
@@ -1387,7 +1398,7 @@ function SessionWorkspace({
               );
             })()}
             <div className="flex-1 min-h-0 overflow-y-auto px-4 pb-4">
-              <SingleEntryMode sessionId={sessionId} editingEntry={editingEntry} onDoneEditing={() => { editingEntryDirtyRef.current = false; setEditingEntry(null); }} onUndoableSave={pushUndo} canEdit={canEditSession} onIsDirtyChange={(dirty) => { editingEntryDirtyRef.current = dirty; }} onTriggerUndo={() => undoWithSignalRef.current()} />
+              <SingleEntryMode ref={editEntryFormRef} sessionId={sessionId} editingEntry={editingEntry} onDoneEditing={() => { editingEntryDirtyRef.current = false; setEditingEntry(null); }} onUndoableSave={pushUndo} canEdit={canEditSession} onIsDirtyChange={(dirty) => { editingEntryDirtyRef.current = dirty; }} onTriggerUndo={() => undoWithSignalRef.current()} />
               {canEditSession && (
                 <div className="mt-4 pt-4 border-t border-destructive/20">
                   <AlertDialog>
