@@ -4514,7 +4514,8 @@ export async function registerRoutes(
         0,
       );
       const flaggedPdfFootage = flaggedPdfItems.reduce(
-        (sum, item) => sum + (Number(item.entry.footage) || 0),
+        (sum, item) => sum
+          + (Number(item.entry.footage) || 0) * (Number(item.entry.reelCount) || 1),
         0,
       );
 

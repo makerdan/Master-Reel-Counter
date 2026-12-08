@@ -303,8 +303,12 @@ export function registerPdfPhotoTests(build: () => Promise<Context>) {
       // Ordinary eligibility is deliberately uncommitted flagged pins only.
       // A stale flag on a committed pin remains active, matching that contract.
       await db.update(pins).set({
-        wireDetails: "FLAGGED-CATALOG", vendorCode: "FV", footage: 2000, reelCount: 4,
+        wireDetails: "FLAGGED-CATALOG", vendorCode: "FV", footage: 250, reelCount: 4,
       }).where(eq(pins.id, flag.id));
+      await db.insert(pins).values({
+        photoId: f.flagged.id, label: "10", xPercent: 15, yPercent: 55, flagged: true,
+        wireDetails: "FLAGGED-SINGLE-CATALOG", vendorCode: "FV", footage: 125, reelCount: 1,
+      });
       await db.insert(pins).values({
         photoId: f.flagged.id, entryId: extra[2].id, label: "9", xPercent: 80, yPercent: 30, flagged: true,
       });
@@ -346,10 +350,32 @@ export function registerPdfPhotoTests(build: () => Promise<Context>) {
         assert.equal(beforeSummary.split(catalog).length - 1, 1, `${catalog} has exactly one inventory row`);
       }
       assert.equal(beforeSummary.split("FLAGGED-CATALOG").length - 1, 1, "flagged entry occurs once in Flagged Reels only");
+      assert.equal(beforeSummary.split("FLAGGED-SINGLE-CATALOG").length - 1, 1,
+        "single-reel control occurs once in Flagged Reels only");
       const foundEnd = beforeSummary.indexOf("Flagged Reels");
       assert.ok(!beforeSummary.slice(0, foundEnd).includes("FLAGGED-CATALOG"), "flagged inventory excluded from Found Reels");
+      assert.ok(!beforeSummary.slice(0, foundEnd).includes("FLAGGED-SINGLE-CATALOG"),
+        "single-reel control is excluded from Found Reels");
       const withoutLabels = (text: string) => text.replace(/PAGE \d+ OF \d+/g, "");
       const summary = (pdf: ParsedPdf) => withoutLabels(pdf.text.slice(pdf.text.indexOf("Summary Totals"), pdf.text.indexOf("Audit Trail:")));
+      const summaryPage = exploded.textRuns.find(run => run.text === "Summary Totals")!.page;
+      const summaryRuns = exploded.textRuns.filter(run => run.page === summaryPage);
+      const flaggedSummaryNote = summaryRuns.find(run => run.text.startsWith("Note:"));
+      assert.ok(flaggedSummaryNote, "Summary Totals includes the flagged-footage note");
+      assert.ok(flaggedSummaryNote.text.includes(encoded
+        ? "5 flagged reel(s) with 343 m"
+        : "5 flagged reel(s) with 1,125 ft"),
+      "the summary multiplies per-reel footage by reel count and preserves selected-unit conversion");
+      assert.ok(summaryRuns.some(run => run.text.includes(encoded ? "1,158 m total" : "3,800 ft total")),
+        "active summary total remains unchanged by uncommitted flagged pins");
+      assert.ok(summaryRuns.some(run => run.text.includes(encoded ? "1,158 total m" : "3,800 total ft")),
+        "grand total remains unchanged by uncommitted flagged pins");
+      const flaggedPage = exploded.textRuns.find(run => run.text === "Flagged Reels")!.page;
+      const flaggedPageTexts = exploded.textRuns.filter(run => run.page === flaggedPage).map(run => run.text);
+      for (const perReelFootage of (encoded ? ["76 m", "38 m"] : ["250 ft", "125 ft"])) {
+        assert.ok(flaggedPageTexts.includes(perReelFootage),
+          `Flagged Reels retains the per-reel Footage value ${perReelFootage}`);
+      }
       assert.equal(summary(exploded), summary(normal), "same normal summary grouping, units, exclusions and totals");
       const audit = (pdf: ParsedPdf) => withoutLabels(pdf.text.slice(pdf.text.indexOf("Starting Photo:"), pdf.text.indexOf("VERIFIED EXPORT")));
       assert.equal(audit(exploded), audit(normal), "same timing, completed state, encoding and integrity handling");
