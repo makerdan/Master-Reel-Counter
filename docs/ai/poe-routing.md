@@ -30,7 +30,7 @@ image/text `messages`, and bounded `max_tokens`; they do not send
 
 Both use `https://api.poe.com/v1/chat/completions`. Poe's full model catalogue is
 not queried during startup, health, administration, setup, probing, refresh, or
-inference. `POE_API_KEY` is the only Poe environment setting; endpoint and
+inference. `POE_API_KEY_001` is the only Poe environment setting; endpoint and
 capability overrides are not supported.
 
 ## Help-chat primary and fallback

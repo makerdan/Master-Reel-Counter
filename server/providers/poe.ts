@@ -251,7 +251,7 @@ export function normalizePoeError(error: unknown, retries = 0): PoeProviderError
 }
 
 function errorForConfiguration(): PoeProviderError {
-  if (!process.env.POE_API_KEY) {
+  if (!process.env.POE_API_KEY_001) {
     return new PoeProviderError("configuration", "Poe is not configured.", 503);
   }
   return new PoeProviderError("configuration", "Poe configuration is invalid.", 503);
@@ -349,7 +349,7 @@ export type PoeHealthStatus = {
 
 export function getPoeHealthStatus(): PoeHealthStatus {
   return {
-    configured: Boolean(process.env.POE_API_KEY),
+    configured: Boolean(process.env.POE_API_KEY_001),
     availability: "unknown",
     models: APPROVED_POE_MODELS.map(({ id, label, enabled, routes }) => ({
       id,
@@ -371,7 +371,7 @@ class PoeProviderImpl implements PoeProvider {
 
   private getClient(): OpenAI {
     if (this.client) return this.client;
-    const apiKey = process.env.POE_API_KEY;
+    const apiKey = process.env.POE_API_KEY_001;
     if (!apiKey) throw errorForConfiguration();
     try {
       this.client = new OpenAI({

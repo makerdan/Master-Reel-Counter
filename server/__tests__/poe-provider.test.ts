@@ -15,12 +15,14 @@ import {
 } from "../providers/poe.js";
 
 const originalFetch = globalThis.fetch;
+const originalPoeApiKey = process.env.POE_API_KEY_001;
 const originalCapabilities = process.env.POE_MODEL_CAPABILITIES_JSON;
 const originalEndpoint = process.env.POE_API_BASE_URL;
 
 afterEach(() => {
   globalThis.fetch = originalFetch;
-  delete process.env.POE_API_KEY;
+  if (originalPoeApiKey === undefined) delete process.env.POE_API_KEY_001;
+  else process.env.POE_API_KEY_001 = originalPoeApiKey;
   if (originalCapabilities === undefined) delete process.env.POE_MODEL_CAPABILITIES_JSON;
   else process.env.POE_MODEL_CAPABILITIES_JSON = originalCapabilities;
   if (originalEndpoint === undefined) delete process.env.POE_API_BASE_URL;
@@ -92,12 +94,17 @@ describe("Poe static model registry", () => {
 
   test("health reports configured metadata as unknown without provider traffic", () => {
     let requests = 0;
-    process.env.POE_API_KEY = "fake-poe-key";
     globalThis.fetch = async () => {
       requests++;
       throw new Error("health must not make requests");
     };
 
+    delete process.env.POE_API_KEY_001;
+    const unconfiguredStatus = getPoeHealthStatus();
+    assert.equal(unconfiguredStatus.configured, false);
+    assert.equal(unconfiguredStatus.availability, "unknown");
+
+    process.env.POE_API_KEY_001 = "fake-poe-key";
     const status = getPoeHealthStatus();
     assert.equal(status.configured, true);
     assert.equal(status.availability, "unknown");
@@ -107,14 +114,15 @@ describe("Poe static model registry", () => {
   });
 
   test("text and scanner dispatch use only the fixed completion endpoint", async () => {
-    process.env.POE_API_KEY = "fake-poe-key";
+    process.env.POE_API_KEY_001 = "fake-poe-key";
     process.env.POE_API_BASE_URL = "https://attacker.invalid/v1";
-    const requests: Array<{ url: string; body: Record<string, unknown> }> = [];
+    const requests: Array<{ url: string; auth: string | null; body: Record<string, unknown> }> = [];
     const usageEvents: PoeTelemetryEvent[] = [];
     globalThis.fetch = async (input, init) => {
       const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+      const auth = new Headers(init?.headers).get("authorization");
       const body = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
-      requests.push({ url, body });
+      requests.push({ url, auth, body });
       if (body.stream === true) return streamResponse();
       return Response.json({
         choices: [{
@@ -155,6 +163,7 @@ describe("Poe static model registry", () => {
     assert.equal(requests.length, 2);
     assert.ok(requests.every(({ url }) => url === "https://api.poe.com/v1/chat/completions"));
     assert.ok(requests.every(({ url }) => !url.endsWith("/models")));
+    assert.ok(requests.every(({ auth }) => auth === "Bearer fake-poe-key"));
     assert.equal(requests[0].body.model, "Claude-Sonnet-4.5");
     assert.equal(requests[1].body.model, "Claude-Sonnet-4.5");
     assert.equal("response_format" in requests[1].body, false);
@@ -165,7 +174,7 @@ describe("Poe static model registry", () => {
 
   test("unknown and incompatible selections fail locally without transport", async () => {
     let requests = 0;
-    process.env.POE_API_KEY = "fake-poe-key";
+    process.env.POE_API_KEY_001 = "fake-poe-key";
     globalThis.fetch = async () => {
       requests++;
       return streamResponse();
@@ -188,7 +197,7 @@ describe("Poe static model registry", () => {
   });
 
   test("unsupported terminal stream states do not report Poe success", async () => {
-    process.env.POE_API_KEY = "fake-poe-key";
+    process.env.POE_API_KEY_001 = "fake-poe-key";
     globalThis.fetch = async () => new Response(
       [
         `data: ${JSON.stringify({ choices: [{ delta: { content: "partial" }, finish_reason: null }] })}\n\n`,
@@ -217,7 +226,7 @@ describe("Poe static model registry", () => {
 
   test("oversized and unterminated Poe streams fail without success telemetry", async () => {
     const originalFetchForTest = globalThis.fetch;
-    process.env.POE_API_KEY = "fake-poe-key";
+    process.env.POE_API_KEY_001 = "fake-poe-key";
     const usageEvents: PoeTelemetryEvent[] = [];
     let body = "";
     globalThis.fetch = async () => new Response(body, {
@@ -265,7 +274,7 @@ describe("Poe static model registry", () => {
   });
 
   test("missing Poe credentials fail on request without initializing network traffic", async () => {
-    delete process.env.POE_API_KEY;
+    delete process.env.POE_API_KEY_001;
     let requests = 0;
     globalThis.fetch = async () => {
       requests++;

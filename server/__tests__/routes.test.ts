@@ -6297,51 +6297,70 @@ describe("authenticated Poe route contracts", () => {
 describe("Admin AI health route contract", () => {
   test("returns configured registry metadata with unknown availability and no Poe traffic", async () => {
     const originalFetch = globalThis.fetch;
+    const originalPoeApiKey = process.env.POE_API_KEY_001;
     let upstreamRequests = 0;
     globalThis.fetch = async () => {
       upstreamRequests++;
       throw new Error("admin health must not make provider requests");
     };
-    let statusCode = 0;
-    let body: unknown;
-    const response = {
-      setHeader: () => {},
-      status(code: number) {
-        statusCode = code;
-        return this;
+    const runHealthCheck = async () => {
+      let statusCode = 0;
+      let body: unknown;
+      const response = {
+        setHeader: () => {},
+        status(code: number) {
+          statusCode = code;
+          return this;
+        },
+        json(payload: unknown) {
+          body = payload;
+          return this;
+        },
+      } as any;
+      await createAdminAiHealthHandler()({} as any, response, (() => {}) as any);
+      return { statusCode, body };
+    };
+    const expectedModels = [
+      {
+        id: "Gemini-3.1-Pro",
+        label: "Gemini 3.1 Pro",
+        enabled: true,
+        availability: "unknown",
+        routes: { "help-chat": true, "label-scan": false, "session-scan": false },
       },
-      json(payload: unknown) {
-        body = payload;
-        return this;
+      {
+        id: "Claude-Sonnet-4.5",
+        label: "Claude Sonnet 4.5",
+        enabled: true,
+        availability: "unknown",
+        routes: { "help-chat": true, "label-scan": true, "session-scan": true },
       },
-    } as any;
+    ];
 
     try {
-      await createAdminAiHealthHandler()({} as any, response, (() => {}) as any);
-      assert.equal(statusCode, 0);
-      assert.deepEqual(body, {
-        configured: Boolean(process.env.POE_API_KEY),
+      delete process.env.POE_API_KEY_001;
+      const unconfigured = await runHealthCheck();
+      assert.equal(unconfigured.statusCode, 0);
+      assert.deepEqual(unconfigured.body, {
+        configured: false,
         availability: "unknown",
-        models: [
-          {
-            id: "Gemini-3.1-Pro",
-            label: "Gemini 3.1 Pro",
-            enabled: true,
-            availability: "unknown",
-            routes: { "help-chat": true, "label-scan": false, "session-scan": false },
-          },
-          {
-            id: "Claude-Sonnet-4.5",
-            label: "Claude Sonnet 4.5",
-            enabled: true,
-            availability: "unknown",
-            routes: { "help-chat": true, "label-scan": true, "session-scan": true },
-          },
-        ],
+        models: expectedModels,
       });
+
+      process.env.POE_API_KEY_001 = "fake-poe-key";
+      const configured = await runHealthCheck();
+      assert.equal(configured.statusCode, 0);
+      assert.deepEqual(configured.body, {
+        configured: true,
+        availability: "unknown",
+        models: expectedModels,
+      });
+
       assert.equal(upstreamRequests, 0);
     } finally {
       globalThis.fetch = originalFetch;
+      if (originalPoeApiKey === undefined) delete process.env.POE_API_KEY_001;
+      else process.env.POE_API_KEY_001 = originalPoeApiKey;
     }
   });
 });
