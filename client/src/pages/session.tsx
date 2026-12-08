@@ -44,6 +44,7 @@ import PhotoMode from "./session/PhotoMode";
 import { ErrorBoundary } from "@/components/error-boundary";
 import TeamDialog from "./session/TeamDialog";
 import EntryTable from "./session/EntryTable";
+import EditEntryPhotoViewer from "./session/EditEntryPhotoViewer";
 import SingleEntryMode from "./session/SingleEntryMode";
 import MobileCaptureView from "./session/MobileCaptureView";
 import ActivityLog from "./session/ActivityLog";
@@ -297,8 +298,6 @@ function SessionWorkspace({
     };
   }, [editingEntry?.id]);
 
-  const [editPhotoLoaded, setEditPhotoLoaded] = useState(false);
-  useEffect(() => { setEditPhotoLoaded(false); }, [editingEntry?.id]);
   const [pinRefreshSignal, setPinRefreshSignal] = useState(0);
   const triggerPinRefresh = useCallback(() => setPinRefreshSignal((s) => s + 1), []);
   const [editSessionOpen, setEditSessionOpen] = useState(false);
@@ -1380,30 +1379,11 @@ function SessionWorkspace({
               const imgSrc = photo.objectStorageKey.startsWith("/uploads/") ? photo.objectStorageKey : `/uploads/${photo.objectStorageKey}`;
               const pin = pinByEntryId.get(editingEntry.id);
               return (
-                <div
-                  className="border border-border/50 mx-4 mb-2 max-h-[40vh] overflow-y-auto rounded-md shrink-0"
-                  style={{ overscrollBehavior: "contain", WebkitOverflowScrolling: "touch" }}
-                >
-                  <div className="relative inline-block w-full">
-                    <img src={imgSrc} alt="Entry photo" className="w-full" style={{ display: "block" }} data-testid="img-edit-entry-photo" onLoad={() => setEditPhotoLoaded(true)} />
-                    {editPhotoLoaded && pin && (
-                      <div
-                        className="absolute pointer-events-none"
-                        style={{ left: `${pin.xPercent}%`, top: `${pin.yPercent}%`, transform: "translate(-50%, -50%)" }}
-                        data-testid={`pin-highlight-edit-${editingEntry.id}`}
-                        ref={(el) => {
-                          if (el && !(el as any).__scrolled) {
-                            (el as any).__scrolled = true;
-                            setTimeout(() => el.scrollIntoView({ behavior: "smooth", block: "center" }), 300);
-                          }
-                        }}
-                      >
-                        <div className="w-24 h-24 rounded-full animate-pulse opacity-100" style={{ border: "12px solid #f97316" }} />
-                        <div className="absolute inset-0 w-24 h-24 rounded-full border-2 border-white opacity-100" />
-                      </div>
-                    )}
-                  </div>
-                </div>
+                <EditEntryPhotoViewer
+                  entryId={editingEntry.id}
+                  photoUrl={imgSrc}
+                  pin={pin}
+                />
               );
             })()}
             <div className="flex-1 min-h-0 overflow-y-auto px-4 pb-4">
