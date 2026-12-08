@@ -1164,8 +1164,9 @@ function MobileCaptureView({ sessionId, photos, initialAisle, initialSection, de
 
           <form onSubmit={(e) => e.preventDefault()} className={`grid grid-cols-3 gap-2 max-[359px]:-mx-2 max-[359px]:gap-x-4 items-start justify-items-center transition-opacity${showQuickEntry ? " opacity-40 pointer-events-none select-none" : ""}`}>
             <div className="flex flex-col items-center gap-1 w-full">
-              <Label className={`text-[22px] self-start${!aisle.trim() ? " !text-[hsl(18,85%,40%)]" : ""}`}><span className="underline">Aisle:</span> <span className="text-red-500 font-bold">✱</span></Label>
+              <Label htmlFor="mobile-capture-aisle" className={`text-[22px] self-start${!aisle.trim() ? " !text-[hsl(18,85%,40%)]" : ""}`}><span className="underline">Aisle:</span> <span aria-hidden="true" className="text-red-500 font-bold">✱</span></Label>
               <Input
+                id="mobile-capture-aisle"
                 ref={aisleInputRef}
                 value={aisle}
                 onChange={(e) => {
@@ -1261,6 +1262,8 @@ function MobileCaptureView({ sessionId, photos, initialAisle, initialSection, de
                   variant="outline"
                   className="!border-orange-500 dark:!border-orange-400 text-orange-500 dark:text-orange-400 hover:text-orange-600 dark:hover:text-orange-300 h-12 w-12 !p-0"
                   onClick={() => setShowQuickEntry(prev => !prev)}
+                  aria-label="Toggle Quick Entry panel"
+                  aria-expanded={showQuickEntry}
                   data-testid="button-mobile-quick-entry-toggle"
                 >
                   <ListPlus className="h-5 w-5" />
@@ -1269,8 +1272,9 @@ function MobileCaptureView({ sessionId, photos, initialAisle, initialSection, de
             </div>
 
             <div className="flex flex-col items-center gap-1 w-full">
-              <Label className={`text-[22px] underline self-start${!isReceiving && !section.trim() ? " !text-[hsl(18,85%,40%)]" : ""}`}>Section:</Label>
+              <Label htmlFor="mobile-capture-section" className={`text-[22px] underline self-start${!isReceiving && !section.trim() ? " !text-[hsl(18,85%,40%)]" : ""}`}>Section:</Label>
               <Input
+                id="mobile-capture-section"
                 ref={sectionInputRef}
                 value={section}
                 onChange={(e) => dispatchLocation({

@@ -443,6 +443,45 @@ async function installWebSocketMockCompatibility(page: Page) {
 test.describe("mobile layout parity @mobile", () => {
   test.use({ viewport: { width: 390, height: 844 } });
 
+  test("Mobile Flow capture controls have accessible names and Quick Entry state", async ({
+    page, request, cleanupIds,
+  }) => {
+    const session = await createSessionViaApi(request, `Mobile capture accessibility ${Date.now()}`);
+    cleanupIds.push(session.id);
+    await page.goto(`/session/${session.id}`);
+
+    await expect(page.getByTestId("button-export")).toBeVisible();
+    const welcome = page.getByTestId("dialog-help-onboarding");
+    if (await welcome.isVisible()) {
+      await welcome.getByRole("button", { name: "Not now", exact: true }).click();
+    }
+    await expect(welcome).toBeHidden();
+
+    const mobileHeader = page.getByTestId("header-mobile-flow");
+    const mobileToggle = page.getByTestId("button-toggle-mobile");
+    await expect(mobileToggle).toBeVisible();
+    if (!(await mobileHeader.isVisible().catch(() => false))) await mobileToggle.click();
+    await expect(mobileHeader).toBeVisible();
+
+    await expect(page.getByText("Aisle:", { exact: true })).toBeVisible();
+    await expect(page.getByText("Section:", { exact: true })).toBeVisible();
+    await expect(page.getByRole("textbox", { name: "Aisle:" })).toBeVisible();
+    await expect(page.getByRole("textbox", { name: "Section:" })).toBeVisible();
+
+    const quickEntryToggle = page.getByRole("button", { name: "Toggle Quick Entry panel" });
+    const quickEntryPanel = page.getByTestId("mobile-quick-entry-panel");
+    await expect(quickEntryToggle).toHaveAttribute("aria-expanded", "false");
+    await expect(quickEntryPanel).not.toBeVisible();
+
+    await quickEntryToggle.click();
+    await expect(quickEntryToggle).toHaveAttribute("aria-expanded", "true");
+    await expect(quickEntryPanel).toBeVisible();
+
+    await page.getByTestId("button-mobile-quick-entry-close").click();
+    await expect(quickEntryToggle).toHaveAttribute("aria-expanded", "false");
+    await expect(quickEntryPanel).not.toBeVisible();
+  });
+
   for (const width of [320, 359, 360, 375, 393]) {
   test(`Mobile Flow two-digit glyphs remain complete at ${width}px across rotation @mobile-image-orientation`, async ({
     page,
