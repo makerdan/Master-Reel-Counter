@@ -11,6 +11,14 @@ import { useToast } from "@/hooks/use-toast";
 import type { Entry, Photo, Pin, ReviewResponse } from "@shared/schema";
 import { toDisplayUnit, unitLabel } from "@/lib/unit-conversion";
 import type { UnitType } from "@/lib/unit-conversion";
+import {
+  INVENTORY_FILE_ACCEPT,
+  compareInventoryRows,
+  parseInventoryFile,
+  type ComparedRow as BaseComparedRow,
+  type MatchStatus,
+  type ParsedInventorySheet,
+} from "@/lib/inventoryComparison";
 
 // ─── Types ───────────────────────────────────────────────────────────────────
 
@@ -22,53 +30,7 @@ interface TallyRow {
   locations: { aisle: string; section: string; reelCount: number; footage: number | null; pinLabel?: string; photoId?: number; pinId?: number }[];
 }
 
-interface InventoryRow {
-  catalog: string;
-  vendorCode: string;
-  reelCount: number;
-  footage: number;
-}
-
-type MatchStatus = "match" | "discrepancy" | "unmatched";
-
-interface ComparedRow extends TallyRow {
-  status: MatchStatus;
-  invReelCount?: number;
-  invFootage?: number;
-}
-
-// ─── Column detection heuristic ──────────────────────────────────────────────
-
-function detectColumn(headers: string[], keywords: string[]): number {
-  const lower = headers.map(h => (h ?? "").toString().toLowerCase());
-  for (const kw of keywords) {
-    const idx = lower.findIndex(h => h.includes(kw));
-    if (idx !== -1) return idx;
-  }
-  return -1;
-}
-
-function parseInventorySheet(rows: any[][]): InventoryRow[] {
-  if (!rows.length) return [];
-  const headerRow = rows[0].map(c => (c ?? "").toString());
-  const catIdx = detectColumn(headerRow, ["category", "description", "wire type", "catalog", "item", "wire"]);
-  const vendorIdx = detectColumn(headerRow, ["vendor code", "vendor_code", "vendorcode", "vendor", "manufacturer", "mfr"]);
-  const reelIdx = detectColumn(headerRow, ["reel count", "reel_count", "reelcount", "reels", "quantity", "qty", "count", "reel"]);
-  const footageIdx = detectColumn(headerRow, ["footage", "feet", "length (ft)", "length", "meters"]);
-
-  const results: InventoryRow[] = [];
-  for (let i = 1; i < rows.length; i++) {
-    const row = rows[i];
-    if (!row || row.every(c => c == null || c === "")) continue;
-    const catalog = catIdx >= 0 ? (row[catIdx] ?? "").toString().trim() : "";
-    const vendorCode = vendorIdx >= 0 ? (row[vendorIdx] ?? "").toString().trim() : "";
-    const reelCount = reelIdx >= 0 ? Number(row[reelIdx]) || 0 : 0;
-    const footage = footageIdx >= 0 ? Number(row[footageIdx]) || 0 : 0;
-    if (!catalog && !vendorCode) continue;
-    results.push({ catalog, vendorCode, reelCount, footage });
-  }
-  return results;
-}
+type ComparedRow = BaseComparedRow<TallyRow>;
 
 // ─── LocationList (collapsible) ──────────────────────────────────────────────
 
@@ -177,7 +139,7 @@ function DropZone({ onFile }: { onFile: (file: File) => void }) {
       <input
         ref={inputRef}
         type="file"
-        accept=".csv,.tsv,.txt"
+        accept={INVENTORY_FILE_ACCEPT}
         className="hidden"
         onChange={handleChange}
         data-testid="input-inventory-file"
@@ -185,7 +147,7 @@ function DropZone({ onFile }: { onFile: (file: File) => void }) {
       <FileSpreadsheet className="h-10 w-10 mx-auto mb-3 text-muted-foreground" />
       <p className="text-sm font-medium mb-1">Upload inventory spreadsheet</p>
       <p className="text-xs text-muted-foreground">Drag and drop or click to select</p>
-      <p className="text-xs text-muted-foreground mt-1">Accepts .csv, .tsv, .txt (Excel not supported)</p>
+      <p className="text-xs text-muted-foreground mt-1">Accepts .xlsx, .ods, .csv, .tsv, .txt</p>
     </div>
   );
 }
@@ -281,94 +243,54 @@ export default function FinalResultsTab({
     });
   }, [sessionPins, photoMap, entryMap]);
 
-  const [inventoryRows, setInventoryRows] = useState<InventoryRow[] | null>(null);
+  const [inventory, setInventory] = useState<ParsedInventorySheet | null>(null);
   const [inventoryFileName, setInventoryFileName] = useState<string | null>(null);
   const [parsing, setParsing] = useState(false);
 
   const handleFile = useCallback(async (file: File) => {
     setParsing(true);
     try {
-      const text = await file.text();
-      const delimiter = text.includes("\t") ? "\t" : ",";
-      const rows: any[][] = text.split(/\r?\n/).map(line =>
-        line.split(delimiter).map(cell => cell.replace(/^"|"$/g, "").replace(/""/g, '"'))
-      ).filter(row => row.some(cell => cell.trim() !== ""));
-      const parsed = parseInventorySheet(rows);
-      if (!parsed.length) {
+      const parsed = await parseInventoryFile(file);
+      if (!parsed.rows.length) {
         toast({ title: "No data found", description: "Could not detect usable rows in the spreadsheet.", variant: "destructive" });
         return;
       }
-      setInventoryRows(parsed);
+      setInventory(parsed);
       setInventoryFileName(file.name);
-      toast({ title: "File loaded", description: `${parsed.length} inventory rows parsed from "${file.name}"` });
+      toast({ title: "File loaded", description: `${parsed.rows.length} inventory rows parsed from "${file.name}"` });
     } catch (err) {
-      toast({ title: "Failed to parse file", description: String(err), variant: "destructive" });
+      const message = err instanceof Error ? err.message : String(err);
+      toast({ title: "Failed to parse file", description: message, variant: "destructive" });
     } finally {
       setParsing(false);
     }
   }, [toast]);
 
   const clearInventory = () => {
-    setInventoryRows(null);
+    setInventory(null);
     setInventoryFileName(null);
   };
 
   const comparedRows = useMemo<ComparedRow[]>(() => {
-    if (!inventoryRows) return tallyRows.map(r => ({ ...r, status: "unmatched" as MatchStatus }));
-
-    const invMap = new Map<string, InventoryRow>();
-    for (const inv of inventoryRows) {
-      const key = `${inv.catalog.trim()}|||${inv.vendorCode.trim()}`;
-      invMap.set(key, inv);
-    }
-
-    const sessionKeys = new Set<string>();
-    const result: ComparedRow[] = tallyRows.map(row => {
-      const key = `${row.catalog}|||${row.vendorCode}`;
-      sessionKeys.add(key);
-      const inv = invMap.get(key);
-      if (!inv) return { ...row, status: "unmatched" };
-      const reelMatch = inv.reelCount === row.totalReels;
-      // Footage: treat as matching only when both sides have data and values are equal.
-      // If either side has no footage data (0 or missing), mark as discrepancy rather than silently matching.
-      const sessionHasFootage = row.totalFootage > 0;
-      const invHasFootage = inv.footage > 0;
-      const footageMatch = sessionHasFootage && invHasFootage
-        ? inv.footage === row.totalFootage
-        : !sessionHasFootage && !invHasFootage;
-      const status: MatchStatus = reelMatch && footageMatch ? "match" : "discrepancy";
-      return { ...row, status, invReelCount: inv.reelCount, invFootage: inv.footage };
-    });
-
-    for (const inv of inventoryRows) {
-      const key = `${inv.catalog.trim()}|||${inv.vendorCode.trim()}`;
-      if (!sessionKeys.has(key)) {
-        result.push({
-          catalog: inv.catalog,
-          vendorCode: inv.vendorCode,
-          totalReels: 0,
-          totalFootage: 0,
-          locations: [],
-          status: "unmatched",
-          invReelCount: inv.reelCount,
-          invFootage: inv.footage,
-        });
-      }
-    }
-
-    return result;
-  }, [inventoryRows, tallyRows]);
+    return compareInventoryRows(tallyRows, inventory, (inv) => ({
+      catalog: inv.catalog,
+      vendorCode: inv.vendorCode,
+      totalReels: 0,
+      totalFootage: 0,
+      locations: [],
+    }));
+  }, [inventory, tallyRows]);
 
   const summaryStats = useMemo(() => {
-    if (!inventoryRows) return null;
+    if (!inventory) return null;
     const matched = comparedRows.filter(r => r.status === "match").length;
     const discrepancy = comparedRows.filter(r => r.status === "discrepancy").length;
     const unmatched = comparedRows.filter(r => r.status === "unmatched").length;
     return { matched, discrepancy, unmatched };
-  }, [inventoryRows, comparedRows]);
+  }, [inventory, comparedRows]);
 
   const rowBg = (status: MatchStatus) => {
-    if (!inventoryRows) return "";
+    if (!inventory) return "";
     if (status === "match") return "bg-green-500/8 dark:bg-green-500/10";
     if (status === "discrepancy") return "bg-amber-500/8 dark:bg-amber-500/10";
     return "bg-red-500/8 dark:bg-red-500/10";
@@ -528,9 +450,9 @@ export default function FinalResultsTab({
                     <span className="sm:hidden">Total Footage:</span>
                     <span className="hidden sm:inline">Footage ({uLabel})</span>
                   </th>
-                  {inventoryRows && <th className="text-right p-2 font-medium underline sm:no-underline after:content-[':'] sm:after:content-['']">Inv. Reels</th>}
-                  {inventoryRows && <th className="text-right p-2 font-medium whitespace-nowrap underline sm:no-underline after:content-[':'] sm:after:content-['']">Inv. Footage</th>}
-                  {inventoryRows && <th className="p-2 font-medium underline sm:no-underline after:content-[':'] sm:after:content-['']">Status</th>}
+                  {inventory?.hasReelCountColumn && <th className="text-right p-2 font-medium underline sm:no-underline after:content-[':'] sm:after:content-['']">Inv. Reels</th>}
+                  {inventory && <th className="text-right p-2 font-medium whitespace-nowrap underline sm:no-underline after:content-[':'] sm:after:content-['']">Inv. Footage</th>}
+                  {inventory && <th className="p-2 font-medium underline sm:no-underline after:content-[':'] sm:after:content-['']">Status</th>}
                   <th className="text-left p-2 font-medium underline sm:no-underline after:content-[':'] sm:after:content-['']">Locations</th>
                 </tr>
               </thead>
@@ -564,17 +486,17 @@ export default function FinalResultsTab({
                     <td className="p-2 text-right font-mono" data-testid={`text-footage-${i}`}>
                       {row.totalFootage > 0 ? toDisplayUnit(row.totalFootage, currentUnit).toLocaleString() : "—"}
                     </td>
-                    {inventoryRows && (
+                    {inventory?.hasReelCountColumn && (
                       <td className="p-2 text-right font-mono text-muted-foreground" data-testid={`text-inv-reels-${i}`}>
                         {row.invReelCount != null ? row.invReelCount : "—"}
                       </td>
                     )}
-                    {inventoryRows && (
+                    {inventory && (
                       <td className="p-2 text-right font-mono text-muted-foreground" data-testid={`text-inv-footage-${i}`}>
-                        {row.invFootage != null && row.invFootage > 0 ? toDisplayUnit(row.invFootage, currentUnit).toLocaleString() : "—"}
+                        {row.invFootage != null ? toDisplayUnit(row.invFootage, currentUnit).toLocaleString() : "—"}
                       </td>
                     )}
-                    {inventoryRows && (
+                    {inventory && (
                       <td className="p-2" data-testid={`text-status-${i}`}>
                         <StatusBadge status={row.status} />
                       </td>
@@ -605,7 +527,7 @@ export default function FinalResultsTab({
             <FileSpreadsheet className="h-4 w-4 text-muted-foreground" />
             <h2 className="text-sm font-semibold">Inventory Comparison</h2>
           </div>
-          {inventoryRows && (
+          {inventory && (
             <Button
               variant="ghost"
               size="sm"
@@ -618,14 +540,14 @@ export default function FinalResultsTab({
           )}
         </div>
 
-        {inventoryRows ? (
+        {inventory ? (
           <div className="space-y-3">
             {/* File info */}
             <div className="flex items-center gap-2 text-xs text-muted-foreground bg-muted/40 rounded px-3 py-2">
               <FileSpreadsheet className="h-3.5 w-3.5 flex-shrink-0" />
               <span className="truncate" data-testid="text-inventory-filename">{inventoryFileName}</span>
               <span>·</span>
-              <span>{inventoryRows.length} rows</span>
+              <span>{inventory.rows.length} rows</span>
             </div>
 
             {/* Summary bar */}

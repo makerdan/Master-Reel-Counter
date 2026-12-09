@@ -1283,12 +1283,12 @@ export function SessionSections() {
           <FeatureRow
             icon={<HelpIcon icon={FileSpreadsheet} />}
             label="Upload Inventory"
-            description="Drag-and-drop or tap to upload a CSV or Excel spreadsheet of expected inventory. The file should have columns for wire catalog, vendor code, reel count, and footage."
+            description="Drag-and-drop or tap to upload an Excel (.xlsx), OpenDocument (.ods), CSV, TSV, or TXT spreadsheet of expected inventory. Columns for Catalog, Vendor, and Footage or Stock are detected automatically; Reel Count is optional (when omitted, comparison checks footage only)."
           />
           <FeatureRow
             icon={<HelpIcon icon={CheckCircle2} />}
             label="Match / Mismatch Badges"
-            description="Each tally row gets a status badge after an inventory file is loaded — Match (counts agree), Discrepancy (counts differ), or Unmatched (catalog entry not in inventory). Rows are color-coded for quick scanning."
+            description="Each tally row gets a status badge after an inventory file is loaded — Match (totals agree), Discrepancy (totals differ), or Unmatched (catalog entry not in inventory). Rows are color-coded for quick scanning."
           />
           <FeatureRow
             icon={<HelpIcon icon={Trash2} />}
