@@ -265,6 +265,15 @@ test.describe(`floor label regression ${browserMode}`, () => {
       await expect(notes).toHaveValue(
         "Keep this user note.\nThis reel is on the floor in front of aisle 12, section 7.",
       );
+
+      const damagesLabel = page.getByTestId("checkbox-damages-area");
+      const damagesCheckbox = damagesLabel.getByRole("checkbox");
+      const damagesText = damagesLabel.getByText("Damages Area", { exact: true });
+      await expect(damagesText).toBeVisible();
+      if (hasTouch) await damagesText.tap(); else await damagesText.click();
+      await expect(damagesCheckbox).toBeChecked();
+      if (hasTouch) await damagesText.tap(); else await damagesText.click();
+      await expect(damagesCheckbox).not.toBeChecked();
     });
   }
 

@@ -124,7 +124,9 @@ async function queuedPhotoNotes(page: import("@playwright/test").Page): Promise<
     request.onsuccess = () => {
       const transaction = request.result.transaction("photo-queue", "readonly");
       const getAll = transaction.objectStore("photo-queue").getAll();
-      getAll.onsuccess = () => resolve(getAll.result.map(item => item.notes));
+      getAll.onsuccess = () => resolve(getAll.result
+        .sort((a, b) => a.originalFilename.localeCompare(b.originalFilename))
+        .map(item => item.notes));
       getAll.onerror = () => reject(getAll.error);
     };
     request.onerror = () => reject(request.error);
@@ -355,6 +357,109 @@ test.describe("Mobile Flow photo queue @mobile-photo-upload", () => {
     });
     await expect.poll(() => queuedPhotoCount(page)).toBe(1);
     expect(await queuedPhotoNotes(page)).toEqual([editedNote]);
+  });
+
+  test("uses typed notes once for a single capture while Damages Area stays persistent offline", async ({
+    page,
+    request,
+    context,
+    cleanupIds,
+  }) => {
+    const session = await createSessionViaApi(request, `One-shot capture notes ${Date.now()}`);
+    cleanupIds.push(session.id);
+    await page.goto(`/session/${session.id}`);
+    await enterMobileFlow(page);
+    await context.setOffline(true);
+
+    const notes = page.getByTestId("input-mobile-capture-notes");
+    const damagesArea = page.getByTestId("checkbox-damages-area");
+    const image = await sharp({
+      create: { width: 23, height: 17, channels: 3, background: "#5b82c8" },
+    }).png().toBuffer();
+    await damagesArea.click();
+    await notes.fill("Single capture detail");
+    await page.getByTestId("input-mobile-file").setInputFiles({
+      name: "photo-1.png",
+      mimeType: "image/png",
+      buffer: image,
+    });
+    await expect(notes).toHaveValue("");
+    // A note entered while the selected image is still being prepared belongs
+    // to the next action and must not be cleared when this one finishes.
+    await notes.fill("Next capture detail");
+    await expect(notes).toHaveValue("Next capture detail");
+    await expect.poll(() => queuedPhotoCount(page)).toBe(1);
+    expect(await queuedPhotoNotes(page)).toEqual(["Single capture detail\nDamages Area"]);
+
+    await notes.fill("");
+    await page.getByTestId("input-mobile-file").setInputFiles({
+      name: "photo-2.png",
+      mimeType: "image/png",
+      buffer: image,
+    });
+    await expect.poll(() => queuedPhotoCount(page)).toBe(2);
+    expect(await queuedPhotoNotes(page)).toEqual([
+      "Single capture detail\nDamages Area",
+      "Damages Area",
+    ]);
+
+    await damagesArea.click();
+    await page.getByTestId("input-mobile-file").setInputFiles({
+      name: "photo-3.png",
+      mimeType: "image/png",
+      buffer: image,
+    });
+    await expect.poll(() => queuedPhotoCount(page)).toBe(3);
+    expect(await queuedPhotoNotes(page)).toEqual([
+      "Single capture detail\nDamages Area",
+      "Damages Area",
+      "",
+    ]);
+  });
+
+  test("applies typed notes only to the first queued photo in a multi-photo selection", async ({
+    page,
+    request,
+    context,
+    cleanupIds,
+  }) => {
+    const session = await createSessionViaApi(request, `Multi-photo capture notes ${Date.now()}`);
+    cleanupIds.push(session.id);
+    await page.goto(`/session/${session.id}`);
+    await enterMobileFlow(page);
+    await context.setOffline(true);
+
+    const notes = page.getByTestId("input-mobile-capture-notes");
+    const damagesArea = page.getByTestId("checkbox-damages-area");
+    const image = await sharp({
+      create: { width: 23, height: 17, channels: 3, background: "#c8754b" },
+    }).png().toBuffer();
+    await damagesArea.click();
+    await notes.fill("Only the first photo gets this note");
+    await page.getByTestId("input-mobile-file").setInputFiles([
+      { name: "photo-1.png", mimeType: "image/png", buffer: image },
+      { name: "photo-2.png", mimeType: "image/png", buffer: image },
+    ]);
+
+    await expect(notes).toHaveValue("");
+    await expect.poll(() => queuedPhotoCount(page)).toBe(2);
+    expect(await queuedPhotoNotes(page)).toEqual([
+      "Only the first photo gets this note\nDamages Area",
+      "Damages Area",
+    ]);
+
+    await damagesArea.click();
+    await page.getByTestId("input-mobile-file").setInputFiles({
+      name: "photo-3.png",
+      mimeType: "image/png",
+      buffer: image,
+    });
+    await expect.poll(() => queuedPhotoCount(page)).toBe(3);
+    expect(await queuedPhotoNotes(page)).toEqual([
+      "Only the first photo gets this note\nDamages Area",
+      "Damages Area",
+      "",
+    ]);
   });
 
   test("shares a durable 429 cooldown across both photo consumers and reload @mobile-image-orientation", async ({
@@ -1389,6 +1494,11 @@ test.describe("Mobile Flow photo queue @mobile-photo-upload", () => {
     const encodedQualities = await page.evaluate(() => (window as any).__mobileJpegQualities);
     const queuedBeforeReplacement = await queuedPhotoSnapshot(page);
     expect(queuedBeforeReplacement).toHaveLength(2);
+    expect(queuedBeforeReplacement.map(item => item.notes)).toEqual([
+      "This reel is on the floor in front of aisle Receiving, section ##.",
+      "This reel is on the floor in front of aisle Receiving, section ##.",
+    ]);
+    expect(queuedBeforeReplacement.every(item => item.isOnFloor)).toBe(true);
     expect(queuedBeforeReplacement.map(item => item.blobType)).toEqual(["image/jpeg", "image/jpeg"]);
     expect(queuedBeforeReplacement.every(item => item.blobSize > 0 && item.blobSha256.length === 64)).toBe(true);
     const originalRegistrationKeys = queuedBeforeReplacement.map(item => item.registrationKey).sort();

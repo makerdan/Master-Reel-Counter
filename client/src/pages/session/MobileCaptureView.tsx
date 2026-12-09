@@ -273,7 +273,9 @@ function MobileCaptureView({ sessionId, photos, initialAisle, initialSection, de
   const [detailReviewError, setDetailReviewError] = useState<string | null>(null);
   const [recentPhotos, setRecentPhotos] = useState<Array<{ id: number; objectPath: string; notes: string; aisle: string; section: string; isDetailShot: boolean }>>([]);
   const [captureNotes, setCaptureNotes] = useState("");
+  const captureNotesRef = useRef(captureNotes);
   const [onFloorChecked, setOnFloorChecked] = useState(false);
+  const [damagesAreaChecked, setDamagesAreaChecked] = useState(false);
   const [showQuickEntry, setShowQuickEntry] = useState(false);
   const [uploadQueue, setUploadQueue] = useState<UploadQueueItem[]>([]);
   const [showDiscardDialog, setShowDiscardDialog] = useState(false);
@@ -295,6 +297,11 @@ function MobileCaptureView({ sessionId, photos, initialAisle, initialSection, de
 
   const prevOnFloorTextRef = useRef("");
   const floorNoteManuallyEditedRef = useRef(false);
+
+  const writeCaptureNotes = useCallback((value: string) => {
+    captureNotesRef.current = value;
+    setCaptureNotes(value);
+  }, []);
 
   const closeDetailReview = useCallback(() => {
     if (detailReviewPhoto?.blobUrl) {
@@ -397,9 +404,9 @@ function MobileCaptureView({ sessionId, photos, initialAisle, initialSection, de
       ? `This reel is on the floor in front of aisle ${aisle.trim() || "##"}, section ${section.trim() || "##"}.`
       : "This reel is on the floor in front of the recorded aisle and section.";
     if (newText === oldText) return;
-    setCaptureNotes(prev => replaceLastOccurrence(prev, oldText, newText));
+    writeCaptureNotes(replaceLastOccurrence(captureNotesRef.current, oldText, newText));
     prevOnFloorTextRef.current = newText;
-  }, [aisle, section, onFloorChecked]);
+  }, [aisle, section, onFloorChecked, writeCaptureNotes]);
 
   useEffect(() => {
     const goOnline = () => {
@@ -905,6 +912,24 @@ function MobileCaptureView({ sessionId, photos, initialAisle, initialSection, de
     const files = e.target.files;
     if (!files || files.length === 0) return;
     const selectedFiles = Array.from(files);
+    const notesAtStart = captureNotesRef.current;
+    const floorNote = onFloorChecked && !floorNoteManuallyEditedRef.current
+      ? prevOnFloorTextRef.current
+      : "";
+    const oneShotNotes = floorNote
+      ? removeLastOccurrenceWithSeparator(notesAtStart, floorNote).trim()
+      : notesAtStart.trim();
+    const captureAisle = aisle;
+    const captureSection = section;
+    const receiving = isReceiving;
+    const captureOnFloor = onFloorChecked;
+    const captureDamagesArea = damagesAreaChecked;
+    const photoQuality = captureSettings?.photoQuality ?? 95;
+    const notesForPhoto = (index: number) => [
+      index === 0 ? oneShotNotes : "",
+      floorNote,
+      captureDamagesArea ? "Damages Area" : "",
+    ].map(note => note.trim()).filter(Boolean).join("\n");
     // Snapshot before image preparation yields or navigation changes context.
     const parentPhotoId = activeDetailRef.current;
     const detailMetadata = parentPhotoId != null ? {
@@ -912,19 +937,20 @@ function MobileCaptureView({ sessionId, photos, initialAisle, initialSection, de
       parentPhotoId,
       linkedPinLabel: detailFlagContext?.pinLabel,
     } : {};
+    writeCaptureNotes("");
     if (fileInputRef.current) fileInputRef.current.value = "";
     if (cameraInputRef.current) cameraInputRef.current.value = "";
     let queuedCount = 0;
-    let nextReceivingNum = isReceiving ? parseInt(getNextReceivingSection(), 10) : 0;
-    for (const sourceFile of selectedFiles) {
-      let sectionValue = section;
-      if (isReceiving && !section.trim()) {
+    let nextReceivingNum = receiving ? parseInt(getNextReceivingSection(), 10) : 0;
+    for (const [index, sourceFile] of selectedFiles.entries()) {
+      let sectionValue = captureSection;
+      if (receiving && !captureSection.trim()) {
         sectionValue = String(nextReceivingNum).padStart(3, "0");
         nextReceivingNum++;
       }
       const queueId = `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
       try {
-        const prepared = await prepareMobileImage(sourceFile, captureSettings?.photoQuality ?? 95);
+        const prepared = await prepareMobileImage(sourceFile, photoQuality);
         const blobUrl = URL.createObjectURL(prepared.file);
         blobUrlsRef.current.add(blobUrl);
         const item: UploadQueueItem = {
@@ -937,10 +963,10 @@ function MobileCaptureView({ sessionId, photos, initialAisle, initialSection, de
           height: prepared.height,
           photoQuality: prepared.quality,
           blobUrl,
-          aisle,
+          aisle: captureAisle,
           section: sectionValue,
-          notes: captureNotes,
-          isOnFloor: onFloorChecked,
+          notes: notesForPhoto(index),
+          isOnFloor: captureOnFloor,
           status: "pending",
           retries: 0,
         };
@@ -976,12 +1002,12 @@ function MobileCaptureView({ sessionId, photos, initialAisle, initialSection, de
           file: sourceFile,
           originalFilename: sourceFile.name,
           uploadFilename: sourceFile.name,
-          photoQuality: captureSettings?.photoQuality ?? 95,
+          photoQuality,
           blobUrl,
-          aisle,
+          aisle: captureAisle,
           section: sectionValue,
-          notes: captureNotes,
-          isOnFloor: onFloorChecked,
+          notes: notesForPhoto(index),
+          isOnFloor: captureOnFloor,
           status: "terminal",
           retries: MAX_AUTO_RETRIES,
           errorMessage: error instanceof MobileImageFormatError
@@ -1033,17 +1059,18 @@ function MobileCaptureView({ sessionId, photos, initialAisle, initialSection, de
       const text = aisle.trim() || section.trim()
         ? `This reel is on the floor in front of aisle ${aisle.trim() || "##"}, section ${section.trim() || "##"}.`
         : "This reel is on the floor in front of the recorded aisle and section.";
-      setCaptureNotes(prev => prev ? `${prev}\n${text}` : text);
+      const currentNotes = captureNotesRef.current;
+      writeCaptureNotes(currentNotes ? `${currentNotes}\n${text}` : text);
       prevOnFloorTextRef.current = text;
     } else {
       const old = prevOnFloorTextRef.current;
       if (old && !floorNoteManuallyEditedRef.current) {
-        setCaptureNotes(prev => removeLastOccurrenceWithSeparator(prev, old));
+        writeCaptureNotes(removeLastOccurrenceWithSeparator(captureNotesRef.current, old));
       }
       prevOnFloorTextRef.current = "";
       floorNoteManuallyEditedRef.current = false;
     }
-  }, [aisle, section]);
+  }, [aisle, section, writeCaptureNotes]);
 
   return (
     <div className="space-y-4 bg-red-600/80 dark:bg-red-800/80 rounded-xl -mx-1 px-1 pt-2 pb-2">
@@ -1234,6 +1261,14 @@ function MobileCaptureView({ sessionId, photos, initialAisle, initialSection, de
                   />
                   <span className="text-sm text-muted-foreground whitespace-nowrap">On Floor, In Front Of</span>
                 </label>
+                <label className="flex items-center gap-2 cursor-pointer" data-testid="checkbox-damages-area">
+                  <Checkbox
+                    checked={damagesAreaChecked}
+                    onCheckedChange={(checked) => setDamagesAreaChecked(checked === true)}
+                    className="h-8 w-8 [&_svg]:h-5 [&_svg]:w-5"
+                  />
+                  <span className="text-sm text-muted-foreground whitespace-nowrap">Damages Area</span>
+                </label>
               </div>
             </div>
 
@@ -1348,7 +1383,7 @@ function MobileCaptureView({ sessionId, photos, initialAisle, initialSection, de
                 value={captureNotes}
                 onChange={(e) => {
                   if (onFloorChecked) floorNoteManuallyEditedRef.current = true;
-                  setCaptureNotes(e.target.value);
+                  writeCaptureNotes(e.target.value);
                 }}
                 rows={2}
                 className="w-1/2"
@@ -1360,8 +1395,9 @@ function MobileCaptureView({ sessionId, photos, initialAisle, initialSection, de
                 className="!border !border-black dark:!border-white self-stretch h-auto text-base"
                 onClick={() => {
                   dispatchLocation({ type: "clear", userEditVersion: nextLocationEditVersion() });
-                  setCaptureNotes("");
+                  writeCaptureNotes("");
                   setOnFloorChecked(false);
+                  setDamagesAreaChecked(false);
                   prevOnFloorTextRef.current = "";
                   floorNoteManuallyEditedRef.current = false;
                 }}
