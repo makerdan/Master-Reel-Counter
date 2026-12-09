@@ -34,7 +34,9 @@ async function fitsUsableArea(control: Locator, page: Page) {
   expect(box!.y + box!.height).toBeLessThanOrEqual(area!.y + area!.height + 1);
 }
 
-async function setupTeam(page: Page, sessionId: number) {
+async function setupTeam(page: Page, sessionId: number, getInviteLinks = () => [
+  { id: 9901, token, isActive: true, usedCount: 12, expiresAt: "2099-01-01T00:00:00Z" },
+]) {
   const mutations: string[] = [];
   const identityResponse = await page.request.get("/api/auth/user");
   expect(identityResponse.ok()).toBe(true);
@@ -53,7 +55,7 @@ async function setupTeam(page: Page, sessionId: number) {
   });
   await page.route(`**/api/sessions/${sessionId}/invite-links`, route => route.fulfill({
     json: route.request().method() === "GET"
-      ? [{ id: 9901, token, isActive: true, usedCount: 12, expiresAt: "2099-01-01T00:00:00Z" }]
+      ? getInviteLinks()
       : { id: 9902, token },
   }));
   await page.route("**/api/invite-links/9901", route => route.fulfill({ json: {} }));
@@ -162,6 +164,94 @@ test("team popup responds to portrait landscape desktop resizing without reopeni
   }
   await page.keyboard.press("Escape");
   await expect(dialog).toHaveCount(0);
+});
+
+test("Email tab sends invitations in-app and refreshes the active links list", async ({ page, sessionId }) => {
+  const emailRequests: Array<{ method: string; body: unknown }> = [];
+  const visibleLinks = [{
+    id: 9901,
+    token,
+    isActive: true,
+    usedCount: 12,
+    expiresAt: "2099-01-01T00:00:00Z",
+  }];
+  let inviteLinkReads = 0;
+  page.on("request", request => {
+    const url = new URL(request.url());
+    if (url.pathname === `/api/sessions/${sessionId}/invite-links` && request.method() === "GET") {
+      inviteLinkReads++;
+    }
+  });
+  await setupTeam(page, sessionId, () => visibleLinks);
+  await expect.poll(() => inviteLinkReads).toBeGreaterThan(0);
+  const readsBeforeSend = inviteLinkReads;
+  await page.route(`**/api/sessions/${sessionId}/invite-links/email`, async route => {
+    if (route.request().method() !== "POST") return route.continue();
+    emailRequests.push({
+      method: route.request().method(),
+      body: route.request().postDataJSON(),
+    });
+    visibleLinks.unshift({
+      id: 9902,
+      token: "email-invite-token",
+      isActive: true,
+      usedCount: 0,
+      expiresAt: new Date(Date.now() + 7 * 24 * 60 * 60 * 1000).toISOString(),
+    });
+    await route.fulfill({
+      status: 201,
+      json: { id: 9902, token: "email-invite-token", isActive: true, usedCount: 0 },
+    });
+  });
+
+  const originalUrl = page.url();
+  await page.getByTestId("tab-invite-email").click();
+  await page.getByTestId("input-invite-email").fill("teammate@example.com");
+  await page.getByTestId("button-send-email-invite").click();
+  await expect(page.getByText("Invitation email sent", { exact: true })).toBeVisible();
+  await expect(page.getByTestId("input-invite-email")).toHaveValue("");
+  await expect.poll(() => inviteLinkReads).toBeGreaterThan(readsBeforeSend);
+  await page.getByTestId("tab-invite-link").click();
+  await expect(page.getByTestId("text-invite-url-9902")).toContainText("email-invite-token");
+  expect(emailRequests).toEqual([{
+    method: "POST",
+    body: { email: "teammate@example.com" },
+  }]);
+  expect(page.url()).toBe(originalUrl);
+});
+
+test("Email tab shows validation and Gmail failures without clearing the address", async ({ page, sessionId }) => {
+  await setupTeam(page, sessionId);
+  await page.route(`**/api/sessions/${sessionId}/invite-links/email`, async route => {
+    const email = route.request().postDataJSON().email;
+    if (email === "not-an-email") {
+      await route.fulfill({
+        status: 400,
+        json: { message: "Enter a valid email address." },
+      });
+      return;
+    }
+    await route.fulfill({
+      status: 502,
+      json: { message: "Gmail is not connected or cannot send mail. Reconnect the Gmail integration and try again." },
+    });
+  });
+
+  await page.getByTestId("tab-invite-email").click();
+  const input = page.getByTestId("input-invite-email");
+  const send = page.getByTestId("button-send-email-invite");
+  await input.fill("not-an-email");
+  await send.click();
+  await expect(page.getByText("Enter a valid email address.", { exact: true })).toBeVisible();
+  await expect(input).toHaveValue("not-an-email");
+
+  await input.fill("teammate@example.com");
+  await send.click();
+  await expect(page.getByText(
+    "Gmail is not connected or cannot send mail. Reconnect the Gmail integration and try again.",
+    { exact: true },
+  )).toBeVisible();
+  await expect(input).toHaveValue("teammate@example.com");
 });
 
 test("team geometry guard rejects the old full-width content-driven layout", async ({ page }) => {

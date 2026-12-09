@@ -90,7 +90,8 @@ import path from "path";
 import fs from "fs/promises";
 import {
   guestBoundary, registerGuestRoutes, findLiveGuest, guestCookie,
-  guestProjection, reserveGuestUpload, expireGuestCredentials, createCollisionSafeInvite, GuestAccessError, type Guest,
+  guestProjection, reserveGuestUpload, expireGuestCredentials, createCollisionSafeInvite,
+  guestRequestOrigin, GuestAccessError, type Guest,
 } from "./guest-sessions";
 import { validateGreenStickerGeometry, type GreenStickerGeometry } from "@shared/greenStickerGeometry";
 
@@ -170,6 +171,11 @@ import { isApprovedPoeModelId } from "./providers/approved-models";
 import { streamHelpChat } from "./providers/help-chat";
 import { replitTextProvider, type ReplitTextProvider } from "./providers/replit-text";
 import { PdfExportJobStore, PdfExportBusyError } from "./lib/pdfExportCapacity";
+import {
+  createInviteEmailHandler,
+  inviteEmailRateLimiter,
+  sendInviteEmail,
+} from "./lib/inviteEmail";
 
 export type PdfExportJob = {
   id?: string;
@@ -4335,6 +4341,22 @@ export async function registerRoutes(
       res.status(500).json({ message: "Failed to create invite link" });
     }
   });
+
+  app.post(
+    "/api/sessions/:id/invite-links/email",
+    isAuthenticated,
+    inviteEmailRateLimiter,
+    createInviteEmailHandler({
+      verifySessionAccess,
+      createInviteLink: (data) => storage.createInviteLink(data),
+      createCollisionSafeInvite,
+      revokeInviteLink: (id) => storage.revokeInviteLink(id),
+      logInviteActivity: (sessionId, userId, username, linkId) =>
+        logActivity(sessionId, userId, username, "invite_created", "invite_link", linkId, "Email invitation sent"),
+      sendEmail: sendInviteEmail,
+      getCanonicalOrigin: (req) => guestRequestOrigin(req),
+    }),
+  );
 
   app.delete("/api/invite-links/:id", isAuthenticated, async (req: any, res) => {
     try {

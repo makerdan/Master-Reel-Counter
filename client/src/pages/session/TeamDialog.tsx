@@ -20,7 +20,7 @@ import {
 import {
   Tooltip, TooltipContent, TooltipProvider, TooltipTrigger,
 } from "@/components/ui/tooltip";
-import { apiRequest, queryClient } from "@/lib/queryClient";
+import { apiRequest, parseApiErrorPayload, queryClient } from "@/lib/queryClient";
 import { useToast } from "@/hooks/use-toast";
 import type { Collaborator, InviteLink } from "@shared/schema";
 
@@ -140,20 +140,22 @@ export default function TeamDialog({
 
   const sendEmailInvite = useMutation({
     mutationFn: async () => {
-      const res = await apiRequest("POST", `/api/sessions/${sessionId}/invite-links`);
+      const res = await apiRequest("POST", `/api/sessions/${sessionId}/invite-links/email`, {
+        email: email.trim(),
+      });
       return res.json();
     },
-    onSuccess: (link: any) => {
-      queryClient.invalidateQueries({ queryKey: ["/api/sessions", sessionId.toString(), "invite-links"] });
-      const inviteUrl = `${window.location.origin}${import.meta.env.BASE_URL}j/${link.token}`;
-      const subject = encodeURIComponent(`You've been invited to count reels - ${sessionName}`);
-      const body = encodeURIComponent(`You've been invited to collaborate on the counting session '${sessionName}'. Click the link to join: ${inviteUrl}`);
-      window.open(`mailto:${encodeURIComponent(email)}?subject=${subject}&body=${body}`, "_self");
+    onSuccess: async () => {
       setEmail("");
-      toast({ title: "Email client opened" });
+      await queryClient.invalidateQueries({ queryKey: ["/api/sessions", sessionId.toString(), "invite-links"] });
+      toast({ title: "Invitation email sent" });
     },
-    onError: () => {
-      toast({ title: "Failed to generate invite link", variant: "destructive" });
+    onError: (error: unknown) => {
+      const payload = parseApiErrorPayload(error);
+      const message = typeof payload?.message === "string"
+        ? payload.message
+        : "Failed to send the invitation email. Please try again.";
+      toast({ title: message, variant: "destructive" });
     },
   });
 
@@ -324,8 +326,9 @@ export default function TeamDialog({
             </TabsContent>
 
             <TabsContent value="email" className="space-y-3 mt-3">
-              <p className="text-xs text-muted-foreground">Open your email client with a pre-filled invite message and a join link for this session.</p>
+              <p className="text-xs text-muted-foreground">We’ll email a 7-day join link directly to your teammate.</p>
               <form
+                noValidate
                 onSubmit={(e) => {
                   e.preventDefault();
                   if (email.trim()) sendEmailInvite.mutate();
