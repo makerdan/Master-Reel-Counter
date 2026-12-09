@@ -108,3 +108,4 @@
 - [PostgreSQL lock-wait barriers](postgres-lock-wait-barriers.md) — poll live pg_locks, not transaction-cached pg_stat_activity, on a blocking transaction.
 - [Raw PostgreSQL value types](postgres-raw-value-types.md) — raw timestamp results bypass ORM mapping; normalize UTC dates before expiry arithmetic.
 - [Playwright pending-photo fixtures](playwright-pending-photo-fixtures.md) — keep seeded queue records actively claimed when the browser must remain online for unrelated API saves.
+- [Guest refetchQueries bypasses enabled false](guest-refetch-queries.md) — `refetchQueries` ignores `enabled: false`; gate account-only and review queries with `!isGuest` or 403 ends the guest session.

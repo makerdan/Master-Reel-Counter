@@ -398,7 +398,7 @@ function DupPinTile({
 }
 
 export default function FlaggedReels({ sessionId, onBack: _onBack, onReshoot, onViewInPhoto, pushUndo, refreshDisabled = false }: FlaggedReelsProps) {
-  const { identityId } = useAuth();
+  const { identityId, isGuest } = useAuth();
   const { toast } = useToast();
   const { allCodes: vendorCodes } = useVendorCodes();
   const { supplementalCatalog: userParsedCatalog, catalog: effectiveCatalog, sharedError, retryShared } = useEffectiveWireCatalog();
@@ -472,7 +472,7 @@ export default function FlaggedReels({ sessionId, onBack: _onBack, onReshoot, on
 
   const { data: reviewResponses = [] } = useQuery<ReviewResponse[]>({
     queryKey: ["/api/sessions", sessionId.toString(), "review-responses"],
-    enabled: sessionId > 0,
+    enabled: sessionId > 0 && !isGuest,
   });
 
   const { data: allEntries = [], isLoading: entriesLoading } = useQuery<Entry[]>({
@@ -924,14 +924,16 @@ export default function FlaggedReels({ sessionId, onBack: _onBack, onReshoot, on
   const pinnedEntryIds = new Set(sessionPins.filter(p => p.entryId).map(p => p.entryId!));
   const unpinnedEntries = sessionEntries.filter(e => !pinnedEntryIds.has(e.id));
   const refreshFlagged = async () => {
-    const sessionRefreshKeys = new Set([
-      "dismissed-duplicates", "flagged-pins", "review-responses", "entries", "pins", "photos",
-    ]);
+    const sessionRefreshKeys = new Set(
+      isGuest
+        ? ["dismissed-duplicates", "flagged-pins", "entries", "pins", "photos"]
+        : ["dismissed-duplicates", "flagged-pins", "review-responses", "entries", "pins", "photos"],
+    );
     const sharedRefreshKeys = new Set(["/api/settings", "/api/wire-catalogs", "/api/shared-wire-catalogs"]);
     await queryClient.refetchQueries({
       type: "active",
       predicate: ({ queryKey }) => {
-        if (sharedRefreshKeys.has(String(queryKey[0])) && queryKey.length === 1) return true;
+        if (!isGuest && sharedRefreshKeys.has(String(queryKey[0])) && queryKey.length === 1) return true;
         return queryKey[0] === "/api/sessions" &&
           queryKey[1] === sessionId.toString() &&
           queryKey.length === 3 &&

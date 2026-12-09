@@ -15,6 +15,7 @@ import {
   AlertDialogDescription, AlertDialogFooter, AlertDialogHeader, AlertDialogTitle,
 } from "@/components/ui/alert-dialog";
 import { apiRequest, queryClient } from "@/lib/queryClient";
+import { useAuth } from "@/hooks/use-auth";
 import { useToast } from "@/hooks/use-toast";
 import { formatPinLabel, generateDetailPinLabel, isDSuffixLabel } from "./utils";
 import type { Photo, Pin } from "@shared/schema";
@@ -1446,6 +1447,7 @@ export default function PhotoStrip({
   openLinkPhotoId?: number | null;
   refreshDisabled?: boolean;
 }) {
+  const { isGuest } = useAuth();
   const [lightbox, setLightbox] = useState<{ photos: LightboxPhoto[]; index: number } | null>(null);
   const [busyPhotoIds, setBusyPhotoIds] = useState<Set<number>>(() => new Set());
   const handleCardBusyChange = useCallback((photoId: number, busy: boolean) => {
@@ -1464,7 +1466,7 @@ export default function PhotoStrip({
     await queryClient.refetchQueries({
       type: "active",
       predicate: ({ queryKey }) => {
-        if (queryKey[0] === "/api/settings" && queryKey.length === 1) return true;
+        if (!isGuest && queryKey[0] === "/api/settings" && queryKey.length === 1) return true;
         if (queryKey[0] !== "/api/sessions" || queryKey[1] !== sessionId.toString()) return false;
         if (queryKey.length === 2) return true;
         return queryKey.length === 3 && sessionRefreshKeys.has(String(queryKey[2]));

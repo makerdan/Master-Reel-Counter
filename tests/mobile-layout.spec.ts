@@ -1396,6 +1396,193 @@ test.describe("mobile layout parity @mobile", () => {
     expect(counts.settings, "Admin tab refresh must not refetch personal Settings query").toBe(beforeSettingsOnAdmin);
     await expect(page.getByTestId("button-refresh-admin")).toBeEnabled();
   });
+
+  test("guest session standalone pull-to-refresh refetches only guest-accessible queries across Photos Reel, Reel IDs, and Flagged", async ({
+    browser, request, baseURL, cleanupIds,
+  }) => {
+    const session = await createSessionViaApi(request, `Guest Standalone PTR ${Date.now()}`);
+    cleanupIds.push(session.id);
+    const photo = await uploadTestPhoto(request, session.id);
+    const entryRes = await request.post(`/api/sessions/${session.id}/entries`, {
+      data: {
+        aisle: "G",
+        section: "1",
+        reelTag: "12-2 MC",
+        manufacturer: "SWR",
+        reelCount: 1,
+        footage: 250,
+        photoId: photo.id,
+      },
+    });
+    expect(entryRes.ok()).toBe(true);
+    const entry = await entryRes.json() as { id: number };
+    const pinRes = await request.post(`/api/photos/${photo.id}/pins`, {
+      data: {
+        sessionId: session.id,
+        xPercent: 45,
+        yPercent: 45,
+        label: "001",
+        reelCount: 1,
+        wireDetails: "12-2 MC",
+        vendorCode: "SWR",
+        footage: 250,
+      },
+    });
+    expect(pinRes.ok()).toBe(true);
+    const pin = await pinRes.json() as { id: number };
+    const flagRes = await request.patch(`/api/pins/${pin.id}/flag`, {
+      data: { flagged: true, flagReason: "Verify guest flag refresh" },
+    });
+    expect(flagRes.ok()).toBe(true);
+
+    const inviteRes = await request.post(`/api/sessions/${session.id}/invite-links`);
+    expect(inviteRes.ok(), await inviteRes.text()).toBe(true);
+    const invite = await inviteRes.json() as { token: string };
+
+    const guestContext = await browser.newContext({
+      baseURL,
+      storageState: { cookies: [], origins: [] },
+      viewport: { width: 390, height: 844 },
+      hasTouch: true,
+    });
+    try {
+      const guestPage = await guestContext.newPage();
+      await guestPage.addInitScript(() => {
+        Object.defineProperty(window.navigator, "standalone", { value: true, configurable: true });
+      });
+
+      const counts = {
+        photos: 0,
+        pins: 0,
+        entries: 0,
+        incompletePins: 0,
+        flaggedPins: 0,
+        dismissedDuplicates: 0,
+      };
+      const forbiddenRequests: string[] = [];
+      const authFailures: { path: string; status: number }[] = [];
+      let joined = false;
+
+      guestPage.on("request", (req) => {
+        const pathname = new URL(req.url()).pathname;
+        if (
+          /^\/api\/(?:settings|wire-catalogs|user-wire-catalogs|shared-wire-catalogs|stats|admin|auth\/user)/.test(pathname) ||
+          new RegExp(`^/api/sessions/${session.id}/(?:review-responses|collaborators|active-tasks)$`).test(pathname)
+        ) {
+          forbiddenRequests.push(`${req.method()} ${pathname}`);
+        }
+      });
+      guestPage.on("response", (res) => {
+        if (!joined) return;
+        const status = res.status();
+        if (status === 401 || status === 403) {
+          authFailures.push({ path: new URL(res.url()).pathname, status });
+        }
+      });
+
+      await guestPage.route(`**/api/sessions/${session.id}/photos`, async (route) => {
+        if (route.request().method() === "GET") counts.photos++;
+        await route.continue();
+      });
+      await guestPage.route(`**/api/sessions/${session.id}/pins`, async (route) => {
+        if (route.request().method() === "GET") counts.pins++;
+        await route.continue();
+      });
+      await guestPage.route(`**/api/sessions/${session.id}/entries`, async (route) => {
+        if (route.request().method() === "GET") counts.entries++;
+        await route.continue();
+      });
+      await guestPage.route(`**/api/sessions/${session.id}/incomplete-pins`, async (route) => {
+        if (route.request().method() === "GET") counts.incompletePins++;
+        await route.continue();
+      });
+      await guestPage.route(`**/api/sessions/${session.id}/flagged-pins`, async (route) => {
+        if (route.request().method() === "GET") counts.flaggedPins++;
+        await route.continue();
+      });
+      await guestPage.route(`**/api/sessions/${session.id}/dismissed-duplicates`, async (route) => {
+        if (route.request().method() === "GET") counts.dismissedDuplicates++;
+        await route.continue();
+      });
+
+      await guestPage.goto(`/j/${invite.token}`);
+      await guestPage.getByLabel("Display name").fill("Guest Riley");
+      await guestPage.getByRole("button", { name: "Join as guest" }).click();
+      await expect(guestPage).toHaveURL(new RegExp(`/session/${session.id}$`));
+      await expect(guestPage.getByText("Guest: Guest Riley", { exact: true })).toBeVisible();
+      await expect(guestPage.getByTestId("text-session-name")).toHaveText(session.name);
+      joined = true;
+
+      // Switch from Mobile Flow to the guest-accessible Full Mode tabs
+      await guestPage.getByTestId("button-toggle-mobile").click();
+      await expect(guestPage.getByTestId("tab-strip-mode")).toBeVisible();
+      await expect(guestPage.getByTestId("tab-photo-mode")).toBeVisible();
+      await expect(guestPage.getByTestId("tab-flagged-mode")).toBeVisible();
+      await expect(guestPage.getByTestId("tab-review-mode")).toHaveCount(0);
+      await expect(guestPage.getByTestId("tab-results-mode")).toHaveCount(0);
+
+      // ── Photos Reel tab ──
+      const area = guestPage.getByTestId("pull-to-refresh-area");
+      await expect(area).toHaveAttribute("data-standalone", "true");
+      await expect(guestPage.getByTestId("button-refresh-strip")).toBeVisible();
+      await expect(guestPage.getByTestId(`strip-card-${photo.id}`)).toBeVisible();
+
+      const beforeStripPhotos = counts.photos;
+      const beforeStripPins = counts.pins;
+      await dispatchTouchGesture(guestPage, '[data-testid="pull-to-refresh-area"]', 0, 110);
+      await expect.poll(() => counts.photos).toBeGreaterThan(beforeStripPhotos);
+      await expect.poll(() => counts.pins).toBeGreaterThan(beforeStripPins);
+      await expect(guestPage.getByTestId("button-refresh-strip")).toBeEnabled();
+      await expect(guestPage.getByTestId("text-refresh-error")).toHaveCount(0);
+      await expect(guestPage.getByText("Guest: Guest Riley", { exact: true })).toBeVisible();
+      await expect(guestPage.getByTestId("tab-strip-mode")).toHaveAttribute("aria-selected", "true");
+
+      // ── Reel IDs tab ──
+      await guestPage.getByTestId("tab-photo-mode").click();
+      await expect(guestPage.getByTestId("button-refresh-photo")).toBeVisible();
+      await expect(guestPage.getByTestId("photo-viewer")).toBeVisible();
+      const aisleInput = guestPage.getByTestId("input-photo-aisle");
+      await aisleInput.fill("G9");
+
+      const beforePhotoIncomplete = counts.incompletePins;
+      const beforePhotoEntries = counts.entries;
+      await guestPage.evaluate(() => window.scrollTo(0, 0));
+      await dispatchTouchGesture(guestPage, '[data-testid="pull-to-refresh-area"]', 0, 110);
+      await expect.poll(() => counts.incompletePins).toBeGreaterThan(beforePhotoIncomplete);
+      await expect.poll(() => counts.entries).toBeGreaterThan(beforePhotoEntries);
+      await expect(guestPage.getByTestId("button-refresh-photo")).toBeEnabled();
+      await expect(guestPage.getByTestId("text-refresh-error")).toHaveCount(0);
+      await expect(aisleInput).toHaveValue("G9");
+      await expect(guestPage.getByText("Guest: Guest Riley", { exact: true })).toBeVisible();
+      await expect(guestPage.getByTestId("tab-photo-mode")).toHaveAttribute("aria-selected", "true");
+
+      // ── Flagged tab ──
+      await guestPage.getByTestId("tab-flagged-mode").click();
+      await expect(guestPage.getByTestId("button-refresh-flagged")).toBeVisible();
+      await expect(guestPage.getByTestId("text-flagged-heading")).toBeVisible();
+      const sortSelect = guestPage.getByTestId("select-sort");
+      await expect(sortSelect).toBeVisible();
+      await sortSelect.selectOption("label");
+
+      const beforeFlaggedPins = counts.flaggedPins;
+      const beforeDismissed = counts.dismissedDuplicates;
+      await guestPage.evaluate(() => window.scrollTo(0, 0));
+      await dispatchTouchGesture(guestPage, '[data-testid="pull-to-refresh-area"]', 0, 110);
+      await expect.poll(() => counts.flaggedPins).toBeGreaterThan(beforeFlaggedPins);
+      await expect.poll(() => counts.dismissedDuplicates).toBeGreaterThan(beforeDismissed);
+      await expect(guestPage.getByTestId("button-refresh-flagged")).toBeEnabled();
+      await expect(guestPage.getByTestId("text-refresh-error")).toHaveCount(0);
+      await expect(sortSelect).toHaveValue("label");
+      await expect(guestPage.getByText("Guest: Guest Riley", { exact: true })).toBeVisible();
+      await expect(guestPage.getByTestId("tab-flagged-mode")).toHaveAttribute("aria-selected", "true");
+      await expect(guestPage.getByText("Guest access unavailable")).toHaveCount(0);
+
+      expect(forbiddenRequests, "guest pull-to-refresh must never request account-only or review endpoints").toEqual([]);
+      expect(authFailures, "guest pull-to-refresh must never receive 401/403 responses").toEqual([]);
+    } finally {
+      await guestContext.close();
+    }
+  });
 });
 
 test.describe("room admission client contract", () => {

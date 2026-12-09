@@ -2286,7 +2286,7 @@ export default function PhotoMode({ sessionId, photos, navigateToPhotoId, naviga
     await queryClient.refetchQueries({
       type: "active",
       predicate: ({ queryKey }) => {
-        if (sharedRefreshKeys.has(String(queryKey[0])) && queryKey.length === 1) return true;
+        if (!isGuest && sharedRefreshKeys.has(String(queryKey[0])) && queryKey.length === 1) return true;
         if (queryKey[0] !== "/api/sessions" || queryKey[1] !== sessionId.toString()) return false;
         if (queryKey.length === 2) return true;
         return queryKey.length === 3 && sessionRefreshKeys.has(String(queryKey[2]));
