@@ -27,15 +27,36 @@ export function guestCookie(req: Pick<Request, "headers">): string | undefined {
   return value && /^[A-Za-z0-9_-]{43}$/.test(value) ? value : undefined;
 }
 
+const PRODUCTION_HOSTNAME_RE = /^(?=.{1,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+(?:[a-z]{2,63}|xn--[a-z0-9-]{0,58}[a-z0-9])$/;
+
+function runtimeProductionHosts(): string[] {
+  const raw = process.env.REPLIT_DOMAINS;
+  if (!raw) return [];
+  return raw
+    .split(",")
+    .map(entry => entry.trim().toLowerCase())
+    .filter(hostname => PRODUCTION_HOSTNAME_RE.test(hostname));
+}
+
 export function guestRequestOrigin(req: Request): string {
   const host = req.get("host");
-  // The development preview terminates TLS before this HTTP server. Pin the
-  // external origin to the host supplied by the runtime, never request-supplied
-  // Forwarded/X-Forwarded-* headers. Keep production and Express proxy trust
-  // unchanged. A pinned preview host must not also accept an HTTP Origin.
-  const previewHost = process.env.NODE_ENV !== "production" ? process.env.REPLIT_DEV_DOMAIN : undefined;
-  if (previewHost && /^[a-zA-Z0-9.-]+\.replit\.dev$/.test(previewHost) && host === previewHost) {
-    return `https://${previewHost}`;
+  // Replit terminates TLS before this HTTP server in both published production
+  // deployments (REPLIT_DOMAINS) and development previews (REPLIT_DEV_DOMAIN).
+  // Pin the external origin only to exact, validated hostnames supplied by the
+  // runtime, never request-supplied Forwarded/X-Forwarded-* headers, while
+  // keeping Express proxy trust disabled. A pinned host must not also accept
+  // an HTTP Origin.
+  const isProduction = process.env.NODE_ENV === "production" || process.env.REPLIT_DEPLOYMENT === "1";
+  if (isProduction) {
+    const normalizedHost = host?.toLowerCase();
+    if (normalizedHost && runtimeProductionHosts().includes(normalizedHost)) {
+      return `https://${normalizedHost}`;
+    }
+  } else {
+    const previewHost = process.env.REPLIT_DEV_DOMAIN;
+    if (previewHost && /^[a-zA-Z0-9.-]+\.replit\.dev$/.test(previewHost) && host === previewHost) {
+      return `https://${previewHost}`;
+    }
   }
   return `${req.protocol}://${host}`;
 }

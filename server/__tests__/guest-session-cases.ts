@@ -362,4 +362,167 @@ export function registerGuestSessionTests(buildContext: () => Promise<Context>) 
       assert.equal(result.rows[0].count, 1);
     });
   });
+
+  describe("production HTTPS guest origin boundary", () => {
+    let context: Context;
+    let sessionId: number;
+    let token: string;
+    const call = (path: string, method = "GET", body?: unknown, headers: Record<string, string> = {}): Promise<Response> => {
+      const merged = { "Content-Type": "application/json", ...headers };
+      return new Promise((resolve, reject) => {
+        const request = httpRequest(`${context.baseUrl}${path}`, { method, headers: merged }, incoming => {
+          const chunks: Buffer[] = [];
+          incoming.on("data", chunk => chunks.push(Buffer.from(chunk)));
+          incoming.on("error", reject);
+          incoming.on("end", () => {
+            const responseHeaders = new Headers();
+            for (const [key, value] of Object.entries(incoming.headers)) {
+              for (const item of Array.isArray(value) ? value : value === undefined ? [] : [value]) responseHeaders.append(key, item);
+            }
+            resolve(new Response(Buffer.concat(chunks), { status: incoming.statusCode, headers: responseHeaders }));
+          });
+        });
+        request.on("error", reject);
+        request.setTimeout(15_000, () => request.destroy(new Error("Guest production fixture HTTP request timed out")));
+        request.end(body === undefined ? undefined : JSON.stringify(body));
+      });
+    };
+    const withEnv = async (overrides: Record<string, string | undefined>, body: () => Promise<void>) => {
+      const previous = Object.fromEntries(Object.keys(overrides).map(key => [key, process.env[key]]));
+      for (const [key, value] of Object.entries(overrides)) {
+        if (value === undefined) delete process.env[key];
+        else process.env[key] = value;
+      }
+      try { await body(); }
+      finally {
+        for (const [key, value] of Object.entries(previous)) {
+          if (value === undefined) delete process.env[key];
+          else process.env[key] = value;
+        }
+      }
+    };
+    before(async () => {
+      context = await buildContext();
+      const session = await storage.createSession({ name: "Production warehouse", userId: context.userId });
+      sessionId = session.id;
+      token = randomBytes(24).toString("base64url");
+      await storage.createInviteLink({ sessionId, token, createdBy: context.userId, expiresAt: new Date(Date.now() + 3_600_000) });
+    });
+    after(async () => { await context?.cleanup(); });
+
+    guestTest("NODE_ENV=production enrolls, mutates, and exits over HTTPS for single REPLIT_DOMAINS host (case-insensitive)", async () => {
+      await withEnv(
+        { NODE_ENV: "production", REPLIT_DEPLOYMENT: undefined, REPLIT_DOMAINS: "Master-Reel.Replit.App" },
+        async () => {
+          const httpsHeaders = { Host: "MASTER-REEL.REPLIT.APP", Origin: "https://master-reel.replit.app" };
+          const initialized = await call("/api/guest/browser", "POST", undefined, httpsHeaders);
+          assert.equal(initialized.status, 200);
+          const setCookie = initialized.headers.get("set-cookie")!;
+          assert.match(setCookie, /;\s*Secure/i);
+          assert.match(setCookie, /HttpOnly/i);
+          assert.match(setCookie, /SameSite=Strict/i);
+          const credential = setCookie.split(";")[0];
+          const headers = { ...httpsHeaders, Cookie: credential };
+
+          const joined = await call(`/api/guest/invites/${token}`, "POST", { displayName: "Prod guest" }, headers);
+          assert.equal(joined.status, 200);
+          const identity = await joined.json();
+          assert.equal(identity.sessionId, sessionId);
+          assert.equal(identity.displayName, "Prod guest");
+
+          const authHeaders = { ...headers, "X-Guest-Identity": identity.id };
+          const created = await call(`/api/sessions/${sessionId}/entries`, "POST", { aisle: "Prod A", section: "1", footage: 42 }, authHeaders);
+          assert.equal(created.status, 200, await created.clone().text());
+          const entry = await created.json();
+          assert.equal(entry.userId, identity.id);
+
+          const rejectedMutations = [
+            { ...authHeaders, Origin: "http://master-reel.replit.app" },
+            { ...authHeaders, Origin: "https://attacker.invalid", Forwarded: "host=attacker.invalid;proto=https" },
+            { ...authHeaders, "Sec-Fetch-Site": "same-site" },
+          ];
+          for (const forged of rejectedMutations) {
+            assert.equal((await call(`/api/sessions/${sessionId}/entries`, "POST", { aisle: "Blocked", section: "2", footage: 10 }, forged)).status, 403);
+          }
+          assert.equal((await storage.getSessionEntries(sessionId)).length, 1);
+
+          const exit = await call("/api/guest/exit", "POST", undefined, headers);
+          assert.equal(exit.status, 200);
+          const clearCookie = exit.headers.get("set-cookie")!;
+          assert.match(clearCookie, /;\s*Secure/i);
+          assert.match(clearCookie, /HttpOnly/i);
+          assert.match(clearCookie, /SameSite=Strict/i);
+        },
+      );
+    });
+
+    guestTest("REPLIT_DEPLOYMENT=1 supports multi-domain REPLIT_DOMAINS and rejects downgrades, unlisted hosts, forged headers, and cross-site metadata", async () => {
+      await withEnv(
+        {
+          NODE_ENV: "development",
+          REPLIT_DEPLOYMENT: "1",
+          REPLIT_DEV_DOMAIN: "stale-preview.replit.dev",
+          REPLIT_DOMAINS: "app-prod.replit.app, custom.example.com, localhost, *.wildcard.invalid, https://with-scheme.invalid",
+        },
+        async () => {
+          const beforeUsed = (await storage.getInviteLinkByToken(token))!.usedCount;
+          const beforeGuests = (await db.select().from(sessionGuests)).length;
+          const customHeaders = { Host: "custom.example.com", Origin: "https://custom.example.com" };
+
+          const initialized = await call("/api/guest/browser", "POST", undefined, customHeaders);
+          assert.equal(initialized.status, 200);
+          const setCookie = initialized.headers.get("set-cookie")!;
+          assert.match(setCookie, /;\s*Secure/i);
+          assert.match(setCookie, /HttpOnly/i);
+          assert.match(setCookie, /SameSite=Strict/i);
+          const credential = setCookie.split(";")[0];
+          const headers = { ...customHeaders, Cookie: credential };
+
+          // Invalid entries in REPLIT_DOMAINS must not be pinned to HTTPS.
+          assert.equal((await call("/api/guest/browser", "POST", undefined, { Host: "localhost", Origin: "https://localhost" })).status, 403);
+
+          const rejected = [
+            { ...headers, Origin: "http://custom.example.com" },
+            { ...headers, Host: "unlisted.example.com", Origin: "https://unlisted.example.com" },
+            { ...headers, Host: "stale-preview.replit.dev", Origin: "https://stale-preview.replit.dev" },
+            { ...headers, Host: "unlisted.example.com", "X-Forwarded-Host": "custom.example.com", "X-Forwarded-Proto": "https" },
+            { ...headers, Origin: "https://attacker.invalid", Forwarded: "host=attacker.invalid;proto=https" },
+            { ...headers, "Sec-Fetch-Site": "cross-site" },
+            { ...headers, "Sec-Fetch-Site": "same-site" },
+          ];
+          for (const forged of rejected) {
+            assert.equal((await call("/api/guest/browser", "POST", undefined, forged)).status, 403);
+            assert.equal((await call(`/api/guest/invites/${token}`, "POST", { displayName: "Blocked guest" }, forged)).status, 403);
+          }
+          assert.equal((await storage.getInviteLinkByToken(token))!.usedCount, beforeUsed);
+          assert.equal((await db.select().from(sessionGuests)).length, beforeGuests);
+
+          // Both .replit.app and custom domains in REPLIT_DOMAINS succeed.
+          const replitAppInit = await call("/api/guest/browser", "POST", undefined, {
+            Host: "app-prod.replit.app",
+            Origin: "https://app-prod.replit.app",
+          });
+          assert.equal(replitAppInit.status, 200);
+          assert.match(replitAppInit.headers.get("set-cookie")!, /;\s*Secure/i);
+
+          const joined = await call(`/api/guest/invites/${token}`, "POST", { displayName: "Custom domain guest" }, headers);
+          assert.equal(joined.status, 200);
+          const identity = await joined.json();
+          assert.equal(identity.sessionId, sessionId);
+
+          const mutated = await call(
+            `/api/sessions/${sessionId}/entries`,
+            "POST",
+            { aisle: "Custom B", section: "3", footage: 88 },
+            { ...headers, "X-Guest-Identity": identity.id },
+          );
+          assert.equal(mutated.status, 200, await mutated.clone().text());
+
+          const exit = await call("/api/guest/exit", "POST", undefined, headers);
+          assert.equal(exit.status, 200);
+          assert.match(exit.headers.get("set-cookie")!, /;\s*Secure/i);
+        },
+      );
+    });
+  });
 }
