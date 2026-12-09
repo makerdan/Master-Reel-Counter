@@ -1611,7 +1611,7 @@ export default function PhotoStrip({
                 <Fragment key={sectionGroup.section}>
                   {sectionIdx > 0 && (
                     <hr
-                      className="border-0 border-t border-blue-500/40 sm:border-blue-600/50"
+                      className="border-0 border-t border-orange-500/40 sm:border-orange-600/50"
                       data-testid={`divider-strip-section-${aisleGroup.aisle || "none"}-${sectionGroup.section || "none"}`}
                     />
                   )}

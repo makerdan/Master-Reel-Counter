@@ -74,6 +74,10 @@ async function assertDividerGeometry(
   await expect(nextEl).toBeVisible();
   await expect(divider).toBeVisible();
 
+  const dividerClasses = (await divider.getAttribute("class"))?.split(/\s+/) ?? [];
+  expect(dividerClasses).toContain("border-orange-500/40");
+  expect(dividerClasses).toContain("sm:border-orange-600/50");
+
   const styles = await divider.evaluate((el) => {
     const cs = getComputedStyle(el);
     return {
@@ -124,6 +128,13 @@ test.describe("Photos Reel section dividers @photos-reel-dividers", () => {
       await expect(multiAisle).toBeVisible();
       await expect(multiAisle.locator("hr")).toHaveCount(2);
       await expect(page.getByTestId("divider-strip-section-A1-001")).toHaveCount(0);
+      const aisleClasses = (await multiAisle.getAttribute("class"))?.split(/\s+/) ?? [];
+      expect(aisleClasses).toContain("border-blue-500");
+      expect(aisleClasses).toContain("sm:!border-blue-600/50");
+      const sectionClasses = (
+        await page.getByTestId("strip-section-A1-002").getAttribute("class")
+      )?.split(/\s+/) ?? [];
+      expect(sectionClasses).toContain("border-blue-400");
 
       await assertDividerGeometry(page, "A1", "001", "002");
       await assertDividerGeometry(page, "A1", "002", "003");
