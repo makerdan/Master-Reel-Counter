@@ -245,10 +245,34 @@ describe("inventoryComparison column detection & comparison", () => {
   it("parses formatted numeric cells safely", () => {
     assert.equal(parseNumericCell("1,500"), 1500);
     assert.equal(parseNumericCell("2,345.5 ft"), 2345.5);
+    assert.equal(parseNumericCell("1,25"), 1.25);
+    assert.equal(parseNumericCell("1.234,5"), 1234.5);
+    assert.equal(parseNumericCell("2.5"), 2.5);
+    assert.equal(parseNumericCell("1,234,567"), 1234567);
+    // A single comma with a three-digit suffix keeps the established US
+    // thousands interpretation; malformed repeated/mixed grouping is rejected.
+    assert.equal(parseNumericCell("1,234"), 1234);
+    assert.equal(parseNumericCell("1,23,456"), null);
+    assert.equal(parseNumericCell("1.23,4"), null);
     assert.equal(parseNumericCell("0"), 0);
     assert.equal(parseNumericCell(""), null);
     assert.equal(parseNumericCell("—"), null);
     assert.equal(parseNumericCell("N/A"), null);
+  });
+
+  it("matches a locale-formatted inventory value equal to the session tally", () => {
+    const sheet = parseInventorySheet([
+      ["Catalog", "Vendor", "Stock"],
+      ["THHN-12", "SW", "1.234,5"],
+    ]);
+    const compared = compareInventoryRows(
+      [{ catalog: "THHN-12", vendorCode: "SW", totalReels: 0, totalFootage: 1234.5 }],
+      sheet,
+      makeUnmatched,
+    );
+
+    assert.equal(compared[0].invFootage, 1234.5);
+    assert.equal(compared[0].status, "match");
   });
 });
 

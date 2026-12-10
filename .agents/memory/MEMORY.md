@@ -1,5 +1,6 @@
 - [Large PDF export target](large-pdf-export-target.md) — user selected 20 GB per Full Quality PDF; a requested target, not verified support.
 - [Guest preview origin](guest-preview-origin.md) — preview terminates TLS and rewrites SameSite; use the exact runtime host, not forwarded headers.
+- [Locale-number ambiguity](locale-number-ambiguity.md) — without source locale metadata, preserve US grouping for a single comma with three trailing digits; reject malformed grouping instead of stripping separators.
 - [Explicit rebase during Git sync](git-sync-explicit-rebase.md) — inspect reflog and current operation state; explicit --rebase can replay already-merged history despite local pull defaults.
 - [Global isApproved middleware](global-isapproved-middleware.md) — all /api/* routes pass through isApproved; exempt public endpoints in the skipPaths array in routes.ts.
 - [Storage lint registry trust](storage-lint-registry-trust.md) — storage lint must trust only verified key exports and shape-checked identity factories, never every import from the registry module.

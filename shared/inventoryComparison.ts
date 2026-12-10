@@ -124,13 +124,47 @@ export function parseNumericCell(raw: unknown): number | null {
   if (lower === "-" || lower === "—" || lower === "n/a" || lower === "na") {
     return null;
   }
-  // Remove thousands separators and common trailing length unit suffixes
+  // Remove common trailing length unit suffixes before interpreting separators.
   const cleaned = str
-    .replace(/,/g, "")
     .replace(/\s*(?:ft\.?|feet|meters?|m|')$/i, "")
     .trim();
   if (!cleaned) return null;
-  const n = Number(cleaned);
+
+  const commaCount = (cleaned.match(/,/g) ?? []).length;
+  const dotCount = (cleaned.match(/\./g) ?? []).length;
+  let normalized = cleaned;
+
+  if (commaCount > 0 && dotCount > 0) {
+    // In mixed-separator values, the rightmost separator is decimal and the
+    // other separator must form valid three-digit groups.
+    const decimalSeparator = cleaned.lastIndexOf(",") > cleaned.lastIndexOf(".") ? "," : ".";
+    const groupingSeparator = decimalSeparator === "," ? "." : ",";
+    const decimalIndex = cleaned.lastIndexOf(decimalSeparator);
+    const integerPart = cleaned.slice(0, decimalIndex);
+    const fractionPart = cleaned.slice(decimalIndex + 1);
+    const escapedGroupingSeparator = groupingSeparator === "." ? "\\." : ",";
+    const isUngroupedInteger = /^[+-]?\d+$/.test(integerPart);
+    const isGroupedInteger = new RegExp(
+      `^[+-]?\\d{1,3}(?:${escapedGroupingSeparator}\\d{3})+$`,
+    ).test(integerPart);
+    if (!/^\d+$/.test(fractionPart) || (!isUngroupedInteger && !isGroupedInteger)) return null;
+    normalized = `${integerPart.replace(new RegExp(escapedGroupingSeparator, "g"), "")}.${fractionPart}`;
+  } else if (commaCount > 0) {
+    if (commaCount === 1 && /^[+-]?\d{1,3},\d{3}$/.test(cleaned)) {
+      // A three-digit group retains the established US-style interpretation
+      // (for example, 1,500 means 1500 rather than 1.5).
+      normalized = cleaned.replace(",", "");
+    } else if (commaCount === 1 && /^[+-]?\d+,\d+$/.test(cleaned)) {
+      normalized = cleaned.replace(",", ".");
+    } else if (/^[+-]?\d{1,3}(?:,\d{3})+$/.test(cleaned)) {
+      normalized = cleaned.replace(/,/g, "");
+    } else {
+      // Do not guess when repeated separators do not form valid groups.
+      return null;
+    }
+  }
+
+  const n = Number(normalized);
   return Number.isFinite(n) ? n : null;
 }
 
