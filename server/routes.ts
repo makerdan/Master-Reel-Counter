@@ -47,6 +47,7 @@ import {
   selectBackfillBatch, ExportWorkLimitError, RESOURCE_WORK_LIMITS,
 } from "./lib/boundedResourceWork";
 import { cleanupSupersededProfileImage, retryProfileImageCleanup } from "./lib/profileImageCleanup";
+import { registerRouteCleanupTimers } from "./lib/routeCleanupTimers";
 import { authorizeLabelScanPins } from "./lib/labelScanAuthorization";
 import { generateSalt, generateDataKey, deriveKEK, wrapKey, unwrapKey, encryptEntry, decryptEntry, UNREADABLE_SENTINEL } from "./encryption";
 import {
@@ -347,16 +348,6 @@ export async function resolvePdfJobDownload(
 }
 
 let pdfCleanupRunning = false;
-const pdfCleanupTimer = setInterval(() => {
-  pdfJobs.expire();
-  if (pdfCleanupRunning) return;
-  pdfCleanupRunning = true;
-  void Promise.all([
-    pdfJobRepository.cleanup().catch(() => console.error("[pdf] Cleanup pass unavailable")),
-    scannerApplyJobRepository.pruneExpired().catch(() => console.error("[scanner-apply] Cleanup pass unavailable")),
-  ]).finally(() => { pdfCleanupRunning = false; });
-}, 60 * 1000);
-pdfCleanupTimer.unref();
 
 function formatPinLabel(label: string): string {
   if (/^\d+$/.test(label)) {
@@ -9392,11 +9383,21 @@ Master Reel Counter helps users photograph pallet sections in warehouses, annota
     }
   });
 
-  // ── Dev-only test seeding endpoint ──────────────────────────────────────────
-  const trashPurgeTimer = setInterval(purgeExpiredTrash, TRASH_PURGE_INTERVAL_MS);
-  trashPurgeTimer.unref();
-  const initialTrashPurgeTimer = setTimeout(purgeExpiredTrash, 30000);
-  initialTrashPurgeTimer.unref();
+  registerRouteCleanupTimers(httpServer, {
+    runPdfCleanup: () => {
+      pdfJobs.expire();
+      if (pdfCleanupRunning) return;
+      pdfCleanupRunning = true;
+      void Promise.all([
+        pdfJobRepository.cleanup().catch(() => console.error("[pdf] Cleanup pass unavailable")),
+        scannerApplyJobRepository.pruneExpired().catch(() => console.error("[scanner-apply] Cleanup pass unavailable")),
+      ]).finally(() => { pdfCleanupRunning = false; });
+    },
+    runTrashCleanup: purgeExpiredTrash,
+    pdfIntervalMs: 60 * 1000,
+    trashIntervalMs: TRASH_PURGE_INTERVAL_MS,
+    initialTrashDelayMs: 30_000,
+  });
 
   return httpServer;
 }

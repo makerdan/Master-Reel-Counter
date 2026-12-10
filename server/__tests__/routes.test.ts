@@ -7,6 +7,7 @@ import
 
 import assert from "node:assert/strict"
 ;
+import { EventEmitter } from "node:events";
 import fsPromises from "node:fs/promises";
 import sharp from "sharp";
 import PDFDocument from "pdfkit";
@@ -27,8 +28,64 @@ import "./large-pdf-cases";
 import "./green-sticker-geometry.test";
 import { pdfOutputStorage } from "../lib/pdfOutput";
 import { pdfJobRepository } from "../lib/pdfJobRepository";
+import { registerRouteCleanupTimers } from "../lib/routeCleanupTimers";
 import { Writable } from "node:stream";
 import ts from "typescript";
+
+test("route cleanup timers stop when their HTTP server closes", () => {
+  type FakeTimer = {
+    callback: () => void;
+    delayMs: number;
+    active: boolean;
+    unref: () => void;
+  };
+  const scheduled: FakeTimer[] = [];
+  const cleared: FakeTimer[] = [];
+  const schedule = (callback: () => void, delayMs: number): FakeTimer => {
+    const timer = { callback, delayMs, active: true, unref() {} };
+    scheduled.push(timer);
+    return timer;
+  };
+  const timers = {
+    setInterval: schedule,
+    clearInterval: (timer: FakeTimer) => {
+      timer.active = false;
+      cleared.push(timer);
+    },
+    setTimeout: schedule,
+    clearTimeout: (timer: FakeTimer) => {
+      timer.active = false;
+      cleared.push(timer);
+    },
+  } as unknown as typeof globalThis;
+  const server = new EventEmitter();
+  let pdfRuns = 0;
+  let trashRuns = 0;
+
+  const dispose = registerRouteCleanupTimers(server as unknown as Parameters<typeof registerRouteCleanupTimers>[0], {
+    runPdfCleanup: () => { pdfRuns++; },
+    runTrashCleanup: () => { trashRuns++; },
+    pdfIntervalMs: 60_000,
+    trashIntervalMs: 60 * 60 * 1000,
+    initialTrashDelayMs: 30_000,
+    timers,
+  });
+
+  assert.deepEqual(scheduled.map(({ delayMs }) => delayMs), [60_000, 60 * 60 * 1000, 30_000]);
+  scheduled.forEach(({ callback }) => callback());
+  assert.equal(pdfRuns, 1);
+  assert.equal(trashRuns, 2);
+
+  server.emit("close");
+  dispose();
+  assert.equal(cleared.length, 3, "server closure clears each timer exactly once");
+  assert.ok(scheduled.every(({ active }) => !active));
+  scheduled.forEach(({ callback, active }) => {
+    if (active) callback();
+  });
+  assert.equal(pdfRuns, 1, "PDF cleanup cannot run again after server closure");
+  assert.equal(trashRuns, 2, "trash cleanup cannot run again after server closure");
+});
 
 test("review mutation events follow committed writes and never rejected or failed writes", async () => {
   // Execute the actual route registrations, not a separately maintained handler.
