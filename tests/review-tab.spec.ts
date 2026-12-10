@@ -231,14 +231,14 @@ test.describe("Review linked evidence @review", () => {
     const flaggedTab = page.getByTestId("tab-flagged-mode");
     await flaggedTab.click();
     await expect(flaggedTab).toHaveAttribute("aria-selected", "true");
-    const firstPreviewButton = page.getByTestId(`button-preview-review-flagged-${fixture.entry.id}`);
-    const reelIdsButton = page.getByTestId(`button-view-review-flagged-${fixture.entry.id}`);
-    await expect(firstPreviewButton).toBeVisible();
-    await expect(reelIdsButton).toBeVisible();
-    expect(await reelIdsButton.evaluate(element => element.previousElementSibling?.getAttribute("data-testid")))
-      .toBe(`button-preview-review-flagged-${fixture.entry.id}`);
+    for (const entry of [fixture.entry, fixture.noLinkEntry, fixture.noPhotoEntry]) {
+      await expect(page.getByTestId(`button-preview-review-flagged-${entry.id}`)).toHaveCount(0);
+      await expect(page.getByTestId(`button-view-review-flagged-${entry.id}`)).toHaveCount(0);
+    }
+    const firstPreviewThumb = page.getByTestId(`review-flagged-thumb-${fixture.entry.id}`);
+    await expect(firstPreviewThumb).toBeVisible();
 
-    await firstPreviewButton.click();
+    await firstPreviewThumb.click();
     const modal = page.getByTestId("modal-review-photo-preview");
     const preview = page.getByTestId("img-review-flag-preview");
     const stage = page.getByTestId("review-photo-preview-stage");
@@ -252,13 +252,13 @@ test.describe("Review linked evidence @review", () => {
 
     const zoomIn = modal.getByRole("button", { name: "Zoom in" });
     const zoomOut = modal.getByRole("button", { name: "Zoom out" });
-    for (let index = 0; index < 8; index++) await zoomIn.click();
-    await expect(preview).toHaveAttribute("data-zoom", "5");
+    for (let index = 0; index < 13; index++) await zoomIn.click();
+    await expect(preview).toHaveAttribute("data-zoom", "7.5");
     await expect(zoomIn).toBeDisabled();
     const stageBox = (await stage.boundingBox())!;
     await page.mouse.move(stageBox.x + 10, stageBox.y + stageBox.height / 2);
     await page.mouse.down();
-    await page.mouse.move(stageBox.x + stageBox.width - 10, stageBox.y + stageBox.height / 2, { steps: 4 });
+    await page.mouse.move(stageBox.x + stageBox.width / 2, stageBox.y + stageBox.height / 2, { steps: 4 });
     await page.mouse.up();
     await expect.poll(() => preview.evaluate(image => Number(image.getAttribute("data-pan-x")))).toBeGreaterThan(0);
     let imageBox = (await preview.boundingBox())!;
@@ -305,13 +305,13 @@ test.describe("Review linked evidence @review", () => {
     expect(imageBox.x).toBeLessThanOrEqual(cropBox.x + 1);
     expect(imageBox.x + imageBox.width).toBeGreaterThanOrEqual(cropBox.x + cropBox.width - 1);
 
-    for (let index = 0; index < 8; index++) await zoomOut.click();
+    for (let index = 0; index < 13; index++) await zoomOut.click();
     await expect(preview).toHaveAttribute("data-zoom", "1");
     await expect(preview).toHaveAttribute("data-pan-x", "0");
     await expect(preview).toHaveAttribute("data-pan-y", "0");
     await expect(zoomOut).toBeDisabled();
 
-    for (let index = 0; index < 8; index++) await zoomIn.click();
+    for (let index = 0; index < 13; index++) await zoomIn.click();
     await page.mouse.move(cropBox.x + 10, cropBox.y + cropBox.height / 2);
     await page.mouse.down();
     await page.mouse.move(cropBox.x + cropBox.width - 10, cropBox.y + cropBox.height / 2, { steps: 4 });
@@ -321,8 +321,7 @@ test.describe("Review linked evidence @review", () => {
     await expect(modal).toBeHidden();
     await expect(flaggedTab).toHaveAttribute("aria-selected", "true");
 
-    const secondPreviewButton = page.getByTestId(`button-preview-review-flagged-${fixture.noLinkEntry.id}`);
-    await secondPreviewButton.click();
+    await page.getByTestId(`review-flagged-thumb-${fixture.noLinkEntry.id}`).click();
     const secondModal = page.getByTestId("modal-review-photo-preview");
     const secondPreview = page.getByTestId("img-review-flag-preview");
     await expect(secondModal).toBeVisible();
@@ -332,8 +331,8 @@ test.describe("Review linked evidence @review", () => {
     await expect(secondPreview).toHaveAttribute("data-pan-x", "0");
     await secondModal.getByRole("button", { name: "Close photo preview" }).click();
 
-    await expect(page.getByTestId(`button-preview-review-flagged-${fixture.noPhotoEntry.id}`)).toHaveCount(0);
-    await page.getByTestId(`button-view-review-flagged-${fixture.entry.id}`).click();
+    await expect(page.getByTestId(`review-flagged-thumb-${fixture.noPhotoEntry.id}`)).toHaveCount(0);
+    await page.getByTestId(`link-pin-review-flagged-${fixture.entry.id}`).click();
     await expect(page.getByTestId("tab-photo-mode")).toHaveAttribute("aria-selected", "true");
   });
 
@@ -695,9 +694,9 @@ test.describe("Review linked evidence @review", () => {
     await expectFits(page.getByTestId(`text-review-flagged-attribution-${entry.id}`), "attribution");
     await expectFits(page.getByTestId(`review-flagged-actions-${entry.id}`), "action group");
 
+    await expect(page.getByTestId(`button-preview-review-flagged-${entry.id}`)).toHaveCount(0);
+    await expect(page.getByTestId(`button-view-review-flagged-${entry.id}`)).toHaveCount(0);
     for (const testId of [
-      `button-preview-review-flagged-${entry.id}`,
-      `button-view-review-flagged-${entry.id}`,
       `button-edit-review-flagged-${entry.id}`,
       `button-unflag-review-${entry.id}`,
     ]) {
@@ -835,6 +834,21 @@ test.describe("Review linked evidence @review", () => {
     });
     expect(ownerFlag2.ok(), await ownerFlag2.text()).toBe(true);
 
+    const owner = await (await request.get("/api/auth/user")).json() as { id: string };
+    const database = new pg.Client({ connectionString: process.env.DATABASE_URL });
+    await database.connect();
+    try {
+      const cohort = [
+        { userId: owner.id, username: "Owner" },
+        { userId: secondApprovedIdentity.userId, username: "Editor" },
+      ].sort((a, b) => a.userId.localeCompare(b.userId));
+      await database.query("UPDATE counting_sessions SET review_cohort=$1 WHERE id=$2", [
+        JSON.stringify(cohort), session.id,
+      ]);
+    } finally {
+      await database.end();
+    }
+
     // Verify at 320px narrow mobile viewport
     await page.setViewportSize({ width: 320, height: 740 });
     await openReview(page, session.id);
@@ -863,8 +877,6 @@ test.describe("Review linked evidence @review", () => {
 
     // Readable action button labels and no horizontal overflow at 320px
     for (const [testId, label] of [
-      [`button-preview-review-flagged-${entry.id}`, "Inspect Photo"],
-      [`button-view-review-flagged-${entry.id}`, "View in Reel IDs"],
       [`button-edit-review-flagged-${entry.id}`, "Edit Reel Data"],
       [`button-reshoot-review-flagged-${entry.id}`, "Take Detail Photo"],
       [`button-unflag-review-${entry.id}`, "Un-Flag"],
@@ -879,7 +891,7 @@ test.describe("Review linked evidence @review", () => {
     expect(scrollWidthCollapsed).toBeLessThanOrEqual(321);
 
     // Open contextual photo preview modal: pin highlight + switching across detail, same-section, prev/next sections + zoom/pan
-    await page.getByTestId(`button-preview-review-flagged-${entry.id}`).click();
+    await page.getByTestId(`review-flagged-thumb-${entry.id}`).click();
     const modal = page.getByTestId("modal-review-photo-preview");
     const previewImg = page.getByTestId("img-review-flag-preview");
     const stage = page.getByTestId("review-photo-preview-stage");
@@ -934,6 +946,44 @@ test.describe("Review linked evidence @review", () => {
     await page.getByTestId(`button-edit-review-flagged-${entry.id}`).click();
     await expect(page.getByTestId(`review-edit-workspace-${entry.id}`)).toBeVisible();
     await expect(page.getByTestId(`review-inline-photos-${entry.id}`)).toBeVisible();
+    await expect(page.getByTestId(`review-inline-strip-${entry.id}`)).toBeVisible();
+    await expect(page.getByTestId(`button-zoom-inline-review-${entry.id}`)).toBeVisible();
+    const inlinePhoto = page.getByTestId(`review-inline-active-photo-${entry.id}`);
+    const inlineImage = inlinePhoto.locator("img");
+    await expect(inlineImage).toBeVisible();
+    const inlineImageMetrics = await inlineImage.evaluate((image: HTMLImageElement) => {
+      const rect = image.getBoundingClientRect();
+      const container = image.parentElement!.parentElement!.getBoundingClientRect();
+      return {
+        width: rect.width,
+        height: rect.height,
+        containerWidth: container.width,
+        maxHeight: getComputedStyle(image).maxHeight,
+      };
+    });
+    expect(Math.abs(inlineImageMetrics.width - inlineImageMetrics.containerWidth)).toBeLessThanOrEqual(1);
+    expect(inlineImageMetrics.height).toBeGreaterThan(224);
+    expect(inlineImageMetrics.maxHeight).toBe("none");
+    const inlinePin = page.getByTestId(`review-inline-active-photo-${entry.id}-pin-marker`);
+    await expect(inlinePin).toBeVisible();
+    const [inlineImageBox, inlinePinBox] = [
+      await inlineImage.boundingBox(),
+      await inlinePin.boundingBox(),
+    ];
+    expect(inlinePinBox!.x + inlinePinBox!.width / 2)
+      .toBeGreaterThanOrEqual(inlineImageBox!.x + inlineImageBox!.width * 0.4 - 1);
+    expect(inlinePinBox!.x + inlinePinBox!.width / 2)
+      .toBeLessThanOrEqual(inlineImageBox!.x + inlineImageBox!.width * 0.4 + 1);
+    expect(inlinePinBox!.y + inlinePinBox!.height / 2)
+      .toBeGreaterThanOrEqual(inlineImageBox!.y + inlineImageBox!.height * 0.6 - 1);
+    expect(inlinePinBox!.y + inlinePinBox!.height / 2)
+      .toBeLessThanOrEqual(inlineImageBox!.y + inlineImageBox!.height * 0.6 + 1);
+    await inlineImage.click();
+    await expect(page.getByTestId("modal-review-photo-preview")).toBeVisible();
+    await page.getByRole("button", { name: "Close photo preview" }).click();
+    await page.getByTestId(`button-zoom-inline-review-${entry.id}`).click();
+    await expect(page.getByTestId("modal-review-photo-preview")).toBeVisible();
+    await page.getByRole("button", { name: "Close photo preview" }).click();
     const scrollWidthExpanded = await page.evaluate(() => document.documentElement.scrollWidth);
     expect(scrollWidthExpanded).toBeLessThanOrEqual(321);
 
@@ -970,8 +1020,8 @@ test.describe("Review linked evidence @review", () => {
     await page.getByTestId("button-confirm-unflag-review").click();
     await expect(page.getByTestId(`review-flagged-entry-${entry2.id}`)).toHaveCount(0);
 
-    // View in Reel IDs preserves review-flag context banner and Resolve & Return to Flagged clears it
-    await page.getByTestId(`button-view-review-flagged-${entry.id}`).click();
+    // The P-label link preserves the review-flag context banner in Reel IDs.
+    await page.getByTestId(`link-pin-review-flagged-${entry.id}`).click();
     await expect(page.getByTestId("tab-photo-mode")).toHaveAttribute("aria-selected", "true");
     const banner = page.getByTestId("banner-reel-ids-review-flag");
     await expect(banner).toBeVisible();
@@ -979,8 +1029,48 @@ test.describe("Review linked evidence @review", () => {
     await expect(banner).toContainText("Footage looks low");
     await expect(banner).toContainText("Check vendor stamp");
 
-    await page.getByTestId("button-resolve-return-flagged").click();
+    // Return to Flagged without resolving so Save & Resolve is tested separately
+    // from the Reel IDs banner action.
+    await page.getByTestId("tab-flagged-mode").click();
     await expect(flaggedTab).toHaveAttribute("aria-selected", "true");
-    await expect(page.getByTestId(`review-flagged-entry-${entry.id}`)).toHaveCount(0);
+    await expect(page.getByTestId(`review-flagged-entry-${entry.id}`)).toBeVisible();
+    await page.getByTestId(`button-edit-review-flagged-${entry.id}`).click();
+    await expect(page.getByTestId(`button-save-resolve-review-${entry.id}`)).toBeEnabled();
+    await page.getByTestId(`button-save-resolve-review-${entry.id}`).click();
+    await expect(page.getByText("Entry updated and automatically approved; review flag cleared.", { exact: true }))
+      .toBeVisible();
+
+    const responsesResponse = await request.get(`/api/sessions/${session.id}/review-responses`);
+    expect(responsesResponse.ok(), await responsesResponse.text()).toBe(true);
+    const resolvedResponses = (await responsesResponse.json() as Array<{
+      entryId: number; userId: string; verdict: string; flagReason: string | null;
+    }>).filter(response => response.entryId === entry.id);
+    expect(resolvedResponses).toHaveLength(2);
+    expect(resolvedResponses).toEqual(expect.arrayContaining([
+      expect.objectContaining({ userId: owner.id, verdict: "approved", flagReason: null }),
+      expect.objectContaining({
+        userId: secondApprovedIdentity.userId,
+        verdict: "approved",
+        flagReason: null,
+      }),
+    ]));
+
+    await page.getByTestId("tab-review-mode").click();
+    await expect(page.getByTestId(`card-review-entry-${entry.id}`)).toHaveCount(0);
+    const secondReviewer = await secondReviewClient(browser, secondApprovedIdentity);
+    try {
+      await secondReviewer.page.goto(`/session/${session.id}`);
+      const modeToggle = secondReviewer.page.getByTestId("button-toggle-mobile");
+      await expect(modeToggle).toBeVisible();
+      if ((await modeToggle.textContent())?.trim() === "Reel IDs") {
+        await modeToggle.click();
+      }
+      const secondReviewTab = secondReviewer.page.getByTestId("tab-review-mode");
+      await secondReviewTab.click();
+      await expect(secondReviewTab).toHaveAttribute("aria-selected", "true");
+      await expect(secondReviewer.page.getByTestId(`card-review-entry-${entry.id}`)).toHaveCount(0);
+    } finally {
+      await secondReviewer.context.close();
+    }
   });
 });

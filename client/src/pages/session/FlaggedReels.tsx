@@ -758,8 +758,8 @@ export default function FlaggedReels({ sessionId, onBack: _onBack, onReshoot, on
       queryClient.invalidateQueries({ queryKey: ["/api/sessions", sessionId.toString(), "pins"] });
       setEditingReviewEntryId(null);
       toast({
-        title: resolved ? "Resolved" : "Saved",
-        description: resolved ? "Entry updated and review flag cleared." : "Entry details saved.",
+        title: resolved ? "Approved" : "Saved",
+        description: resolved ? "Entry updated and automatically approved; review flag cleared." : "Entry details saved.",
       });
     },
     onError: () => {
@@ -865,6 +865,7 @@ export default function FlaggedReels({ sessionId, onBack: _onBack, onReshoot, on
     : undefined;
   const activePreviewPhoto = reviewPhotoPreview ? reviewPreviewPhoto : previewPhoto;
   const activePreviewPhotoUrl = activePreviewPhoto ? photoUrl(activePreviewPhoto.objectStorageKey) : null;
+  const previewZoomMax = reviewPhotoPreview ? 7.5 : 5;
   const activePreviewKey = reviewPhotoPreview
     ? `review:${reviewPhotoPreview.sessionId}:${reviewPhotoPreview.entryId}:${reviewPhotoPreview.photoId}`
     : linkedPreview
@@ -2123,34 +2124,6 @@ export default function FlaggedReels({ sessionId, onBack: _onBack, onReshoot, on
                     className="flex flex-wrap items-center gap-1.5 sm:gap-2 w-full sm:w-auto sm:max-w-[46%] sm:justify-end sm:shrink-0"
                     data-testid={`review-flagged-actions-${entry.id}`}
                   >
-                    {reviewPhoto && (
-                      <Button
-                        type="button"
-                        variant="outline"
-                        size="sm"
-                        className="!border-black dark:!border-white text-xs h-8 px-2.5 max-w-full"
-                        onClick={() => openPreviewAt(reviewPhoto.id)}
-                        aria-label={`Preview photo for entry ${entry.id}`}
-                        title="Inspect photo"
-                        data-testid={`button-preview-review-flagged-${entry.id}`}
-                      >
-                        <ImageIcon className="h-3.5 w-3.5 mr-1 shrink-0" />
-                        <span>Inspect Photo</span>
-                      </Button>
-                    )}
-                    {onViewInPhoto && entry.photoId && (
-                      <Button
-                        type="button"
-                        variant="outline"
-                        size="sm"
-                        className="!border-black dark:!border-white text-xs h-8 px-2.5 max-w-full"
-                        onClick={() => onViewInPhoto(entry.photoId!, matchingPin?.id, reviewFlagNavContext)}
-                        data-testid={`button-view-review-flagged-${entry.id}`}
-                      >
-                        <Eye className="h-3.5 w-3.5 mr-1 shrink-0" />
-                        <span>View in Reel IDs</span>
-                      </Button>
-                    )}
                     <Button
                       type="button"
                       variant="outline"
@@ -2229,7 +2202,7 @@ export default function FlaggedReels({ sessionId, onBack: _onBack, onReshoot, on
                             Zoom / Pan
                           </Button>
                         </div>
-                        <div className="relative w-full max-h-56 overflow-hidden rounded bg-black flex items-center justify-center">
+                        <div className="relative w-full overflow-hidden rounded bg-black">
                           {inlinePhotoItem.isPinPhoto && matchingPin ? (
                             <PinLocationPhoto
                               photoUrl={photoUrl(inlinePhotoItem.photo.objectStorageKey)}
@@ -2237,8 +2210,8 @@ export default function FlaggedReels({ sessionId, onBack: _onBack, onReshoot, on
                               yPercent={matchingPin.yPercent}
                               photoFilename={inlinePhotoItem.photo.originalFilename || undefined}
                               onClick={() => openPreviewAt(inlinePhotoItem.photo.id)}
-                              containerClass="inline-block max-w-full max-h-56 cursor-pointer"
-                              imgClass="block max-w-full max-h-56 w-auto h-auto object-contain"
+                              containerClass="block w-full cursor-pointer"
+                              imgClass="block w-full h-auto object-contain"
                               dotClass="w-8 h-8 rounded-full animate-pulse"
                               cacheIdentityId={identityId}
                               testId={`review-inline-active-photo-${entry.id}`}
@@ -2247,7 +2220,7 @@ export default function FlaggedReels({ sessionId, onBack: _onBack, onReshoot, on
                             <img
                               src={photoUrl(inlinePhotoItem.photo.objectStorageKey)}
                               alt={inlinePhotoItem.label}
-                              className="block max-w-full max-h-56 w-auto h-auto object-contain cursor-pointer"
+                              className="block w-full h-auto object-contain cursor-pointer"
                               onClick={() => openPreviewAt(inlinePhotoItem.photo.id)}
                               data-testid={`review-inline-active-photo-${entry.id}`}
                             />
@@ -2703,7 +2676,7 @@ export default function FlaggedReels({ sessionId, onBack: _onBack, onReshoot, on
                     className="w-11 h-11 p-0 pointer-events-auto disabled:!pointer-events-auto"
                     aria-label="Zoom in"
                     onClick={() => {
-                      const next = Math.min(5, parseFloat((previewZoom + 0.5).toFixed(1)));
+                      const next = Math.min(previewZoomMax, parseFloat((previewZoom + 0.5).toFixed(1)));
                       setPreviewZoom(next);
                       const img = previewImgRef.current;
                       const container = previewContainerRef.current;
@@ -2716,7 +2689,7 @@ export default function FlaggedReels({ sessionId, onBack: _onBack, onReshoot, on
                         }));
                       }
                     }}
-                    disabled={previewZoom >= 5}
+                    disabled={previewZoom >= previewZoomMax}
                     data-testid="button-zoom-in"
                   >
                     <ZoomIn className="h-4 w-4" />

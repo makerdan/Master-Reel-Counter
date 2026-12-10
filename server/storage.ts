@@ -3552,7 +3552,6 @@ export class DatabaseStorage implements IStorage {
       .where(and(
         eq(reviewResponses.sessionId, sessionId),
         eq(reviewResponses.entryId, entryId),
-        eq(reviewResponses.verdict, "flagged"),
       ));
   }
 

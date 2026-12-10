@@ -190,7 +190,10 @@ export default function ReviewTab({
     return [...entries]
       .filter(entry => {
         if (flaggedEntryIds.has(entry.id)) return false;
-        if (entry.notes && entry.notes.includes("[Resolved from flag")) return false;
+        if (entry.notes && (
+          entry.notes.includes("[Resolved from flag") ||
+          entry.notes.includes("[Resolved from review flag")
+        )) return false;
         return true;
       })
       .sort((a, b) => a.id - b.id);
