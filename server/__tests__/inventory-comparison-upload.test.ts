@@ -162,6 +162,11 @@ describe("session inventory file routes", () => {
 
     const saved = await upload(fixture.baseUrl, "stock.csv", Buffer.from("Catalog,Vendor\nA,V\n"));
     assert.equal(saved.status, 200);
+    const viewerClear = await fetch(`${fixture.baseUrl}/api/sessions/1/inventory-file`, {
+      method: "DELETE",
+      headers: { "X-User": "viewer" },
+    });
+    assert.equal(viewerClear.status, 403);
     const metadataResponse = await fetch(`${fixture.baseUrl}/api/sessions/1/inventory-file`);
     const metadata = await metadataResponse.json() as Record<string, unknown>;
     assert.equal(metadata.originalFilename, "stock.csv");

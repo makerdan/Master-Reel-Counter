@@ -1,7 +1,7 @@
 import { useState, useMemo, useRef, useCallback, useEffect } from "react";
 import { useQuery } from "@tanstack/react-query";
 import {
-  BarChart2, ChevronDown, ChevronUp, X, CheckCircle2, AlertTriangle, XCircle, FileSpreadsheet, Info, Flag,
+  BarChart2, ChevronDown, ChevronUp, X, CheckCircle2, AlertTriangle, XCircle, FileSpreadsheet, Info, Flag, Download,
 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
@@ -167,7 +167,7 @@ function DropZone({ onFile, compact = false, disabled = false }: {
 // ─── FinalResultsTab ─────────────────────────────────────────────────────────
 
 export default function FinalResultsTab({
-  sessionId, entries, photos, onSwitchToFlagged, onSwitchToReview, refreshDisabled = false,
+  sessionId, entries, photos, onSwitchToFlagged, onSwitchToReview, refreshDisabled = false, canEdit = true,
 }: {
   sessionId: number;
   entries: Entry[];
@@ -175,6 +175,7 @@ export default function FinalResultsTab({
   onSwitchToFlagged?: (section: "pins" | "review") => void;
   onSwitchToReview?: () => void;
   refreshDisabled?: boolean;
+  canEdit?: boolean;
 }) {
   const { toast } = useToast();
 
@@ -269,6 +270,7 @@ export default function FinalResultsTab({
   const [parsing, setParsing] = useState(false);
   const [restoringInventory, setRestoringInventory] = useState(false);
   const [clearingInventory, setClearingInventory] = useState(false);
+  const [downloadingInventory, setDownloadingInventory] = useState(false);
   const [tallyExpanded, setTallyExpanded] = useState(true);
 
   useEffect(() => {
@@ -352,6 +354,44 @@ export default function FinalResultsTab({
       setParsing(false);
     }
   }, [sessionId, toast]);
+
+  const downloadInventoryFile = useCallback(async () => {
+    if (!inventoryFileName) return;
+    setDownloadingInventory(true);
+    setInventoryError(null);
+    let failureMessage = "Could not download the saved workbook. Please try again.";
+    try {
+      const response = await fetch(`/api/sessions/${sessionId}/inventory-file/download`, {
+        credentials: "same-origin",
+      });
+      if (!response.ok) {
+        try {
+          const body = await response.json();
+          if (typeof body.message === "string") failureMessage = body.message;
+        } catch {}
+        throw new Error(failureMessage);
+      }
+      const blob = await response.blob();
+      if (!blob.size) {
+        failureMessage = "The saved workbook is empty and could not be downloaded.";
+        throw new Error(failureMessage);
+      }
+      const objectUrl = URL.createObjectURL(blob);
+      const link = document.createElement("a");
+      link.href = objectUrl;
+      link.download = inventoryFileName;
+      document.body.appendChild(link);
+      link.click();
+      link.remove();
+      window.setTimeout(() => URL.revokeObjectURL(objectUrl), 1000);
+      toast({ title: "Download started", description: inventoryFileName });
+    } catch {
+      setInventoryError(failureMessage);
+      toast({ title: "Could not download workbook", description: failureMessage, variant: "destructive" });
+    } finally {
+      setDownloadingInventory(false);
+    }
+  }, [inventoryFileName, sessionId, toast]);
 
   const clearInventory = useCallback(async () => {
     setClearingInventory(true);
@@ -680,16 +720,30 @@ export default function FinalResultsTab({
             <h2 className="text-sm font-semibold">Inventory Comparison</h2>
           </div>
           {inventoryFileName && (
-            <Button
-              variant="ghost"
-              size="sm"
-              className="h-7 text-xs text-muted-foreground hover:text-foreground"
-              onClick={clearInventory}
-              disabled={parsing || restoringInventory || clearingInventory}
-              data-testid="button-clear-inventory"
-            >
-              <X className="h-3 w-3 mr-1" /> Clear
-            </Button>
+            <div className="flex items-center gap-1">
+              <Button
+                variant="outline"
+                size="sm"
+                className="h-7 text-xs"
+                onClick={downloadInventoryFile}
+                disabled={parsing || restoringInventory || downloadingInventory || clearingInventory}
+                data-testid="button-download-inventory"
+              >
+                <Download className="h-3 w-3 mr-1" /> Download original
+              </Button>
+              {canEdit && (
+                <Button
+                  variant="ghost"
+                  size="sm"
+                  className="h-7 text-xs text-muted-foreground hover:text-foreground"
+                  onClick={clearInventory}
+                  disabled={parsing || restoringInventory || clearingInventory || downloadingInventory}
+                  data-testid="button-clear-inventory"
+                >
+                  <X className="h-3 w-3 mr-1" /> Clear
+                </Button>
+              )}
+            </div>
           )}
         </div>
 
@@ -722,7 +776,9 @@ export default function FinalResultsTab({
           </div>
         )}
         <p className="text-xs text-muted-foreground">
-          Upload your master reel count spreadsheet to compare against the session tally. The original file is saved privately for this session.
+          {canEdit
+            ? "Upload your master reel count spreadsheet to compare against the session tally. The original file is saved privately for this session."
+            : "You can download the saved inventory workbook. Only session owners and editors can replace or clear it."}
         </p>
         {inventoryError && (
           <div role="alert" className="rounded-md border border-destructive/40 bg-destructive/5 px-3 py-2 text-xs text-destructive" data-testid="text-inventory-error">
@@ -734,11 +790,11 @@ export default function FinalResultsTab({
             Restoring saved inventory…
           </div>
         )}
-        {!restoringInventory && (
+        {canEdit && !restoringInventory && (
           <DropZone
             onFile={handleFile}
             compact={!!inventoryFileName}
-            disabled={parsing || clearingInventory}
+            disabled={parsing || clearingInventory || downloadingInventory}
           />
         )}
         {parsing && (

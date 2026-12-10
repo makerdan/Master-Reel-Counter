@@ -1347,6 +1347,7 @@ function SessionWorkspace({
                   entries={entries}
                   photos={photos}
                   refreshDisabled={parentBlockingRefresh}
+                  canEdit={canEditSession}
                   onSwitchToFlagged={(section) => {
                     setMode("flagged");
                     setTimeout(() => {

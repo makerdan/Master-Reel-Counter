@@ -1,5 +1,7 @@
 import { expect, test, createSessionViaApi, uploadTestPhoto } from "./fixtures";
 import { dismissWelcome } from "./footage-helpers";
+import { readFile } from "node:fs/promises";
+import { secondReviewClient } from "./review-sync-fixtures";
 
 test("Final Results summarizes the tally, previews locations, and restores a private workbook after reload", async ({
   page,
@@ -61,6 +63,13 @@ test("Final Results summarizes the tally, previews locations, and restores a pri
     buffer: Buffer.from("Catalog,Vendor,Reel Count,Footage\nWIRE-12,VEND,2,500\n"),
   });
   await expect(page.getByTestId("text-inventory-filename")).toHaveText("session-stock.csv");
+  const ownerDownloadPromise = page.waitForEvent("download");
+  await page.getByTestId("button-download-inventory").click();
+  const ownerDownload = await ownerDownloadPromise;
+  expect(ownerDownload.suggestedFilename()).toBe("session-stock.csv");
+  expect(await readFile((await ownerDownload.path())!)).toEqual(
+    Buffer.from("Catalog,Vendor,Reel Count,Footage\nWIRE-12,VEND,2,500\n"),
+  );
   const statusCell = page.getByTestId("text-status-0");
   await expect(statusCell.getByTestId("badge-match")).toBeVisible();
   const centered = await statusCell.evaluate((cell) => {
@@ -135,4 +144,71 @@ test("Final Results summarizes the tally, previews locations, and restores a pri
   const permanentlyDeleted = await request.delete(`/api/sessions/${permanentSession.id}/permanent`);
   expect(permanentlyDeleted.ok(), await permanentlyDeleted.text()).toBe(true);
   expect((await request.get(`/api/sessions/${permanentSession.id}/inventory-file`)).status()).toBe(404);
+});
+
+test("viewers can download the saved workbook but cannot change it or read another session's file", async ({
+  browser,
+  request,
+  secondApprovedIdentity,
+}) => {
+  test.setTimeout(120_000);
+  const session = await createSessionViaApi(request, `Viewer Inventory Download ${Date.now()}`);
+  const workbookBytes = Buffer.from("Catalog,Footage\nWIRE-12,500\n");
+  const upload = await request.post(`/api/sessions/${session.id}/inventory-file`, {
+    headers: {
+      "Content-Type": "application/octet-stream",
+      "X-Inventory-Filename": encodeURIComponent("private/session-stock.csv"),
+    },
+    data: workbookBytes,
+  });
+  expect(upload.ok(), await upload.text()).toBe(true);
+  expect((await upload.json()).originalFilename).toBe("session-stock.csv");
+  const added = await request.post(`/api/sessions/${session.id}/collaborators`, {
+    data: { username: secondApprovedIdentity.userId, role: "viewer" },
+  });
+  expect(added.ok(), await added.text()).toBe(true);
+
+  const viewer = await secondReviewClient(browser, secondApprovedIdentity);
+  try {
+    await viewer.page.goto(`/session/${session.id}?tab=results`);
+    await dismissWelcome(viewer.page);
+    await expect(viewer.page.getByTestId("text-inventory-filename")).toHaveText("session-stock.csv");
+    await expect(viewer.page.getByTestId("button-download-inventory")).toBeVisible();
+    await expect(viewer.page.getByTestId("button-clear-inventory")).toHaveCount(0);
+    await expect(viewer.page.getByTestId("input-inventory-file")).toHaveCount(0);
+
+    const downloadPromise = viewer.page.waitForEvent("download");
+    await viewer.page.getByTestId("button-download-inventory").click();
+    const download = await downloadPromise;
+    expect(download.suggestedFilename()).toBe("session-stock.csv");
+    expect(await readFile((await download.path())!)).toEqual(workbookBytes);
+
+    await viewer.page.route(`**/api/sessions/${session.id}/inventory-file/download`, route =>
+      route.fulfill({
+        status: 404,
+        contentType: "application/json",
+        body: JSON.stringify({ message: "Saved inventory file is unavailable" }),
+      }),
+    );
+    await viewer.page.getByTestId("button-download-inventory").click();
+    await expect(viewer.page.getByTestId("text-inventory-error"))
+      .toHaveText("Saved inventory file is unavailable");
+    await viewer.page.unroute(`**/api/sessions/${session.id}/inventory-file/download`);
+
+    const foreignSession = await createSessionViaApi(request, `Foreign Inventory ${Date.now()}`);
+    const foreignUpload = await request.post(`/api/sessions/${foreignSession.id}/inventory-file`, {
+      headers: {
+        "Content-Type": "application/octet-stream",
+        "X-Inventory-Filename": "foreign.csv",
+      },
+      data: workbookBytes,
+    });
+    expect(foreignUpload.ok(), await foreignUpload.text()).toBe(true);
+    const denied = await viewer.context.request.get(
+      `/api/sessions/${foreignSession.id}/inventory-file/download`,
+    );
+    expect(denied.status()).toBe(404);
+  } finally {
+    await viewer.context.close();
+  }
 });
