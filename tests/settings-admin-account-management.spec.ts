@@ -265,7 +265,7 @@ test("keeps block-list confirmation accurate when its count request fails", asyn
   await expect(page.getByTestId("button-confirm-clear-rejected")).toHaveText("Clear 2 blocked users");
 });
 
-test("shows exactly the supported AI models with unknown live availability", async ({ page }) => {
+test("shows the five selectable AI models with registry status and active Scan/Help Chat roles", async ({ page }) => {
   await mockOwnerAuth(page);
   await page.route("**/api/admin/users", async (route) => {
     await fulfillJson(route, [ownerUser]);
@@ -273,23 +273,50 @@ test("shows exactly the supported AI models with unknown live availability", asy
   await page.route("**/api/admin/rejected-users/count", async (route) => {
     await fulfillJson(route, { count: 0 });
   });
+  await page.route("**/api/admin/ai-models", async (route) => {
+    await fulfillJson(route, {
+      scanModelId: "GPT-4.1",
+      helpChatModelId: "Gemini-3.1-Pro",
+      updatedAt: "2026-12-10T00:00:00.000Z",
+      defaults: { scanModelId: "Claude-Sonnet-4.6", helpChatModelId: "Claude-Sonnet-4.6" },
+      features: {
+        scan: {
+          models: [
+            { id: "Claude-Sonnet-4.6", label: "Claude-Sonnet-4.6", supported: true, disabledReason: null },
+            { id: "Gemini-3-Flash", label: "Gemini-3-Flash", supported: true, disabledReason: null },
+            { id: "GPT-4.1-mini", label: "GPT-4.1-mini", supported: true, disabledReason: null },
+            { id: "GPT-4.1", label: "GPT-4.1", supported: true, disabledReason: null },
+            {
+              id: "Gemini-3.1-Pro",
+              label: "Gemini-3.1-Pro",
+              supported: false,
+              disabledReason: "Image input is not verified in current Poe documentation for Scan.",
+            },
+          ],
+        },
+        helpChat: {
+          models: [
+            { id: "Claude-Sonnet-4.6", label: "Claude-Sonnet-4.6", supported: true, disabledReason: null },
+            { id: "Gemini-3-Flash", label: "Gemini-3-Flash", supported: true, disabledReason: null },
+            { id: "GPT-4.1-mini", label: "GPT-4.1-mini", supported: true, disabledReason: null },
+            { id: "GPT-4.1", label: "GPT-4.1", supported: true, disabledReason: null },
+            { id: "Gemini-3.1-Pro", label: "Gemini-3.1-Pro", supported: true, disabledReason: null },
+          ],
+        },
+      },
+    });
+  });
   await page.route("**/api/admin/ai-health", async (route) => {
     await fulfillJson(route, {
       configured: true,
       availability: "unknown",
       models: [
-        {
-          id: "Gemini-3.1-Pro",
-          label: "Gemini 3.1 Pro",
-          enabled: true,
-          availability: "unknown",
-        },
-        {
-          id: "Claude-Sonnet-4.5",
-          label: "Claude Sonnet 4.5",
-          enabled: true,
-          availability: "unknown",
-        },
+        { id: "Claude-Sonnet-4.6", label: "Claude-Sonnet-4.6", enabled: true, availability: "unknown" },
+        { id: "Gemini-3-Flash", label: "Gemini-3-Flash", enabled: true, availability: "unknown" },
+        { id: "GPT-4.1-mini", label: "GPT-4.1-mini", enabled: false, availability: "unknown" },
+        { id: "GPT-4.1", label: "GPT-4.1", enabled: true, availability: "unknown" },
+        { id: "Gemini-3.1-Pro", label: "Gemini 3.1 Pro", enabled: true, availability: "unknown" },
+        { id: "Claude-Sonnet-4.5", label: "Claude Sonnet 4.5", enabled: true, availability: "unknown" },
         { id: "unrelated-provider-model", label: "Unrelated model", enabled: true, availability: "unknown" },
       ],
     });
@@ -299,17 +326,46 @@ test("shows exactly the supported AI models with unknown live availability", asy
   await expect(page.getByTestId("section-ai-health")).toBeVisible();
   await expect(page.getByTestId("badge-ai-api-status")).toHaveText("Configured; availability unknown");
   await expect(page.getByTestId("badge-ai-api-status")).not.toHaveClass(/border-green|destructive/);
+  await expect(page.getByTestId("text-ai-health-active-scan")).toHaveText("Scan: GPT-4.1");
+  await expect(page.getByTestId("text-ai-health-active-help-chat")).toHaveText("Help Chat: Gemini-3.1-Pro");
+
+  await expect(page.locator('[data-testid^="badge-ai-model-"]')).toHaveCount(5);
+
+  await expect(page.getByTestId("badge-ai-model-Claude-Sonnet-4.6")).toHaveAttribute(
+    "aria-label",
+    "Claude-Sonnet-4.6: enabled; availability unknown",
+  );
+  await expect(page.getByTestId("badge-ai-model-Claude-Sonnet-4.6")).toContainText("Claude-Sonnet-4.6 · enabled");
+  await expect(page.getByTestId("badge-ai-model-Claude-Sonnet-4.6")).not.toContainText("Active:");
+
+  await expect(page.getByTestId("badge-ai-model-Gemini-3-Flash")).toHaveAttribute(
+    "aria-label",
+    "Gemini-3-Flash: enabled; availability unknown",
+  );
+  await expect(page.getByTestId("badge-ai-model-Gemini-3-Flash")).toContainText("Gemini-3-Flash · enabled");
+
+  await expect(page.getByTestId("badge-ai-model-GPT-4.1-mini")).toHaveAttribute(
+    "aria-label",
+    "GPT-4.1-mini: disabled; availability unknown",
+  );
+  await expect(page.getByTestId("badge-ai-model-GPT-4.1-mini")).toContainText("GPT-4.1-mini · disabled");
+
+  await expect(page.getByTestId("badge-ai-model-GPT-4.1")).toHaveAttribute(
+    "aria-label",
+    "GPT-4.1: enabled; active for Scan; availability unknown",
+  );
+  await expect(page.getByTestId("badge-ai-model-GPT-4.1")).toContainText("GPT-4.1 · enabled · Active: Scan");
+  await expect(page.getByTestId("badge-ai-model-GPT-4.1")).not.toHaveClass(/border-green|destructive/);
+
   await expect(page.getByTestId("badge-ai-model-Gemini-3.1-Pro")).toHaveAttribute(
     "aria-label",
-    "Gemini 3.1 Pro: availability unknown",
+    "Gemini-3.1-Pro: enabled; active for Help Chat; availability unknown",
   );
-  await expect(page.getByTestId("badge-ai-model-Gemini-3.1-Pro")).toContainText("enabled");
-  await expect(page.getByTestId("badge-ai-model-Claude-Sonnet-4.5")).toHaveAttribute(
-    "aria-label",
-    "Claude Sonnet 4.5: availability unknown",
+  await expect(page.getByTestId("badge-ai-model-Gemini-3.1-Pro")).toContainText(
+    "Gemini-3.1-Pro · enabled · Active: Help Chat",
   );
-  await expect(page.getByTestId("badge-ai-model-Claude-Sonnet-4.5")).toContainText("enabled");
-  await expect(page.locator('[data-testid^="badge-ai-model-"]')).toHaveCount(2);
+
+  await expect(page.getByTestId("badge-ai-model-Claude-Sonnet-4.5")).toHaveCount(0);
   await expect(page.getByText("Unrelated model")).toHaveCount(0);
 });
 
@@ -371,10 +427,22 @@ test.describe("Admin AI Model Selection", () => {
       await saveButton.click();
       await expect(page.getByTestId("status-ai-models-saved")).toBeVisible();
 
-      // Reload and confirm both selections persisted app-wide.
+      // System Health AI Services immediately reflects the saved Scan and Help Chat selections.
+      await expect(page.getByTestId("text-ai-health-active-scan")).toHaveText("Scan: GPT-4.1");
+      await expect(page.getByTestId("text-ai-health-active-help-chat")).toHaveText("Help Chat: Gemini-3.1-Pro");
+      await expect(page.getByTestId("badge-ai-model-GPT-4.1")).toContainText("Active: Scan");
+      await expect(page.getByTestId("badge-ai-model-Gemini-3.1-Pro")).toContainText("Active: Help Chat");
+      await expect(page.getByTestId("badge-ai-model-Claude-Sonnet-4.6")).not.toContainText("Active:");
+
+      // Reload and confirm both selections persisted app-wide and in System Health.
       await page.reload();
       await expect(page.getByTestId("select-ai-model-scan")).toContainText("GPT-4.1", { timeout: 15_000 });
       await expect(page.getByTestId("select-ai-model-help-chat")).toContainText("Gemini-3.1-Pro");
+      await expect(page.getByTestId("text-ai-health-active-scan")).toHaveText("Scan: GPT-4.1");
+      await expect(page.getByTestId("text-ai-health-active-help-chat")).toHaveText("Help Chat: Gemini-3.1-Pro");
+      await expect(page.locator('[data-testid^="badge-ai-model-"]')).toHaveCount(5);
+      await expect(page.getByTestId("badge-ai-model-GPT-4.1")).toContainText("Active: Scan");
+      await expect(page.getByTestId("badge-ai-model-Gemini-3.1-Pro")).toContainText("Active: Help Chat");
     } finally {
       await page.request.patch("/api/admin/ai-models", {
         data: {

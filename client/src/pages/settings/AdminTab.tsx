@@ -36,6 +36,14 @@ const USER_CAPABILITY_LABELS: Record<UserCapability, string> = {
   account_settings: "Manage account settings",
 };
 
+const ADMIN_SELECTABLE_AI_MODELS = [
+  { id: "Claude-Sonnet-4.6", label: "Claude-Sonnet-4.6" },
+  { id: "Gemini-3-Flash", label: "Gemini-3-Flash" },
+  { id: "GPT-4.1-mini", label: "GPT-4.1-mini" },
+  { id: "GPT-4.1", label: "GPT-4.1" },
+  { id: "Gemini-3.1-Pro", label: "Gemini-3.1-Pro" },
+] as const;
+
 export interface AdminTabProps { identityId: string | null | undefined; activeTab: string; isAdmin: boolean; refreshDisabled?: boolean; }
 
 function formatAdminBytes(b: number) {
@@ -1393,31 +1401,61 @@ export default function AdminTab(props: AdminTabProps) {
                           : "Status unknown"}
                       </Badge>
                     </div>
+                    {aiModelsData && (
+                      <div
+                        className="flex flex-wrap gap-x-4 gap-y-1 text-xs text-muted-foreground mb-2.5"
+                        data-testid="ai-health-active-summary"
+                      >
+                        <span data-testid="text-ai-health-active-scan">
+                          Scan: <span className="font-medium text-foreground">{aiModelsData.scanModelId}</span>
+                        </span>
+                        <span data-testid="text-ai-health-active-help-chat">
+                          Help Chat: <span className="font-medium text-foreground">{aiModelsData.helpChatModelId}</span>
+                        </span>
+                      </div>
+                    )}
                     <div className="flex flex-wrap gap-2" role="list" aria-label="Supported AI models">
-                      {[
-                        { id: "Gemini-3.1-Pro", label: "Gemini 3.1 Pro" },
-                        { id: "Claude-Sonnet-4.5", label: "Claude Sonnet 4.5" },
-                      ].map((model) => {
-                        const status = aiHealthData?.models.find(
-                          (configuredModel) => configuredModel.id === model.id,
-                        );
-                        return (
-                          <Badge
-                            key={model.id}
-                            variant="outline"
-                            role="listitem"
-                            className="border-muted-foreground/30 text-muted-foreground"
-                            data-testid={`badge-ai-model-${model.id}`}
-                            aria-label={`${model.label}: availability unknown`}
-                          >
-                            <span
-                              className="mr-1.5 inline-block h-1.5 w-1.5 rounded-full bg-muted-foreground"
-                              aria-hidden="true"
-                            />
-                            {model.label} · {!status ? "status unknown" : status.enabled ? "enabled" : "disabled"}
-                          </Badge>
-                        );
-                      })}
+                      {(() => {
+                        const selectableModels =
+                          aiModelsData && aiModelsData.features.helpChat.models.length > 0
+                            ? aiModelsData.features.helpChat.models
+                            : ADMIN_SELECTABLE_AI_MODELS;
+                        return selectableModels.map((model) => {
+                          const status = aiHealthData?.models.find(
+                            (configuredModel) => configuredModel.id === model.id,
+                          );
+                          const statusText = !status
+                            ? "status unknown"
+                            : status.enabled
+                              ? "enabled"
+                              : "disabled";
+                          const activeRoles: string[] = [];
+                          if (aiModelsData?.scanModelId === model.id) activeRoles.push("Scan");
+                          if (aiModelsData?.helpChatModelId === model.id) activeRoles.push("Help Chat");
+                          const isActive = activeRoles.length > 0;
+                          return (
+                            <Badge
+                              key={model.id}
+                              variant="outline"
+                              role="listitem"
+                              className={
+                                isActive
+                                  ? "border-primary/40 text-foreground"
+                                  : "border-muted-foreground/30 text-muted-foreground"
+                              }
+                              data-testid={`badge-ai-model-${model.id}`}
+                              aria-label={`${model.label}: ${statusText}${isActive ? `; active for ${activeRoles.join(" and ")}` : ""}; availability unknown`}
+                            >
+                              <span
+                                className="mr-1.5 inline-block h-1.5 w-1.5 rounded-full bg-muted-foreground"
+                                aria-hidden="true"
+                              />
+                              {model.label} · {statusText}
+                              {isActive ? ` · Active: ${activeRoles.join(", ")}` : ""}
+                            </Badge>
+                          );
+                        });
+                      })()}
                     </div>
                   </div>
 
