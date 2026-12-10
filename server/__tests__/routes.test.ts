@@ -915,6 +915,8 @@ import
   buildScanResultsForPins,
   canEdit,
   createAdminAiHealthHandler,
+  createAdminAiModelsGetHandler,
+  createAdminAiModelsPatchHandler,
   createHelpChatHandler,
   helpChatRateLimiter,
   respondWithScanResultsPersistenceFailure,
@@ -6081,7 +6083,7 @@ describe("authenticated Poe route contracts", () => {
         next();
       },
       helpChatRateLimiter,
-      createHelpChatHandler(provider, "stub help prompt"),
+      createHelpChatHandler(provider, "stub help prompt", undefined, async () => "Claude-Sonnet-4.6"),
     );
     const server = http.createServer(app);
     await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
@@ -6114,7 +6116,7 @@ describe("authenticated Poe route contracts", () => {
       }),
     );
     app.use(express.json());
-    const handler = createHelpChatHandler(provider, "stub help prompt");
+    const handler = createHelpChatHandler(provider, "stub help prompt", undefined, async () => "Claude-Sonnet-4.6");
     app.post("/unauthenticated", isAuthenticated, handler);
     app.post(
       "/pending",
@@ -6368,6 +6370,34 @@ describe("Admin AI health route contract", () => {
     };
     const expectedModels = [
       {
+        id: "Claude-Sonnet-4.6",
+        label: "Claude-Sonnet-4.6",
+        enabled: true,
+        availability: "unknown",
+        routes: { "help-chat": true, "label-scan": true, "session-scan": true },
+      },
+      {
+        id: "Gemini-3-Flash",
+        label: "Gemini-3-Flash",
+        enabled: true,
+        availability: "unknown",
+        routes: { "help-chat": true, "label-scan": true, "session-scan": true },
+      },
+      {
+        id: "GPT-4.1-mini",
+        label: "GPT-4.1-mini",
+        enabled: true,
+        availability: "unknown",
+        routes: { "help-chat": true, "label-scan": true, "session-scan": true },
+      },
+      {
+        id: "GPT-4.1",
+        label: "GPT-4.1",
+        enabled: true,
+        availability: "unknown",
+        routes: { "help-chat": true, "label-scan": true, "session-scan": true },
+      },
+      {
         id: "Gemini-3.1-Pro",
         label: "Gemini 3.1 Pro",
         enabled: true,
@@ -6407,6 +6437,265 @@ describe("Admin AI health route contract", () => {
       globalThis.fetch = originalFetch;
       if (originalPoeApiKey === undefined) delete process.env.POE_API_KEY_001;
       else process.env.POE_API_KEY_001 = originalPoeApiKey;
+    }
+  });
+});
+
+describe("Admin AI model selection authorization, persistence, and dispatch", () => {
+  test("R1 non-admin requests to GET/PATCH /api/admin/ai-models are denied and routes mount adminOnly", async () => {
+    const source = readFileSync("server/routes.ts", "utf8");
+    assert.match(source, /app\.get\("\/api\/admin\/ai-models",\s*isAuthenticated,\s*adminOnly,/);
+    assert.match(source, /app\.patch\("\/api\/admin\/ai-models",\s*isAuthenticated,\s*adminOnly,/);
+
+    const { adminOnly } = await import("../replit_integrations/auth/routes.js");
+    const app = express();
+    app.use(express.json());
+    let storeReads = 0;
+    let storeWrites = 0;
+    const mockStore = {
+      getAiModelSettings: async () => {
+        storeReads++;
+        return { scanModelId: "Claude-Sonnet-4.6", helpChatModelId: "Claude-Sonnet-4.6", updatedBy: null, updatedAt: null };
+      },
+      upsertAiModelSettings: async () => {
+        storeWrites++;
+        throw new Error("non-admin must never write");
+      },
+    };
+    app.use((req: any, _res, next) => {
+      req.user = { claims: { sub: "regular-user", role: "User" }, dbRole: "User" };
+      req.dbUser = { id: "regular-user", role: "User", approved: true };
+      next();
+    });
+    app.get("/api/admin/ai-models", adminOnly, createAdminAiModelsGetHandler(mockStore as any));
+    app.patch("/api/admin/ai-models", adminOnly, createAdminAiModelsPatchHandler(mockStore as any));
+
+    const server = app.listen(0, "127.0.0.1");
+    await new Promise<void>((resolve) => server.once("listening", resolve));
+    const port = (server.address() as import("node:net").AddressInfo).port;
+    try {
+      const getRes = await fetch(`http://127.0.0.1:${port}/api/admin/ai-models`);
+      assert.equal(getRes.status, 403);
+      await getRes.arrayBuffer();
+
+      const patchRes = await fetch(`http://127.0.0.1:${port}/api/admin/ai-models`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ scanModelId: "GPT-4.1" }),
+      });
+      assert.equal(patchRes.status, 403);
+      await patchRes.arrayBuffer();
+
+      assert.equal(storeReads, 0);
+      assert.equal(storeWrites, 0);
+    } finally {
+      server.closeAllConnections();
+      await new Promise<void>((resolve, reject) => server.close((err) => err ? reject(err) : resolve()));
+    }
+  });
+
+  test("R2 & R3 rejects invalid/incompatible model selections and persists valid Scan and Help Chat models in Postgres", { timeout: 30000 }, async (t) => {
+    const schema = `ai_models_${randomUUID().replaceAll("-", "")}`;
+    const setup = new pg.Pool({
+      connectionString: process.env.DATABASE_URL,
+      connectionTimeoutMillis: 5000,
+      options: "-c statement_timeout=10000 -c lock_timeout=8000",
+    });
+    let isolatedPool: pg.Pool | undefined;
+    const originalFetch = globalThis.fetch;
+    let poeRequests = 0;
+
+    t.after(async () => {
+      globalThis.fetch = originalFetch;
+      t.mock.restoreAll();
+      try {
+        await isolatedPool?.end();
+      } finally {
+        try {
+          await setup.query(`DROP SCHEMA IF EXISTS "${schema}" CASCADE`);
+        } finally {
+          await setup.end();
+        }
+      }
+    });
+
+    await setup.query(`CREATE SCHEMA "${schema}"`);
+    await setup.query(`
+      CREATE TABLE "${schema}".ai_model_settings (
+        id integer PRIMARY KEY NOT NULL,
+        scan_model_id text NOT NULL,
+        help_chat_model_id text NOT NULL,
+        updated_by varchar,
+        updated_at timestamp NOT NULL DEFAULT now(),
+        CONSTRAINT ai_model_settings_singleton_check CHECK (id = 1)
+      )
+    `);
+    isolatedPool = new pg.Pool({
+      connectionString: process.env.DATABASE_URL,
+      connectionTimeoutMillis: 5000,
+      options: `-c search_path=${schema} -c timezone=UTC -c statement_timeout=10000 -c lock_timeout=8000`,
+    });
+    const isolatedDb = drizzle(isolatedPool, { schema: databaseSchema });
+    t.mock.method(db, "select", isolatedDb.select.bind(isolatedDb));
+    t.mock.method(db, "insert", isolatedDb.insert.bind(isolatedDb));
+
+    globalThis.fetch = async (input, init) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+      if (url.includes("api.poe.com")) {
+        poeRequests++;
+        throw new Error("admin settings must never call Poe");
+      }
+      return originalFetch(input, init);
+    };
+
+    const app = express();
+    app.use(express.json());
+    app.use((req: any, _res, next) => {
+      req.user = { claims: { sub: "admin-1", role: "Admin" } };
+      next();
+    });
+    app.get("/api/admin/ai-models", createAdminAiModelsGetHandler(storage));
+    app.patch("/api/admin/ai-models", createAdminAiModelsPatchHandler(storage));
+
+    const server = app.listen(0, "127.0.0.1");
+    await new Promise<void>((resolve) => server.once("listening", resolve));
+    const port = (server.address() as import("node:net").AddressInfo).port;
+    const base = `http://127.0.0.1:${port}`;
+    try {
+      const initial = await (await fetch(`${base}/api/admin/ai-models`)).json() as any;
+      assert.equal(initial.scanModelId, "Claude-Sonnet-4.6");
+      assert.equal(initial.helpChatModelId, "Claude-Sonnet-4.6");
+      assert.equal(initial.features.scan.models.length, 5);
+      assert.equal(initial.features.helpChat.models.length, 5);
+      assert.equal(
+        initial.features.scan.models.find((m: any) => m.id === "Gemini-3.1-Pro").supported,
+        false,
+      );
+      assert.equal(
+        initial.features.helpChat.models.find((m: any) => m.id === "Gemini-3.1-Pro").supported,
+        true,
+      );
+
+      // Incompatible model for Scan must be rejected before persistence or Poe transport.
+      const incompatibleScan = await fetch(`${base}/api/admin/ai-models`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ scanModelId: "Gemini-3.1-Pro" }),
+      });
+      assert.equal(incompatibleScan.status, 400);
+      await incompatibleScan.arrayBuffer();
+
+      // Unknown model must be rejected.
+      const unknownModel = await fetch(`${base}/api/admin/ai-models`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ helpChatModelId: "unapproved-model" }),
+      });
+      assert.equal(unknownModel.status, 400);
+      await unknownModel.arrayBuffer();
+
+      // Valid separate selections persist and survive a fresh read.
+      const saveRes = await fetch(`${base}/api/admin/ai-models`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ scanModelId: "GPT-4.1", helpChatModelId: "Gemini-3.1-Pro" }),
+      });
+      assert.equal(saveRes.status, 200);
+      const saved = await saveRes.json() as any;
+      assert.equal(saved.scanModelId, "GPT-4.1");
+      assert.equal(saved.helpChatModelId, "Gemini-3.1-Pro");
+
+      const reloaded = await (await fetch(`${base}/api/admin/ai-models`)).json() as any;
+      assert.equal(reloaded.scanModelId, "GPT-4.1");
+      assert.equal(reloaded.helpChatModelId, "Gemini-3.1-Pro");
+      assert.equal(poeRequests, 0);
+    } finally {
+      server.closeAllConnections();
+      await new Promise<void>((resolve, reject) => server.close((err) => err ? reject(err) : resolve()));
+    }
+  });
+
+  test("R1 & R3 both Scan routes and Help Chat dispatch persisted admin models and ignore client overrides", async () => {
+    const source = readFileSync("server/routes.ts", "utf8");
+    const photoScanStart = source.indexOf('app.post("/api/photos/:photoId/analyze-labels"');
+    const sessionScanStart = source.indexOf('app.post("/api/sessions/:sessionId/analyze-labels"');
+    assert.ok(photoScanStart > 0 && sessionScanStart > photoScanStart);
+
+    const photoScanBlock = source.slice(photoScanStart, sessionScanStart);
+    const sessionScanBlock = source.slice(sessionScanStart, sessionScanStart + 4000);
+    for (const [label, block, useCase] of [
+      ["photo scan", photoScanBlock, "label-scan"],
+      ["session scan", sessionScanBlock, "session-scan"],
+    ] as const) {
+      assert.match(block, /storage\.getAiModelSettings\(\)/, `${label} must read persisted settings`);
+      assert.match(
+        block,
+        new RegExp(`selectPoeModel\\("vision-json",\\s*"${useCase}",\\s*scanModelId\\)`),
+        `${label} must validate persisted model before dispatch`,
+      );
+      assert.match(block, /modelId:\s*scanModelId/, `${label} must pass persisted scanModelId to completeVision`);
+      assert.doesNotMatch(block, /req\.body\.model/, `${label} must never trust client model override`);
+    }
+
+    // Exercise Help Chat handler with a tampered client model and verify Replit fallback stays intact.
+    const app = express();
+    app.use(express.json());
+    const dispatchedModels: Array<string | undefined> = [];
+    let fallbackCalls = 0;
+    const provider: PoeProvider = {
+      streamText: async ({ modelId }) => {
+        dispatchedModels.push(modelId);
+        return {
+          model: modelId ?? "Claude-Sonnet-4.6",
+          retries: 0,
+          usage: Promise.resolve({ promptTokens: 0, completionTokens: 0 }),
+          stream: (async function* () {
+            throw new PoeProviderError("quota", "quota", 503, false, 0, true);
+          })(),
+          abort: () => {},
+        };
+      },
+      completeVision: async () => ({ model: "GPT-4.1", retries: 0, labels: [] }),
+    };
+    const fallbackProvider = {
+      streamText: async ({ model }: { model: string }) => {
+        fallbackCalls++;
+        return {
+          model,
+          abort: () => {},
+          stream: (async function* () { yield "replit fallback reply"; })(),
+        };
+      },
+    };
+    app.post(
+      "/api/help-chat",
+      (req: any, _res, next) => {
+        req.user = { claims: { sub: "non-admin-user" } };
+        next();
+      },
+      createHelpChatHandler(provider, "help prompt", fallbackProvider as any, async () => "Gemini-3-Flash"),
+    );
+
+    const server = app.listen(0, "127.0.0.1");
+    await new Promise<void>((resolve) => server.once("listening", resolve));
+    const port = (server.address() as import("node:net").AddressInfo).port;
+    try {
+      const res = await fetch(`http://127.0.0.1:${port}/api/help-chat`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          model: "GPT-4.1",
+          messages: [{ role: "user", content: "How do I export a report?" }],
+        }),
+      });
+      assert.equal(res.status, 200);
+      const text = await res.text();
+      assert.match(text, /replit fallback reply/);
+      assert.deepEqual(dispatchedModels, ["Gemini-3-Flash"]);
+      assert.equal(fallbackCalls, 1);
+    } finally {
+      server.closeAllConnections();
+      await new Promise<void>((resolve, reject) => server.close((err) => err ? reject(err) : resolve()));
     }
   });
 });

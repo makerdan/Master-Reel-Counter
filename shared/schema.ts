@@ -697,6 +697,18 @@ export type Conversation = typeof conversations.$inferSelect;
 export type Message = typeof messages.$inferSelect;
 
 // ─── AI Usage Tracking ────────────────────────────────────────────────────────
+export const aiModelSettings = pgTable("ai_model_settings", {
+  id: integer("id").primaryKey(),
+  scanModelId: text("scan_model_id").notNull(),
+  helpChatModelId: text("help_chat_model_id").notNull(),
+  updatedBy: varchar("updated_by"),
+  updatedAt: timestamp("updated_at").defaultNow().notNull(),
+}, (table) => [
+  check("ai_model_settings_singleton_check", sql`${table.id} = 1`),
+]);
+
+export type AiModelSettings = typeof aiModelSettings.$inferSelect;
+
 export const aiUsageLogs = pgTable("ai_usage_logs", {
   id: serial("id").primaryKey(),
   userId: varchar("user_id"),

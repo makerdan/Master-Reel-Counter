@@ -59,7 +59,10 @@ import {
   profileImageRevisions,
   profileImageCleanupJobs,
   type ProfileImageCleanupJob,
+  aiModelSettings,
+  type AiModelSettings,
 } from "@shared/schema";
+import { getDefaultAiModelSelections } from "./providers/approved-models";
 
 export function physicalObjectKeyAliases(objectPath: string): [string, string] {
   const physicalKey = canonicalPhysicalObjectKey(objectPath);
@@ -318,6 +321,17 @@ export interface IStorage {
   getSessionFlaggedPins(sessionId: number): Promise<Pin[]>;
   getUserSettings(userId: string): Promise<UserSettings | undefined>;
   upsertUserSettings(userId: string, data: Partial<UserSettings>): Promise<UserSettings>;
+  getAiModelSettings(): Promise<{
+    scanModelId: string;
+    helpChatModelId: string;
+    updatedBy: string | null;
+    updatedAt: Date | null;
+  }>;
+  upsertAiModelSettings(data: {
+    scanModelId: string;
+    helpChatModelId: string;
+    updatedBy?: string | null;
+  }): Promise<AiModelSettings>;
   getAllUserEntries(userId: string): Promise<Entry[]>;
   bulkUpdateEntries(entriesToUpdate: { id: number; data: Partial<Entry> }[]): Promise<void>;
   getSessionStats(sessionIds: number[]): Promise<Map<number, { entryCount: number; totalFootage: number; sectionCount: number }>>;
@@ -3655,6 +3669,60 @@ export class DatabaseStorage implements IStorage {
   async deleteUploadIntents(ids: number[]): Promise<void> {
     if (ids.length === 0) return;
     await db.delete(uploadIntents).where(inArray(uploadIntents.id, ids));
+  }
+
+  async getAiModelSettings(): Promise<{
+    scanModelId: string;
+    helpChatModelId: string;
+    updatedBy: string | null;
+    updatedAt: Date | null;
+  }> {
+    const [row] = await db.select()
+      .from(aiModelSettings)
+      .where(eq(aiModelSettings.id, 1))
+      .limit(1);
+    if (row) {
+      return {
+        scanModelId: row.scanModelId,
+        helpChatModelId: row.helpChatModelId,
+        updatedBy: row.updatedBy ?? null,
+        updatedAt: row.updatedAt ?? null,
+      };
+    }
+    const defaults = getDefaultAiModelSelections();
+    return {
+      scanModelId: defaults.scanModelId,
+      helpChatModelId: defaults.helpChatModelId,
+      updatedBy: null,
+      updatedAt: null,
+    };
+  }
+
+  async upsertAiModelSettings(data: {
+    scanModelId: string;
+    helpChatModelId: string;
+    updatedBy?: string | null;
+  }): Promise<AiModelSettings> {
+    const now = new Date();
+    const [row] = await db.insert(aiModelSettings)
+      .values({
+        id: 1,
+        scanModelId: data.scanModelId,
+        helpChatModelId: data.helpChatModelId,
+        updatedBy: data.updatedBy ?? null,
+        updatedAt: now,
+      })
+      .onConflictDoUpdate({
+        target: aiModelSettings.id,
+        set: {
+          scanModelId: data.scanModelId,
+          helpChatModelId: data.helpChatModelId,
+          updatedBy: data.updatedBy ?? null,
+          updatedAt: now,
+        },
+      })
+      .returning();
+    return row;
   }
 }
 

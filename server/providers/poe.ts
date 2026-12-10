@@ -441,6 +441,7 @@ export interface PoeProvider {
     messages: PoeImageMessage[];
     expectedLabels: number;
     useCase: "label-scan" | "session-scan";
+    modelId?: string;
     maxTokens: number;
     signal?: AbortSignal;
     userId: string | null;
@@ -692,6 +693,7 @@ class PoeProviderImpl implements PoeProvider {
     messages: PoeImageMessage[];
     expectedLabels: number;
     useCase: "label-scan" | "session-scan";
+    modelId?: string;
     maxTokens: number;
     signal?: AbortSignal;
     userId: string | null;
@@ -700,7 +702,7 @@ class PoeProviderImpl implements PoeProvider {
     let model: PoeRegistryEntry | undefined;
     let retries = 0;
     try {
-      model = selectPoeModel("vision-json", args.useCase);
+      model = selectPoeModel("vision-json", args.useCase, args.modelId);
       const scanMaxOutputTokens = "scanMaxOutputTokens" in model.limits
         ? model.limits.scanMaxOutputTokens
         : 0;

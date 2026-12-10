@@ -676,6 +676,14 @@ test("release-critical migration SQL executes against an isolated PostgreSQL tar
       await client.connect();
       await client.query(bootstrap.stdout);
       await executeReviewedMigrations(client);
+      const aiModelSettingsCandidate = await assertReleaseSchema(client);
+      assert.ok(
+        aiModelSettingsCandidate.schemaState.columns.some(
+          (c) => c.table_name === "ai_model_settings" && c.column_name === "scan_model_id",
+        ),
+        "0042_ai_model_settings.sql must create ai_model_settings",
+      );
+      await client.query("DROP TABLE ai_model_settings");
       const scannerApplyCandidate = await assertReleaseSchema(client);
       assert.ok(
         scannerApplyCandidate.schemaState.columns.some(

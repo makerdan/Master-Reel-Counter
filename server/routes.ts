@@ -163,11 +163,17 @@ import { reportPageLabels } from "./lib/pdfReportPageLabels";
 import {
   getPoeProvider,
   getPoeHealthStatus,
+  selectPoeModel,
   PoeProviderError,
   type PoeProvider,
   type PoeTextMessage,
 } from "./providers/poe";
-import { isApprovedPoeModelId } from "./providers/approved-models";
+import {
+  getAdminAiModelFeatureOptions,
+  getDefaultAiModelSelections,
+  isApprovedPoeModelId,
+  validateAdminAiModelSelection,
+} from "./providers/approved-models";
 import { streamHelpChat } from "./providers/help-chat";
 import { replitTextProvider, type ReplitTextProvider } from "./providers/replit-text";
 import { PdfExportJobStore, PdfExportBusyError } from "./lib/pdfExportCapacity";
@@ -568,6 +574,8 @@ export function createHelpChatHandler(
   provider: PoeProvider = getPoeProvider(),
   helpSystemPrompt = "",
   fallbackProvider: ReplitTextProvider = replitTextProvider,
+  getConfiguredModelId: () => Promise<string> = async () =>
+    (await storage.getAiModelSettings()).helpChatModelId,
 ): RequestHandler {
   return async (req: any, res: any) => {
     let aborted = false;
@@ -578,9 +586,9 @@ export function createHelpChatHandler(
       requestAbort.abort();
     };
     try {
-      const { messages, model: modelId } = (req.body ?? {}) as any;
-      if (modelId !== undefined &&
-        (typeof modelId !== "string" || !isApprovedPoeModelId(modelId))) {
+      const { messages, model: clientModelId } = (req.body ?? {}) as any;
+      if (clientModelId !== undefined &&
+        (typeof clientModelId !== "string" || !isApprovedPoeModelId(clientModelId))) {
         return res.status(400).json({ error: "Unsupported model" });
       }
       if (!Array.isArray(messages) || messages.length === 0 || messages.length > MAX_HELP_CHAT_INPUT_MESSAGES) {
@@ -601,6 +609,16 @@ export function createHelpChatHandler(
         return res.status(400).json({ error: "The latest message must be a user question" });
       }
 
+      // Always resolve Help Chat model from server-side Admin settings;
+      // client-supplied model IDs can never override the configured model.
+      const configuredModelId = await getConfiguredModelId();
+      try {
+        selectPoeModel("text-chat-stream", "help-chat", configuredModelId);
+      } catch (selectionError) {
+        const status = selectionError instanceof PoeProviderError ? selectionError.statusCode : 503;
+        return res.status(status).json({ error: "Configured Help Chat model is unavailable" });
+      }
+
       const chatMessages: PoeTextMessage[] = [
         {
           role: "system",
@@ -618,7 +636,7 @@ export function createHelpChatHandler(
 
       const output = streamHelpChat({
         messages: chatMessages,
-        modelId,
+        modelId: configuredModelId,
         signal: requestAbort.signal,
         userId: (req as AuthenticatedRequest).user?.claims?.sub ?? null,
         poeProvider: provider,
@@ -658,6 +676,103 @@ export function createAdminAiHealthHandler(): RequestHandler {
   return async (_req, res) => {
     res.setHeader("Cache-Control", "no-store");
     res.json(getPoeHealthStatus());
+  };
+}
+
+type AiModelSettingsStore = Pick<typeof storage, "getAiModelSettings" | "upsertAiModelSettings">;
+
+function formatAdminAiModelsResponse(settings: {
+  scanModelId: string;
+  helpChatModelId: string;
+  updatedAt: Date | null;
+}) {
+  return {
+    scanModelId: settings.scanModelId,
+    helpChatModelId: settings.helpChatModelId,
+    updatedAt: settings.updatedAt ? settings.updatedAt.toISOString() : null,
+    defaults: getDefaultAiModelSelections(),
+    features: {
+      scan: {
+        models: getAdminAiModelFeatureOptions("scan"),
+      },
+      helpChat: {
+        models: getAdminAiModelFeatureOptions("helpChat"),
+      },
+    },
+  };
+}
+
+export function createAdminAiModelsGetHandler(
+  modelStore: AiModelSettingsStore = storage,
+): RequestHandler {
+  return async (_req, res) => {
+    try {
+      res.setHeader("Cache-Control", "no-store");
+      const current = await modelStore.getAiModelSettings();
+      res.json(formatAdminAiModelsResponse(current));
+    } catch (error) {
+      console.error("Error loading admin AI model settings:", error instanceof Error ? error.message : "unknown error");
+      res.status(500).json({ message: "Failed to load AI model settings" });
+    }
+  };
+}
+
+export function createAdminAiModelsPatchHandler(
+  modelStore: AiModelSettingsStore = storage,
+): RequestHandler {
+  return async (req: any, res) => {
+    try {
+      res.setHeader("Cache-Control", "no-store");
+      const body = req.body;
+      if (!body || typeof body !== "object" || Array.isArray(body)) {
+        return res.status(400).json({ message: "Request body must be a JSON object." });
+      }
+      const allowedKeys = new Set(["scanModelId", "helpChatModelId"]);
+      for (const key of Object.keys(body)) {
+        if (!allowedKeys.has(key)) {
+          return res.status(400).json({ message: `Unsupported field: ${key}` });
+        }
+      }
+      const hasScan = Object.prototype.hasOwnProperty.call(body, "scanModelId");
+      const hasHelpChat = Object.prototype.hasOwnProperty.call(body, "helpChatModelId");
+      if (!hasScan && !hasHelpChat) {
+        return res.status(400).json({ message: "Provide scanModelId or helpChatModelId to update." });
+      }
+
+      let nextScanModelId: string | undefined;
+      let nextHelpChatModelId: string | undefined;
+
+      if (hasScan) {
+        const validation = validateAdminAiModelSelection("scan", body.scanModelId);
+        if (!validation.ok) {
+          return res.status(400).json({ message: validation.message, field: "scanModelId" });
+        }
+        nextScanModelId = validation.modelId;
+      }
+      if (hasHelpChat) {
+        const validation = validateAdminAiModelSelection("helpChat", body.helpChatModelId);
+        if (!validation.ok) {
+          return res.status(400).json({ message: validation.message, field: "helpChatModelId" });
+        }
+        nextHelpChatModelId = validation.modelId;
+      }
+
+      const current = await modelStore.getAiModelSettings();
+      const updated = await modelStore.upsertAiModelSettings({
+        scanModelId: nextScanModelId ?? current.scanModelId,
+        helpChatModelId: nextHelpChatModelId ?? current.helpChatModelId,
+        updatedBy: (req as AuthenticatedRequest).user?.claims?.sub ?? null,
+      });
+
+      res.json(formatAdminAiModelsResponse({
+        scanModelId: updated.scanModelId,
+        helpChatModelId: updated.helpChatModelId,
+        updatedAt: updated.updatedAt ?? null,
+      }));
+    } catch (error) {
+      console.error("Error updating admin AI model settings:", error instanceof Error ? error.message : "unknown error");
+      res.status(500).json({ message: "Failed to save AI model settings" });
+    }
   };
 }
 
@@ -1371,6 +1486,8 @@ export async function registerRoutes(
   // handlers still validate their own inputs and resource scope.
   app.use("/api/admin", ownerOnly);
   app.get("/api/admin/ai-health", isAuthenticated, adminOnly, createAdminAiHealthHandler());
+  app.get("/api/admin/ai-models", isAuthenticated, adminOnly, createAdminAiModelsGetHandler());
+  app.patch("/api/admin/ai-models", isAuthenticated, adminOnly, createAdminAiModelsPatchHandler());
   app.get(CLERK_PROXY_HEALTH_PATH, ownerOnly, (_req, res) => {
     res.setHeader("Cache-Control", "no-store");
     res.json({ ok: true, ...clerkProxyHealth.snapshot() });
@@ -3350,6 +3467,9 @@ export async function registerRoutes(
         loadPhotoBuffer,
       );
 
+      const { scanModelId } = await storage.getAiModelSettings();
+      selectPoeModel("vision-json", "label-scan", scanModelId);
+
       const MAX_BATCH = 20;
       const allResults: Array<{ pinId: number; pinLabel: string; rawText: string | null; readable: boolean }> = [];
       const anyTruncated = prepared.truncated;
@@ -3380,6 +3500,7 @@ export async function registerRoutes(
             ],
             expectedLabels: crops.length,
             useCase: "label-scan",
+            modelId: scanModelId,
             maxTokens: 2000,
             userId: (req as AuthenticatedRequest).user?.claims?.sub ?? null,
           });
@@ -3486,6 +3607,9 @@ export async function registerRoutes(
       const prepared = await prepareLabelScan(sessionId, scanPins, (id) => storage.getPhoto(id), loadPhotoBuffer);
       const allCropRequests = prepared.requests;
 
+      const { scanModelId } = await storage.getAiModelSettings();
+      selectPoeModel("vision-json", "session-scan", scanModelId);
+
       const MAX_BATCH = 20;
       const allResults: Array<{ pinId: number; pinLabel: string; rawText: string | null; readable: boolean }> = [];
       const totalBatches = Math.ceil(allCropRequests.length / MAX_BATCH);
@@ -3516,6 +3640,7 @@ export async function registerRoutes(
             }],
             expectedLabels: orderedCrops.length,
             useCase: "session-scan",
+            modelId: scanModelId,
             maxTokens: 2000,
             userId: (req as AuthenticatedRequest).user?.claims?.sub ?? null,
           });

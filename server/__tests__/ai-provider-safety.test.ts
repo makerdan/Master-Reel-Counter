@@ -129,7 +129,7 @@ describe("AI provider API safety", () => {
     }
   });
 
-  test("help chat rejects unapproved model IDs before forwarding customer messages", async () => {
+  test("help chat rejects unapproved model IDs and prevents client overrides of the admin-configured model", async () => {
     const app = express();
     app.use(express.json());
     const selectedModels: Array<string | undefined> = [];
@@ -146,7 +146,11 @@ describe("AI provider API safety", () => {
       },
       completeVision: async () => ({ model: "vision", retries: 0, labels: [] }),
     };
-    app.post("/api/help-chat", authenticatedUser, createHelpChatHandler(provider, "test"));
+    app.post(
+      "/api/help-chat",
+      authenticatedUser,
+      createHelpChatHandler(provider, "test", undefined, async () => "GPT-4.1-mini"),
+    );
 
     await withServer(app, async (baseUrl) => {
       const rejected = await fetch(`${baseUrl}/api/help-chat`, {
@@ -171,7 +175,7 @@ describe("AI provider API safety", () => {
       });
       assert.equal(accepted.status, 200);
       assert.match(await accepted.text(), /safe response/);
-      assert.deepEqual(selectedModels, ["Gemini-3.1-Pro"]);
+      assert.deepEqual(selectedModels, ["GPT-4.1-mini"]);
     });
   });
 

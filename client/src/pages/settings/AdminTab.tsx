@@ -7,6 +7,8 @@ import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Separator } from "@/components/ui/separator";
 import { Badge } from "@/components/ui/badge";
 import { Switch } from "@/components/ui/switch";
+import { Label } from "@/components/ui/label";
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible";
 import { Progress } from "@/components/ui/progress";
 import { TabsContent } from "@/components/ui/tabs";
@@ -294,6 +296,78 @@ export default function AdminTab(props: AdminTabProps) {
     retry: false,
   });
 
+  type AdminAiModelOption = {
+    id: string;
+    label: string;
+    supported: boolean;
+    disabledReason: string | null;
+  };
+  type AdminAiModelsResponse = {
+    scanModelId: string;
+    helpChatModelId: string;
+    updatedAt: string | null;
+    defaults: { scanModelId: string; helpChatModelId: string };
+    features: {
+      scan: { models: AdminAiModelOption[] };
+      helpChat: { models: AdminAiModelOption[] };
+    };
+  };
+
+  const {
+    data: aiModelsData,
+    isLoading: aiModelsLoading,
+    isError: aiModelsError,
+    isFetching: aiModelsFetching,
+    refetch: refetchAiModels,
+  } = useQuery<AdminAiModelsResponse>({
+    queryKey: ["/api/admin/ai-models"],
+    queryFn: () => fetchAdminResource<AdminAiModelsResponse>("/api/admin/ai-models"),
+    enabled: isAdmin,
+    staleTime: 30_000,
+    retry: false,
+  });
+
+  const [selectedScanModel, setSelectedScanModel] = useState<string>("");
+  const [selectedHelpChatModel, setSelectedHelpChatModel] = useState<string>("");
+  const [aiModelsSaveError, setAiModelsSaveError] = useState<string | null>(null);
+  const [aiModelsSavedMessage, setAiModelsSavedMessage] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!aiModelsData) return;
+    setSelectedScanModel(aiModelsData.scanModelId);
+    setSelectedHelpChatModel(aiModelsData.helpChatModelId);
+  }, [aiModelsData]);
+
+  const updateAiModels = useMutation({
+    mutationFn: async (payload: { scanModelId: string; helpChatModelId: string }) => {
+      const res = await apiRequest("PATCH", "/api/admin/ai-models", payload);
+      return res.json() as Promise<AdminAiModelsResponse>;
+    },
+    onSuccess: (updated) => {
+      setAiModelsSaveError(null);
+      setAiModelsSavedMessage("AI model selections saved app-wide.");
+      queryClient.setQueryData(["/api/admin/ai-models"], updated);
+      setSelectedScanModel(updated.scanModelId);
+      setSelectedHelpChatModel(updated.helpChatModelId);
+      toast({
+        title: "AI models updated",
+        description: `Scan: ${updated.scanModelId} · Help Chat: ${updated.helpChatModelId}`,
+      });
+    },
+    onError: (error: unknown) => {
+      setAiModelsSavedMessage(null);
+      const message = error instanceof Error && error.message
+        ? error.message.replace(/^\d+:\s*/, "")
+        : "Failed to save AI model selections.";
+      setAiModelsSaveError(message);
+      toast({
+        title: "Failed to save AI models",
+        description: message,
+        variant: "destructive",
+      });
+    },
+  });
+
 
   const {
     data: pageViewData,
@@ -567,6 +641,7 @@ export default function AdminTab(props: AdminTabProps) {
       "/api/admin/summary",
       "/api/admin/ai-usage",
       "/api/admin/ai-health",
+      "/api/admin/ai-models",
       "/api/admin/page-views",
       "/api/admin/feedback",
       "/api/admin/pdf-jobs",
@@ -1100,6 +1175,200 @@ export default function AdminTab(props: AdminTabProps) {
                   </Card>
                 );
               })()}
+
+              {/* AI Model Selection — App-wide Scan & Help Chat models */}
+              <Card data-testid="card-ai-model-selection">
+                <CardHeader>
+                  <div className="flex items-center gap-2">
+                    <Brain className="h-5 w-5 text-primary" />
+                    <CardTitle className="text-base">AI Model Selection</CardTitle>
+                  </div>
+                </CardHeader>
+                <CardContent className="space-y-4">
+                  <p className="text-xs text-muted-foreground">
+                    Choose the app-wide Poe models for label scanning and Help Chat. Only models verified for each feature can be selected.
+                  </p>
+                  <AdminReadState
+                    testId="admin-ai-models"
+                    label="AI model settings"
+                    isLoading={aiModelsLoading}
+                    isError={aiModelsError}
+                    isFetching={aiModelsFetching}
+                    onRetry={() => refetchAiModels()}
+                  >
+                    {aiModelsData && (() => {
+                      const scanOptions = aiModelsData.features.scan.models;
+                      const helpChatOptions = aiModelsData.features.helpChat.models;
+                      const scanDisabled = scanOptions.filter((opt) => !opt.supported);
+                      const helpChatDisabled = helpChatOptions.filter((opt) => !opt.supported);
+                      const scanValue = selectedScanModel || aiModelsData.scanModelId;
+                      const helpChatValue = selectedHelpChatModel || aiModelsData.helpChatModelId;
+                      const hasChanges =
+                        scanValue !== aiModelsData.scanModelId ||
+                        helpChatValue !== aiModelsData.helpChatModelId;
+                      const selectedScanSupported = scanOptions.some(
+                        (opt) => opt.id === scanValue && opt.supported,
+                      );
+                      const selectedHelpChatSupported = helpChatOptions.some(
+                        (opt) => opt.id === helpChatValue && opt.supported,
+                      );
+
+                      return (
+                        <div className="space-y-4">
+                          <div className="grid gap-4 sm:grid-cols-2">
+                            <div className="space-y-2">
+                              <Label htmlFor="select-ai-model-scan" className="text-xs font-medium">
+                                Scan Model
+                              </Label>
+                              <Select
+                                value={scanValue}
+                                onValueChange={(value) => {
+                                  setSelectedScanModel(value);
+                                  setAiModelsSaveError(null);
+                                  setAiModelsSavedMessage(null);
+                                }}
+                                disabled={updateAiModels.isPending}
+                              >
+                                <SelectTrigger
+                                  id="select-ai-model-scan"
+                                  data-testid="select-ai-model-scan"
+                                  aria-label="Scan Model"
+                                >
+                                  <SelectValue placeholder="Select Scan model" />
+                                </SelectTrigger>
+                                <SelectContent>
+                                  {scanOptions.map((option) => (
+                                    <SelectItem
+                                      key={option.id}
+                                      value={option.id}
+                                      disabled={!option.supported}
+                                      data-testid={`option-ai-model-scan-${option.id}`}
+                                    >
+                                      {option.label}{!option.supported ? " (Unsupported for Scan)" : ""}
+                                    </SelectItem>
+                                  ))}
+                                </SelectContent>
+                              </Select>
+                              <p className="text-[11px] text-muted-foreground">
+                                Applies to photo and session label scanning for all users.
+                              </p>
+                              {scanDisabled.length > 0 && (
+                                <div
+                                  className="rounded-md bg-muted/50 px-2.5 py-2 text-[11px] text-muted-foreground space-y-1"
+                                  data-testid="text-ai-model-scan-disabled-note"
+                                >
+                                  {scanDisabled.map((opt) => (
+                                    <p key={opt.id}>
+                                      <span className="font-medium text-foreground">{opt.label}:</span>{" "}
+                                      {opt.disabledReason}
+                                    </p>
+                                  ))}
+                                </div>
+                              )}
+                            </div>
+
+                            <div className="space-y-2">
+                              <Label htmlFor="select-ai-model-help-chat" className="text-xs font-medium">
+                                Help Chat Model
+                              </Label>
+                              <Select
+                                value={helpChatValue}
+                                onValueChange={(value) => {
+                                  setSelectedHelpChatModel(value);
+                                  setAiModelsSaveError(null);
+                                  setAiModelsSavedMessage(null);
+                                }}
+                                disabled={updateAiModels.isPending}
+                              >
+                                <SelectTrigger
+                                  id="select-ai-model-help-chat"
+                                  data-testid="select-ai-model-help-chat"
+                                  aria-label="Help Chat Model"
+                                >
+                                  <SelectValue placeholder="Select Help Chat model" />
+                                </SelectTrigger>
+                                <SelectContent>
+                                  {helpChatOptions.map((option) => (
+                                    <SelectItem
+                                      key={option.id}
+                                      value={option.id}
+                                      disabled={!option.supported}
+                                      data-testid={`option-ai-model-help-chat-${option.id}`}
+                                    >
+                                      {option.label}{!option.supported ? " (Unsupported for Help Chat)" : ""}
+                                    </SelectItem>
+                                  ))}
+                                </SelectContent>
+                              </Select>
+                              <p className="text-[11px] text-muted-foreground">
+                                Applies to Help Chat for all users. The separate Replit AI fallback stays unchanged.
+                              </p>
+                              {helpChatDisabled.length > 0 && (
+                                <div
+                                  className="rounded-md bg-muted/50 px-2.5 py-2 text-[11px] text-muted-foreground space-y-1"
+                                  data-testid="text-ai-model-help-chat-disabled-note"
+                                >
+                                  {helpChatDisabled.map((opt) => (
+                                    <p key={opt.id}>
+                                      <span className="font-medium text-foreground">{opt.label}:</span>{" "}
+                                      {opt.disabledReason}
+                                    </p>
+                                  ))}
+                                </div>
+                              )}
+                            </div>
+                          </div>
+
+                          {aiModelsSaveError && (
+                            <div
+                              role="alert"
+                              className="rounded-md border border-destructive/40 bg-destructive/5 px-3 py-2 text-xs text-destructive"
+                              data-testid="status-ai-models-error"
+                            >
+                              {aiModelsSaveError}
+                            </div>
+                          )}
+                          {aiModelsSavedMessage && (
+                            <div
+                              role="status"
+                              className="rounded-md border border-emerald-500/30 bg-emerald-500/10 px-3 py-2 text-xs text-emerald-700 dark:text-emerald-400"
+                              data-testid="status-ai-models-saved"
+                            >
+                              {aiModelsSavedMessage}
+                            </div>
+                          )}
+
+                          <div className="flex items-center justify-between gap-2 pt-1">
+                            <span className="text-[11px] text-muted-foreground">
+                              Default: {aiModelsData.defaults.scanModelId}
+                            </span>
+                            <Button
+                              size="sm"
+                              onClick={() => updateAiModels.mutate({
+                                scanModelId: scanValue,
+                                helpChatModelId: helpChatValue,
+                              })}
+                              disabled={
+                                !hasChanges ||
+                                !selectedScanSupported ||
+                                !selectedHelpChatSupported ||
+                                updateAiModels.isPending
+                              }
+                              data-testid="button-save-ai-models"
+                            >
+                              {updateAiModels.isPending ? (
+                                <><Loader2 className="h-3.5 w-3.5 animate-spin mr-1.5" /> Saving…</>
+                              ) : (
+                                "Save AI Models"
+                              )}
+                            </Button>
+                          </div>
+                        </div>
+                      );
+                    })()}
+                  </AdminReadState>
+                </CardContent>
+              </Card>
 
               {/* System Health — Crash History + Database Integrity */}
               <Card data-testid="card-system-health">

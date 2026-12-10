@@ -1,8 +1,13 @@
 import { afterEach, describe, test } from "node:test";
 import assert from "node:assert/strict";
 import {
+  ADMIN_REQUESTED_AI_MODELS,
   APPROVED_POE_MODEL_IDS,
+  DEFAULT_AI_MODEL_SELECTIONS,
   POE_MODEL_REGISTRY,
+  getAdminAiModelFeatureOptions,
+  getDefaultAiModelSelections,
+  validateAdminAiModelSelection,
 } from "../providers/approved-models.js";
 import {
   normalizePoeError,
@@ -51,11 +56,19 @@ function streamResponse(): Response {
 }
 
 describe("Poe static model registry", () => {
-  test("contains exactly the two documented IDs and denies unknown capability claims", () => {
-    assert.deepEqual(APPROVED_POE_MODEL_IDS, ["Gemini-3.1-Pro", "Claude-Sonnet-4.5"]);
-    assert.deepEqual(Object.keys(POE_MODEL_REGISTRY), ["Gemini-3.1-Pro", "Claude-Sonnet-4.5"]);
+  test("contains verified documented IDs and denies unknown capability claims", () => {
+    const expectedIds = [
+      "Claude-Sonnet-4.6",
+      "Gemini-3-Flash",
+      "GPT-4.1-mini",
+      "GPT-4.1",
+      "Gemini-3.1-Pro",
+      "Claude-Sonnet-4.5",
+    ];
+    assert.deepEqual(APPROVED_POE_MODEL_IDS, expectedIds);
+    assert.deepEqual(Object.keys(POE_MODEL_REGISTRY), expectedIds);
     assert.equal(Object.isFrozen(POE_MODEL_REGISTRY), true);
-    assert.equal(Object.isFrozen(POE_MODEL_REGISTRY["Claude-Sonnet-4.5"].capabilities), true);
+    assert.equal(Object.isFrozen(POE_MODEL_REGISTRY["Claude-Sonnet-4.6"].capabilities), true);
     assert.equal(Object.isFrozen(APPROVED_POE_MODEL_IDS), true);
     for (const model of Object.values(POE_MODEL_REGISTRY)) {
       assert.equal(model.endpoint, "https://api.poe.com/v1/chat/completions");
@@ -72,10 +85,16 @@ describe("Poe static model registry", () => {
       assert.ok(model.failurePolicy.length > 0);
       assert.ok(model.failClosed.length > 0);
     }
-    assert.equal(selectPoeModel("text-chat-stream", "help-chat").id, "Claude-Sonnet-4.5");
+    assert.equal(selectPoeModel("text-chat-stream", "help-chat").id, "Claude-Sonnet-4.6");
+    assert.equal(selectPoeModel("vision-json", "label-scan").id, "Claude-Sonnet-4.6");
+    assert.equal(selectPoeModel("vision-json", "session-scan").id, "Claude-Sonnet-4.6");
     assert.equal(
       selectPoeModel("text-chat-stream", "help-chat", "Gemini-3.1-Pro").id,
       "Gemini-3.1-Pro",
+    );
+    assert.equal(
+      selectPoeModel("vision-json", "label-scan", "GPT-4.1").id,
+      "GPT-4.1",
     );
 
     process.env.POE_MODEL_CAPABILITIES_JSON = JSON.stringify({
@@ -87,9 +106,59 @@ describe("Poe static model registry", () => {
       (error: unknown) => error instanceof PoeProviderError && error.code === "capability",
     );
     assert.throws(
+      () => selectPoeModel("vision-json", "session-scan", "Gemini-3.1-Pro"),
+      (error: unknown) => error instanceof PoeProviderError && error.code === "capability",
+    );
+    assert.throws(
       () => selectPoeModel("text-chat-stream", "help-chat", "unapproved-model"),
       (error: unknown) => error instanceof PoeProviderError && error.code === "model",
     );
+  });
+
+  test("admin AI model options expose the five requested labels with per-feature capability checks", () => {
+    assert.deepEqual(
+      ADMIN_REQUESTED_AI_MODELS.map((m) => m.label),
+      ["Claude-Sonnet-4.6", "Gemini-3-Flash", "GPT-4.1-mini", "GPT-4.1", "Gemini-3.1-Pro"],
+    );
+    assert.deepEqual(DEFAULT_AI_MODEL_SELECTIONS, {
+      scanModelId: "Claude-Sonnet-4.6",
+      helpChatModelId: "Claude-Sonnet-4.6",
+    });
+    assert.deepEqual(getDefaultAiModelSelections(), {
+      scanModelId: "Claude-Sonnet-4.6",
+      helpChatModelId: "Claude-Sonnet-4.6",
+    });
+
+    const scanOptions = getAdminAiModelFeatureOptions("scan");
+    assert.deepEqual(
+      scanOptions.map(({ id, label, supported }) => ({ id, label, supported })),
+      [
+        { id: "Claude-Sonnet-4.6", label: "Claude-Sonnet-4.6", supported: true },
+        { id: "Gemini-3-Flash", label: "Gemini-3-Flash", supported: true },
+        { id: "GPT-4.1-mini", label: "GPT-4.1-mini", supported: true },
+        { id: "GPT-4.1", label: "GPT-4.1", supported: true },
+        { id: "Gemini-3.1-Pro", label: "Gemini-3.1-Pro", supported: false },
+      ],
+    );
+    assert.ok(scanOptions.find((o) => o.id === "Gemini-3.1-Pro")?.disabledReason);
+
+    const helpOptions = getAdminAiModelFeatureOptions("helpChat");
+    assert.deepEqual(
+      helpOptions.map(({ id, label, supported }) => ({ id, label, supported })),
+      [
+        { id: "Claude-Sonnet-4.6", label: "Claude-Sonnet-4.6", supported: true },
+        { id: "Gemini-3-Flash", label: "Gemini-3-Flash", supported: true },
+        { id: "GPT-4.1-mini", label: "GPT-4.1-mini", supported: true },
+        { id: "GPT-4.1", label: "GPT-4.1", supported: true },
+        { id: "Gemini-3.1-Pro", label: "Gemini-3.1-Pro", supported: true },
+      ],
+    );
+
+    assert.equal(validateAdminAiModelSelection("scan", "Gemini-3.1-Pro").ok, false);
+    assert.equal(validateAdminAiModelSelection("scan", "Claude-Sonnet-4.5").ok, false);
+    assert.equal(validateAdminAiModelSelection("scan", "unknown-model").ok, false);
+    assert.equal(validateAdminAiModelSelection("scan", "GPT-4.1").ok, true);
+    assert.equal(validateAdminAiModelSelection("helpChat", "Gemini-3.1-Pro").ok, true);
   });
 
   test("health reports configured metadata as unknown without provider traffic", () => {
@@ -108,8 +177,12 @@ describe("Poe static model registry", () => {
     const status = getPoeHealthStatus();
     assert.equal(status.configured, true);
     assert.equal(status.availability, "unknown");
-    assert.deepEqual(status.models.map((model) => model.availability), ["unknown", "unknown"]);
-    assert.deepEqual(status.models.map((model) => model.label), ["Gemini 3.1 Pro", "Claude Sonnet 4.5"]);
+    assert.equal(status.models.length, APPROVED_POE_MODEL_IDS.length);
+    assert.ok(status.models.every((model) => model.availability === "unknown"));
+    assert.deepEqual(
+      status.models.map((model) => model.id),
+      APPROVED_POE_MODEL_IDS,
+    );
     assert.equal(requests, 0);
   });
 
@@ -164,14 +237,77 @@ describe("Poe static model registry", () => {
     assert.ok(requests.every(({ url }) => url === "https://api.poe.com/v1/chat/completions"));
     assert.ok(requests.every(({ url }) => !url.endsWith("/models")));
     assert.ok(requests.every(({ auth }) => auth === "Bearer fake-poe-key"));
-    assert.equal(requests[0].body.model, "Claude-Sonnet-4.5");
-    assert.equal(requests[1].body.model, "Claude-Sonnet-4.5");
+    assert.equal(requests[0].body.model, "Claude-Sonnet-4.6");
+    assert.equal(requests[1].body.model, "Claude-Sonnet-4.6");
     assert.equal("extra_body" in requests[0].body, false);
     assert.deepEqual(requests[1].body.extra_body, { web_search: false });
     assert.equal("response_format" in requests[1].body, false);
     assert.equal(usageEvents.length, 2);
     assert.ok(usageEvents.every((event) => event.provider === "poe" && event.status === "success"));
     assert.doesNotMatch(JSON.stringify(usageEvents), /safe question|data:image|{"labels":/);
+  });
+
+  test("completeVision dispatches an explicit verified scan model and rejects incompatible models before transport", async () => {
+    let requests = 0;
+    const sentModels: unknown[] = [];
+    process.env.POE_API_KEY_001 = "fake-poe-key";
+    globalThis.fetch = async (_input, init) => {
+      requests++;
+      const body = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
+      sentModels.push(body.model);
+      return Response.json({
+        choices: [{
+          message: { role: "assistant", content: '{"labels":["B"]}' },
+          finish_reason: "stop",
+        }],
+        usage: { prompt_tokens: 3, completion_tokens: 2 },
+      });
+    };
+    const provider = createPoeProvider({ recordUsage: async () => {} });
+    const imageMessage = [{
+      role: "user" as const,
+      content: [
+        { type: "text" as const, text: "Read one label." },
+        { type: "image_url" as const, image_url: { url: "data:image/jpeg;base64,/9j/AA==", detail: "high" as const } },
+      ],
+    }];
+
+    await assert.rejects(
+      provider.completeVision({
+        messages: imageMessage,
+        expectedLabels: 1,
+        useCase: "label-scan",
+        modelId: "Gemini-3.1-Pro",
+        maxTokens: 64,
+        userId: null,
+      }),
+      (error: unknown) => error instanceof PoeProviderError && error.code === "capability",
+    );
+    await assert.rejects(
+      provider.completeVision({
+        messages: imageMessage,
+        expectedLabels: 1,
+        useCase: "session-scan",
+        modelId: "unapproved-model",
+        maxTokens: 64,
+        userId: null,
+      }),
+      (error: unknown) => error instanceof PoeProviderError && error.code === "model",
+    );
+    assert.equal(requests, 0);
+
+    const vision = await provider.completeVision({
+      messages: imageMessage,
+      expectedLabels: 1,
+      useCase: "session-scan",
+      modelId: "GPT-4.1",
+      maxTokens: 64,
+      userId: null,
+    });
+    assert.equal(vision.model, "GPT-4.1");
+    assert.deepEqual(vision.labels, ["B"]);
+    assert.equal(requests, 1);
+    assert.deepEqual(sentModels, ["GPT-4.1"]);
   });
 
   test("unknown and incompatible selections fail locally without transport", async () => {

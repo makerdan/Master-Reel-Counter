@@ -1,4 +1,4 @@
-import { expect, test } from "@playwright/test";
+import { expect, test } from "./fixtures";
 
 const ownerUser = {
   id: "owner-account-management",
@@ -311,4 +311,77 @@ test("shows exactly the supported AI models with unknown live availability", asy
   await expect(page.getByTestId("badge-ai-model-Claude-Sonnet-4.5")).toContainText("enabled");
   await expect(page.locator('[data-testid^="badge-ai-model-"]')).toHaveCount(2);
   await expect(page.getByText("Unrelated model")).toHaveCount(0);
+});
+
+test.describe("Admin AI Model Selection", () => {
+  test("hides AI Model Selection controls from non-admin users", async ({ page }) => {
+    await page.route("**/api/auth/user", async (route) => {
+      await fulfillJson(route, {
+        ...ownerUser,
+        id: "non-admin-ai-models",
+        role: "User",
+      });
+    });
+
+    await page.goto("/settings#admin");
+    await expect(page.getByTestId("tab-trigger-admin")).toHaveCount(0);
+    await expect(page.getByTestId("card-ai-model-selection")).toHaveCount(0);
+    await expect(page.getByTestId("select-ai-model-scan")).toHaveCount(0);
+    await expect(page.getByTestId("select-ai-model-help-chat")).toHaveCount(0);
+  });
+
+  test("shows separate Scan and Help Chat selectors with disabled choices and persists across reload", async ({ page }) => {
+    const requestedLabels = [
+      "Claude-Sonnet-4.6",
+      "Gemini-3-Flash",
+      "GPT-4.1-mini",
+      "GPT-4.1",
+      "Gemini-3.1-Pro",
+    ];
+
+    try {
+      await page.goto("/settings#admin");
+      const card = page.getByTestId("card-ai-model-selection");
+      await expect(card).toBeVisible({ timeout: 15_000 });
+
+      const scanTrigger = page.getByTestId("select-ai-model-scan");
+      const helpTrigger = page.getByTestId("select-ai-model-help-chat");
+      await expect(scanTrigger).toBeVisible({ timeout: 15_000 });
+      await expect(helpTrigger).toBeVisible();
+      await expect(page.getByTestId("text-ai-model-scan-disabled-note")).toContainText("Gemini-3.1-Pro");
+
+      // Open Scan selector: all 5 requested labels appear, and Gemini-3.1-Pro is disabled.
+      await scanTrigger.click();
+      for (const label of requestedLabels) {
+        await expect(page.getByTestId(`option-ai-model-scan-${label}`)).toContainText(label);
+      }
+      await expect(page.getByTestId("option-ai-model-scan-Gemini-3.1-Pro")).toHaveAttribute("data-disabled", "");
+      await page.getByTestId("option-ai-model-scan-GPT-4.1").click();
+
+      // Open Help Chat selector: all 5 requested labels appear, and Gemini-3.1-Pro is selectable.
+      await helpTrigger.click();
+      for (const label of requestedLabels) {
+        await expect(page.getByTestId(`option-ai-model-help-chat-${label}`)).toContainText(label);
+      }
+      await expect(page.getByTestId("option-ai-model-help-chat-Gemini-3.1-Pro")).not.toHaveAttribute("data-disabled", "");
+      await page.getByTestId("option-ai-model-help-chat-Gemini-3.1-Pro").click();
+
+      const saveButton = page.getByTestId("button-save-ai-models");
+      await expect(saveButton).toBeEnabled();
+      await saveButton.click();
+      await expect(page.getByTestId("status-ai-models-saved")).toBeVisible();
+
+      // Reload and confirm both selections persisted app-wide.
+      await page.reload();
+      await expect(page.getByTestId("select-ai-model-scan")).toContainText("GPT-4.1", { timeout: 15_000 });
+      await expect(page.getByTestId("select-ai-model-help-chat")).toContainText("Gemini-3.1-Pro");
+    } finally {
+      await page.request.patch("/api/admin/ai-models", {
+        data: {
+          scanModelId: "Claude-Sonnet-4.6",
+          helpChatModelId: "Claude-Sonnet-4.6",
+        },
+      }).catch(() => {});
+    }
+  });
 });

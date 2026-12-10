@@ -313,6 +313,13 @@
       "when": 1796745600000,
       "tag": "0041_scanner_apply_jobs",
       "breakpoints": true
+    },
+    {
+      "idx": 42,
+      "version": "7",
+      "when": 1796832000000,
+      "tag": "0042_ai_model_settings",
+      "breakpoints": true
     }
   ]
 }
