@@ -5,6 +5,7 @@ import ExcelJS from "exceljs";
 import {
   MAX_INVENTORY_FILE_BYTES,
   compareInventoryRows,
+  getInventoryVarianceDirection,
   parseDelimitedText,
   parseInventoryBytes,
   parseInventoryFile,
@@ -627,5 +628,125 @@ describe("inventoryComparison invalid, empty, and oversized file handling", () =
     await assert.rejects(() => parseInventoryBytes(new Uint8Array(0), "empty.csv"), /empty/i);
     await assert.rejects(() => parseInventoryBytes(new TextEncoder().encode("not zip"), "bad.xlsx"), /not a valid \.xlsx/i);
     await assert.rejects(() => parseInventoryBytes(new TextEncoder().encode("old"), "old.xls"), /Legacy \.xls/i);
+  });
+});
+
+describe("inventoryComparison variance direction", () => {
+  it("classifies matched rows as neutral and unmatched rows as unmatched", () => {
+    assert.equal(
+      getInventoryVarianceDirection({
+        status: "match",
+        totalReels: 2,
+        totalFootage: 500,
+        invReelCount: 2,
+        invFootage: 500,
+      }),
+      "neutral",
+    );
+
+    assert.equal(
+      getInventoryVarianceDirection({
+        status: "unmatched",
+        totalReels: 1,
+        totalFootage: 250,
+        invReelCount: undefined,
+        invFootage: undefined,
+      }),
+      "unmatched",
+    );
+  });
+
+  it("classifies footage discrepancies as over when session > inventory and under when session < inventory", () => {
+    assert.equal(
+      getInventoryVarianceDirection({
+        status: "discrepancy",
+        totalReels: 1,
+        totalFootage: 600,
+        invReelCount: 3,
+        invFootage: 500,
+      }),
+      "over",
+    );
+
+    assert.equal(
+      getInventoryVarianceDirection({
+        status: "discrepancy",
+        totalReels: 4,
+        totalFootage: 400,
+        invReelCount: 2,
+        invFootage: 500,
+      }),
+      "under",
+    );
+  });
+
+  it("falls back to reel count when footage is equal or absent", () => {
+    assert.equal(
+      getInventoryVarianceDirection({
+        status: "discrepancy",
+        totalReels: 4,
+        totalFootage: 500,
+        invReelCount: 2,
+        invFootage: 500,
+      }),
+      "over",
+    );
+
+    assert.equal(
+      getInventoryVarianceDirection({
+        status: "discrepancy",
+        totalReels: 1,
+        totalFootage: 500,
+        invReelCount: 3,
+        invFootage: 500,
+      }),
+      "under",
+    );
+
+    assert.equal(
+      getInventoryVarianceDirection({
+        status: "discrepancy",
+        totalReels: 5,
+        totalFootage: 1000,
+        invReelCount: 3,
+        invFootage: null,
+      }),
+      "over",
+    );
+
+    assert.equal(
+      getInventoryVarianceDirection({
+        status: "discrepancy",
+        totalReels: 2,
+        totalFootage: 1000,
+        invReelCount: 4,
+        invFootage: null,
+      }),
+      "under",
+    );
+  });
+
+  it("handles blank inventory footage cells against non-zero session footage when no reel count differs", () => {
+    assert.equal(
+      getInventoryVarianceDirection({
+        status: "discrepancy",
+        totalReels: 2,
+        totalFootage: 350,
+        invReelCount: undefined,
+        invFootage: null,
+      }),
+      "over",
+    );
+
+    assert.equal(
+      getInventoryVarianceDirection({
+        status: "discrepancy",
+        totalReels: 0,
+        totalFootage: 0,
+        invReelCount: undefined,
+        invFootage: -500,
+      }),
+      "over",
+    );
   });
 });

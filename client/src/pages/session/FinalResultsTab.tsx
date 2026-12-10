@@ -15,10 +15,12 @@ import type { UnitType } from "@/lib/unit-conversion";
 import {
   INVENTORY_FILE_ACCEPT,
   compareInventoryRows,
+  getInventoryVarianceDirection,
   parseInventoryFile,
   type ComparedRow as BaseComparedRow,
   type MatchStatus,
   type ParsedInventorySheet,
+  type VarianceDirection,
 } from "@/lib/inventoryComparison";
 
 // ─── Types ───────────────────────────────────────────────────────────────────
@@ -90,20 +92,40 @@ function LocationList({ locations, currentUnit, onPinClick }: {
 
 // ─── StatusBadge ─────────────────────────────────────────────────────────────
 
-function StatusBadge({ status }: { status: MatchStatus | null }) {
+function StatusBadge({ status, direction }: { status: MatchStatus | null; direction: VarianceDirection }) {
   if (!status) return null;
   if (status === "match") return (
-    <Badge className="bg-green-600/20 text-green-700 dark:text-green-400 border border-green-600/30 text-[10px]" data-testid="badge-match">
+    <Badge
+      className="bg-muted text-muted-foreground border border-border text-[10px]"
+      data-testid="badge-match"
+      data-variance="neutral"
+    >
       <CheckCircle2 className="h-3 w-3 mr-0.5" /> Match
     </Badge>
   );
-  if (status === "discrepancy") return (
-    <Badge className="bg-amber-500/20 text-amber-700 dark:text-amber-400 border border-amber-500/30 text-[10px]" data-testid="badge-discrepancy">
-      <AlertTriangle className="h-3 w-3 mr-0.5" /> Differs
-    </Badge>
-  );
+  if (status === "discrepancy") {
+    const discrepancyClass =
+      direction === "over"
+        ? "bg-green-600/20 text-green-700 dark:text-green-400 border border-green-600/30 text-[10px]"
+        : direction === "under"
+          ? "bg-red-500/20 text-red-700 dark:text-red-400 border border-red-500/30 text-[10px]"
+          : "bg-muted text-muted-foreground border border-border text-[10px]";
+    return (
+      <Badge
+        className={discrepancyClass}
+        data-testid="badge-discrepancy"
+        data-variance={direction}
+      >
+        <AlertTriangle className="h-3 w-3 mr-0.5" /> Differs
+      </Badge>
+    );
+  }
   return (
-    <Badge className="bg-red-500/20 text-red-700 dark:text-red-400 border border-red-500/30 text-[10px]" data-testid="badge-unmatched">
+    <Badge
+      className="bg-red-500/20 text-red-700 dark:text-red-400 border border-red-500/30 text-[10px]"
+      data-testid="badge-unmatched"
+      data-variance="unmatched"
+    >
       <XCircle className="h-3 w-3 mr-0.5" /> Unmatched
     </Badge>
   );
@@ -474,10 +496,10 @@ export default function FinalResultsTab({
     return { matched, discrepancy, unmatched };
   }, [inventory, visibleComparedRows]);
 
-  const rowBg = (status: MatchStatus) => {
+  const rowBg = (direction: VarianceDirection) => {
     if (!inventory) return "";
-    if (status === "match") return "bg-green-500/8 dark:bg-green-500/10";
-    if (status === "discrepancy") return "bg-amber-500/8 dark:bg-amber-500/10";
+    if (direction === "neutral") return "bg-muted/30 dark:bg-muted/20";
+    if (direction === "over") return "bg-green-500/8 dark:bg-green-500/10";
     return "bg-red-500/8 dark:bg-red-500/10";
   };
 
@@ -666,19 +688,21 @@ export default function FinalResultsTab({
                 <tr className="border-b border-border bg-muted/50">
                   <th className="text-left p-2 font-bold underline">Catalog:</th>
                   <th className="hidden sm:table-cell text-left p-2 font-bold underline">Vendor:</th>
-                  <th className="hidden sm:table-cell text-right p-2 font-bold underline"># of Reels:</th>
-                  <th className="text-right p-2 font-bold whitespace-nowrap underline">Total Footage Found:</th>
+                  <th className="hidden sm:table-cell text-center p-2 font-bold underline"># of Reels:</th>
+                  <th className="text-center p-2 font-bold whitespace-nowrap underline">Total Footage Found:</th>
                   {inventory?.hasReelCountColumn && <th className="text-right p-2 font-medium underline sm:no-underline after:content-[':'] sm:after:content-['']">Inv. Reels</th>}
-                  {inventory && <th className="text-right p-2 font-medium whitespace-nowrap underline sm:no-underline after:content-[':'] sm:after:content-['']">Inv. Footage</th>}
-                  {inventory && <th className="p-2 text-center font-bold underline">Status:</th>}
+                  {inventory && <th className="text-center p-2 font-bold whitespace-nowrap underline">Inv. Footage:</th>}
+                  {inventory && <th className="p-2 text-center font-bold underline">Variance:</th>}
                   <th className="text-left p-2 font-bold underline">Location:</th>
                 </tr>
               </thead>
               <tbody>
-                {visibleComparedRows.map((row, i) => (
+                {visibleComparedRows.map((row, i) => {
+                  const varianceDirection = getInventoryVarianceDirection(row);
+                  return (
                   <tr
                     key={i}
-                    className={`border-b border-border last:border-0 ${rowBg(row.status)}`}
+                    className={`border-b border-border last:border-0 ${rowBg(varianceDirection)}`}
                     data-testid={`row-tally-${i}`}
                   >
                     <td className="p-2 font-mono font-medium" data-testid={`text-catalog-${i}`}>
@@ -700,8 +724,8 @@ export default function FinalResultsTab({
                       )}
                     </td>
                     <td className="hidden sm:table-cell p-2 font-mono text-muted-foreground" data-testid={`text-vendor-${i}`}>{row.vendorCode || "—"}</td>
-                    <td className="hidden sm:table-cell p-2 text-right font-mono" data-testid={`text-reels-${i}`}>{row.totalReels > 0 ? row.totalReels : "—"}</td>
-                    <td className="p-2 text-right font-mono" data-testid={`text-footage-${i}`}>
+                    <td className="hidden sm:table-cell p-2 text-center font-mono" data-testid={`text-reels-${i}`}>{row.totalReels > 0 ? row.totalReels : "—"}</td>
+                    <td className="p-2 text-center font-mono" data-testid={`text-footage-${i}`}>
                       {row.totalFootage > 0 ? toDisplayUnit(row.totalFootage, currentUnit).toLocaleString() : "—"}
                     </td>
                     {inventory?.hasReelCountColumn && (
@@ -710,13 +734,13 @@ export default function FinalResultsTab({
                       </td>
                     )}
                     {inventory && (
-                      <td className="p-2 text-right font-mono text-muted-foreground" data-testid={`text-inv-footage-${i}`}>
+                      <td className="p-2 text-center font-mono text-muted-foreground" data-testid={`text-inv-footage-${i}`}>
                         {row.invFootage != null ? toDisplayUnit(row.invFootage, currentUnit).toLocaleString() : "—"}
                       </td>
                     )}
                     {inventory && (
                       <td className="p-2 text-center" data-testid={`text-status-${i}`}>
-                        <div className="flex justify-center"><StatusBadge status={row.status} /></div>
+                        <div className="flex justify-center"><StatusBadge status={row.status} direction={varianceDirection} /></div>
                       </td>
                     )}
                     <td className="p-2">
@@ -731,7 +755,8 @@ export default function FinalResultsTab({
                       )}
                     </td>
                   </tr>
-                ))}
+                  );
+                })}
               </tbody>
             </table>
           </div>

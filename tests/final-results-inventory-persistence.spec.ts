@@ -71,7 +71,42 @@ test("Final Results summarizes the tally, previews locations, and restores a pri
     Buffer.from("Catalog,Vendor,Reel Count,Footage\nWIRE-12,VEND,2,500\n"),
   );
   const statusCell = page.getByTestId("text-status-0");
-  await expect(statusCell.getByTestId("badge-match")).toBeVisible();
+  await expect(tally.getByRole("columnheader", { name: "Variance:" })).toBeVisible();
+  await expect(tally.getByRole("columnheader", { name: "Status:" })).toHaveCount(0);
+  const invFootageHeader = tally.getByRole("columnheader", { name: "Inv. Footage:" });
+  await expect(invFootageHeader).toBeVisible();
+  const headerStyles = await invFootageHeader.evaluate((el) => {
+    const style = window.getComputedStyle(el);
+    return {
+      fontWeight: Number(style.fontWeight),
+      textDecorationLine: style.textDecorationLine,
+      textAlign: style.textAlign,
+    };
+  });
+  expect(headerStyles.fontWeight).toBeGreaterThanOrEqual(700);
+  expect(headerStyles.textDecorationLine).toContain("underline");
+  expect(headerStyles.textAlign).toBe("center");
+
+  for (const headerName of ["# of Reels:", "Total Footage Found:", "Inv. Footage:"]) {
+    const align = await tally.getByRole("columnheader", { name: headerName }).evaluate(
+      (el) => window.getComputedStyle(el).textAlign,
+    );
+    expect(align, `${headerName} header alignment`).toBe("center");
+  }
+  for (const cellTestId of ["text-reels-0", "text-footage-0", "text-inv-footage-0"]) {
+    const align = await page.getByTestId(cellTestId).evaluate(
+      (el) => window.getComputedStyle(el).textAlign,
+    );
+    expect(align, `${cellTestId} alignment`).toBe("center");
+  }
+
+  const matchBadge = statusCell.getByTestId("badge-match");
+  await expect(matchBadge).toBeVisible();
+  await expect(matchBadge).toHaveAttribute("data-variance", "neutral");
+  await expect(matchBadge).toHaveClass(/bg-muted/);
+  await expect(matchBadge).not.toHaveClass(/green/);
+  await expect(page.getByTestId("row-tally-0")).toHaveClass(/bg-muted/);
+  await expect(page.getByTestId("row-tally-0")).not.toHaveClass(/green/);
   const centered = await statusCell.evaluate((cell) => {
     const badge = cell.querySelector('[data-testid="badge-match"]')!;
     const cellBox = cell.getBoundingClientRect();
@@ -102,12 +137,28 @@ test("Final Results summarizes the tally, previews locations, and restores a pri
   await page.unroute(`**/api/sessions/${session.id}/inventory-file`);
 
   await page.getByTestId("input-inventory-file").setInputFiles({
+    name: "overage.csv",
+    mimeType: "text/csv",
+    buffer: Buffer.from("Catalog,Vendor,Reel Count,Footage\nWIRE-12,VEND,1,300\n"),
+  });
+  await expect(page.getByTestId("text-inventory-filename")).toHaveText("overage.csv");
+  const overBadge = page.getByTestId("badge-discrepancy");
+  await expect(overBadge).toBeVisible();
+  await expect(overBadge).toHaveAttribute("data-variance", "over");
+  await expect(overBadge).toHaveClass(/bg-green-600/);
+  await expect(page.getByTestId("row-tally-0")).toHaveClass(/bg-green-500/);
+
+  await page.getByTestId("input-inventory-file").setInputFiles({
     name: "replacement.csv",
     mimeType: "text/csv",
     buffer: Buffer.from("Catalog,Vendor,Reel Count,Footage\nWIRE-12,VEND,3,700\n"),
   });
   await expect(page.getByTestId("text-inventory-filename")).toHaveText("replacement.csv");
-  await expect(page.getByTestId("badge-discrepancy")).toBeVisible();
+  const underBadge = page.getByTestId("badge-discrepancy");
+  await expect(underBadge).toBeVisible();
+  await expect(underBadge).toHaveAttribute("data-variance", "under");
+  await expect(underBadge).toHaveClass(/bg-red-500/);
+  await expect(page.getByTestId("row-tally-0")).toHaveClass(/bg-red-500/);
 
   const trashed = await request.delete(`/api/sessions/${session.id}`);
   expect(trashed.ok(), await trashed.text()).toBe(true);

@@ -38,6 +38,8 @@ export interface ParsedInventorySheet {
 
 export type MatchStatus = "match" | "discrepancy" | "unmatched";
 
+export type VarianceDirection = "neutral" | "over" | "under" | "unmatched";
+
 export type ComparedRow<T extends TallyRowLike = TallyRowLike> = T & {
   status: MatchStatus;
   invReelCount?: number | null;
@@ -48,6 +50,31 @@ export interface InventoryComparisonSummary {
   matched: number;
   discrepancies: number;
   unmatched: number;
+}
+
+export function getInventoryVarianceDirection(
+  row: Pick<ComparedRow, "status" | "totalFootage" | "totalReels" | "invFootage" | "invReelCount">,
+): VarianceDirection {
+  if (row.status === "match") return "neutral";
+  if (row.status === "unmatched") return "unmatched";
+
+  if (row.invFootage != null && !numbersEqual(row.totalFootage, row.invFootage)) {
+    return row.totalFootage > row.invFootage ? "over" : "under";
+  }
+
+  if (row.invReelCount != null && !numbersEqual(row.totalReels, row.invReelCount)) {
+    return row.totalReels > row.invReelCount ? "over" : "under";
+  }
+
+  if (row.invFootage == null && !numbersEqual(row.totalFootage, 0)) {
+    return row.totalFootage > 0 ? "over" : "under";
+  }
+
+  if (row.invReelCount == null && !numbersEqual(row.totalReels, 0)) {
+    return row.totalReels > 0 ? "over" : "under";
+  }
+
+  return "neutral";
 }
 
 export function summarizeInventoryComparison(
