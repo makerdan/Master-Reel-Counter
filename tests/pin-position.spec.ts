@@ -50,8 +50,9 @@ test.describe("pin label → entry position field @pin-position", () => {
   });
 
   /**
-   * LabelScannerTab commit path: when the user commits a draft pin from the
-   * AI Label Scanner, the POST body must include the pin label as position.
+   * LabelScannerTab commits through the server-side apply-job workflow. Verify
+   * its user-visible completion and persisted entry/pin state, not an obsolete
+   * direct entries POST from the browser.
    */
   test("LabelScannerTab commit sends pin label as position", async ({
     page,
@@ -103,19 +104,6 @@ test.describe("pin label → entry position field @pin-position", () => {
       }),
     );
 
-    // Intercept the entries POST to capture the request body, then forward to
-    // the real server so the commit can complete without errors.
-    let capturedEntryBody: Record<string, unknown> | null = null;
-    await page.route(`**/api/sessions/${sess.id}/entries`, async (route) => {
-      if (route.request().method() === "POST") {
-        capturedEntryBody = route.request().postDataJSON() as Record<
-          string,
-          unknown
-        >;
-      }
-      await route.continue();
-    });
-
     await page.goto(`/session/${sess.id}?tab=scanner`);
     await page.waitForLoadState("domcontentloaded");
 
@@ -133,20 +121,53 @@ test.describe("pin label → entry position field @pin-position", () => {
       "btn-apply-labels must appear after analysis finishes",
     ).toBeVisible({ timeout: 12_000 });
 
+    const applyResponsePromise = page.waitForResponse((response) =>
+      response.request().method() === "POST" &&
+      response.url().endsWith(`/api/sessions/${sess.id}/scanner-apply-jobs`),
+    );
     await page.click('[data-testid="btn-apply-labels"]');
-
-    // Allow the intercepted request to fire and the commit to settle.
-    await page.waitForTimeout(2_000);
-
+    const applyResponse = await applyResponsePromise;
     expect(
-      capturedEntryBody,
-      "POST /api/sessions/:id/entries must have been intercepted — apply did not trigger an entry creation",
-    ).not.toBeNull();
+      applyResponse.ok(),
+      `scanner apply-job creation failed: ${await applyResponse.text()}`,
+    ).toBe(true);
+    const applyJob = await applyResponse.json() as { id: string };
+    expect(applyJob.id).toBeTruthy();
 
-    expect(
-      (capturedEntryBody as any)?.position,
-      "entries POST body must include position equal to the pin label (regression: was '' or absent)",
-    ).toBe("42");
+    await expect.poll(async () => {
+      const response = await request.get(
+        `/api/sessions/${sess.id}/scanner-apply-jobs/${applyJob.id}`,
+      );
+      expect(response.ok(), await response.text()).toBe(true);
+      return response.json();
+    }, { timeout: 15_000 }).toMatchObject({
+      status: "completed",
+      successCount: 1,
+      succeededPinIds: [pin.id],
+      failures: [],
+    });
+    await expect(
+      page.getByRole("status").getByText("Applied", { exact: true }),
+      "the scanner should report the completed apply job to the user",
+    ).toBeVisible();
+
+    const entriesResponse = await request.get(
+      `/api/sessions/${sess.id}/entries`,
+    );
+    expect(entriesResponse.ok(), await entriesResponse.text()).toBe(true);
+    const photoEntries = (await entriesResponse.json()).filter(
+      (entry: { photoId: number }) => entry.photoId === photo.id,
+    );
+    expect(photoEntries, "the source pin must create exactly one entry").toHaveLength(1);
+    expect(photoEntries[0].position).toBe("42");
+
+    const pinsResponse = await request.get(`/api/photos/${photo.id}/pins`);
+    expect(pinsResponse.ok(), await pinsResponse.text()).toBe(true);
+    const sourcePin = (await pinsResponse.json()).find(
+      (candidate: { id: number }) => candidate.id === pin.id,
+    );
+    expect(sourcePin, "the source pin must remain persisted").toBeTruthy();
+    expect(sourcePin.entryId).toBe(photoEntries[0].id);
   });
 
   test("repeated entry POSTs with one idempotency key return the original entry", async ({

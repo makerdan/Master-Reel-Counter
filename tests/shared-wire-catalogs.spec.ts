@@ -407,6 +407,9 @@ test("Edit Entry catalog suggestions support arrow navigation, Enter apply witho
     await expect(dialog.getByTestId("input-footage")).toHaveValue("5000");
 
     // Longer lists scroll the keyboard-highlighted option into view.
+    // Move the pointer back to the input so the prior hover target cannot
+    // become the active option when the suggestion list is rendered again.
+    await catalogInput.hover();
     await catalogInput.fill("THHN");
     await expect(suggestions).toBeVisible();
     const scrollable = await suggestions.evaluate(el => el.scrollHeight > el.clientHeight);
@@ -414,7 +417,12 @@ test("Edit Entry catalog suggestions support arrow navigation, Enter apply witho
     for (let i = 0; i < 8; i++) {
       await catalogInput.press("ArrowDown");
     }
-    await expect(options.nth(7)).toHaveAttribute("aria-selected", "true");
+    const eighthOption = options.nth(7);
+    await expect(eighthOption).toHaveAttribute("aria-selected", "true");
+    await expect(catalogInput).toHaveAttribute(
+      "aria-activedescendant",
+      (await eighthOption.getAttribute("id"))!,
+    );
     const inView = await suggestions.evaluate((list) => {
       const active = list.querySelector('[aria-selected="true"]');
       if (!active) return false;
