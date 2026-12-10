@@ -221,13 +221,24 @@ function recoveredCleanupConfirmed(root, entry) {
       // Supervisor lost before it could record cleanup: only the final dispatched
       // step may lack the row, and no possible descendant may still be alive.
       invariant(intent === intents.at(-1), "step cleanup is unverified");
-      const bootChanged = typeof supervisors[0].bootId === "string" &&
-        currentBootId() !== null && supervisors[0].bootId !== currentBootId();
+      const bootId = currentBootId();
+      const supervisorBootId = supervisors[0].bootId;
+      const ownerBootId = entry.owner?.bootId;
+      if (typeof ownerBootId === "string" && typeof supervisorBootId === "string") {
+        invariant(ownerBootId === supervisorBootId,
+          "prior-boot run owner and step supervisor do not match");
+      }
+      const bootChanged = typeof supervisorBootId === "string" &&
+        bootId !== null && supervisorBootId !== bootId;
+      if (bootChanged) {
+        invariant(typeof ownerBootId === "string" && ownerBootId === supervisorBootId,
+          "prior-boot run owner and step supervisor do not match");
+      }
       if (!bootChanged) {
         const newer = processesStartedSince(supervisors[0].startTime);
         invariant(Array.isArray(newer) && newer.length === 0, "abandoned workload may still be active");
       }
-      method = bootChanged ? "host-restarted" : "no-newer-process";
+      method = bootChanged ? "prior-boot-owner-and-supervisor" : "no-newer-process";
     }
     invariant(rows.every((row) => intents.some((intent) => intent.stepName === row.stepName)),
       "supervision journal contains an unclaimed record");
@@ -412,8 +423,8 @@ export async function run(root, context, options = {}) {
       runs.at(-1).recovery = { cleanupConfirmed: true,
         method: cleanupMethod === "recorded"
           ? "step cleanup records verified and all recorded supervisors confirmed stopped after their bounded deadline"
-          : cleanupMethod === "host-restarted"
-            ? "final step supervisor lost before recording cleanup; host restarted since dispatch"
+          : cleanupMethod === "prior-boot-owner-and-supervisor"
+            ? "final step supervisor lost before recording cleanup; matching run owner and supervisor are from a prior boot"
             : "final step supervisor lost before recording cleanup; confirmed stopped and no live same-user process started after it",
         ...(cleanupMethod !== "recorded" ? { cleanupRecordMissing: true } : {}),
         confirmedAt: runs.at(-1).finishedAt };
@@ -566,7 +577,7 @@ export async function run(root, context, options = {}) {
     append(registry, { ...state, runs: [...state.runs, entry] }, "run"); saveRegistry(root, registry);
     reportRun(root, entry);
     return entry;
-  }, { taskId: context.id });
+  }, { taskId: context.id, timeout: 500 });
 }
 export async function classificationLog(root, context, observation, evidence) {
   return withWriter(root, (registry) => {

@@ -365,11 +365,16 @@ export function saveRegistry(root, registry) {
 // SQLite is ONLY a local mutual-exclusion primitive. The portable JSON registry
 // is authoritative. OS transaction locks release on process death/restart.
 // No PID/host/workspace receipt is part of task admission.
-export async function withWriter(root, work, { taskId, claim } = {}) {
+export async function withWriter(root, work, {
+  taskId, claim, timeout = 10_000,
+} = {}) {
   const directory = safePath(root, ".local/failure-gate-unified");
   mkdirSync(directory, { recursive: true });
   const lockPath = safePath(root, ".local/failure-gate-unified/writer.sqlite");
-  const db = new Database(lockPath, { timeout: 500 });
+  // Concurrent CLI mutations can spend a few seconds starting up before they
+  // contend for this short-lived transaction. Wait for the active writer rather
+  // than reporting an ordinary allocation race as a blocked single flight.
+  const db = new Database(lockPath, { timeout });
   try {
     db.exec("BEGIN IMMEDIATE");
     pins(root);

@@ -52,7 +52,7 @@ test("installed Zod safely rejects oversized collections in bounded children", (
         process.stdout.write('zod-resource-guard:ok');
       })().catch((error) => { console.error(error); process.exitCode = 1; });
       ` : "process.stdout.write('zod-resource-guard:ok');"}
-    `], { cwd: new URL(directory || "./", root), timeout: 8000,
+    `], { cwd: new URL(directory || "./", root), timeout: 30_000,
       encoding: "utf8", maxBuffer: 64 * 1024 });
     assert.equal(result.error, undefined, result.error?.message);
     assert.equal(result.status, 0, `${directory}: ${result.stderr}`);

@@ -1283,6 +1283,13 @@ test("a matching prior-boot owner and supervisor can recover a missing cleanup r
   });
   await assert.rejects(run(mismatchRoot, ctx(mismatchState), { recoverOnly: true }), /cleanup is uncertain/);
   assert.equal(current(mismatchRoot, mismatchState.id).runs.at(-1).state, "RUNNING");
+
+  const ownerlessRoot = fixture(t), ownerlessState = await provision(ownerlessRoot, spec());
+  await addInterruptedRun(ownerlessRoot, ownerlessState, {
+    owner: undefined, supervisor: previousBootOwner, cleanup: false,
+  });
+  await assert.rejects(run(ownerlessRoot, ctx(ownerlessState), { recoverOnly: true }), /cleanup is uncertain/);
+  assert.equal(current(ownerlessRoot, ownerlessState.id).runs.at(-1).state, "RUNNING");
 });
 
 test("same-boot live Gate run owner blocks recovery", async (t) => {

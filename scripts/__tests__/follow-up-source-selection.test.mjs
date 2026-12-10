@@ -31,16 +31,29 @@ test("project selection retains execution admission and dedicated follow-up limi
   ]) assert.ok(source.includes(phrase), phrase);
 });
 
-test("router catalog no longer demands sealing before displaying drafts", () => {
+test("router guidance preserves draft publication without adding an admission requirement", () => {
   const directory = ".agents/skills/skill-application-router/";
-  const source = text(directory + "references/custom-skill-commands.md");
-  assert.doesNotMatch(source, /seal and guard before publication/i);
-  assert.match(source, /Prepare complete unadmitted drafts before publication without ledger writes/);
-  assert.match(source, /Before implementation, provision permanently unique transactional IDs/);
+  const skill = text(directory + "SKILL.md");
+  assert.match(skill, /No mandatory Remix, original receipt, new approval service, task ledger, publisher/);
+  assert.doesNotMatch(skill, /seal and guard every candidate before publication/i);
+  for (const path of ["AGENTS.md", "replit.md"]) {
+    const instructions = text(path);
+    assert.match(instructions, /UNADMITTED_NATIVE_DRAFT/);
+    assert.match(instructions, /(?:without ledger writes|with no ledger writes)/);
+  }
+
   const manifest = JSON.parse(text(directory + "PACKAGE-MANIFEST.json"));
-  const entry = manifest.files["references/custom-skill-commands.md"];
-  assert.equal(Buffer.byteLength(source), entry.bytes);
-  assert.equal(createHash("sha256").update(source).digest("hex"), entry.sha256);
+  assert.ok(Array.isArray(manifest.files));
+  const normativeFiles = manifest.files.filter((entry) => entry.role === "normative");
+  assert.deepEqual(normativeFiles.map(({ path }) => path).sort(), [
+    "SKILL.md",
+    "references/migration-boundaries.md",
+  ]);
+  for (const entry of manifest.files) {
+    const source = text(directory + entry.path);
+    assert.equal(Buffer.byteLength(source), entry.bytes, entry.path);
+    assert.equal(createHash("sha256").update(source).digest("hex"), entry.sha256, entry.path);
+  }
 });
 
 test("selected follow-up identity includes the normative reference and policy tests", () => {
