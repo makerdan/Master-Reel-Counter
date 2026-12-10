@@ -145,6 +145,11 @@ export const REVIEWED_SESSION_INVENTORY_FILES_PUBLICATION_TRANSITION = Object.fr
   legacyFingerprint: "656da0fea7591d67ab56c7d2304e8ee5c7f292c26f6a66d3f2fa3865fa5539fb",
   candidateFingerprint: "7c34518f2ae4673b1d53007f51bdda94d7eef55dcf4e0b663197f22d03cc5075",
 });
+export const REVIEWED_SESSION_INVENTORY_UPDATER_PUBLICATION_TRANSITION = Object.freeze({
+  schemaName: "public",
+  legacyFingerprint: "7c34518f2ae4673b1d53007f51bdda94d7eef55dcf4e0b663197f22d03cc5075",
+  candidateFingerprint: "884053709fe21f870d1361dd3f0c948433f6f9b6f1ff114fa92b93bb9b6156a8",
+});
 
 export class ReleaseSchemaPreflightError extends Error {
   constructor(classification, message, options = {}) {
@@ -501,6 +506,7 @@ export async function assertPublicationSchema(
         REVIEWED_SCANNER_APPLY_JOBS_PUBLICATION_TRANSITION,
         REVIEWED_AI_MODEL_SETTINGS_PUBLICATION_TRANSITION,
         REVIEWED_SESSION_INVENTORY_FILES_PUBLICATION_TRANSITION,
+        REVIEWED_SESSION_INVENTORY_UPDATER_PUBLICATION_TRANSITION,
       ]
     : [transition];
   if (
@@ -555,6 +561,7 @@ export async function assertPublicationSchema(
           || pair === REVIEWED_SCANNER_APPLY_JOBS_PUBLICATION_TRANSITION
           || pair === REVIEWED_AI_MODEL_SETTINGS_PUBLICATION_TRANSITION
           || pair === REVIEWED_SESSION_INVENTORY_FILES_PUBLICATION_TRANSITION
+          || pair === REVIEWED_SESSION_INVENTORY_UPDATER_PUBLICATION_TRANSITION
           ? "reviewed-additive" : "reviewed-legacy",
         schema: actual,
       };

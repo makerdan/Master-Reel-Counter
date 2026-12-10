@@ -27,6 +27,7 @@ import {
   REVIEWED_SCANNER_APPLY_JOBS_PUBLICATION_TRANSITION,
   REVIEWED_AI_MODEL_SETTINGS_PUBLICATION_TRANSITION,
   REVIEWED_SESSION_INVENTORY_FILES_PUBLICATION_TRANSITION,
+  REVIEWED_SESSION_INVENTORY_UPDATER_PUBLICATION_TRANSITION,
 } from "../release-schema-preflight.mjs";
 import {
   validateMigrationSet,
@@ -677,7 +678,9 @@ test("release-critical migration SQL executes against an isolated PostgreSQL tar
     try {
       await client.connect();
       await client.query(bootstrap.stdout);
-      await executeReviewedMigrations(client);
+      // Reconstruct the reviewed 0043 candidate before testing the updater
+      // migration; the complete Drizzle export already contains the latest shape.
+      await client.query('ALTER TABLE "session_inventory_files" DROP COLUMN "updated_by_user_id"');
       const sessionInventoryFilesCandidate = await assertReleaseSchema(client);
       assert.ok(
         sessionInventoryFilesCandidate.schemaState.columns.some(
@@ -685,7 +688,8 @@ test("release-critical migration SQL executes against an isolated PostgreSQL tar
         ),
         "0043_session_inventory_files.sql must create session_inventory_files",
       );
-      await client.query("DROP TABLE session_inventory_files");
+      await client.query('DROP TABLE "session_inventory_files"');
+      await executeReviewedMigrations(client);
       const aiModelSettingsCandidate = await assertReleaseSchema(client);
       assert.ok(
         aiModelSettingsCandidate.schemaState.columns.some(
@@ -1166,6 +1170,45 @@ test("release-critical migration SQL executes against an isolated PostgreSQL tar
           expectedSchema: drifted,
         }), error => error.classification === "target-drift");
       }
+      await client.query(await readFile(resolve(root, "migrations/0044_session_inventory_updater.sql"), "utf8"));
+      const sessionInventoryUpdaterCandidate = await readReleaseSchema(client);
+      assert.equal(
+        releaseSchemaFingerprint(sessionInventoryUpdaterCandidate),
+        REVIEWED_SESSION_INVENTORY_UPDATER_PUBLICATION_TRANSITION.candidateFingerprint,
+      );
+      assert.deepEqual(
+        sessionInventoryUpdaterCandidate.schemaState.columns.filter(column =>
+          column.table_name === "session_inventory_files" && column.column_name === "updated_by_user_id"),
+        [{
+          table_name: "session_inventory_files",
+          column_name: "updated_by_user_id",
+          data_type: "character varying",
+          udt_name: "varchar",
+          is_nullable: "YES",
+          column_default: null,
+        }],
+      );
+      await client.query(await readFile(resolve(root, "migrations/0044_session_inventory_updater.sql"), "utf8"));
+      assert.deepEqual(
+        compareReleaseSchema(sessionInventoryUpdaterCandidate, await readReleaseSchema(client)),
+        [],
+        "the updater migration must be safe to reapply",
+      );
+      assert.equal(
+        releaseSchemaFingerprint(sessionInventoryFilesCandidate),
+        REVIEWED_SESSION_INVENTORY_UPDATER_PUBLICATION_TRANSITION.legacyFingerprint,
+      );
+      for (const publication of [sessionInventoryFilesCandidate, aiModelSettingsCandidate, legacy]) {
+        assert.equal((await assertPublicationSchema(readOnlySchemaClient(publication), {
+          expectedSchema: sessionInventoryUpdaterCandidate,
+        })).mode, "reviewed-additive");
+      }
+      const unreviewedUpdaterSchema = structuredClone(sessionInventoryUpdaterCandidate);
+      unreviewedUpdaterSchema.schemaState.columns.find(column =>
+        column.table_name === "session_inventory_files" && column.column_name === "updated_by_user_id").udt_name = "text";
+      await assert.rejects(assertPublicationSchema(readOnlySchemaClient(sessionInventoryFilesCandidate), {
+        expectedSchema: unreviewedUpdaterSchema,
+      }), error => error.classification === "target-drift");
     } finally {
       await client.end();
     }

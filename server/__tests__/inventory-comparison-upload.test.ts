@@ -26,11 +26,12 @@ async function createFixture() {
   let failWrite = false;
   let failReplace = false;
   let failDelete = false;
+  let failDisplayName = false;
   let objectSequence = 0;
 
   const routeStore = {
     async get(sessionId: number) { return metadata.get(sessionId); },
-    async replace(sessionId: number, file: Pick<SessionInventoryFileInfo, "objectPath" | "originalFilename" | "fileSize">) {
+    async replace(sessionId: number, file: Pick<SessionInventoryFileInfo, "objectPath" | "originalFilename" | "fileSize" | "updatedByUserId">) {
       if (failReplace) throw new Error("metadata unavailable");
       const old = metadata.get(sessionId);
       const now = new Date();
@@ -76,6 +77,10 @@ async function createFixture() {
   registerSessionInventoryFileRoutes(app, {
     authenticate: (_req, _res, next) => next(),
     getUserId: req => req.header("x-user") || "owner",
+    getUserDisplayName: async userId => {
+      if (failDisplayName) throw new Error("profile lookup unavailable");
+      return userId === "owner" ? "Session Owner" : userId === "editor" ? "Session Editor" : null;
+    },
     authorize: async (sessionId, userId) => {
       if (![1, 2].includes(sessionId) || userId === "foreign") return null;
       if (userId === "viewer") return { role: "viewer", session: { isLocked: false } };
@@ -101,6 +106,7 @@ async function createFixture() {
     setFailWrite(value: boolean) { failWrite = value; },
     setFailReplace(value: boolean) { failReplace = value; },
     setFailDelete(value: boolean) { failDelete = value; },
+    setFailDisplayName(value: boolean) { failDisplayName = value; },
   };
 }
 
@@ -123,6 +129,7 @@ function uploadForSession(
       "Content-Type": "application/octet-stream",
       "X-Inventory-Filename": encodeURIComponent(filename),
       "X-User": user,
+      "X-Inventory-Updated-By": "forged-client-user",
     },
     body: bytes,
   });
@@ -167,11 +174,20 @@ describe("session inventory file routes", () => {
       headers: { "X-User": "viewer" },
     });
     assert.equal(viewerClear.status, 403);
+    assert.equal(fixture.metadata.get(1)?.updatedByUserId, "owner", "the authenticated user is stored, not the client-supplied updater header");
     const metadataResponse = await fetch(`${fixture.baseUrl}/api/sessions/1/inventory-file`);
     const metadata = await metadataResponse.json() as Record<string, unknown>;
     assert.equal(metadata.originalFilename, "stock.csv");
+    assert.equal(metadata.updatedByUserId, "owner");
+    assert.equal(metadata.updatedBy, "Session Owner");
+    assert.ok(typeof metadata.updatedAt === "string");
     assert.equal("objectPath" in metadata, false);
     assert.equal(JSON.stringify(metadata).includes("/inventory-comparison/"), false);
+    const foreignMetadataResponse = await fetch(`${fixture.baseUrl}/api/sessions/1/inventory-file`, {
+      headers: { "X-User": "foreign" },
+    });
+    assert.equal(foreignMetadataResponse.status, 404);
+    assert.equal((await foreignMetadataResponse.text()).includes("Session Owner"), false);
 
     const editorRead = await fetch(`${fixture.baseUrl}/api/sessions/1/inventory-file/download`, {
       headers: { "X-User": "editor" },
@@ -201,6 +217,23 @@ describe("session inventory file routes", () => {
     assert.equal(oversized.status, 413);
     assert.equal(fixture.metadata.size, 0);
     assert.equal(fixture.objects.size, 0);
+  });
+
+  it("keeps authorized workbook metadata readable when the updater profile is unavailable", async () => {
+    const fixture = await createFixture();
+    fixtures.push(fixture);
+    fixture.setFailDisplayName(true);
+
+    const saved = await upload(fixture.baseUrl, "stock.csv", Buffer.from("Catalog\nA\n"));
+    assert.equal(saved.status, 200);
+    const uploadMetadata = await saved.json() as Record<string, unknown>;
+    assert.equal(uploadMetadata.updatedByUserId, "owner");
+    assert.equal(uploadMetadata.updatedBy, "owner", "the stable authenticated ID remains available as the fallback label");
+
+    const response = await fetch(`${fixture.baseUrl}/api/sessions/1/inventory-file`);
+    assert.equal(response.status, 200);
+    const metadata = await response.json() as Record<string, unknown>;
+    assert.equal(metadata.updatedBy, "owner");
   });
 
   it("keeps each session's workbook separate", async () => {
@@ -237,18 +270,21 @@ describe("session inventory file routes", () => {
         objectPath: objectPaths[0],
         originalFilename: "first.csv",
         fileSize: 1,
+        updatedByUserId: "first-member",
       });
       await Promise.all(objectPaths.slice(1).map((objectPath, index) =>
         storage.replaceSessionInventoryFile(session.id, {
           objectPath,
           originalFilename: `replacement-${index}.csv`,
           fileSize: index + 2,
+          updatedByUserId: `member-${index}`,
         }),
       ));
 
       const current = await storage.getSessionInventoryFile(session.id);
       assert.ok(current);
       assert.ok(objectPaths.includes(current.objectPath));
+      assert.ok(current.updatedByUserId?.startsWith("member-"), "replacement metadata stores its authenticated updater");
       assert.equal(await storage.isStorageKeyReferenced(current.objectPath), true);
       const stalePaths = objectPaths.filter(key => key !== current.objectPath);
       for (const stalePath of stalePaths) {
@@ -307,6 +343,7 @@ describe("session inventory file routes", () => {
     assert.equal(replaced.status, 200);
     const current = fixture.metadata.get(1)!;
     assert.equal(current.originalFilename, "replacement.csv");
+    assert.equal(current.updatedByUserId, "editor");
     assert.equal(fixture.objects.has(first.objectPath), false);
     assert.deepEqual(fixture.objects.get(current.objectPath), replacementBytes);
   });
@@ -323,6 +360,7 @@ describe("session inventory file routes", () => {
     });
     assert.equal(cleared.status, 200);
     assert.equal(fixture.metadata.has(1), false);
+    assert.equal((await fetch(`${fixture.baseUrl}/api/sessions/1/inventory-file`)).status, 404, "clearing removes the workbook and updater metadata");
     assert.ok(fixture.objects.has(savedPath));
     assert.ok(fixture.retries.has(savedPath));
     fixture.setFailDelete(false);

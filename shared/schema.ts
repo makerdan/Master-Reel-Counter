@@ -600,6 +600,7 @@ export const sessionInventoryFiles = pgTable("session_inventory_files", {
   objectPath: text("object_path").notNull().unique(),
   originalFilename: text("original_filename").notNull(),
   fileSize: integer("file_size").notNull(),
+  updatedByUserId: varchar("updated_by_user_id"),
   createdAt: timestamp("created_at").defaultNow().notNull(),
   updatedAt: timestamp("updated_at").defaultNow().notNull(),
 });

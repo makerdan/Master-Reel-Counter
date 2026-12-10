@@ -1527,6 +1527,15 @@ export async function registerRoutes(
   registerSessionInventoryFileRoutes(app, {
     authenticate: isAuthenticated,
     getUserId: (req) => resolveUserId(req),
+    getUserDisplayName: async (userId) => {
+      const user = await authStorage.getUser(userId);
+      if (user) {
+        const name = [user.firstName, user.lastName].filter(Boolean).join(" ").trim();
+        return name || null;
+      }
+      const guest = await findLiveGuest({ id: userId });
+      return guest?.displayName ?? null;
+    },
     authorize: verifySessionAccess,
     store: {
       get: (sessionId) => storage.getSessionInventoryFile(sessionId),

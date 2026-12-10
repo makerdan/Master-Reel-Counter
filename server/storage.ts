@@ -213,7 +213,7 @@ export interface IStorage {
   createSession(session: InsertSession): Promise<Session>;
   getSession(id: number): Promise<Session | undefined>;
   getSessionInventoryFile(sessionId: number): Promise<SessionInventoryFile | undefined>;
-  replaceSessionInventoryFile(sessionId: number, file: Pick<SessionInventoryFile, "objectPath" | "originalFilename" | "fileSize">): Promise<{
+  replaceSessionInventoryFile(sessionId: number, file: Pick<SessionInventoryFile, "objectPath" | "originalFilename" | "fileSize" | "updatedByUserId">): Promise<{
     file: SessionInventoryFile;
     previousObjectPath: string | null;
   }>;
@@ -656,7 +656,7 @@ export class DatabaseStorage implements IStorage {
 
   async replaceSessionInventoryFile(
     sessionId: number,
-    file: Pick<SessionInventoryFile, "objectPath" | "originalFilename" | "fileSize">,
+    file: Pick<SessionInventoryFile, "objectPath" | "originalFilename" | "fileSize" | "updatedByUserId">,
   ): Promise<{ file: SessionInventoryFile; previousObjectPath: string | null }> {
     return db.transaction(async (tx) => {
       // Serialize replacements for one session across server instances.

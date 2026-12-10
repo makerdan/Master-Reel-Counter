@@ -266,6 +266,8 @@ export default function FinalResultsTab({
 
   const [inventory, setInventory] = useState<ParsedInventorySheet | null>(null);
   const [inventoryFileName, setInventoryFileName] = useState<string | null>(null);
+  const [inventoryUpdatedBy, setInventoryUpdatedBy] = useState<string | null>(null);
+  const [inventoryUpdatedAt, setInventoryUpdatedAt] = useState<string | null>(null);
   const [inventoryError, setInventoryError] = useState<string | null>(null);
   const [parsing, setParsing] = useState(false);
   const [restoringInventory, setRestoringInventory] = useState(false);
@@ -277,6 +279,8 @@ export default function FinalResultsTab({
     let active = true;
     setInventory(null);
     setInventoryFileName(null);
+    setInventoryUpdatedBy(null);
+    setInventoryUpdatedAt(null);
     setInventoryError(null);
     setRestoringInventory(true);
     const baseUrl = `/api/sessions/${sessionId}/inventory-file`;
@@ -287,9 +291,16 @@ export default function FinalResultsTab({
         if (!metadataResponse.ok) {
           throw new Error(`Could not load saved inventory (HTTP ${metadataResponse.status})`);
         }
-        const metadata = await metadataResponse.json() as { originalFilename: string; fileSize: number };
+        const metadata = await metadataResponse.json() as {
+          originalFilename: string;
+          fileSize: number;
+          updatedBy?: string | null;
+          updatedAt?: string;
+        };
         if (!active) return;
         setInventoryFileName(metadata.originalFilename);
+        setInventoryUpdatedBy(metadata.updatedBy ?? null);
+        setInventoryUpdatedAt(metadata.updatedAt ?? null);
         const downloadResponse = await fetch(`${baseUrl}/download`, { credentials: "same-origin" });
         if (!downloadResponse.ok) {
           throw new Error(`Could not download saved inventory (HTTP ${downloadResponse.status})`);
@@ -341,9 +352,15 @@ export default function FinalResultsTab({
         } catch {}
         throw new Error(message);
       }
-      const saved = await response.json() as { originalFilename?: string };
+      const saved = await response.json() as {
+        originalFilename?: string;
+        updatedBy?: string | null;
+        updatedAt?: string;
+      };
       setInventory(parsed);
       setInventoryFileName(saved.originalFilename || file.name);
+      setInventoryUpdatedBy(saved.updatedBy ?? null);
+      setInventoryUpdatedAt(saved.updatedAt ?? null);
       setInventoryError(null);
       toast({ title: "File loaded", description: `${parsed.rows.length} inventory rows parsed from "${file.name}"` });
     } catch (err) {
@@ -410,6 +427,8 @@ export default function FinalResultsTab({
       }
       setInventory(null);
       setInventoryFileName(null);
+      setInventoryUpdatedBy(null);
+      setInventoryUpdatedAt(null);
       setInventoryError(null);
       toast({ title: "Inventory cleared" });
     } catch (error) {
@@ -755,6 +774,11 @@ export default function FinalResultsTab({
               <span className="truncate" data-testid="text-inventory-filename">{inventoryFileName}</span>
               {inventory && <><span>·</span><span>{inventory.rows.length} rows</span></>}
             </div>
+            {inventoryUpdatedAt && (
+              <p className="text-xs text-muted-foreground" data-testid="text-inventory-updated">
+                Updated {inventoryUpdatedBy ? `by ${inventoryUpdatedBy} ` : ""}· {new Date(inventoryUpdatedAt).toLocaleString()}
+              </p>
+            )}
 
             {/* Summary bar */}
             {summaryStats && (

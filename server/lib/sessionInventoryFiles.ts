@@ -11,6 +11,7 @@ export type SessionInventoryFileInfo = {
   objectPath: string;
   originalFilename: string;
   fileSize: number;
+  updatedByUserId: string | null;
   createdAt: Date;
   updatedAt: Date;
 };
@@ -23,12 +24,13 @@ type SessionAccess = {
 export type SessionInventoryFileRouteDependencies = {
   authenticate: RequestHandler;
   getUserId: (req: Request) => string;
+  getUserDisplayName: (userId: string) => Promise<string | null>;
   authorize: (sessionId: number, userId: string) => Promise<SessionAccess | null>;
   store: {
     get: (sessionId: number) => Promise<SessionInventoryFileInfo | undefined>;
     replace: (
       sessionId: number,
-      file: Pick<SessionInventoryFileInfo, "objectPath" | "originalFilename" | "fileSize">,
+      file: Pick<SessionInventoryFileInfo, "objectPath" | "originalFilename" | "fileSize" | "updatedByUserId">,
     ) => Promise<{ file: SessionInventoryFileInfo; previousObjectPath: string | null }>;
     clear: (sessionId: number) => Promise<SessionInventoryFileInfo | undefined>;
     recordCleanup: (objectPath: string, delayMs?: number) => Promise<void>;
@@ -80,6 +82,7 @@ export async function deleteSessionAndCleanInventory(
 type AuthorizedRequest = Request & {
   inventoryFileSessionId?: number;
   inventoryFileAccess?: SessionAccess;
+  inventoryFileUserId?: string;
 };
 
 function sessionIdFromRequest(req: Request): number | null {
@@ -126,7 +129,8 @@ export function registerSessionInventoryFileRoutes(
     try {
       const sessionId = sessionIdFromRequest(req);
       if (sessionId === null) return res.status(404).json({ message: "Session not found" });
-      const access = await dependencies.authorize(sessionId, dependencies.getUserId(req));
+      const userId = dependencies.getUserId(req);
+      const access = await dependencies.authorize(sessionId, userId);
       if (!access) return res.status(404).json({ message: "Session not found" });
       if (write && (
         (access.role !== "owner" && access.role !== "editor") ||
@@ -137,6 +141,7 @@ export function registerSessionInventoryFileRoutes(
       const authorized = req as AuthorizedRequest;
       authorized.inventoryFileSessionId = sessionId;
       authorized.inventoryFileAccess = access;
+      authorized.inventoryFileUserId = userId;
       next();
     } catch (error) {
       next(error);
@@ -166,6 +171,16 @@ export function registerSessionInventoryFileRoutes(
     }
   };
 
+  const resolveUpdaterName = async (userId: string | null): Promise<string | null> => {
+    if (!userId) return null;
+    try {
+      return await dependencies.getUserDisplayName(userId) || userId;
+    } catch (error) {
+      dependencies.logError?.("Could not resolve session inventory updater name", error);
+      return userId;
+    }
+  };
+
   app.get(base, dependencies.authenticate, authorizeRequest(false), async (req, res) => {
     setPrivateResponseHeaders(res);
     try {
@@ -176,6 +191,8 @@ export function registerSessionInventoryFileRoutes(
         originalFilename: file.originalFilename,
         fileSize: file.fileSize,
         updatedAt: file.updatedAt,
+        updatedByUserId: file.updatedByUserId,
+        updatedBy: await resolveUpdaterName(file.updatedByUserId),
       });
     } catch (error) {
       dependencies.logError?.("Could not read saved session inventory metadata", error);
@@ -224,6 +241,7 @@ export function registerSessionInventoryFileRoutes(
     async (req, res) => {
       setPrivateResponseHeaders(res);
       const sessionId = (req as AuthorizedRequest).inventoryFileSessionId!;
+      const userId = (req as AuthorizedRequest).inventoryFileUserId!;
       const filename = sanitizeFilename(req.get("X-Inventory-Filename"));
       const bytes = Buffer.isBuffer(req.body) ? req.body : null;
       if (!filename) return res.status(415).json({ message: "Supported formats are .xlsx, .ods, .csv, .tsv, and .txt" });
@@ -250,6 +268,7 @@ export function registerSessionInventoryFileRoutes(
           objectPath,
           originalFilename: filename,
           fileSize: bytes.length,
+          updatedByUserId: userId,
         });
       } catch (error) {
         dependencies.logError?.("Could not commit session inventory metadata", error);
@@ -278,6 +297,9 @@ export function registerSessionInventoryFileRoutes(
         success: true,
         originalFilename: replacement.file.originalFilename,
         fileSize: replacement.file.fileSize,
+        updatedAt: replacement.file.updatedAt,
+        updatedByUserId: replacement.file.updatedByUserId,
+        updatedBy: await resolveUpdaterName(replacement.file.updatedByUserId),
       });
     },
   );
