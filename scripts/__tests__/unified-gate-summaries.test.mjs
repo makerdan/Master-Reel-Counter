@@ -278,12 +278,13 @@ test("R3 strict allowlist excludes commands, errors, arguments, output and envir
     startedAt: "2026-01-01T00:00:00.000Z", finishedAt: "2026-01-01T00:00:01.000Z",
     reason: "error-secret-canary", env: { SECRET: "env-secret-canary" },
     observations: [{ name: "step-0", kind: "test", command: ["argument-secret-canary"],
-      result: "BLOCKED", error: "error-secret-canary", outputExcerpt: "output-secret-canary" }] };
+      result: "BLOCKED", error: "error-secret-canary", outputExcerpt: "output-secret-canary",
+      failingTests: { names: ["failing-test-secret-canary"], omittedCount: 0 } }] };
   const summary = deriveSummary(entry);
   assert.equal(summary.steps.length, 100); assert.equal(summary.omittedSteps, 2);
   const rendered = renderComparison(summary, compareSummaries(summary, []));
   assert.match(rendered, /Detail omitted: 2/);
-  assert.doesNotMatch(JSON.stringify(summary) + rendered, /secret-canary/);
+  assert.doesNotMatch(JSON.stringify(summary) + rendered, /secret-canary|failingTests/);
   assert.ok(Buffer.byteLength(JSON.stringify(summary)) <= SUMMARY_BYTES);
   assert.throws(() => validateSummary({ ...summary, reason: "unsafe" }));
 });

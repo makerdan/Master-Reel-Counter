@@ -25,6 +25,65 @@ export function target(root, options) {
   return { head, filesHash: digest(files) };
 }
 const HEX = /^[a-f0-9]{64}$/;
+const MAX_FAILING_TEST_NAMES = 20;
+const MAX_FAILING_TEST_NAME_LENGTH = 240;
+const redactOutput = (output) => output
+  .replace(/\bBearer\s+\S+/gi, "Bearer [REDACTED]")
+  .replace(/((?:api[_-]?key|access[_-]?token|password|secret)\s*["']?\s*[:=]\s*["']?)[^\s"',}]+/gi, "$1[REDACTED]")
+  .replace(/\b(?:sk|pk)_(?:live_|test_|proj-)?[A-Za-z0-9_-]{12,}/g, "[REDACTED]")
+  .replace(/(https?:\/\/)[^/@\s]+:[^/@\s]+@/g, "$1[REDACTED]@");
+
+function parseFailingTestNames(output) {
+  if (!/^TAP version \d+\s*$/m.test(output)) return null;
+  const stack = [];
+  const subtestPaths = new Set();
+  const failures = [];
+  for (const line of output.split(/\r?\n/)) {
+    const subtest = line.match(/^(\s*)# Subtest:\s?(.*)\s*$/);
+    if (subtest) {
+      const indent = subtest[1].length;
+      while (stack.length && stack.at(-1).indent >= indent) stack.pop();
+      const name = subtest[2].trim();
+      const path = [...stack.map((item) => item.name), name];
+      stack.push({ indent, name });
+      subtestPaths.add(JSON.stringify(path));
+      continue;
+    }
+    const failure = line.match(/^(\s*)not ok \d+(?:\s+-\s+(.*?))?(?:\s+#\s*(?:TODO|SKIP)\b.*)?\s*$/);
+    if (!failure) continue;
+    const indent = failure[1].length;
+    while (stack.length && stack.at(-1).indent >= indent) stack.pop();
+    const name = failure[2]?.trim() || "(unnamed test)";
+    failures.push({ context: stack.map((item) => item.name), name });
+  }
+  if (!failures.length) return null;
+
+  // Parent subtest results repeat child failures. Keep the leaves, while retaining
+  // meaningful suite names in their paths. Node also adds a synthetic test-file
+  // subtest around each test file; omit that wrapper when leaf failures exist.
+  const paths = failures.map(({ context, name }) => [...context, name]);
+  const wrappers = new Set();
+  for (let index = 0; index < failures.length; index++) {
+    const path = paths[index];
+    if (!subtestPaths.has(JSON.stringify(path))) continue;
+    if (paths.some((candidate, other) => other !== index && candidate.length > path.length &&
+      path.every((part, i) => candidate[i] === part))) wrappers.add(JSON.stringify(path));
+  }
+  const isFileWrapper = (name) => /^(?:file:\/\/)?(?:[A-Za-z]:)?(?:[./\\]|.*[\\/])?[^\\/]+\.(?:[cm]?[jt]sx?)$/i.test(name);
+  const fileWrappers = new Set([...wrappers].filter((path) => isFileWrapper(JSON.parse(path).at(-1))));
+  const names = [];
+  for (let index = 0; index < failures.length; index++) {
+    const path = paths[index];
+    if (wrappers.has(JSON.stringify(path))) continue;
+    const context = failures[index].context.filter((name, depth) =>
+      !fileWrappers.has(JSON.stringify(failures[index].context.slice(0, depth + 1))));
+    const fullName = [...context, failures[index].name].join(" > ");
+    names.push(fullName.slice(0, MAX_FAILING_TEST_NAME_LENGTH));
+  }
+  const omittedCount = Math.max(0, names.length - MAX_FAILING_TEST_NAMES);
+  return { names: names.slice(0, MAX_FAILING_TEST_NAMES), omittedCount };
+}
+
 function appendSupervision(root, relativePath, record) {
   const file = safePath(root, relativePath);
   const fd = openSync(file, constants.O_WRONLY | constants.O_APPEND | constants.O_NOFOLLOW);
@@ -316,19 +375,18 @@ async function boundedStep(root, step, timeoutMs, outerSignal, logPath, context,
   }
   // Keep bounded, pattern-redacted diagnostics, never read secret env values.
   const captured = Buffer.concat(output);
-  const excerpt = captured.toString("utf8")
-    .replace(/\bBearer\s+\S+/gi, "Bearer [REDACTED]")
-    .replace(/((?:api[_-]?key|access[_-]?token|password|secret)\s*["']?\s*[:=]\s*["']?)[^\s"',}]+/gi, "$1[REDACTED]")
-    .replace(/\b(?:sk|pk)_(?:live_|test_|proj-)?[A-Za-z0-9_-]{12,}/g, "[REDACTED]")
-    .replace(/(https?:\/\/)[^/@\s]+:[^/@\s]+@/g, "$1[REDACTED]@")
-    .slice(-8000);
+  const redactedOutput = redactOutput(captured.toString("utf8"));
+  const excerpt = redactedOutput.slice(-8000);
+  const resultState = result.error || !result.cleanupComplete || timeout || outerSignal.aborted || truncated ? "INCOMPLETE"
+    : result.code === 125 ? "BLOCKED"
+    : result.code === 0 ? "PASS" : "FAIL";
+  const failingTests = resultState === "FAIL" && step.kind === "test"
+    ? parseFailingTestNames(redactedOutput) : null;
   const observation = { name: step.name, kind: step.kind, command: step.command,
     purpose: context.purpose ?? "bound-tier", ...(step.selector ? { selector: step.selector } : {}),
     ...result, durationMs: Date.now() - started, timedOut: timeout,
     interrupted: outerSignal.aborted, truncated, outputBytes: bytes, outputHash: hash(captured), outputExcerpt: excerpt,
-    result: result.error || !result.cleanupComplete || timeout || outerSignal.aborted || truncated ? "INCOMPLETE"
-      : result.code === 125 ? "BLOCKED"
-      : result.code === 0 ? "PASS" : "FAIL" };
+    result: resultState, ...(failingTests ? { failingTests } : {}) };
   appendFileSync(logPath, JSON.stringify(observation) + "\n");
   return observation;
 }

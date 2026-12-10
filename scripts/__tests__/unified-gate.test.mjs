@@ -699,6 +699,7 @@ test("CLI and exported runner work without native integration and preserve local
   const cliRun = JSON.parse(cliResult.stdout);
   assert.equal(cliRun.state, "PASS");
   assert.deepEqual(cliRun.observations.map((observation) => observation.name), ["fixture-probe"]);
+  assert.equal("failingTests" in cliRun.observations[0], false);
   assert.match(readFileSync(join(root, ".local/assigned-tier"), "utf8"), /ran/);
   assert.equal(existsSync(join(root, ".local/unassigned-tier")), false);
   assert.doesNotMatch(cliResult.stdout, /native.{0,40}(verified|approved|admitted)/i);
@@ -836,6 +837,56 @@ test("failure and skipped later steps are not PASS", async (t) => {
     extra: [{ name: "must-not-run", kind: "test", command: [process.execPath, "-e", "process.exit(0)"] }] });
   const state = await provision(root, spec()), result = await run(root, ctx(state));
   assert.equal(result.state, "FAIL"); assert.deepEqual(result.notReached, ["must-not-run"]);
+  assert.equal("failingTests" in result.observations[0], false, "non-TAP failures remain unchanged");
+});
+
+test("failed TAP steps retain early nested test names after large passing output", async (t) => {
+  const passing = Array.from({ length: 500 }, (_, index) => `ok ${index + 1} - later passing test`).join("\n");
+  const tap = [
+    "TAP version 13",
+    "# Subtest: /tmp/unit.test.mjs",
+    "    # Subtest: nested suite",
+    "        not ok 1 - early failure",
+    "        1..1",
+    "    not ok 1 - nested suite",
+    "not ok 1 - /tmp/unit.test.mjs",
+    passing,
+    "1..501",
+  ].join("\n");
+  const root = fixture(t, { command: [process.execPath, "-e",
+    `process.stdout.write(${JSON.stringify(tap)}); process.exitCode = 1;`] });
+  const state = await provision(root, spec());
+  const command = cli(root, ["run", "--tier", state.tier], state);
+  assert.equal(command.status, 1, command.stderr);
+  assert.match(command.stdout, /nested suite > early failure/);
+  const result = JSON.parse(command.stdout);
+  const observation = result.observations[0];
+  assert.equal(result.state, "FAIL");
+  assert.doesNotMatch(observation.outputExcerpt, /early failure/);
+  assert.deepEqual(observation.failingTests, { names: ["nested suite > early failure"], omittedCount: 0 });
+  const persisted = readFileSync(join(root, result.evidencePath), "utf8");
+  assert.match(persisted, /nested suite > early failure/);
+});
+
+test("failed TAP names redact secrets and enforce count and per-name bounds", async (t) => {
+  const cases = [
+    "not ok 1 - secret=sk_live_1234567890abcdef",
+    `not ok 2 - ${"long-name-".repeat(40)}`,
+    ...Array.from({ length: 21 }, (_, index) => `not ok ${index + 3} - failure ${index + 3}`),
+  ];
+  const tap = ["TAP version 13", ...cases, `1..${cases.length}`].join("\n");
+  const root = fixture(t, { command: [process.execPath, "-e",
+    `process.stdout.write(${JSON.stringify(tap)}); process.exitCode = 1;`] });
+  const state = await provision(root, spec());
+  const result = await run(root, ctx(state));
+  const observed = JSON.stringify(result.observations[0].failingTests);
+  assert.equal(result.state, "FAIL");
+  assert.equal(result.observations[0].failingTests.names.length, 20);
+  assert.equal(result.observations[0].failingTests.omittedCount, 3);
+  assert.ok(result.observations[0].failingTests.names.every((name) => name.length <= 240));
+  assert.match(observed, /secret=\[REDACTED\]/);
+  assert.doesNotMatch(observed + result.observations[0].outputExcerpt,
+    /sk_live_1234567890abcdef/);
 });
 
 test("timeout cleans stubborn children, reports INCOMPLETE and releases single-flight lock", async (t) => {
