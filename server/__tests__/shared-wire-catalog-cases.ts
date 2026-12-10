@@ -9,7 +9,7 @@ import { DatabaseStorage, storage } from "../storage";
 import { registerRoutes } from "../routes";
 import { users, ALL_USER_CAPABILITIES } from "../../shared/models/auth";
 import { sharedWireCatalogs } from "../../shared/schema";
-import { CATALOG, lookupCatalog, userWireCatalogToParsedEntry, effectiveCatalog } from "../../client/src/lib/wireReference";
+import { CATALOG, lookupCatalog, countCatalogMatchesForReview, userWireCatalogToParsedEntry, effectiveCatalog } from "../../client/src/lib/wireReference";
 import { matchLabelText } from "../../client/src/lib/labelMatcher";
 
 export function registerSharedWireCatalogTests(isolate: () => Promise<() => Promise<void>>) {
@@ -143,5 +143,46 @@ export function registerSharedWireCatalogTests(isolate: () => Promise<() => Prom
     assert.equal(effectiveCatalog([{ ...shared, vendor: "n-e-w", catalog: "shared 900" }, shared]).filter(e => e.footage === 900).length, 1);
     assert.ok(lookupCatalog(builtin.catalog).length, "empty/failed supplemental query leaves built-ins usable");
     assert.equal(lookupCatalog("SHARED900", [personal])[0].footage, 333, "failed shared query leaves personal lookup usable");
+
+    assert.deepEqual(
+      lookupCatalog("THHN20YL500").map(e => e.catalog),
+      ["THHN20YL500", "THHN20YL5000"],
+      "exact match must not suppress longer prefix matches",
+    );
+    assert.deepEqual(
+      lookupCatalog("THHN20YL500", [], "footage-ascending").map(e => e.catalog),
+      ["THHN20YL500", "THHN20YL5000"],
+      "footage-ascending keeps exact match first followed by longer prefix matches",
+    );
+
+    const exactPlusManyPrefixes = [
+      { catalog: "CAP500", vendor: "COP", description: "Exact long reel", footage: 5000 },
+      ...Array.from({ length: 18 }, (_, i) => ({
+        catalog: `CAP500${String(i).padStart(2, "0")}`,
+        vendor: "COP",
+        description: "Shorter longer-prefix reel",
+        footage: 100 + i * 50,
+      })),
+    ];
+    const cappedDefault = lookupCatalog("CAP500", exactPlusManyPrefixes);
+    assert.equal(cappedDefault.length, 15);
+    assert.equal(cappedDefault[0].catalog, "CAP500");
+    const cappedSorted = lookupCatalog("CAP500", exactPlusManyPrefixes, "footage-ascending");
+    assert.equal(cappedSorted.length, 15);
+    assert.equal(cappedSorted[0].catalog, "CAP500", "exact match must not be evicted by shorter-footage prefix matches");
+    assert.equal(cappedSorted[1].catalog, "CAP50000");
+
+    assert.equal(countCatalogMatchesForReview("THHN20YL500"), 1, "exact catalog match with longer prefix stays unambiguous for review");
+    assert.equal(countCatalogMatchesForReview("25001XHHWALOR"), 1, "exact alias match stays unambiguous for review");
+    assert.equal(countCatalogMatchesForReview("THHN20YL"), 4, "ambiguous prefix without exact match still counts all matches");
+    assert.equal(
+      countCatalogMatchesForReview("DUP500", [
+        { catalog: "DUP500", vendor: "COP", description: "Copper", footage: 500 },
+        { catalog: "DUP500", vendor: "ALU", description: "Aluminum", footage: 500 },
+        { catalog: "DUP5000", vendor: "COP", description: "Longer", footage: 5000 },
+      ]),
+      2,
+      "multiple exact vendor matches still require review",
+    );
   });
 }

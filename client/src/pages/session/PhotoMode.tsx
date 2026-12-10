@@ -36,7 +36,7 @@ import { useUpload } from "@/hooks/use-upload";
 import type { UploadResponse } from "@/hooks/use-upload";
 import { useToast } from "@/hooks/use-toast";
 import { useAuth } from "@/hooks/use-auth";
-import { lookupCatalog, type ParsedCatalogEntry } from "@/lib/wireReference";
+import { lookupCatalog, countCatalogMatchesForReview, type ParsedCatalogEntry } from "@/lib/wireReference";
 import {
   createGreenStickerGeometry,
   type GreenStickerGeometry,
@@ -868,7 +868,7 @@ export default function PhotoMode({ sessionId, photos, navigateToPhotoId, naviga
         onResultsSaved: () => {
           queryClient.invalidateQueries({ queryKey: ["/api/sessions", String(sessionId), "scan-results"] });
         },
-        catalogSuggestionCount: (rawText) => lookupCatalog(rawText, userParsedCatalog).length,
+        catalogSuggestionCount: (rawText) => countCatalogMatchesForReview(rawText, userParsedCatalog),
         onProgress: (progress) => {
           if (stickerScanRunRef.current === run &&
               run.sessionId === sessionId && run.identityId === identityId) {

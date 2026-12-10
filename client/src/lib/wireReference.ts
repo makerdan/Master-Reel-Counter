@@ -1156,22 +1156,33 @@ export function lookupCatalog(
 
   const aliasEntries = [...sortedAliasPrefix, ...sortedAliasContains];
 
-  const exact = combined.filter(e => e.catalog === upper);
-  if (exact.length > 0) return dedup([...aliasEntries, ...exact]);
-
-  const suggestions = (entries: ParsedCatalogEntry[]) => {
-    const matches = dedup(entries);
-    if (suggestionOrder === "footage-ascending") {
-      const length = (entry: ParsedCatalogEntry) =>
-        Number.isFinite(entry.footage) && entry.footage! > 0 ? entry.footage! : Infinity;
-      // Stable sort retains the existing match order for ties and unknown lengths.
-      matches.sort((a, b) => {
-        const left = length(a), right = length(b);
-        return left === right ? 0 : left < right ? -1 : 1;
-      });
-    }
-    return matches.slice(0, 15);
+  const sortByFootage = (entries: ParsedCatalogEntry[]) => {
+    if (suggestionOrder !== "footage-ascending") return entries;
+    const length = (entry: ParsedCatalogEntry) =>
+      Number.isFinite(entry.footage) && entry.footage! > 0 ? entry.footage! : Infinity;
+    // Stable sort retains the existing match order for ties and unknown lengths.
+    return [...entries].sort((a, b) => {
+      const left = length(a), right = length(b);
+      return left === right ? 0 : left < right ? -1 : 1;
+    });
   };
+
+  const suggestions = (entries: ParsedCatalogEntry[]) =>
+    sortByFootage(dedup(entries)).slice(0, 15);
+
+  const exact = combined.filter(e => e.catalog === upper);
+  if (exact.length > 0) {
+    const remainingPrefix = sortPrefix(
+      combined.filter(e => e.catalog !== upper && e.catalog.startsWith(upper)),
+      upper,
+    );
+    const exactMatches = sortByFootage(dedup(exact));
+    const exactKeys = new Set(exactMatches.map(wireCatalogIdentity));
+    const otherMatches = sortByFootage(
+      dedup([...aliasEntries, ...remainingPrefix]).filter(e => !exactKeys.has(wireCatalogIdentity(e))),
+    );
+    return [...exactMatches, ...otherMatches].slice(0, 15);
+  }
 
   const prefix = sortPrefix(combined.filter(e => e.catalog.startsWith(upper)), upper);
   if (prefix.length > 0) return suggestions([...aliasEntries, ...prefix]);
@@ -1181,6 +1192,18 @@ export function lookupCatalog(
     upper,
   );
   return suggestions([...aliasEntries, ...contains]);
+}
+
+export function countCatalogMatchesForReview(
+  rawText: string,
+  userCatalog?: ParsedCatalogEntry[],
+): number {
+  const matches = lookupCatalog(rawText, userCatalog);
+  const normalized = rawText.toUpperCase().replace(/[^A-Z0-9]/g, "");
+  const exactMatches = matches.filter(
+    e => e.catalog === normalized || e.aliasLabel === normalized,
+  );
+  return exactMatches.length > 0 ? exactMatches.length : matches.length;
 }
 
 export function effectiveCatalog(supplemental: ParsedCatalogEntry[] = []): ParsedCatalogEntry[] {

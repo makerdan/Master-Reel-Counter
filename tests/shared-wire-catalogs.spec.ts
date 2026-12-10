@@ -252,6 +252,30 @@ test("Reel IDs draft and committed suggestions sort by length on typing and focu
     await expect(field).toHaveValue("THHN20YL1000");
     await expect(page.getByTestId("select-vendor-code-0")).toHaveValue("COP");
     await expect(page.getByTestId("input-footage-0")).toHaveValue("1,000");
+    await field.fill("THHN20YL500");
+    await expectCatalogOrder(suggestions, ["THHN20YL500", "THHN20YL5000"]);
+    await field.press("Enter");
+    await expect(field).toHaveValue("THHN20YL500");
+    await expect(page.getByText("Ambiguous catalog entry")).toHaveCount(0);
+    await page.getByTestId("input-footage-0").focus();
+    await expect(suggestions).toBeHidden();
+    await expect(page.getByText("Ambiguous catalog entry")).toHaveCount(0);
+    await field.focus();
+    await expectCatalogOrder(suggestions, ["THHN20YL500", "THHN20YL5000"]);
+    await suggestions.getByTestId("suggestion-THHN20YL5000").click();
+    await expect(field).toHaveValue("THHN20YL5000");
+    await expect(page.getByTestId("input-footage-0")).toHaveValue("5,000");
+
+    // Verify dropup orientation (less than 180px space below the input) also shows exact + longer prefix matches.
+    const rowBottom = await field.evaluate(el => Math.ceil(el.getBoundingClientRect().bottom));
+    await page.setViewportSize({ width: 1280, height: Math.max(400, rowBottom + 80) });
+    await field.fill("THHN20YL50");
+    await field.fill("THHN20YL500");
+    await expectCatalogOrder(suggestions, ["THHN20YL500", "THHN20YL5000"]);
+    const opensUpward = await suggestions.evaluate(el => Boolean((el as HTMLElement).style.bottom) && !(el as HTMLElement).style.top);
+    expect(opensUpward).toBe(true);
+    await page.setViewportSize({ width: 1280, height: 2000 });
+
     await field.fill("SORTREEL");
     const fixtureOrder = ["SORTREELZ", "SORTREELA", "SORTREELB", "SORTREEL500"];
     await expectCatalogOrder(suggestions, fixtureOrder);
@@ -276,6 +300,8 @@ test("Reel IDs draft and committed suggestions sort by length on typing and focu
     await expectCatalogOrder(committedSuggestions, yellowReels);
     await committed.fill("THHN20YL5");
     await expectCatalogOrder(committedSuggestions, [yellowReels[0], yellowReels[3]]);
+    await committed.fill("THHN20YL500");
+    await expectCatalogOrder(committedSuggestions, ["THHN20YL500", "THHN20YL5000"]);
     await committed.fill("THHN20YL");
     await committedSuggestions.getByTestId("committed-suggestion-THHN20YL2500").click();
     await expect(committed).toHaveValue("THHN20YL2500");
@@ -301,11 +327,15 @@ test("Reel IDs opt-in ordering precedes limits and preserves default lookup, exa
   await page.goto("/");
   const result = await page.evaluate(async () => {
     const modulePath = "/src/lib/wireReference.ts";
-    const { lookupCatalog } = await import(/* @vite-ignore */ modulePath) as typeof import("../client/src/lib/wireReference");
+    const { lookupCatalog, countCatalogMatchesForReview } = await import(/* @vite-ignore */ modulePath) as typeof import("../client/src/lib/wireReference");
     const fixtures = Array.from({ length: 20 }, (_, index) => ({
       catalog: `LIMITREEL${String(index).padStart(2, "0")}`, vendor: "COP", description: "Controlled length",
       footage: 2000 - index * 50,
     }));
+    const exactCapFixtures = [
+      { catalog: "LIMITREEL", vendor: "COP", description: "Exact long reel", footage: 5000 },
+      ...fixtures,
+    ];
     const edgeCases = [
       { catalog: "EDGEREEL20", vendor: "COP", description: "Gauge 20 without reel footage" },
       { catalog: "EDGEREELA", vendor: "ALU", description: "Equal length", footage: 500 },
@@ -321,16 +351,24 @@ test("Reel IDs opt-in ordering precedes limits and preserves default lookup, exa
     const names = (entries: ReturnType<typeof lookupCatalog>) => entries.map(e => e.catalog);
     const sorted = lookupCatalog("EDGEREEL", edgeCases, "footage-ascending");
     const exact = lookupCatalog("THHN20YL500");
+    const exactSorted = lookupCatalog("THHN20YL500", [], "footage-ascending");
     const alias = lookupCatalog("25001XHHWALOR");
     return {
       defaultFamily: names(lookupCatalog("THHN20YL")),
       defaultLimit: names(lookupCatalog("LIMITREEL", fixtures)),
       sortedLimit: names(lookupCatalog("LIMITREEL", fixtures, "footage-ascending")),
+      exactCapDefault: names(lookupCatalog("LIMITREEL", exactCapFixtures)),
+      exactCapSorted: names(lookupCatalog("LIMITREEL", exactCapFixtures, "footage-ascending")),
       edges: sorted.map(e => [e.catalog, e.vendor]),
       contains: names(lookupCatalog("DGEREEL", edgeCases, "footage-ascending")),
-      exactUnchanged: JSON.stringify(exact) === JSON.stringify(lookupCatalog("THHN20YL500", [], "footage-ascending")),
+      exactNames: names(exact),
+      exactSortedNames: names(exactSorted),
+      exactUnchanged: JSON.stringify(exact) === JSON.stringify(exactSorted),
       aliasUnchanged: JSON.stringify(alias) === JSON.stringify(lookupCatalog("25001XHHWALOR", [], "footage-ascending")),
       alias: alias.map(e => [e.catalog, e.vendor, e.aliasLabel]),
+      reviewExactCount: countCatalogMatchesForReview("THHN20YL500"),
+      reviewAliasCount: countCatalogMatchesForReview("25001XHHWALOR"),
+      reviewAmbiguousCount: countCatalogMatchesForReview("THHN20YL"),
       empty: lookupCatalog("", fixtures, "footage-ascending"),
       short: lookupCatalog("L", fixtures, "footage-ascending"),
     };
@@ -338,6 +376,8 @@ test("Reel IDs opt-in ordering precedes limits and preserves default lookup, exa
   expect(result.defaultFamily).toEqual(["THHN20YL1000", "THHN20YL2500", "THHN20YL500", "THHN20YL5000"]);
   expect(result.defaultLimit).toEqual(Array.from({ length: 15 }, (_, i) => `LIMITREEL${String(i).padStart(2, "0")}`));
   expect(result.sortedLimit).toEqual(Array.from({ length: 15 }, (_, i) => `LIMITREEL${String(19 - i).padStart(2, "0")}`));
+  expect(result.exactCapDefault).toEqual(["LIMITREEL", ...Array.from({ length: 14 }, (_, i) => `LIMITREEL${String(i).padStart(2, "0")}`)]);
+  expect(result.exactCapSorted).toEqual(["LIMITREEL", ...Array.from({ length: 14 }, (_, i) => `LIMITREEL${String(19 - i).padStart(2, "0")}`)]);
   expect(result.edges).toEqual([
     ["EDGEREELZ", "COP"], ["EDGEREELA", "ALU"], ["EDGEREELB", "PRI"], ["EDGEREELA", "COP"],
     ["EDGEREEL20", "COP"], ["EDGEREELC", "COR"], ["EDGEREELD", "COP"], ["EDGEREELE", "COP"], ["EDGEREELF", "COP"],
@@ -346,9 +386,14 @@ test("Reel IDs opt-in ordering precedes limits and preserves default lookup, exa
     "EDGEREELZ", "EDGEREELA", "EDGEREELB", "EDGEREELA",
     "EDGEREELC", "EDGEREELD", "EDGEREELE", "EDGEREELF", "EDGEREEL20",
   ]);
+  expect(result.exactNames).toEqual(["THHN20YL500", "THHN20YL5000"]);
+  expect(result.exactSortedNames).toEqual(["THHN20YL500", "THHN20YL5000"]);
   expect(result.exactUnchanged).toBe(true);
   expect(result.aliasUnchanged).toBe(true);
   expect(result.alias).toContainEqual(["XHHW250OR1000", "ALU", "25001XHHWALOR"]);
+  expect(result.reviewExactCount).toBe(1);
+  expect(result.reviewAliasCount).toBe(1);
+  expect(result.reviewAmbiguousCount).toBe(4);
   expect(result.empty).toEqual([]);
   expect(result.short).toEqual([]);
 });
@@ -437,6 +482,29 @@ test("Edit Entry catalog suggestions support arrow navigation, Enter apply witho
     await expect(suggestions).toBeHidden();
     await expect(catalogInput).toHaveAttribute("aria-expanded", "false");
     await expect(dialog).toBeVisible();
+
+    // Typing an exact catalog code that is also a prefix of a longer catalog shows both options.
+    await catalogInput.fill("THHN20YL500");
+    await expect(suggestions).toBeVisible();
+    await expect(suggestions.getByTestId("suggestion-THHN20YL500")).toBeVisible();
+    await expect(suggestions.getByTestId("suggestion-THHN20YL5000")).toBeVisible();
+    await expect(options.nth(0)).toHaveAttribute("data-testid", "suggestion-THHN20YL500");
+    await expect(options.nth(1)).toHaveAttribute("data-testid", "suggestion-THHN20YL5000");
+
+    // Blurring an exact catalog match applies it without flagging an ambiguous entry.
+    await dialog.getByTestId("input-manufacturer").focus();
+    await expect(suggestions).toBeHidden();
+    await expect(page.getByText("Ambiguous catalog entry")).toHaveCount(0);
+    await expect(catalogInput).toHaveValue("THHN20YL500");
+    await expect(dialog.getByTestId("input-footage")).toHaveValue("1000");
+
+    // Re-focusing shows both options again and selecting the longer prefix applies its 5000-foot footage (2 reels -> 10000).
+    await catalogInput.focus();
+    await expect(suggestions.getByTestId("suggestion-THHN20YL500")).toBeVisible();
+    await expect(suggestions.getByTestId("suggestion-THHN20YL5000")).toBeVisible();
+    await suggestions.getByTestId("suggestion-THHN20YL5000").click();
+    await expect(catalogInput).toHaveValue("THHN20YL5000");
+    await expect(dialog.getByTestId("input-footage")).toHaveValue("10000");
 
     page.once("dialog", d => d.accept());
     await dialog.getByTestId("button-cancel-edit").click();
