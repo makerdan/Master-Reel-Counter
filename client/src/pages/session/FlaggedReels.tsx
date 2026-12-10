@@ -1833,11 +1833,11 @@ export default function FlaggedReels({ sessionId, onBack: _onBack, onReshoot, on
 
       {/* ── Review-Flagged Entries ───────────────────────────────────── */}
       {reviewFlaggedItems.length > 0 && (
-        <div className="border !border-yellow-600/50 rounded-lg overflow-hidden bg-card" data-testid="section-review-flagged">
-          <div className="bg-yellow-500/10 px-3 py-2 flex items-center gap-2 border-b !border-yellow-600/50">
+        <div className="min-w-0 max-w-full border !border-yellow-600/50 rounded-lg overflow-hidden bg-card" data-testid="section-review-flagged">
+          <div className="bg-yellow-500/10 px-3 py-2 flex flex-wrap items-center gap-2 min-w-0 border-b !border-yellow-600/50" data-testid="header-review-flagged">
             <Flag className="h-4 w-4 text-yellow-600 shrink-0" />
-            <span className="font-semibold text-sm">Flagged During Review</span>
-            <Badge variant="secondary" className="text-[10px]" data-testid="badge-review-flagged-count">
+            <span className="font-semibold text-sm min-w-0 break-words [overflow-wrap:anywhere]">Flagged During Review</span>
+            <Badge variant="secondary" className="text-[10px] shrink-0" data-testid="badge-review-flagged-count">
               {reviewFlaggedItems.length}
             </Badge>
           </div>
@@ -1849,44 +1849,62 @@ export default function FlaggedReels({ sessionId, onBack: _onBack, onReshoot, on
                 : undefined;
               const isEditing = editingReviewEntryId === entry!.id;
               return (
-              <div key={response.id} className="px-3 py-2.5" data-testid={`review-flagged-entry-${response.entryId}`}>
-                <div className="flex items-center gap-3 flex-wrap">
-                  <div className="flex-1 min-w-0">
-                    <div className="flex items-center gap-2 flex-wrap">
+              <div key={response.id} className="px-3 py-2.5 min-w-0" data-testid={`review-flagged-entry-${response.entryId}`}>
+                <div className="flex flex-col sm:flex-row sm:items-center gap-2.5 sm:gap-3 min-w-0">
+                  <div className="w-full sm:w-auto sm:flex-1 min-w-0" data-testid={`review-flagged-content-${response.entryId}`}>
+                    <div className="flex items-center gap-2 flex-wrap min-w-0">
                       {matchingPin?.label && (
                         onViewInPhoto && entry!.photoId ? (
                           <button
-                            className="font-mono text-sm font-bold text-blue-500 hover:text-blue-400 underline underline-offset-2 cursor-pointer bg-transparent border-none p-0"
+                            className="font-mono text-sm font-bold text-blue-500 hover:text-blue-400 underline underline-offset-2 cursor-pointer bg-transparent border-none p-0 max-w-full text-left break-words [overflow-wrap:anywhere]"
                             onClick={() => onViewInPhoto(entry!.photoId!, matchingPin.id)}
                             data-testid={`link-pin-review-flagged-${response.entryId}`}
                           >
                             P{matchingPin.label}
                           </button>
                         ) : (
-                          <span className="font-mono text-sm font-bold text-blue-500">P{matchingPin.label}</span>
+                          <span className="font-mono text-sm font-bold text-blue-500 max-w-full break-words [overflow-wrap:anywhere]">P{matchingPin.label}</span>
                         )
                       )}
-                      <span className="font-mono text-sm font-semibold">
+                      <span className="font-mono text-sm font-semibold min-w-0 max-w-full break-words [overflow-wrap:anywhere]" data-testid={`text-review-flagged-location-${response.entryId}`}>
                         {[entry!.aisle && `Aisle ${entry!.aisle}`, entry!.section && `Section ${entry!.section}`].filter(Boolean).join(" · ") || "No location"}
                       </span>
                       {entry!.reelTag && (
-                        <Badge variant="outline" className="text-[10px] font-mono">{entry!.reelTag}</Badge>
+                        <Badge
+                          variant="outline"
+                          className="text-[10px] font-mono whitespace-normal break-words [overflow-wrap:anywhere] max-w-full text-left"
+                          data-testid={`badge-review-flagged-reel-tag-${response.entryId}`}
+                        >
+                          {entry!.reelTag}
+                        </Badge>
                       )}
                       {entry!.manufacturer && (
-                        <Badge variant="outline" className="text-[10px]">{entry!.manufacturer}</Badge>
+                        <Badge
+                          variant="outline"
+                          className="text-[10px] whitespace-normal break-words [overflow-wrap:anywhere] max-w-full text-left"
+                          data-testid={`badge-review-flagged-manufacturer-${response.entryId}`}
+                        >
+                          {entry!.manufacturer}
+                        </Badge>
                       )}
                     </div>
                     {response.flagReason && (
-                      <p className="text-xs text-yellow-700 dark:text-yellow-400 mt-0.5">
-                        <AlertTriangle className="h-3 w-3 inline mr-1" />
+                      <p
+                        className="text-xs text-yellow-700 dark:text-yellow-400 mt-0.5 break-words [overflow-wrap:anywhere]"
+                        data-testid={`text-review-flagged-reason-${response.entryId}`}
+                      >
+                        <AlertTriangle className="h-3 w-3 inline mr-1 shrink-0 align-text-bottom" />
                         {response.flagReason}
                       </p>
                     )}
-                    <p className="text-[10px] text-muted-foreground mt-0.5">
+                    <p
+                      className="text-[10px] text-muted-foreground mt-0.5 break-words [overflow-wrap:anywhere]"
+                      data-testid={`text-review-flagged-attribution-${response.entryId}`}
+                    >
                       Flagged by {response.username || "unknown"} during review
                     </p>
                   </div>
-                  <div className="flex gap-2 shrink-0">
+                  <div className="flex flex-wrap items-center gap-2 w-full sm:w-auto sm:shrink-0" data-testid={`review-flagged-actions-${response.entryId}`}>
                     {reviewPhoto && (
                       <Button
                         variant="outline"
@@ -1943,10 +1961,10 @@ export default function FlaggedReels({ sessionId, onBack: _onBack, onReshoot, on
                   </div>
                 </div>
                 {isEditing && (
-                  <div className="border-t border-yellow-600/30 pt-3 mt-2">
-                    <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 mb-3">
-                      <div className="relative">
-                        <label className="text-[11px] font-medium text-muted-foreground mb-1 block">Catalog / Wire Details</label>
+                  <div className="border-t border-yellow-600/30 pt-3 mt-2 min-w-0" data-testid={`form-review-edit-${entry!.id}`}>
+                    <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-4 gap-3 mb-3 min-w-0">
+                      <div className="relative min-w-0">
+                        <label className="text-[11px] font-medium text-muted-foreground mb-1 block break-words">Catalog / Wire Details</label>
                         <Input
                           value={reviewEditState.wireDetails}
                           onChange={(e) => {
@@ -1990,84 +2008,88 @@ export default function FlaggedReels({ sessionId, onBack: _onBack, onReshoot, on
                               setActiveReviewSuggestionIndex(-1);
                             }
                           }}
-                          className="uppercase"
+                          className="uppercase w-full min-w-0"
                           autoComplete="off"
                           data-testid={`input-review-wire-details-${entry!.id}`}
                         />
                         {showReviewCatalogSuggestions && reviewCatalogSuggestions.length > 0 && (
-                          <div className="absolute z-50 w-full mt-1 bg-popover border border-border rounded-md shadow-lg max-h-48 overflow-y-auto" data-testid="review-catalog-suggestions">
+                          <div className="absolute left-0 right-0 z-50 w-full max-w-full mt-1 bg-popover border border-border rounded-md shadow-lg max-h-48 overflow-y-auto overflow-x-hidden" data-testid="review-catalog-suggestions">
                             {reviewCatalogSuggestions.map((s, idx) => (
                               <button
                                 key={s.catalog}
                                 type="button"
-                                className={`w-full text-left px-3 py-2 text-sm border-b border-border/30 last:border-0 ${idx === activeReviewSuggestionIndex ? "bg-accent text-accent-foreground" : "hover:bg-accent hover:text-accent-foreground"}`}
+                                className={`w-full text-left px-3 py-2 text-sm whitespace-normal break-words [overflow-wrap:anywhere] border-b border-border/30 last:border-0 ${idx === activeReviewSuggestionIndex ? "bg-accent text-accent-foreground" : "hover:bg-accent hover:text-accent-foreground"}`}
                                 onMouseDown={(e) => { e.preventDefault(); applyReviewCatalogMatch(s); }}
                                 onMouseEnter={() => setActiveReviewSuggestionIndex(idx)}
                                 data-testid={`review-suggestion-${s.catalog}`}
                               >
-                                <span className="font-mono font-semibold">{s.catalog}</span>
-                                <span className="text-muted-foreground ml-2 text-xs">{s.description}</span>
-                                {s.footage && <span className="text-orange-500 ml-1 text-xs">({toDisplayUnit(s.footage, currentUnit)}{uLabel})</span>}
+                                <span className="font-mono font-semibold break-words [overflow-wrap:anywhere]">{s.catalog}</span>
+                                <span className="text-muted-foreground ml-2 text-xs break-words [overflow-wrap:anywhere]">{s.description}</span>
+                                {s.footage && <span className="text-orange-500 ml-1 text-xs whitespace-normal">({toDisplayUnit(s.footage, currentUnit)}{uLabel})</span>}
                               </button>
                             ))}
                           </div>
                         )}
                       </div>
-                      <div>
-                        <label className="text-[11px] font-medium text-muted-foreground mb-1 block">Vendor Code</label>
+                      <div className="min-w-0">
+                        <label className="text-[11px] font-medium text-muted-foreground mb-1 block break-words">Vendor Code</label>
                         <Input
                           value={reviewEditState.vendorCode}
                           onChange={(e) => setReviewEditState(s => ({ ...s, vendorCode: e.target.value.toUpperCase().slice(0, 3) }))}
-                          className="uppercase"
+                          className="uppercase w-full min-w-0"
                           maxLength={3}
                           list="vendor-code-suggestions"
                           data-testid={`input-review-vendor-code-${entry!.id}`}
                         />
                       </div>
-                      <div>
-                        <label className="text-[11px] font-medium text-muted-foreground mb-1 block">Footage ({uLabel})</label>
+                      <div className="min-w-0">
+                        <label className="text-[11px] font-medium text-muted-foreground mb-1 block break-words">Footage ({uLabel})</label>
                         <Input
                           type="number"
                           value={reviewEditState.footage}
                           onChange={(e) => setReviewEditState(s => ({ ...s, footage: e.target.value }))}
+                          className="w-full min-w-0"
                           data-testid={`input-review-footage-${entry!.id}`}
                         />
                       </div>
-                      <div>
-                        <label className="text-[11px] font-medium text-muted-foreground mb-1 block">Number of Reels:</label>
+                      <div className="min-w-0">
+                        <label className="text-[11px] font-medium text-muted-foreground mb-1 block break-words">Number of Reels:</label>
                         <Input
                           type="number"
                           value={reviewEditState.reelCount}
                           onChange={(e) => setReviewEditState(s => ({ ...s, reelCount: e.target.value }))}
                           min={1}
                           inputMode="numeric"
+                          className="w-full min-w-0"
                           data-testid={`input-review-reel-count-${entry!.id}`}
                         />
                       </div>
                     </div>
-                    <div className="mb-3">
-                      <label className="text-[11px] font-medium text-muted-foreground mb-1 block">Notes</label>
+                    <div className="mb-3 min-w-0">
+                      <label className="text-[11px] font-medium text-muted-foreground mb-1 block break-words">Notes</label>
                       <Textarea
                         value={reviewEditState.notes}
                         onChange={(e) => setReviewEditState(s => ({ ...s, notes: e.target.value }))}
                         rows={2}
+                        className="w-full min-w-0"
                         data-testid={`input-review-notes-${entry!.id}`}
                       />
                     </div>
-                    <div className="mb-3">
-                      <label className="text-[11px] font-medium text-muted-foreground mb-1 block">Flag Reason:</label>
+                    <div className="mb-3 min-w-0">
+                      <label className="text-[11px] font-medium text-muted-foreground mb-1 block break-words">Flag Reason:</label>
                       <Input
                         value={reviewEditState.flagReason}
                         onChange={(e) => setReviewEditState(s => ({ ...s, flagReason: e.target.value }))}
+                        className="w-full min-w-0"
                         data-testid={`input-review-flag-reason-${entry!.id}`}
                         disabled
                       />
                     </div>
-                    <div className="flex justify-end gap-2">
+                    <div className="flex flex-wrap justify-end gap-2" data-testid={`review-edit-footer-${entry!.id}`}>
                       <Button
                         variant="outline"
                         size="sm"
-                        className="!border-black dark:!border-white"
+                        className="!border-black dark:!border-white max-w-full"
                         onClick={() => saveReviewEntryMutation.mutate({
                           entryId: entry!.id,
                           data: reviewEditState,
@@ -2081,6 +2103,7 @@ export default function FlaggedReels({ sessionId, onBack: _onBack, onReshoot, on
                       {reviewEditState.wireDetails.trim() && reviewEditState.vendorCode.trim() && reviewEditState.footage.trim() && reviewEditState.reelCount.trim() && (
                         <Button
                           size="sm"
+                          className="max-w-full"
                           onClick={() => saveReviewEntryMutation.mutate({
                             entryId: entry!.id,
                             data: reviewEditState,

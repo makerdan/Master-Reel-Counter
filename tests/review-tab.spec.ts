@@ -9,6 +9,7 @@ import {
   expect,
   createSessionViaApi,
   createEntryViaApi,
+  uploadTestPhoto,
 } from "./fixtures";
 import {
   createReviewEvidence, enterReview, expectLinkedSet, expectOverviewCrop, openReview,
@@ -595,5 +596,155 @@ test.describe("Review linked evidence @review", () => {
     await expect(page.getByText("No photo available", { exact: true })).toBeVisible();
     await expect(page.getByTestId("review-linked-photos")).toHaveCount(0);
     await expect(page.getByTestId("button-approve")).toBeEnabled();
+  });
+
+  test("narrow-mobile Flagged During Review layout and inline edit form fit @review", async ({
+    page,
+    request,
+    cleanupIds,
+  }) => {
+    const viewportWidth = 320;
+    const session = await createSessionViaApi(request, `Flagged Mobile Fit ${Date.now()}`);
+    cleanupIds.push(session.id);
+
+    const photo = await uploadTestPhoto(request, session.id);
+    const entry = await createEntryViaApi(request, session.id, {
+      photoId: photo.id,
+      aisle: "NORTHWEST-WAREHOUSE-CORRIDOR-09",
+      section: "MEZZANINE-RACK-BAY-14B",
+      reelTag: "XHHW250OR1000-ULTRA-LONG-UNBROKEN-REEL-TAG-IDENTIFIER-987654321",
+      manufacturer: "SUPER-LONG-MANUFACTURER-VENDOR-NAME-UNBROKEN-CORP",
+      footage: 500,
+      reelCount: 2,
+      notes: "Long narrow-mobile inspection note",
+    });
+
+    const pinRes = await request.post(`/api/photos/${photo.id}/pins`, {
+      data: {
+        xPercent: 40,
+        yPercent: 45,
+        label: "PIN-LONG-UNBROKEN-LABEL-42",
+        entryId: entry.id,
+      },
+    });
+    expect(pinRes.ok(), await pinRes.text()).toBe(true);
+
+    const flagRes = await request.post(`/api/sessions/${session.id}/review-responses`, {
+      data: {
+        entryId: entry.id,
+        verdict: "flagged",
+        flagReason: "UNBROKEN_FLAG_REASON_VERIFY_WIRE_GAUGE_AND_REEL_TAG_WITHOUT_SPACES_0123456789ABCDEF",
+      },
+    });
+    expect(flagRes.ok(), await flagRes.text()).toBe(true);
+
+    await page.setViewportSize({ width: viewportWidth, height: 844 });
+    await openReview(page, session.id);
+
+    const flaggedTab = page.getByTestId("tab-flagged-mode");
+    await flaggedTab.click();
+    await expect(flaggedTab).toHaveAttribute("aria-selected", "true");
+
+    const section = page.getByTestId("section-review-flagged");
+    await expect(section).toBeVisible();
+    const sectionBox = (await section.boundingBox())!;
+    expect(sectionBox.x).toBeGreaterThanOrEqual(-1);
+    expect(sectionBox.x + sectionBox.width).toBeLessThanOrEqual(viewportWidth + 1);
+    const maxRight = Math.min(viewportWidth, sectionBox.x + sectionBox.width);
+
+    const expectFits = async (locator: ReturnType<typeof page.getByTestId>, label: string) => {
+      await expect(locator, `${label} should be visible`).toBeVisible();
+      const metrics = await locator.evaluate((el) => {
+        const rect = el.getBoundingClientRect();
+        const isNativeInput = el.tagName === "INPUT";
+        const container = isNativeInput ? el.parentElement : el;
+        return {
+          isNativeInput,
+          clientWidth: container ? container.clientWidth : el.clientWidth,
+          scrollWidth: container ? container.scrollWidth : el.scrollWidth,
+          left: rect.left,
+          right: rect.right,
+          width: rect.width,
+          height: rect.height,
+        };
+      });
+      expect(metrics.scrollWidth, `${label} horizontal overflow`).toBeLessThanOrEqual(metrics.clientWidth + 1);
+      expect(metrics.left, `${label} left edge`).toBeGreaterThanOrEqual(-1);
+      expect(metrics.right, `${label} right edge`).toBeLessThanOrEqual(maxRight + 1);
+      return metrics;
+    };
+
+    await expectFits(section, "section-review-flagged");
+    await expectFits(page.getByTestId("header-review-flagged"), "header-review-flagged");
+    await expectFits(page.getByTestId("badge-review-flagged-count"), "badge-review-flagged-count");
+    await expectFits(page.getByTestId(`review-flagged-entry-${entry.id}`), "review-flagged-entry");
+    await expectFits(page.getByTestId(`review-flagged-content-${entry.id}`), "review-flagged-content");
+    await expectFits(page.getByTestId(`link-pin-review-flagged-${entry.id}`), "pin link");
+    await expectFits(page.getByTestId(`text-review-flagged-location-${entry.id}`), "location text");
+    await expectFits(page.getByTestId(`badge-review-flagged-reel-tag-${entry.id}`), "reelTag badge");
+    await expectFits(page.getByTestId(`badge-review-flagged-manufacturer-${entry.id}`), "manufacturer badge");
+    await expectFits(page.getByTestId(`text-review-flagged-reason-${entry.id}`), "flag reason");
+    await expectFits(page.getByTestId(`text-review-flagged-attribution-${entry.id}`), "attribution");
+    await expectFits(page.getByTestId(`review-flagged-actions-${entry.id}`), "action group");
+
+    for (const testId of [
+      `button-preview-review-flagged-${entry.id}`,
+      `button-view-review-flagged-${entry.id}`,
+      `button-edit-review-flagged-${entry.id}`,
+      `button-unflag-review-${entry.id}`,
+    ]) {
+      await expectFits(page.getByTestId(testId), testId);
+    }
+
+    // Entry content must span the card width above the action buttons without overlap.
+    const contentBox = (await page.getByTestId(`review-flagged-content-${entry.id}`).boundingBox())!;
+    const actionsBox = (await page.getByTestId(`review-flagged-actions-${entry.id}`).boundingBox())!;
+    expect(contentBox.width, "content uses full card width on narrow mobile").toBeGreaterThanOrEqual(sectionBox.width - 36);
+    expect(actionsBox.y, "action buttons stack below entry text").toBeGreaterThanOrEqual(contentBox.y + contentBox.height - 1);
+
+    // Expand inline Edit Reel Data form and verify single-column fit, autocomplete wrapping, and footer buttons.
+    await page.getByTestId(`button-edit-review-flagged-${entry.id}`).click();
+    const editForm = page.getByTestId(`form-review-edit-${entry.id}`);
+    await expectFits(editForm, "inline edit form");
+
+    const wireInput = page.getByTestId(`input-review-wire-details-${entry.id}`);
+    const vendorInput = page.getByTestId(`input-review-vendor-code-${entry.id}`);
+    const footageInput = page.getByTestId(`input-review-footage-${entry.id}`);
+    const reelCountInput = page.getByTestId(`input-review-reel-count-${entry.id}`);
+    const notesInput = page.getByTestId(`input-review-notes-${entry.id}`);
+    const flagReasonInput = page.getByTestId(`input-review-flag-reason-${entry.id}`);
+
+    const gridInputs = [wireInput, vendorInput, footageInput, reelCountInput];
+    const gridBoxes = [];
+    for (const [idx, input] of gridInputs.entries()) {
+      await expectFits(input, `grid input ${idx}`);
+      gridBoxes.push((await input.boundingBox())!);
+    }
+    for (let idx = 1; idx < gridBoxes.length; idx++) {
+      expect(gridBoxes[idx].y, `grid input ${idx} stacks in single column`).toBeGreaterThanOrEqual(
+        gridBoxes[idx - 1].y + gridBoxes[idx - 1].height - 1,
+      );
+    }
+
+    await expectFits(notesInput, "notes textarea");
+    await expectFits(flagReasonInput, "flag reason input");
+    await expectFits(page.getByTestId(`review-edit-footer-${entry.id}`), "edit form footer");
+    await expectFits(page.getByTestId(`button-save-review-edit-${entry.id}`), "Save Details button");
+    await expectFits(page.getByTestId(`button-save-resolve-review-${entry.id}`), "Save & Resolve button");
+
+    // Trigger catalog autocomplete suggestions and verify they fit inside the card and viewport.
+    await wireInput.fill("XHHW");
+    const suggestions = page.getByTestId("review-catalog-suggestions");
+    await expectFits(suggestions, "catalog autocomplete dropdown");
+    const firstSuggestion = suggestions.locator("button").first();
+    await expectFits(firstSuggestion, "first catalog autocomplete suggestion");
+
+    // Confirm desktop (sm+) preserves side-by-side horizontal row layout.
+    await page.setViewportSize({ width: 1024, height: 844 });
+    const desktopContentBox = (await page.getByTestId(`review-flagged-content-${entry.id}`).boundingBox())!;
+    const desktopActionsBox = (await page.getByTestId(`review-flagged-actions-${entry.id}`).boundingBox())!;
+    expect(desktopActionsBox.x, "desktop actions sit beside entry content").toBeGreaterThanOrEqual(
+      desktopContentBox.x + desktopContentBox.width - 1,
+    );
   });
 });
