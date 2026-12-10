@@ -82,12 +82,25 @@ function isDescriptionHeader(normalized: string): boolean {
   );
 }
 
+function matchesHeaderKeyword(header: string, keyword: string): boolean {
+  const escaped = keyword.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  return new RegExp(`(^|[^a-z0-9])${escaped}(?=$|[^a-z0-9])`).test(header);
+}
+
+function isFootageQuantityHeader(normalized: string): boolean {
+  return /\b(?:stock|footage|feet|foot|length|meters?|metres?|ft)\b/.test(normalized);
+}
+
 function detectColumn(
   headers: string[],
   keywords: string[],
-  options: { excludeIndices?: Set<number>; ignoreDescription?: boolean } = {},
+  options: {
+    excludeIndices?: Set<number>;
+    ignoreDescription?: boolean;
+    excludeHeader?: (normalized: string) => boolean;
+  } = {},
 ): number {
-  const { excludeIndices, ignoreDescription = true } = options;
+  const { excludeIndices, ignoreDescription = true, excludeHeader } = options;
   const normalized = headers.map(normalizeHeader);
 
   const isEligible = (idx: number): boolean => {
@@ -95,6 +108,7 @@ function detectColumn(
     const h = normalized[idx];
     if (!h) return false;
     if (ignoreDescription && isDescriptionHeader(h)) return false;
+    if (excludeHeader?.(h)) return false;
     return true;
   };
 
@@ -104,13 +118,78 @@ function detectColumn(
     if (idx !== -1) return idx;
   }
 
-  // Pass 2: substring match in keyword priority order
+  // Pass 2: match whole terms so short keywords cannot claim unrelated headers.
   for (const kw of keywords) {
-    const idx = normalized.findIndex((h, i) => isEligible(i) && h.includes(kw));
+    const idx = normalized.findIndex((h, i) => isEligible(i) && matchesHeaderKeyword(h, kw));
     if (idx !== -1) return idx;
   }
 
   return -1;
+}
+
+const INVENTORY_HEADER_KEYWORDS = {
+  catalog: ["catalog", "catalog #", "catalog no", "catalog number", "wire type", "category", "part number", "part #", "sku", "item", "wire"],
+  vendor: ["vendor code", "vendor_code", "vendorcode", "vendor", "manufacturer", "mfr"],
+  reelCount: ["reel count", "reel_count", "reelcount", "reels", "reel qty", "quantity", "qty", "count", "reel"],
+  footage: ["total footage", "footage", "stock", "feet", "foot", "length (ft)", "length", "meters", "metres", "ft"],
+} as const;
+
+function detectInventoryColumns(headers: string[]) {
+  const claimed = new Set<number>();
+  const catalogIdx = detectColumn(headers, [...INVENTORY_HEADER_KEYWORDS.catalog], {
+    excludeIndices: claimed,
+  });
+  if (catalogIdx >= 0) claimed.add(catalogIdx);
+
+  const vendorIdx = detectColumn(headers, [...INVENTORY_HEADER_KEYWORDS.vendor], {
+    excludeIndices: claimed,
+  });
+  if (vendorIdx >= 0) claimed.add(vendorIdx);
+
+  const reelIdx = detectColumn(headers, [...INVENTORY_HEADER_KEYWORDS.reelCount], {
+    excludeIndices: claimed,
+    excludeHeader: isFootageQuantityHeader,
+  });
+  if (reelIdx >= 0) claimed.add(reelIdx);
+
+  const footageIdx = detectColumn(headers, [...INVENTORY_HEADER_KEYWORDS.footage], {
+    excludeIndices: claimed,
+  });
+
+  return { catalogIdx, vendorIdx, reelIdx, footageIdx };
+}
+
+const HEADER_SCAN_NON_EMPTY_ROWS = 30;
+
+function findInventoryHeaderRow(rows: unknown[][]): number {
+  const nonEmptyRows: number[] = [];
+  for (let index = 0; index < rows.length; index++) {
+    const row = rows[index];
+    if (!Array.isArray(row) || !row.some((cell) => cell != null && String(cell).replace(/^\uFEFF/, "").trim() !== "")) {
+      continue;
+    }
+    nonEmptyRows.push(index);
+    if (nonEmptyRows.length >= HEADER_SCAN_NON_EMPTY_ROWS) break;
+  }
+  if (nonEmptyRows.length === 0) return -1;
+
+  const firstNonEmptyRowIdx = nonEmptyRows[0];
+  let bestRowIdx = firstNonEmptyRowIdx;
+  let bestScore = -1;
+
+  for (const rowIdx of nonEmptyRows) {
+    const headers = rows[rowIdx].map((cell) => String(cell ?? "").replace(/^\uFEFF/, ""));
+    const detected = detectInventoryColumns(headers);
+    const score = [detected.catalogIdx, detected.vendorIdx, detected.reelIdx, detected.footageIdx]
+      .filter((index) => index >= 0).length;
+    if (score > bestScore) {
+      bestScore = score;
+      bestRowIdx = rowIdx;
+    }
+  }
+
+  // A row with no recognizable inventory headers is not a better candidate.
+  return bestScore > 0 ? bestRowIdx : firstNonEmptyRowIdx;
 }
 
 export function parseNumericCell(raw: unknown): number | null {
@@ -169,44 +248,13 @@ export function parseNumericCell(raw: unknown): number | null {
 }
 
 export function parseInventorySheet(rows: unknown[][]): ParsedInventorySheet {
-  const headerRowIdx = rows.findIndex(
-    (row) => Array.isArray(row) && row.some((c) => c != null && String(c).replace(/^\uFEFF/, "").trim() !== ""),
-  );
+  const headerRowIdx = findInventoryHeaderRow(rows);
   if (headerRowIdx === -1) {
     return { rows: [], hasReelCountColumn: false, hasFootageColumn: false };
   }
 
   const headerRow = rows[headerRowIdx].map((c) => String(c ?? "").replace(/^\uFEFF/, ""));
-  const claimed = new Set<number>();
-
-  // Prioritize Catalog over generic labels and explicitly ignore Description columns
-  const catIdx = detectColumn(
-    headerRow,
-    ["catalog", "catalog #", "catalog no", "catalog number", "wire type", "category", "part number", "part #", "sku", "item", "wire"],
-    { excludeIndices: claimed, ignoreDescription: true },
-  );
-  if (catIdx >= 0) claimed.add(catIdx);
-
-  const vendorIdx = detectColumn(
-    headerRow,
-    ["vendor code", "vendor_code", "vendorcode", "vendor", "manufacturer", "mfr"],
-    { excludeIndices: claimed, ignoreDescription: true },
-  );
-  if (vendorIdx >= 0) claimed.add(vendorIdx);
-
-  const reelIdx = detectColumn(
-    headerRow,
-    ["reel count", "reel_count", "reelcount", "reels", "reel qty", "quantity", "qty", "count", "reel"],
-    { excludeIndices: claimed, ignoreDescription: true },
-  );
-  if (reelIdx >= 0) claimed.add(reelIdx);
-
-  const footageIdx = detectColumn(
-    headerRow,
-    ["total footage", "footage", "stock", "feet", "length (ft)", "length", "meters"],
-    { excludeIndices: claimed, ignoreDescription: true },
-  );
-  if (footageIdx >= 0) claimed.add(footageIdx);
+  const { catalogIdx: catIdx, vendorIdx, reelIdx, footageIdx } = detectInventoryColumns(headerRow);
 
   const hasReelCountColumn = reelIdx >= 0;
   const hasFootageColumn = footageIdx >= 0;

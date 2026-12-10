@@ -242,6 +242,52 @@ describe("inventoryComparison column detection & comparison", () => {
     assert.equal(compared[0].invFootage, -500);
   });
 
+  it("finds inventory headers below title and metadata rows", () => {
+    const sheet = parseInventorySheet([
+      ["Wire inventory report"],
+      ["Warehouse", "North", "Exported", "Today"],
+      ["Catalog", "Vendor", "Reel Count", "Stock"],
+      ["THHN-12", "SW", "3", "1,500"],
+    ]);
+
+    assert.equal(sheet.hasReelCountColumn, true);
+    assert.equal(sheet.hasFootageColumn, true);
+    assert.deepEqual(sheet.rows, [
+      { catalog: "THHN-12", vendorCode: "SW", reelCount: 3, footage: 1500 },
+    ]);
+  });
+
+  it("does not treat Stock Qty, Reel Length, or Quantity (ft) as reel counts", () => {
+    for (const [footageHeader, value] of [
+      ["Stock Qty", "1,500"],
+      ["Reel Length", "2,000 ft"],
+      ["Quantity (ft)", "750"],
+    ]) {
+      const sheet = parseInventorySheet([
+        ["Catalog", "Vendor", footageHeader],
+        ["THHN-12", "SW", value],
+      ]);
+
+      assert.equal(sheet.hasReelCountColumn, false, footageHeader);
+      assert.equal(sheet.hasFootageColumn, true, footageHeader);
+      assert.equal(sheet.rows[0].reelCount, null, footageHeader);
+      assert.equal(sheet.rows[0].footage, parseNumericCell(value), footageHeader);
+    }
+  });
+
+  it("does not treat Account, Discount, or Country as reel-count columns", () => {
+    const sheet = parseInventorySheet([
+      ["Catalog", "Vendor", "Account", "Discount", "Country", "Stock"],
+      ["THHN-12", "SW", "12", "5", "1", "1,500"],
+    ]);
+
+    assert.equal(sheet.hasReelCountColumn, false);
+    assert.equal(sheet.hasFootageColumn, true);
+    assert.deepEqual(sheet.rows, [
+      { catalog: "THHN-12", vendorCode: "SW", reelCount: null, footage: 1500 },
+    ]);
+  });
+
   it("parses formatted numeric cells safely", () => {
     assert.equal(parseNumericCell("1,500"), 1500);
     assert.equal(parseNumericCell("2,345.5 ft"), 2345.5);
