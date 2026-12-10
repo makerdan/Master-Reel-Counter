@@ -3,6 +3,7 @@ import { test } from "node:test";
 import express from "express";
 import http from "node:http";
 import { limitHelpChatMessages } from "@shared/help-chat";
+import { DEFAULT_AI_MODEL_SELECTIONS } from "../providers/approved-models.js";
 import { createHelpChatHandler } from "../routes.js";
 import type { PoeProvider, PoeTextMessage } from "../providers/poe.js";
 
@@ -44,7 +45,12 @@ async function withHelpRoute<T>(
       };
       next();
     },
-    createHelpChatHandler(provider, "stub help prompt"),
+    createHelpChatHandler(
+      provider,
+      "stub help prompt",
+      undefined,
+      async () => DEFAULT_AI_MODEL_SELECTIONS.helpChatModelId,
+    ),
   );
 
   const server = http.createServer(app);

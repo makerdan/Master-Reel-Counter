@@ -16,12 +16,14 @@ import {
   registerImageRoutes,
 } from "../replit_integrations/image/routes.js";
 import type { IChatStorage } from "../replit_integrations/chat/storage.js";
-import { REPLIT_AI_MODELS } from "../providers/approved-models.js";
+import { DEFAULT_AI_MODEL_SELECTIONS, REPLIT_AI_MODELS } from "../providers/approved-models.js";
 import { createHelpChatHandler } from "../routes.js";
 import { PoeProviderError, type PoeProvider } from "../providers/poe.js";
 import { createReplitTextProvider, type ReplitTextProvider } from "../providers/replit-text.js";
 import { streamHelpChat } from "../providers/help-chat.js";
 import type { AiUsageEvent } from "../providers/ai-usage.js";
+
+const configuredHelpChatModel = async () => DEFAULT_AI_MODEL_SELECTIONS.helpChatModelId;
 
 const authenticatedUser: RequestHandler = (req, _res, next) => {
   (req as typeof req & { user: { claims: { sub: string } } }).user = {
@@ -212,7 +214,11 @@ describe("AI provider API safety", () => {
         };
       },
     };
-    app.post("/api/help-chat", authenticatedUser, createHelpChatHandler(provider, "approved help context", fallback));
+    app.post(
+      "/api/help-chat",
+      authenticatedUser,
+      createHelpChatHandler(provider, "approved help context", fallback, configuredHelpChatModel),
+    );
 
     await withServer(app, async (baseUrl) => {
       const response = await fetch(`${baseUrl}/api/help-chat`, {
@@ -247,15 +253,19 @@ describe("AI provider API safety", () => {
       new Error("ambiguous transmission detail"),
     ];
     let currentFailure: unknown = failures[0];
+    let primaryCalls = 0;
     let fallbackCalls = 0;
     const provider: PoeProvider = {
-      streamText: async () => ({
-        model: "Gemini-3.1-Pro",
-        retries: 0,
-        usage: Promise.resolve({ promptTokens: 0, completionTokens: 0 }),
-        stream: (async function* () { throw currentFailure; })(),
-        abort: () => {},
-      }),
+      streamText: async () => {
+        primaryCalls++;
+        return {
+          model: "Gemini-3.1-Pro",
+          retries: 0,
+          usage: Promise.resolve({ promptTokens: 0, completionTokens: 0 }),
+          stream: (async function* () { throw currentFailure; })(),
+          abort: () => {},
+        };
+      },
       completeVision: async () => ({ model: "Claude-Sonnet-4.5", retries: 0, labels: [] }),
     };
     const fallback: ReplitTextProvider = {
@@ -264,10 +274,14 @@ describe("AI provider API safety", () => {
         return { model: REPLIT_AI_MODELS.helpChat, abort: () => {}, stream: (async function* () { yield "should not run"; })() };
       },
     };
-    app.post("/api/help-chat", authenticatedUser, createHelpChatHandler(provider, "test", fallback));
+    app.post(
+      "/api/help-chat",
+      authenticatedUser,
+      createHelpChatHandler(provider, "test", fallback, configuredHelpChatModel),
+    );
 
     await withServer(app, async (baseUrl) => {
-      for (const failure of failures) {
+      for (const [index, failure] of failures.entries()) {
         currentFailure = failure;
         const response = await fetch(`${baseUrl}/api/help-chat`, {
           method: "POST",
@@ -279,8 +293,10 @@ describe("AI provider API safety", () => {
         assert.match(body, /Failed to get response/);
         assert.doesNotMatch(body, /private|ambiguous transmission detail/);
         assert.doesNotMatch(body, /"done":true/);
+        assert.equal(primaryCalls, index + 1);
       }
     });
+    assert.equal(primaryCalls, failures.length);
     assert.equal(fallbackCalls, 0);
   });
 
@@ -307,7 +323,11 @@ describe("AI provider API safety", () => {
         return { model: REPLIT_AI_MODELS.helpChat, abort: () => {}, stream: (async function* () { yield "mixed answer"; })() };
       },
     };
-    app.post("/api/help-chat", authenticatedUser, createHelpChatHandler(provider, "test", fallback));
+    app.post(
+      "/api/help-chat",
+      authenticatedUser,
+      createHelpChatHandler(provider, "test", fallback, configuredHelpChatModel),
+    );
 
     await withServer(app, async (baseUrl) => {
       const response = await fetch(`${baseUrl}/api/help-chat`, {
@@ -380,7 +400,7 @@ describe("AI provider API safety", () => {
         drainListenersAtFinish = res.listenerCount("drain");
       });
       next();
-    }, createHelpChatHandler(provider, "test"));
+    }, createHelpChatHandler(provider, "test", undefined, configuredHelpChatModel));
 
     await withServer(app, async (baseUrl) => {
       const response = await fetch(`${baseUrl}/api/help-chat`, {
@@ -426,7 +446,11 @@ describe("AI provider API safety", () => {
         };
       },
     };
-    app.post("/api/help-chat", authenticatedUser, createHelpChatHandler(provider, "test", fallback));
+    app.post(
+      "/api/help-chat",
+      authenticatedUser,
+      createHelpChatHandler(provider, "test", fallback, configuredHelpChatModel),
+    );
 
     await withServer(app, async (baseUrl) => {
       const response = await fetch(`${baseUrl}/api/help-chat`, {
