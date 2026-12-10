@@ -6,6 +6,7 @@ export const NON_COLOR_CODED_WIRE_TYPES = new Set([
   "URD",
   "TC",
   "RX",
+  "UF",
   "BARE",
   "MHF",
   "TRIPLEX",

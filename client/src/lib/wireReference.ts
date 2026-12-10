@@ -2,7 +2,7 @@ import { normalizeWireCode, wireCatalogIdentity } from "@shared/wire-catalog-ide
 
 export const WIRE_TYPES = [
   "THHN", "XHHW", "URD", "SER", "TC", "RX", "UF", "BARE",
-  "ALF", "LT", "LTNM", "MHF", "SEOOW", "SJEW", "SJEOO", "TRIPLEX",
+  "ALF", "LT", "LTNM", "MHF", "SOOW", "SEOOW", "SJOOW", "SJEOOW", "SJEW", "SJEOO", "SJ", "TRIPLEX",
 ] as const;
 
 export const WIRE_GAUGES = [
@@ -33,6 +33,8 @@ export interface CatalogEntry {
   vendor: string;
   catalog: string;
   description: string;
+  reelLength?: number;
+  wireSize?: string;
 }
 
 export interface ParsedCatalogEntry extends CatalogEntry {
@@ -57,16 +59,64 @@ export const CATALOG_ALIASES: CatalogAlias[] = [
   { alias: "25001XHHWALBN", catalog: "XHHW250BR1000", vendor: "ALU" },
 ];
 
+const PORTABLE_CORD_TYPES = new Set([
+  "SOOW", "SEOOW", "SJOOW", "SJEOOW", "SJEW", "SJEOO", "SJ",
+]);
+
+function parseWireSizeFromCatalogSuffix(catalogAfterType: string, wireType?: string): string | undefined {
+  // Strip trailing color + footage (including digit-zero 0R for orange) before reading gauge digits.
+  const withoutColorAndFootage = catalogAfterType.replace(/(BK|WH|GY|BL|RD|YL|OR|0R|GN|BR|PR|PK)\d+$/, "");
+
+  const wgMatch = withoutColorAndFootage.match(/^(\d{1,2})(\d)WG/);
+  if (wgMatch) {
+    return `${wgMatch[1]}/${wgMatch[2]}`;
+  }
+
+  if (wireType && PORTABLE_CORD_TYPES.has(wireType)) {
+    const cordMatch = withoutColorAndFootage.match(/^(\d{1,2})(\d)$/);
+    if (cordMatch) {
+      return `${cordMatch[1]}/${cordMatch[2]}`;
+    }
+  }
+
+  const strandedMatch = withoutColorAndFootage.match(/^(\d+)ST$/);
+  if (strandedMatch) {
+    const digits = strandedMatch[1];
+    if (/^[1-4]0$/.test(digits) && wireType === "BARE") {
+      return `${digits[0]}/0`;
+    }
+    return digits;
+  }
+
+  const bareDigitsMatch = withoutColorAndFootage.match(/^(\d+)/);
+  if (bareDigitsMatch) {
+    const digits = bareDigitsMatch[1];
+    if (
+      /^[1-4]0$/.test(digits) &&
+      (wireType === "THHN" || wireType === "XHHW" || wireType === "SER" || wireType === "URD" || wireType === "BARE")
+    ) {
+      return `${digits[0]}/0`;
+    }
+    return digits;
+  }
+
+  return undefined;
+}
+
 export function parseCatalogEntry(entry: CatalogEntry): ParsedCatalogEntry {
   const desc = entry.description;
+  const upperCatalog = entry.catalog.toUpperCase();
+  const normalizedCatalog = upperCatalog.replace(/^(S|SE|SJ|SJE)00W/, "$1OOW");
   let wireType: string | undefined;
+  let matchedCatalogPrefixLen = 0;
   let wireSize: string | undefined;
   let color: string | undefined;
   let footage: number | undefined;
 
   for (const wt of [...WIRE_TYPES].sort((a, b) => b.length - a.length)) {
-    if (entry.catalog.toUpperCase().startsWith(wt)) {
+    if (normalizedCatalog.startsWith(wt)) {
       wireType = wt;
+      matchedCatalogPrefixLen = wt.length;
       break;
     }
   }
@@ -79,9 +129,19 @@ export function parseCatalogEntry(entry: CatalogEntry): ParsedCatalogEntry {
     }
   }
 
-  const sizeMatch = desc.match(/#?(\d+\/\d+|\d+)[\s-]/);
-  if (sizeMatch) {
-    wireSize = sizeMatch[1];
+  const catalogAfterType = matchedCatalogPrefixLen > 0
+    ? upperCatalog.slice(matchedCatalogPrefixLen)
+    : upperCatalog;
+
+  if (entry.wireSize) {
+    wireSize = entry.wireSize;
+  } else {
+    const sizeMatch = desc.match(/#?(\d+\/\d+|\d+)[\s-]/);
+    if (sizeMatch) {
+      wireSize = sizeMatch[1];
+    } else if (matchedCatalogPrefixLen > 0) {
+      wireSize = parseWireSizeFromCatalogSuffix(catalogAfterType, wireType);
+    }
   }
 
   const colorNames: Record<string, string> = {
@@ -95,10 +155,20 @@ export function parseCatalogEntry(entry: CatalogEntry): ParsedCatalogEntry {
       break;
     }
   }
+  if (!color && matchedCatalogPrefixLen > 0) {
+    const codeColorMatch = catalogAfterType.match(/(BK|WH|GY|BL|RD|YL|OR|0R|GN|BR|PR|PK)\d+$/);
+    if (codeColorMatch) {
+      color = codeColorMatch[1] === "0R" ? "OR" : codeColorMatch[1];
+    }
+  }
 
-  const footageMatch = desc.match(/(\d+)(?:'|\s*[Ff][Tt]\.?)?\s*$/);
-  if (footageMatch) {
-    footage = parseInt(footageMatch[1]);
+  if (typeof entry.reelLength === "number" && Number.isFinite(entry.reelLength) && entry.reelLength > 0) {
+    footage = entry.reelLength;
+  } else {
+    const footageMatch = desc.match(/(\d+)(?:'|\s*[Ff][Tt]\.?)?\s*$/);
+    if (footageMatch) {
+      footage = parseInt(footageMatch[1]);
+    }
   }
 
   let conductors: string | undefined;
@@ -126,7 +196,7 @@ export function parseCatalogEntry(entry: CatalogEntry): ParsedCatalogEntry {
   return { ...entry, wireType, wireSize, color, footage, conductors };
 }
 
-export const CATALOG: CatalogEntry[] = [
+const BASE_CATALOG: CatalogEntry[] = [
   { vendor: "ALU", catalog: "4TRIPLEX1500", description: "TRIPLEX PERIWINKLE 4 AWG 3C 1500'" },
   { vendor: "ALU", catalog: "4TRIPLEX500", description: "TRIPLEX VOLUTA 4 AWG 3C 500'" },
   { vendor: "ALU", catalog: "6TRIPLEX500", description: "TRIPLEX VOLUTA 6 AWG 3C 500'" },
@@ -1076,6 +1146,216 @@ export const CATALOG: CatalogEntry[] = [
   { vendor: "COP", catalog: "THHN750YL2000", description: "THHN 750 KCMIL STR YELLOW 2000'" },
   { vendor: "COP", catalog: "THHN750YL2500", description: "THHN 750 KCMIL STR YELLOW 2500'" },
   { vendor: "COP", catalog: "THHN750YL5000", description: "THHN 750 KCMIL STR YELLOW 5000'" },
+];
+
+const MASTER_REEL_ADDITIONS: CatalogEntry[] = [
+  // Master Reel spreadsheet additions (missing built-in entries)
+  { vendor: "COP", catalog: "BARE2S0L500", description: "CU BARE 2 SOL SD 500R", reelLength: 500, wireSize: "2" },
+  { vendor: "COP", catalog: "BARE40ST500", description: "CU BARE 4/0-19 COMB/UNILAY SD 500R", reelLength: 500, wireSize: "4/0" },
+  { vendor: "COP", catalog: "BARE4S0L1000", description: "CU BARE 4 SOL SD 1000R", reelLength: 1000, wireSize: "4" },
+  { vendor: "COP", catalog: "BARE4S0L200", description: "Solid and stranded (classes AA and A) bare copper are suitable for overhead transmission and distribution applications. Stranded conductor of greater flexibility (classes B and C) are suitable for uninsulated hook up, jumpers, and grounds in electrical construction. Soft Drawn copper is unilay construction.", reelLength: 200, wireSize: "4" },
+  { vendor: "COP", catalog: "BARE6S0L1000", description: "CU BARE 6 SOL SD 1000R", reelLength: 1000, wireSize: "6" },
+  { vendor: "COP", catalog: "BARE6S0L315", description: "Solid and stranded (classes AA and A) bare copper are suitable for overhead transmission and distribution applications. Stranded conductor of greater flexibility (classes B and C) are suitable for uninsulated hook up, jumpers, and grounds in electrical construction. Soft Drawn copper is unilay construction.", reelLength: 315, wireSize: "6" },
+  { vendor: "COP", catalog: "BARE8S0L500", description: "Solid and stranded (classes AA and A) bare copper are suitable for overhead transmission and distribution applications. Stranded conductor of greater flexibility (classes B and C) are suitable for uninsulated hook up, jumpers, and grounds in electrical construction. Soft Drawn copper is unilay construction.", reelLength: 500, wireSize: "8" },
+  { vendor: "COP", catalog: "RX102WG250", description: "Nonmetallic-Sheathed Cable. 600 Volt. Copper Conductors. Color-Coded Jacket. SIMpull Jacket Designed for Easier Pulling.", reelLength: 250, wireSize: "10/2" },
+  { vendor: "COP", catalog: "RX103WG250", description: "Nonmetallic-Sheathed Cable. 600 Volt. Copper Conductors. Color-Coded Jacket. SIMpull Jacket Designed for Easier Pulling.", reelLength: 250, wireSize: "10/3" },
+  { vendor: "COP", catalog: "RX103WG500", description: "Nonmetallic-Sheathed Cable. 600 Volt. Copper Conductors. Color-Coded Jacket. SIMpull Jacket Designed for Easier Pulling.", reelLength: 500, wireSize: "10/3" },
+  { vendor: "COP", catalog: "RX1222WG250", description: "12-2-2 CU NM-B W/G EXTRA CIRCUIT 250C", reelLength: 250, wireSize: "12/2" },
+  { vendor: "COP", catalog: "RX122WG1000", description: "Nonmetallic-Sheathed Cable. 600 Volt. Copper Conductors. Color-Coded Jacket. SIMpull Jacket Designed for Easier Pulling.", reelLength: 1000, wireSize: "12/2" },
+  { vendor: "COP", catalog: "RX122WG250", description: "Nonmetallic-Sheathed Cable. 600 Volt. Copper Conductors. Color-Coded Jacket. SIMpull Jacket Designed for Easier Pulling.", reelLength: 250, wireSize: "12/2" },
+  { vendor: "COP", catalog: "RX123WG1000", description: "Nonmetallic-Sheathed Cable. 600 Volt. Copper Conductors. Color-Coded Jacket. SIMpull Jacket Designed for Easier Pulling.", reelLength: 1000, wireSize: "12/3" },
+  { vendor: "COP", catalog: "RX123WG250", description: "SWC 63947655 NMB 12/3 G 250C", reelLength: 250, wireSize: "12/3" },
+  { vendor: "COP", catalog: "RX142WG1000", description: "Southwire® Romex ® Brand SIMpull® NM-B (nonmetallic-sheathed) cable may be used for both exposed and concealed work in normally dry locations at temperatures not to exceed 90°C (with ampacity limited to that for 60°C conductors) as specified in the National Electrical Code. NM-B cable is primarily used in residential wiring as branch circuits for outlets, switches, and other loads. NM-B cable may be run in air voids of masonry block or tile walls where such walls are not wet or damp locations. Voltage rati", reelLength: 1000, wireSize: "14/2" },
+  { vendor: "COP", catalog: "RX142WG250", description: "Nonmetallic-Sheathed Cable. 600 Volt. Copper Conductors. Color-Coded Jacket. SIMpull Jacket Designed for Easier Pulling.", reelLength: 250, wireSize: "14/2" },
+  { vendor: "COP", catalog: "RX143WG1000", description: "Nonmetallic-Sheathed Cable. 600 Volt. Copper Conductors. Color-Coded Jacket. SIMpull Jacket Designed for Easier Pulling.", reelLength: 1000, wireSize: "14/3" },
+  { vendor: "COP", catalog: "RX143WG250", description: "SWC 63946855 NMB 14/3 G 250C", reelLength: 250, wireSize: "14/3" },
+  { vendor: "COP", catalog: "RX43WG125", description: "Nonmetallic-Sheathed Cable. 600 Volt. Copper Conductors. Color-Coded Jacket. SIMpull Jacket Designed for Easier Pulling.", reelLength: 125, wireSize: "4/3" },
+  { vendor: "COP", catalog: "RX62WG1000", description: "Nonmetallic-Sheathed Cable. 600 Volt. Copper Conductors. Color-Coded Jacket. SIMpull Jacket Designed for Easier Pulling.", reelLength: 1000, wireSize: "6/2" },
+  { vendor: "COP", catalog: "RX62WG125", description: "Nonmetallic-Sheathed Cable. 600 Volt. Copper Conductors. Color-Coded Jacket. SIMpull Jacket Designed for Easier Pulling.", reelLength: 125, wireSize: "6/2" },
+  { vendor: "COP", catalog: "RX62WG500", description: "Nonmetallic-Sheathed Cable. 600 Volt. Copper Conductors. Color-Coded Jacket. SIMpull Jacket Designed for Easier Pulling.", reelLength: 500, wireSize: "6/2" },
+  { vendor: "COP", catalog: "RX63WG125", description: "Nonmetallic-Sheathed Cable. 600 Volt. Copper Conductors. Color-Coded Jacket. SIMpull Jacket Designed for Easier Pulling.", reelLength: 125, wireSize: "6/3" },
+  { vendor: "COP", catalog: "RX63WG500", description: "Nonmetallic-Sheathed Cable. 600 Volt. Copper Conductors. Color-Coded Jacket. SIMpull Jacket Designed for Easier Pulling.", reelLength: 500, wireSize: "6/3" },
+  { vendor: "COP", catalog: "RX82WG1000", description: "Nonmetallic-Sheathed Cable. 600 Volt. Copper Conductors. Color-Coded Jacket. SIMpull Jacket Designed for Easier Pulling.", reelLength: 1000, wireSize: "8/2" },
+  { vendor: "COP", catalog: "RX82WG125", description: "Nonmetallic-Sheathed Cable. 600 Volt. Copper Conductors. Color-Coded Jacket. SIMpull Jacket Designed for Easier Pulling.", reelLength: 125, wireSize: "8/2" },
+  { vendor: "COP", catalog: "RX82WG500", description: "Nonmetallic-Sheathed Cable. 600 Volt. Copper Conductors. Color-Coded Jacket. SIMpull Jacket Designed for Easier Pulling.", reelLength: 500, wireSize: "8/2" },
+  { vendor: "COP", catalog: "RX83WG125", description: "Nonmetallic-Sheathed Cable. 600 Volt. Copper Conductors. Color-Coded Jacket. SIMpull Jacket Designed for Easier Pulling.", reelLength: 125, wireSize: "8/3" },
+  { vendor: "COP", catalog: "RX83WG500", description: "Nonmetallic-Sheathed Cable. 600 Volt. Copper Conductors. Color-Coded Jacket. SIMpull Jacket Designed for Easier Pulling.", reelLength: 500, wireSize: "8/3" },
+  { vendor: "COP", catalog: "TC10WG1000", description: "Tray Cable, Flame Retardant;Heat Resistant;Moisture Resistant;Sunlight Resistant Additional Information, Hazardous Locations;Industrial;Outdoor Application, Round Cable Shape, Copper Conductor Material, 1/0 AWG Conductor Size, Polyethylene (XLPE) Insulation Material, Polyethylene Jacket Material, Made in USA, +90 °C Maximum Operating Temperature, 3 - Conductors, 7 - Strands, 1000 ft Overall Length, Carton Package Type, Unshield Shield Type, Strand Solid/Strand, ASTM;ICEA S-58-679;ICEA S-95-658;ICEA T-29-52", reelLength: 1000, wireSize: "1/0" },
+  { vendor: "COP", catalog: "TC1641000", description: "16/4 Tray Cable-1000'", reelLength: 1000, wireSize: "16/4" },
+  { vendor: "COP", catalog: "THHN100R5000", description: "600 Volts. Copper Conductor. Thermoplastic Insulation/Nylon Sheath, Heat, Moisture, Gasoline and Oil Resistant II. Rated THHN and THWN-2. Also rated MTW. SIMpull Technology for Easier Pulling.", reelLength: 5000, wireSize: "1/0" },
+  { vendor: "COP", catalog: "THHN10R5000", description: "600 Volts. Copper Conductor. Thermoplastic Insulation/Nylon Sheath, Heat, Moisture, Gasoline and Oil Resistant II. Rated THHN and THWN-2. Also rated MTW. SIMpull Technology for Easier Pulling.", reelLength: 5000, wireSize: "1" },
+  { vendor: "COP", catalog: "THHN200R5000", description: "THHN 2/0 STR Orange 5000'", reelLength: 5000, wireSize: "2/0" },
+  { vendor: "COP", catalog: "THHN20R5000", description: "600 Volts. Copper Conductor. Thermoplastic Insulation/Nylon Sheath, Heat, Moisture, Gasoline and Oil Resistant II. Rated THHN and THWN-2. Also rated MTW. SIMpull Technology for Easier Pulling.", reelLength: 5000, wireSize: "2" },
+  { vendor: "COP", catalog: "THHN2500R2500", description: "600 Volts. Copper Conductor. Thermoplastic Insulation/Nylon Sheath, Heat, Moisture, Gasoline and Oil Resistant II. Rated THHN and THWN-2. Also rated MTW. SIMpull Technology for Easier Pulling.", reelLength: 2500, wireSize: "250" },
+  { vendor: "COP", catalog: "THHN3000R2500", description: "600 Volts. Copper Conductor. Thermoplastic Insulation/Nylon Sheath, Heat, Moisture, Gasoline and Oil Resistant II. Rated THHN and THWN-2. Also rated MTW. SIMpull Technology for Easier Pulling.", reelLength: 2500, wireSize: "300" },
+  { vendor: "COP", catalog: "THHN300R5000", description: "600 Volts. Copper Conductor. Thermoplastic Insulation/Nylon Sheath, Heat, Moisture, Gasoline and Oil Resistant II. Rated THHN and THWN-2. Also rated MTW. SIMpull Technology for Easier Pulling.", reelLength: 5000, wireSize: "3/0" },
+  { vendor: "COP", catalog: "THHN30R5000", description: "600 Volts. Copper Conductor. Thermoplastic Insulation/Nylon Sheath, Heat, Moisture, Gasoline and Oil Resistant II. Rated THHN and THWN-2. Also rated MTW. SIMpull Technology for Easier Pulling.", reelLength: 5000, wireSize: "3" },
+  { vendor: "COP", catalog: "THHN3500R2500", description: "600 Volts. Copper Conductor. Thermoplastic Insulation/Nylon Sheath, Heat, Moisture, Gasoline and Oil Resistant II. Rated THHN and THWN-2. Also rated MTW. SIMpull Technology for Easier Pulling.", reelLength: 2500, wireSize: "350" },
+  { vendor: "COP", catalog: "THHN4000R2500", description: "THHN 400 STR Orange 2500'", reelLength: 2500, wireSize: "400" },
+  { vendor: "COP", catalog: "THHN400R5000", description: "THHN 4/0 STR Orange 5000'", reelLength: 5000, wireSize: "4/0" },
+  { vendor: "COP", catalog: "THHN40R1000", description: "600 Volts. Copper Conductor. Thermoplastic Insulation/Nylon Sheath, Heat, Moisture, Gasoline and Oil Resistant II. Rated THHN and THWN-2. Also rated MTW. SIMpull Technology for Easier Pulling.", reelLength: 1000, wireSize: "4" },
+  { vendor: "COP", catalog: "THHN40R500", description: "600 Volts. Copper Conductor. Thermoplastic Insulation/Nylon Sheath, Heat, Moisture, Gasoline and Oil Resistant II. Rated THHN and THWN-2. Also rated MTW. SIMpull Technology for Easier Pulling.", reelLength: 500, wireSize: "4" },
+  { vendor: "COP", catalog: "THHN40R5000", description: "600 Volts. Copper Conductor. Thermoplastic Insulation/Nylon Sheath, Heat, Moisture, Gasoline and Oil Resistant II. Rated THHN and THWN-2. Also rated MTW. SIMpull Technology for Easier Pulling.", reelLength: 5000, wireSize: "4" },
+  { vendor: "COP", catalog: "THHN5000R2500", description: "THHN Building Wire, Heat, Moisture, Gasoline and Oil Resistant;SIMpull(R) Technology for Easier Pulling;Sunlight Resistant Additional Information, Commercial;Industrial Application, Orange Color, Copper Conductor Material, 500 kcmil Conductor Size, 320 A (60°C);380 A (75°C);430 A (90°C) Current Rating, PVC Insulation Material, 60 mil Insulation Thickness, Nylon Jacket Material, Made in USA, +90 °C Maximum Operating Temperature, 37 - Strands, 926 mil Outside Diameter, 2500 ft Overall Length, Reel;Spool Pack", reelLength: 2500, wireSize: "500" },
+  { vendor: "COP", catalog: "THHN6000R2000", description: "600 Volts. Copper Conductor. Thermoplastic Insulation/Nylon Sheath, Heat, Moisture, Gasoline and Oil Resistant II. Rated THHN and THWN-2. Also rated MTW. SIMpull Technology for Easier Pulling.", reelLength: 2000, wireSize: "600" },
+  { vendor: "COP", catalog: "THHN60R1000", description: "600 Volts. Copper Conductor. Thermoplastic Insulation/Nylon Sheath, Heat, Moisture, Gasoline and Oil Resistant II. Rated THHN and THWN-2. Also rated MTW and AWM. SIMpull Technology for Easier Pulling.", reelLength: 1000, wireSize: "6" },
+  { vendor: "COP", catalog: "THHN60R500", description: "600 Volts. Copper Conductor. Thermoplastic Insulation/Nylon Sheath, Heat, Moisture, Gasoline and Oil Resistant II. Rated THHN and THWN-2. Also rated MTW and AWM. SIMpull Technology for Easier Pulling.", reelLength: 500, wireSize: "6" },
+  { vendor: "COP", catalog: "THHN60R5000", description: "600 Volts. Copper Conductor. Thermoplastic Insulation/Nylon Sheath, Heat, Moisture, Gasoline and Oil Resistant II. Rated THHN and THWN-2. Also rated MTW and AWM. SIMpull Technology for Easier Pulling.", reelLength: 5000, wireSize: "6" },
+  { vendor: "COP", catalog: "THHN80R1000", description: "THHN Building Wire, Heat, Moisture, Gasoline and Oil Resistant;SIMpull(R) Technology for Easier Pulling Additional Information, Commercial;Industrial Application, Orange Color, Copper Conductor Material, 8 AWG Conductor Size, 40 A (60°C);50 A (75°C);55 A (90°C) Current Rating, PVC Insulation Material, 30 mil Insulation Thickness, Nylon Jacket Material, Made in USA, +90 °C Maximum Operating Temperature, 19 - Strands, 213 mil Outside Diameter, 1000 ft Overall Length, Reel;Spool Package Type, CSA C22.2 No. 75", reelLength: 1000, wireSize: "8" },
+  { vendor: "COP", catalog: "THHN80R500", description: "THHN 8 STR Cu Oe 500", reelLength: 500, wireSize: "8" },
+  { vendor: "COP", catalog: "THHN80R5000", description: "600 Volts. Copper Conductor. Thermoplastic Insulation/Nylon Sheath, Heat, Moisture, Gasoline and Oil Resistant II. Rated THHN and THWN-2. Also rated MTW and AWM. SIMpull Technology for Easier Pulling.", reelLength: 5000, wireSize: "8" },
+  { vendor: "COP", catalog: "UF102WG250", description: "UFB 10/2 g 250C", reelLength: 250, wireSize: "10/2" },
+  { vendor: "COP", catalog: "UF103WG250", description: "UFB 10/3 g 250C", reelLength: 250, wireSize: "10/3" },
+  { vendor: "COP", catalog: "UF122WG1000", description: "UFB 12/2 g 1000Sp", reelLength: 1000, wireSize: "12/2" },
+  { vendor: "COP", catalog: "UF122WG250", description: "UFB 12/2 g 250C", reelLength: 250, wireSize: "12/2" },
+  { vendor: "COP", catalog: "UF123WG250", description: "UFB 12/3 g 250C", reelLength: 250, wireSize: "12/3" },
+  { vendor: "COP", catalog: "UF142WG250", description: "UFB 14/2 g 250C", reelLength: 250, wireSize: "14/2" },
+  { vendor: "COP", catalog: "UF143WG250", description: "UF Cable, Sunlight-Resistant Additional Information, Landscape Irrigation;Underground Application, Black, Copper Conductor Material, 14 AWG Conductor Size, PVC Insulation Material, 0.060 in Insulation Thickness, Made in USA, +60 °C Maximum Operating Temperature, 3 - Conductors, 1 - Strands, 0.184 in Outside Diameter, Carton Package Type, Strand Solid/Strand, UL Listed, 600 V Voltage Rating, 26/1000 lb/ft Weight", reelLength: 250, wireSize: "14/3" },
+  { vendor: "COP", catalog: "UF82WG500", description: "Underground Feeder and Branch Circuit Cable. 600 Volt. Copper Conductors. Sunlight, Moisture, and Fungus Resistant Overall PVC Jacket.", reelLength: 500, wireSize: "8/2" },
+  { vendor: "COP", catalog: "XHHW10ST0R500", description: "XHHW 10 Str Cu Oe 500Sp", reelLength: 500, wireSize: "10" },
+  { vendor: "COP", catalog: "XHHW10STBK500", description: "600 Volt. Copper Conductor. Cross-Linked Polyethylene (XLPE) Insulation. High-Heat and Moisture Resistant. Also rated SIS.", reelLength: 500, wireSize: "10" },
+  { vendor: "COP", catalog: "XHHW10STBR500", description: "XHHW 10 Str Cu Bn 500Sp", reelLength: 500, wireSize: "10" },
+  { vendor: "COP", catalog: "XHHW10STGN500", description: "XHHW 10 Str Cu Gn 500Sp", reelLength: 500, wireSize: "10" },
+  { vendor: "COP", catalog: "XHHW10STWH500", description: "XHHW 10 Str Cu We 500Sp", reelLength: 500, wireSize: "10" },
+  { vendor: "COP", catalog: "XHHW10STYL500", description: "XHHW 10 Str Cu Yw 500Sp", reelLength: 500, wireSize: "10" },
+  { vendor: "COP", catalog: "XHHW12ST0R500", description: "XHHW 12 Str Cu Oe 500Sp", reelLength: 500, wireSize: "12" },
+  { vendor: "COP", catalog: "XHHW12STBK500", description: "6-2 STR CU THHN BLACK/WHITE/#8 GREEN GROUND AIA MC 600V 1000 FT", reelLength: 500, wireSize: "12" },
+  { vendor: "COP", catalog: "XHHW12STBL500", description: "XHHW 12 Str Cu Be 500Sp", reelLength: 500, wireSize: "12" },
+  { vendor: "COP", catalog: "XHHW12STBR500", description: "XHHW 12 Str Cu Bn 500Sp", reelLength: 500, wireSize: "12" },
+  { vendor: "COP", catalog: "XHHW12STGN500", description: "XHHW 12 Str Cu Gn 500Sp", reelLength: 500, wireSize: "12" },
+  { vendor: "COP", catalog: "XHHW12STRD500", description: "XHHW 12 Str Cu Rd 500Sp", reelLength: 500, wireSize: "12" },
+  { vendor: "COP", catalog: "XHHW12STWH500", description: "XHHW 12 Str Cu We 500Sp", reelLength: 500, wireSize: "12" },
+  { vendor: "COP", catalog: "XHHW14STBK500", description: "600 Volt. Copper Conductor. Cross-Linked Polyethylene (XLPE) Insulation. High-Heat and Moisture Resistant. Also rated SIS.", reelLength: 500, wireSize: "14" },
+  { vendor: "COP", catalog: "XHHW14STRD500", description: "600 Volt. Copper Conductor. Cross-Linked Polyethylene (XLPE) Insulation. High-Heat and Moisture Resistant. Also rated SIS.", reelLength: 500, wireSize: "14" },
+  { vendor: "COP", catalog: "XHHW3500R2500", description: "Cu XHHW 350 Orange 2500'", reelLength: 2500, wireSize: "350" },
+  { vendor: "ALU", catalog: "SER11131000", description: "Service Entrance Cable, Stranded, 8 Strands, #1 AWG Conductor Size, Aluminum Conductor Material, PVC Jacket Material, Polyethylene (XLPE) Insulation Material, 600 V, 85 A (60°C);100 A (75°C);110 A (90°C), Gray, 3 Conductors, 1000 ft Overall Length, 1079 mil Outside Diameter, +90 °C Operating Temperature, 449 lb/mft", reelLength: 1000, wireSize: "1" },
+  { vendor: "ALU", catalog: "URD2221000", description: "UnderGround Distribution Cable, Stranded, 165 A/120 A, 600 V, 7 Strands, 3 Conductors, #2 AWG Conductor Size, 1000 ft Overall Length, 870 mil Outside Diameter, 60 mil (Phase/Neutral) Insulation Thickness, Aluminum Conductor Material, Polyethylene (XLPE) Insulation Material, Yellow (Extruded Stripe), +90 °C Operating Temperature, 278 lb/1000 ft", reelLength: 1000, wireSize: "2" },
+  { vendor: "ALU", catalog: "URD40402041000", description: "UNDERGROUND SERVICE ENTRANCE CABLE, RHH/RHW-2/USE-2 TYPE; 1000 FT; 1540 MIL OUTER DIAMETER; ALUMINUM ALLOY CONDUCTOR MATERIAL; UL 44/854 APPROVAL; 600 V VOLTAGE RATING; 200 AMPERE CURRENT RATING; 4 CONDUCTOR(S); XLPE INSULATION MATERIAL", reelLength: 1000, wireSize: "4/0" },
+  { vendor: "ALU", catalog: "XHHW100R5000", description: "Al XHHW 1/0 STR Orange 5000'", reelLength: 5000, wireSize: "1/0" },
+  { vendor: "ALU", catalog: "XHHW10BR5000", description: "Al XHHW 1/0 STR Brown 5000'", reelLength: 5000, wireSize: "1/0" },
+  { vendor: "ALU", catalog: "XHHW10GY2500", description: "Al XHHW 1/0 STR Gray 2500'", reelLength: 2500, wireSize: "1/0" },
+  { vendor: "ALU", catalog: "XHHW20GN5000", description: "Al XHHW 2/0 STR Green 5000'", reelLength: 5000, wireSize: "2/0" },
+  { vendor: "ALU", catalog: "XHHW2GN2500", description: "Al XHHW #2 Green 2500'", reelLength: 2500, wireSize: "2" },
+  { vendor: "ALU", catalog: "XHHW3000R2500", description: "Al XHHW 300 STR Orange 2500'", reelLength: 2500, wireSize: "300" },
+  { vendor: "ALU", catalog: "XHHW300R5000", description: "Al XHHW 3/0 Orange 5000'", reelLength: 5000, wireSize: "3/0" },
+  { vendor: "ALU", catalog: "XHHW30BR5000", description: "Al XHHW 3/0 STR Brown 5000'", reelLength: 5000, wireSize: "3/0" },
+  { vendor: "ALU", catalog: "XHHW30GY5000", description: "Al XHHW 3/0 Gray 5000'", reelLength: 5000, wireSize: "3/0" },
+  { vendor: "ALU", catalog: "XHHW30RD5000", description: "Al XHHW 3/0 Red 5000", reelLength: 5000, wireSize: "3/0" },
+  { vendor: "ALU", catalog: "XHHW30YL5000", description: "Al XHHW 3/0 Yellow 5000'", reelLength: 5000, wireSize: "3/0" },
+  { vendor: "ALU", catalog: "XHHW3500R2500", description: "Al XHHW 350 STR Orange 2500'", reelLength: 2500, wireSize: "350" },
+  { vendor: "ALU", catalog: "XHHW4000R2500", description: "Al XHHW 400 STR Orange 2500'", reelLength: 2500, wireSize: "400" },
+  { vendor: "ALU", catalog: "XHHW400R5000", description: "Al XHHW 4/0 Orange 5000'", reelLength: 5000, wireSize: "4/0" },
+  { vendor: "ALU", catalog: "XHHW40BL5000", description: "Al XHHW 4/0 STR Blue 5000'", reelLength: 5000, wireSize: "4/0" },
+  { vendor: "ALU", catalog: "XHHW40GY5000", description: "Al XHHW 4/0 STR Gray 5000'", reelLength: 5000, wireSize: "4/0" },
+  { vendor: "ALU", catalog: "XHHW4GN2500", description: "Al XHHW #4 STR Green 2500'", reelLength: 2500, wireSize: "4" },
+  { vendor: "ALU", catalog: "XHHW5000R2500", description: "Al XHHW 500 STR Orange 2500'", reelLength: 2500, wireSize: "500" },
+  { vendor: "ALU", catalog: "XHHW61000", description: "Al XHHW #6 STR Black 1000'", reelLength: 1000, wireSize: "6" },
+  { vendor: "ALU", catalog: "XHHW7500R500", description: "XHHW 750 STR Orange 500'", reelLength: 500, wireSize: "750" },
+  { vendor: "COR", catalog: "S00W103BK1000", description: "10/3 Soow 600V Black Cord 1000' Reel", reelLength: 1000, wireSize: "10/3" },
+  { vendor: "COR", catalog: "S00W103BK250", description: "10/3 Soow 600V Black Cord 250' Reel", reelLength: 250, wireSize: "10/3" },
+  { vendor: "COR", catalog: "S00W103BK500", description: "10-104 CU 3/C BLACK/WHITE/GREEN SOOW BLACK 90C 600V PAPER 500 FT", reelLength: 500, wireSize: "10/3" },
+  { vendor: "COR", catalog: "S00W104BK1000", description: "10-104 CU 4/C BLACK/WHITE/RED/GREEN SOOW BLACK 90C 600V PAPER 1000 FT", reelLength: 1000, wireSize: "10/4" },
+  { vendor: "COR", catalog: "S00W104BK250", description: "10-104 CU 4/C BLACK/WHITE/RED/GREEN SOOW BLACK 90C 600V PAPER 250 FT", reelLength: 250, wireSize: "10/4" },
+  { vendor: "COR", catalog: "S00W104BK500", description: "10-104 CU 4/C BLACK/WHITE/RED/GREEN SOOW BLACK 90C 600V PAPER 500 FT", reelLength: 500, wireSize: "10/4" },
+  { vendor: "COR", catalog: "S00W123BK1000", description: "12-65 CU 3/C BLACK/WHITE/GREEN SOOW BLACK 90C 600V PAPER 1000 FT", reelLength: 1000, wireSize: "12/3" },
+  { vendor: "COR", catalog: "S00W123BK250", description: "12-65 CU 3/C BLACK/WHITE/GREEN SOOW BLACK 90C 600V PAPER 250 FT", reelLength: 250, wireSize: "12/3" },
+  { vendor: "COR", catalog: "S00W123BK500", description: "12-65 CU 3/C BLACK/WHITE/GREEN SOOW BLACK 90C 600V PAPER 500 FT", reelLength: 500, wireSize: "12/3" },
+  { vendor: "COR", catalog: "S00W124BK1000", description: "12-65 CU 4/C BLACK/WHITE/RED/GREEN SOOW BLACK 90C 600V PAPER 1000 FT", reelLength: 1000, wireSize: "12/4" },
+  { vendor: "COR", catalog: "S00W124BK250", description: "12-65 CU 4/C BLACK/WHITE/RED/GREEN SOOW BLACK 90C 600V PAPER 250 FT", reelLength: 250, wireSize: "12/4" },
+  { vendor: "COR", catalog: "S00W124BK500", description: "12-65 CU 4/C BLACK/WHITE/RED/GREEN SOOW BLACK 90C 600V PAPER 500 FT", reelLength: 500, wireSize: "12/4" },
+  { vendor: "COR", catalog: "S00W143BK250", description: "14-41 CU 3/C BLACK/WHITE/GREEN SOOW BLACK 90C 600V PAPER 250 FT14-41 CU 3/C BLACK/WHITE/GREEN SOOW BLACK 90C 600V PAPER 250 FT", reelLength: 250, wireSize: "14/3" },
+  { vendor: "COR", catalog: "S00W143BK500", description: "14-41 CU 3/C BLACK/WHITE/GREEN SOOW BLACK 90C 600V PAPER 500 FT", reelLength: 500, wireSize: "14/3" },
+  { vendor: "COR", catalog: "S00W144BK1000", description: "14/4 Soow 600V Black Cord 1000' Reel", reelLength: 1000, wireSize: "14/4" },
+  { vendor: "COR", catalog: "S00W144BK250", description: "14-41 CU 4/C BLACK/WHITE/RED/GREEN SOOW BLACK 90C 600V PAPER 250 FT", reelLength: 250, wireSize: "14/4" },
+  { vendor: "COR", catalog: "S00W163BK250", description: "16-26 CU 3/C BLACK/WHITE/GREEN SOOW BLACK 90C 600V PAPER 250 FT16-26 CU 3/C BLACK/WHITE/GREEN SOOW BLACK 90C 600V PAPER 250 FT", reelLength: 250, wireSize: "16/3" },
+  { vendor: "COR", catalog: "S00W164BK250", description: "16/4 Soow 600V Black Cord 250' Reel", reelLength: 250, wireSize: "16/4" },
+  { vendor: "COR", catalog: "S00W183BK250", description: "18/3 Soow 600V Black Cord 250' Spool", reelLength: 250, wireSize: "18/3" },
+  { vendor: "COR", catalog: "S00W44BK250", description: "4 STR CU 4/C BLACK/WHITE/RED/GREEN SOOW BLACK 90C 600V PAPER 250 FT", reelLength: 250, wireSize: "4/4" },
+  { vendor: "COR", catalog: "S00W63BK250", description: "6 STR CU 3/C BLACK/WHITE/GREEN SOOW BLACK 90C 600V PAPER 250 FT", reelLength: 250, wireSize: "6/3" },
+  { vendor: "COR", catalog: "S00W64BK1000", description: "6/4 Soow 600V Black Cord 1000'", reelLength: 1000, wireSize: "6/4" },
+  { vendor: "COR", catalog: "S00W64BK250", description: "6/4 Soow 600V Black Cord 250' Reel", reelLength: 250, wireSize: "6/4" },
+  { vendor: "COR", catalog: "S00W64BK500", description: "6/4 Soow 600V Black Cord 500' Reel", reelLength: 500, wireSize: "6/4" },
+  { vendor: "COR", catalog: "S00W83BK250", description: "8 STR CU 3/C BLACK/WHITE/GREEN SOOW BLACK 90C 600V PAPER 250 FT", reelLength: 250, wireSize: "8/3" },
+  { vendor: "COR", catalog: "S00W84BK1000", description: "8/4 Soow 600V Black Cord 1000' Reel", reelLength: 1000, wireSize: "8/4" },
+  { vendor: "COR", catalog: "S00W84BK250", description: "8/4 Soow 600V Black Cord 250' Reel", reelLength: 250, wireSize: "8/4" },
+  { vendor: "COR", catalog: "S00W84BK500", description: "8/4 Soow 600V Black Cord 500' Reel", reelLength: 500, wireSize: "8/4" },
+  { vendor: "COR", catalog: "SE00W104BK250", description: "Portable Cord, Stranded, 104/30 mm Core Strands, #10 AWG Conductor Size, Copper Conductor Material, Thermoplastic Elastomer (TPE) Jacket Material, Thermoplastic Elastomer (TPE) Insulation Material, 25 A, Black, Green, Red and White, 4 Conductors, 250 ft Overall Length, 0.715 in Outside Diameter, 0.045 in Insulation Thickness, -50 °C Operating Temperature, +105 °C Operating Temperature, 0.32 lb/ft", reelLength: 250, wireSize: "10/4" },
+  { vendor: "COR", catalog: "SE00W104BK500", description: "Portable Cord, Stranded, 104/30 mm Core Strands, #10 AWG Conductor Size, Copper Conductor Material, Thermoplastic Elastomer (TPE) Jacket Material, Thermoplastic Elastomer (TPE) Insulation Material, 25 A, Black, Green, Red and White, 4 Conductors, 500 ft Overall Length, 0.705 in Outside Diameter, 0.045 in Insulation Thickness, -50 °C Operating Temperature, +105 °C Operating Temperature, 0.31 lb/ft", reelLength: 500, wireSize: "10/4" },
+  { vendor: "COR", catalog: "SE00W123BK1000", description: "Portable Cord, Stranded, 65/30 mm Core Strands, #12 AWG Conductor Size, Copper Conductor Material, Thermoplastic Elastomer (TPE) Jacket Material, Thermoplastic Elastomer (TPE) Insulation Material, 25 A, Black, Green and White, 3 Conductors, 1000 ft Overall Length, 0.595 in Outside Diameter, 0.045 in Insulation Thickness, -50 °C Operating Temperature, +105 °C Operating Temperature, 0.202 lb/ft", reelLength: 1000, wireSize: "12/3" },
+  { vendor: "COR", catalog: "SE00W123BK250", description: "Portable Cord, Black, 12 AWG Conductor Size, Made in USA, 3 - Conductors, 250 ft Overall Length, Reel Package Type", reelLength: 250, wireSize: "12/3" },
+  { vendor: "COR", catalog: "SE00W124BK1000", description: "Portable Cord, Stranded, 65/30 mm Core Strands, #12 AWG Conductor Size, Copper Conductor Material, Thermoplastic Elastomer (TPE) Jacket Material, Thermoplastic Elastomer (TPE) Insulation Material, 20 A, Black, White, Green and Red, 4 Conductors, 1000 ft Overall Length, 0.655 in Outside Diameter, 0.045 in Insulation Thickness, -50 °C Operating Temperature, +105 °C Operating Temperature, 0.25 lb/ft", reelLength: 1000, wireSize: "12/4" },
+  { vendor: "COR", catalog: "SE00W124BK250", description: "Portable Cord, Stranded, 65/30 mm Core Strands, #12 AWG Conductor Size, Copper Conductor Material, Thermoplastic Elastomer (TPE) Jacket Material, Thermoplastic Elastomer (TPE) Insulation Material, 20 A, Black, Green, Red and White, 4 Conductors, 250 ft Overall Length, 0.65 in Outside Diameter, 0.045 in Insulation Thickness, -50 °C Operating Temperature, +105 °C Operating Temperature, 0.25 lb/ft", reelLength: 250, wireSize: "12/4" },
+  { vendor: "COR", catalog: "SE00W143BK500", description: "Portable Cord, Stranded, 41/30 mm Core Strands, #14 AWG Conductor Size, Copper Conductor Material, Thermoplastic Elastomer (TPE) Jacket Material, Thermoplastic Elastomer (TPE) Insulation Material, 18 A, Black, Green, White, 3 Conductors, 500 ft Overall Length, 0.525 in Outside Diameter, 0.045 in Insulation Thickness, -50 °C Operating Temperature, +105 °C Operating Temperature, 0.15 lb/ft", reelLength: 500, wireSize: "14/3" },
+  { vendor: "COR", catalog: "SE00W63BK250", description: "Portable Cord, Stranded, 96/26 mm Core Strands, #6 AWG Conductor Size, Copper Conductor Material, Thermoplastic Elastomer (TPE) Jacket Material, Thermoplastic Elastomer (TPE) Insulation Material, 55 A, Black, Green, White, 3 Conductors, 250 ft Overall Length, 0.818 in Outside Diameter, 0.05 in Insulation Thickness, -50 °C Operating Temperature, +105 °C Operating Temperature, 0.47 lb/ft", reelLength: 250, wireSize: "6/3" },
+  { vendor: "COR", catalog: "SE00W83BK250", description: "Portable Cord, Stranded, 96/28 mm Core Strands, #8 AWG Conductor Size, Copper Conductor Material, Thermoplastic Elastomer (TPE) Jacket Material, Thermoplastic Elastomer (TPE) Insulation Material, 40 A, Black, Green, White, 3 Conductors, 250 ft Overall Length, 0.7 in Outside Diameter, 0.046 in Insulation Thickness, -50 °C Operating Temperature, +105 °C Operating Temperature, 0.33 lb/ft", reelLength: 250, wireSize: "8/3" },
+  { vendor: "COR", catalog: "SE00W84BK250", description: "Portable Cord, Stranded, 96/28 mm Core Strands, #8 AWG Conductor Size, Copper Conductor Material, Thermoplastic Elastomer (TPE) Jacket Material, Thermoplastic Elastomer (TPE) Insulation Material, 35 A, Black, Green, Red, White, 4 Conductors, 250 ft Overall Length, 0.783 in Outside Diameter, 0.05 in Insulation Thickness, -50 °C Operating Temperature, +105 °C Operating Temperature, 0.43 lb/ft", reelLength: 250, wireSize: "8/4" },
+  { vendor: "COR", catalog: "SJ00W123BK250", description: "Southwire Type SJOOW Flexible Cords UL/ CSA listed are permitted for use as specified by Article 400 and related articles of the 2014 National Electrical Code. The cable is rated -40°C to 90°C, water, oil, and weather resistant, designed for hard usage on industrial equipment, heavy tools, battery chargers, portable lights welding leads, marine dockside power, power extensions and mining applications.", reelLength: 250, wireSize: "12/3" },
+  { vendor: "COR", catalog: "SJ00W164BK250", description: "16 4/C Cu Black Rubber Sjoow Flex Cord", reelLength: 250, wireSize: "16/4" },
+  { vendor: "COR", catalog: "SJ162BK250", description: "Power Supply Cord, 16 AWG Conductor Size, Made in USA, 2 - Conductors, Carton Package Type, 300 V Voltage Rating", reelLength: 250, wireSize: "16/2" },
+  { vendor: "COR", catalog: "SJE00W164BK250", description: "16-26 CU 4/C BLACK/WHITE/GREEN/RED SJEOOW SEOPRENE BLACK 105C 300V POLY250 FT", reelLength: 250, wireSize: "16/4" },
+  { vendor: "COR", catalog: "SJEW123BK250", description: "Portable Cord, Stranded, 65/30 mm Core Strands, #12 AWG Conductor Size, Copper Conductor Material, Thermoplastic Jacket Material, Thermoplastic Insulation Material, 300 V, Black, Green and White, 3 Conductors, 250 ft Overall Length, 0.435 in Outside Diameter, 0.031 in Insulation Thickness, +90 °C (UL) Operating Temperature, 0.13 lb/mft", reelLength: 250, wireSize: "12/3" },
+  { vendor: "COR", catalog: "SJEW124BK250", description: "12-65 CU 4/C BLACK/WHITE/RED/GREEN SJEOOW SEOPRENE BLACK 105C 300V POLY250 FT", reelLength: 250, wireSize: "12/4" },
+  { vendor: "COR", catalog: "SJEW143BK250", description: "SJ- SJE Black Cord, Black, 14 AWG Conductor Size, Made in USA, 3 - Conductors, 250 ft Overall Length, Carton Package Type, 300 V Voltage Rating", reelLength: 250, wireSize: "14/3" },
+  { vendor: "COR", catalog: "SJEW144BK250", description: "Portable Cord, Stranded, 41/30 mm Core Strands, #14 AWG Conductor Size, Copper Conductor Material, Thermoplastic Jacket Material, Thermoplastic Insulation Material, 300 V, Black, Green, Red and White, 4 Conductors, 250 ft Overall Length, 0.4 in Outside Diameter, 0.031 in Insulation Thickness, +90 °C (UL) Operating Temperature, 0.107 lb/mft", reelLength: 250, wireSize: "14/4" },
+  { vendor: "COR", catalog: "SJEW163BK250", description: "Portable Cord, Stranded, 26/30 mm Core Strands, #16 AWG Conductor Size, Copper Conductor Material, Thermoplastic Jacket Material, Thermoplastic Insulation Material, 300 V, Black, Green and White, 3 Conductors, 250 ft Overall Length, 0.335 in Outside Diameter, 0.031 in Insulation Thickness, +90 °C (UL) Operating Temperature, 0.07 lb/mft", reelLength: 250, wireSize: "16/3" },
+  // Master Reel spreadsheet letter-O variants for digit-zero codes
+  { vendor: "COP", catalog: "BARE2SOL500", description: "CU BARE 2 SOL SD 500R", reelLength: 500, wireSize: "2" },
+  { vendor: "COP", catalog: "BARE4SOL1000", description: "CU BARE 4 SOL SD 1000R", reelLength: 1000, wireSize: "4" },
+  { vendor: "COP", catalog: "BARE4SOL200", description: "Solid and stranded (classes AA and A) bare copper are suitable for overhead transmission and distribution applications. Stranded conductor of greater flexibility (classes B and C) are suitable for uninsulated hook up, jumpers, and grounds in electrical construction. Soft Drawn copper is unilay construction.", reelLength: 200, wireSize: "4" },
+  { vendor: "COP", catalog: "BARE6SOL1000", description: "CU BARE 6 SOL SD 1000R", reelLength: 1000, wireSize: "6" },
+  { vendor: "COP", catalog: "BARE6SOL315", description: "Solid and stranded (classes AA and A) bare copper are suitable for overhead transmission and distribution applications. Stranded conductor of greater flexibility (classes B and C) are suitable for uninsulated hook up, jumpers, and grounds in electrical construction. Soft Drawn copper is unilay construction.", reelLength: 315, wireSize: "6" },
+  { vendor: "COP", catalog: "BARE8SOL500", description: "Solid and stranded (classes AA and A) bare copper are suitable for overhead transmission and distribution applications. Stranded conductor of greater flexibility (classes B and C) are suitable for uninsulated hook up, jumpers, and grounds in electrical construction. Soft Drawn copper is unilay construction.", reelLength: 500, wireSize: "8" },
+  { vendor: "COP", catalog: "XHHW10STOR500", description: "XHHW 10 Str Cu Oe 500Sp", reelLength: 500, wireSize: "10" },
+  { vendor: "COP", catalog: "XHHW12STOR500", description: "XHHW 12 Str Cu Oe 500Sp", reelLength: 500, wireSize: "12" },
+  { vendor: "COP", catalog: "XHHW350OR2500", description: "Cu XHHW 350 Orange 2500'", reelLength: 2500, wireSize: "350" },
+  { vendor: "ALU", catalog: "XHHW10OR5000", description: "Al XHHW 1/0 STR Orange 5000'", reelLength: 5000, wireSize: "1/0" },
+  { vendor: "ALU", catalog: "XHHW30OR5000", description: "Al XHHW 3/0 Orange 5000'", reelLength: 5000, wireSize: "3/0" },
+  { vendor: "COR", catalog: "SOOW103BK1000", description: "10/3 Soow 600V Black Cord 1000' Reel", reelLength: 1000, wireSize: "10/3" },
+  { vendor: "COR", catalog: "SOOW103BK250", description: "10/3 Soow 600V Black Cord 250' Reel", reelLength: 250, wireSize: "10/3" },
+  { vendor: "COR", catalog: "SOOW103BK500", description: "10-104 CU 3/C BLACK/WHITE/GREEN SOOW BLACK 90C 600V PAPER 500 FT", reelLength: 500, wireSize: "10/3" },
+  { vendor: "COR", catalog: "SOOW104BK1000", description: "10-104 CU 4/C BLACK/WHITE/RED/GREEN SOOW BLACK 90C 600V PAPER 1000 FT", reelLength: 1000, wireSize: "10/4" },
+  { vendor: "COR", catalog: "SOOW104BK250", description: "10-104 CU 4/C BLACK/WHITE/RED/GREEN SOOW BLACK 90C 600V PAPER 250 FT", reelLength: 250, wireSize: "10/4" },
+  { vendor: "COR", catalog: "SOOW104BK500", description: "10-104 CU 4/C BLACK/WHITE/RED/GREEN SOOW BLACK 90C 600V PAPER 500 FT", reelLength: 500, wireSize: "10/4" },
+  { vendor: "COR", catalog: "SOOW123BK1000", description: "12-65 CU 3/C BLACK/WHITE/GREEN SOOW BLACK 90C 600V PAPER 1000 FT", reelLength: 1000, wireSize: "12/3" },
+  { vendor: "COR", catalog: "SOOW123BK250", description: "12-65 CU 3/C BLACK/WHITE/GREEN SOOW BLACK 90C 600V PAPER 250 FT", reelLength: 250, wireSize: "12/3" },
+  { vendor: "COR", catalog: "SOOW123BK500", description: "12-65 CU 3/C BLACK/WHITE/GREEN SOOW BLACK 90C 600V PAPER 500 FT", reelLength: 500, wireSize: "12/3" },
+  { vendor: "COR", catalog: "SOOW124BK1000", description: "12-65 CU 4/C BLACK/WHITE/RED/GREEN SOOW BLACK 90C 600V PAPER 1000 FT", reelLength: 1000, wireSize: "12/4" },
+  { vendor: "COR", catalog: "SOOW124BK250", description: "12-65 CU 4/C BLACK/WHITE/RED/GREEN SOOW BLACK 90C 600V PAPER 250 FT", reelLength: 250, wireSize: "12/4" },
+  { vendor: "COR", catalog: "SOOW124BK500", description: "12-65 CU 4/C BLACK/WHITE/RED/GREEN SOOW BLACK 90C 600V PAPER 500 FT", reelLength: 500, wireSize: "12/4" },
+  { vendor: "COR", catalog: "SOOW143BK250", description: "14-41 CU 3/C BLACK/WHITE/GREEN SOOW BLACK 90C 600V PAPER 250 FT14-41 CU 3/C BLACK/WHITE/GREEN SOOW BLACK 90C 600V PAPER 250 FT", reelLength: 250, wireSize: "14/3" },
+  { vendor: "COR", catalog: "SOOW143BK500", description: "14-41 CU 3/C BLACK/WHITE/GREEN SOOW BLACK 90C 600V PAPER 500 FT", reelLength: 500, wireSize: "14/3" },
+  { vendor: "COR", catalog: "SOOW144BK1000", description: "14/4 Soow 600V Black Cord 1000' Reel", reelLength: 1000, wireSize: "14/4" },
+  { vendor: "COR", catalog: "SOOW144BK250", description: "14-41 CU 4/C BLACK/WHITE/RED/GREEN SOOW BLACK 90C 600V PAPER 250 FT", reelLength: 250, wireSize: "14/4" },
+  { vendor: "COR", catalog: "SOOW163BK250", description: "16-26 CU 3/C BLACK/WHITE/GREEN SOOW BLACK 90C 600V PAPER 250 FT16-26 CU 3/C BLACK/WHITE/GREEN SOOW BLACK 90C 600V PAPER 250 FT", reelLength: 250, wireSize: "16/3" },
+  { vendor: "COR", catalog: "SOOW164BK250", description: "16/4 Soow 600V Black Cord 250' Reel", reelLength: 250, wireSize: "16/4" },
+  { vendor: "COR", catalog: "SOOW183BK250", description: "18/3 Soow 600V Black Cord 250' Spool", reelLength: 250, wireSize: "18/3" },
+  { vendor: "COR", catalog: "SOOW44BK250", description: "4 STR CU 4/C BLACK/WHITE/RED/GREEN SOOW BLACK 90C 600V PAPER 250 FT", reelLength: 250, wireSize: "4/4" },
+  { vendor: "COR", catalog: "SOOW63BK250", description: "6 STR CU 3/C BLACK/WHITE/GREEN SOOW BLACK 90C 600V PAPER 250 FT", reelLength: 250, wireSize: "6/3" },
+  { vendor: "COR", catalog: "SOOW64BK1000", description: "6/4 Soow 600V Black Cord 1000'", reelLength: 1000, wireSize: "6/4" },
+  { vendor: "COR", catalog: "SOOW64BK250", description: "6/4 Soow 600V Black Cord 250' Reel", reelLength: 250, wireSize: "6/4" },
+  { vendor: "COR", catalog: "SOOW64BK500", description: "6/4 Soow 600V Black Cord 500' Reel", reelLength: 500, wireSize: "6/4" },
+  { vendor: "COR", catalog: "SOOW83BK250", description: "8 STR CU 3/C BLACK/WHITE/GREEN SOOW BLACK 90C 600V PAPER 250 FT", reelLength: 250, wireSize: "8/3" },
+  { vendor: "COR", catalog: "SOOW84BK1000", description: "8/4 Soow 600V Black Cord 1000' Reel", reelLength: 1000, wireSize: "8/4" },
+  { vendor: "COR", catalog: "SOOW84BK250", description: "8/4 Soow 600V Black Cord 250' Reel", reelLength: 250, wireSize: "8/4" },
+  { vendor: "COR", catalog: "SOOW84BK500", description: "8/4 Soow 600V Black Cord 500' Reel", reelLength: 500, wireSize: "8/4" },
+  { vendor: "COR", catalog: "SEOOW104BK250", description: "Portable Cord, Stranded, 104/30 mm Core Strands, #10 AWG Conductor Size, Copper Conductor Material, Thermoplastic Elastomer (TPE) Jacket Material, Thermoplastic Elastomer (TPE) Insulation Material, 25 A, Black, Green, Red and White, 4 Conductors, 250 ft Overall Length, 0.715 in Outside Diameter, 0.045 in Insulation Thickness, -50 °C Operating Temperature, +105 °C Operating Temperature, 0.32 lb/ft", reelLength: 250, wireSize: "10/4" },
+  { vendor: "COR", catalog: "SEOOW104BK500", description: "Portable Cord, Stranded, 104/30 mm Core Strands, #10 AWG Conductor Size, Copper Conductor Material, Thermoplastic Elastomer (TPE) Jacket Material, Thermoplastic Elastomer (TPE) Insulation Material, 25 A, Black, Green, Red and White, 4 Conductors, 500 ft Overall Length, 0.705 in Outside Diameter, 0.045 in Insulation Thickness, -50 °C Operating Temperature, +105 °C Operating Temperature, 0.31 lb/ft", reelLength: 500, wireSize: "10/4" },
+  { vendor: "COR", catalog: "SEOOW123BK1000", description: "Portable Cord, Stranded, 65/30 mm Core Strands, #12 AWG Conductor Size, Copper Conductor Material, Thermoplastic Elastomer (TPE) Jacket Material, Thermoplastic Elastomer (TPE) Insulation Material, 25 A, Black, Green and White, 3 Conductors, 1000 ft Overall Length, 0.595 in Outside Diameter, 0.045 in Insulation Thickness, -50 °C Operating Temperature, +105 °C Operating Temperature, 0.202 lb/ft", reelLength: 1000, wireSize: "12/3" },
+  { vendor: "COR", catalog: "SEOOW123BK250", description: "Portable Cord, Black, 12 AWG Conductor Size, Made in USA, 3 - Conductors, 250 ft Overall Length, Reel Package Type", reelLength: 250, wireSize: "12/3" },
+  { vendor: "COR", catalog: "SEOOW124BK1000", description: "Portable Cord, Stranded, 65/30 mm Core Strands, #12 AWG Conductor Size, Copper Conductor Material, Thermoplastic Elastomer (TPE) Jacket Material, Thermoplastic Elastomer (TPE) Insulation Material, 20 A, Black, White, Green and Red, 4 Conductors, 1000 ft Overall Length, 0.655 in Outside Diameter, 0.045 in Insulation Thickness, -50 °C Operating Temperature, +105 °C Operating Temperature, 0.25 lb/ft", reelLength: 1000, wireSize: "12/4" },
+  { vendor: "COR", catalog: "SEOOW124BK250", description: "Portable Cord, Stranded, 65/30 mm Core Strands, #12 AWG Conductor Size, Copper Conductor Material, Thermoplastic Elastomer (TPE) Jacket Material, Thermoplastic Elastomer (TPE) Insulation Material, 20 A, Black, Green, Red and White, 4 Conductors, 250 ft Overall Length, 0.65 in Outside Diameter, 0.045 in Insulation Thickness, -50 °C Operating Temperature, +105 °C Operating Temperature, 0.25 lb/ft", reelLength: 250, wireSize: "12/4" },
+  { vendor: "COR", catalog: "SEOOW143BK500", description: "Portable Cord, Stranded, 41/30 mm Core Strands, #14 AWG Conductor Size, Copper Conductor Material, Thermoplastic Elastomer (TPE) Jacket Material, Thermoplastic Elastomer (TPE) Insulation Material, 18 A, Black, Green, White, 3 Conductors, 500 ft Overall Length, 0.525 in Outside Diameter, 0.045 in Insulation Thickness, -50 °C Operating Temperature, +105 °C Operating Temperature, 0.15 lb/ft", reelLength: 500, wireSize: "14/3" },
+  { vendor: "COR", catalog: "SEOOW63BK250", description: "Portable Cord, Stranded, 96/26 mm Core Strands, #6 AWG Conductor Size, Copper Conductor Material, Thermoplastic Elastomer (TPE) Jacket Material, Thermoplastic Elastomer (TPE) Insulation Material, 55 A, Black, Green, White, 3 Conductors, 250 ft Overall Length, 0.818 in Outside Diameter, 0.05 in Insulation Thickness, -50 °C Operating Temperature, +105 °C Operating Temperature, 0.47 lb/ft", reelLength: 250, wireSize: "6/3" },
+  { vendor: "COR", catalog: "SEOOW83BK250", description: "Portable Cord, Stranded, 96/28 mm Core Strands, #8 AWG Conductor Size, Copper Conductor Material, Thermoplastic Elastomer (TPE) Jacket Material, Thermoplastic Elastomer (TPE) Insulation Material, 40 A, Black, Green, White, 3 Conductors, 250 ft Overall Length, 0.7 in Outside Diameter, 0.046 in Insulation Thickness, -50 °C Operating Temperature, +105 °C Operating Temperature, 0.33 lb/ft", reelLength: 250, wireSize: "8/3" },
+  { vendor: "COR", catalog: "SEOOW84BK250", description: "Portable Cord, Stranded, 96/28 mm Core Strands, #8 AWG Conductor Size, Copper Conductor Material, Thermoplastic Elastomer (TPE) Jacket Material, Thermoplastic Elastomer (TPE) Insulation Material, 35 A, Black, Green, Red, White, 4 Conductors, 250 ft Overall Length, 0.783 in Outside Diameter, 0.05 in Insulation Thickness, -50 °C Operating Temperature, +105 °C Operating Temperature, 0.43 lb/ft", reelLength: 250, wireSize: "8/4" },
+  { vendor: "COR", catalog: "SJOOW123BK250", description: "Southwire Type SJOOW Flexible Cords UL/ CSA listed are permitted for use as specified by Article 400 and related articles of the 2014 National Electrical Code. The cable is rated -40°C to 90°C, water, oil, and weather resistant, designed for hard usage on industrial equipment, heavy tools, battery chargers, portable lights welding leads, marine dockside power, power extensions and mining applications.", reelLength: 250, wireSize: "12/3" },
+  { vendor: "COR", catalog: "SJOOW164BK250", description: "16 4/C Cu Black Rubber Sjoow Flex Cord", reelLength: 250, wireSize: "16/4" },
+  { vendor: "COR", catalog: "SJEOOW164BK250", description: "16-26 CU 4/C BLACK/WHITE/GREEN/RED SJEOOW SEOPRENE BLACK 105C 300V POLY250 FT", reelLength: 250, wireSize: "16/4" },
+];
+
+export const CATALOG: CatalogEntry[] = [
+  ...BASE_CATALOG,
+  ...MASTER_REEL_ADDITIONS,
 ];
 
 export const PARSED_CATALOG: ParsedCatalogEntry[] = CATALOG.map(parseCatalogEntry);

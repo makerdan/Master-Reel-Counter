@@ -2,6 +2,7 @@
   "extends": "./tsconfig.json",
   "include": [
     "client/src/lib/__tests__/scannerCardCompleteness.test.ts",
+    "client/src/lib/__tests__/wireReferenceCatalog.test.ts",
     "client/src/lib/__tests__/scannerApplyClient.test.ts",
     "server/__tests__/dependency-network-security.test.ts",
     "server/__tests__/routes.test.ts",
