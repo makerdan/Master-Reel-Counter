@@ -15,6 +15,7 @@ import {
   summarizeInventoryComparison,
   type TallyRowLike,
 } from "../inventoryComparison";
+import { FEET_PER_METER } from "../../../../shared/unit-conversion";
 
 // ─── Minimal ZIP builder for deterministic .xlsx / .ods test fixtures ────────
 
@@ -300,6 +301,18 @@ describe("inventoryComparison column detection & comparison", () => {
     assert.equal(parseNumericCell("1,234"), 1234);
     assert.equal(parseNumericCell("1,23,456"), null);
     assert.equal(parseNumericCell("1.23,4"), null);
+    assert.equal(parseNumericCell("(500)"), -500);
+    assert.equal(parseNumericCell("1 500"), 1500);
+    assert.equal(parseNumericCell("1\u00A0500"), 1500);
+    assert.equal(parseNumericCell("1,500 LF"), 1500);
+    assert.equal(parseNumericCell("1,500 linear ft"), 1500);
+    assert.equal(parseNumericCell("1.234,5 LF"), 1234.5);
+    assert.equal(parseNumericCell("1,500′"), 1500);
+    assert.equal(parseNumericCell("1,500’"), 1500);
+    assert.equal(parseNumericCell("500 m"), Math.round(500 * FEET_PER_METER));
+    assert.equal(parseNumericCell("1.234,5 m"), Math.round(1234.5 * FEET_PER_METER));
+    assert.equal(parseNumericCell("500 meter"), Math.round(500 * FEET_PER_METER));
+    assert.equal(parseNumericCell("500 meters"), Math.round(500 * FEET_PER_METER));
     assert.equal(parseNumericCell("0"), 0);
     assert.equal(parseNumericCell(""), null);
     assert.equal(parseNumericCell("—"), null);
@@ -319,6 +332,35 @@ describe("inventoryComparison column detection & comparison", () => {
 
     assert.equal(compared[0].invFootage, 1234.5);
     assert.equal(compared[0].status, "match");
+  });
+
+  it("normalizes meter-column and meter-cell footage to base feet before comparison", () => {
+    const meterFootage = Math.round(500 * FEET_PER_METER);
+    const tally: TallyRowLike[] = [
+      { catalog: "METER-COLUMN", vendorCode: "SW", totalReels: 0, totalFootage: meterFootage },
+      { catalog: "METER-CELL", vendorCode: "SW", totalReels: 0, totalFootage: meterFootage },
+      { catalog: "FEET-COLUMN", vendorCode: "SW", totalReels: 0, totalFootage: 1500 },
+    ];
+
+    const meterHeaderSheet = parseInventorySheet([
+      ["Catalog", "Vendor", "Meters"],
+      ["METER-COLUMN", "SW", 500],
+      ["FEET-COLUMN", "SW", "1,500 LF"],
+    ]);
+    const meterCellSheet = parseInventorySheet([
+      ["Catalog", "Vendor", "Footage"],
+      ["METER-CELL", "SW", "500 m"],
+    ]);
+
+    const meterHeaderResults = compareInventoryRows(tally, meterHeaderSheet, makeUnmatched);
+    assert.equal(meterHeaderResults[0].status, "match");
+    assert.equal(meterHeaderResults[0].invFootage, meterFootage);
+    assert.equal(meterHeaderResults[2].status, "match");
+    assert.equal(meterHeaderResults[2].invFootage, 1500);
+
+    const meterCellResults = compareInventoryRows(tally, meterCellSheet, makeUnmatched);
+    assert.equal(meterCellResults[1].status, "match");
+    assert.equal(meterCellResults[1].invFootage, meterFootage);
   });
 });
 

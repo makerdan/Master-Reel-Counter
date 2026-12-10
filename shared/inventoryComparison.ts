@@ -2,6 +2,7 @@
 // browser (Final Results tab) and Node server (PDF / Excel exports).
 // Supports .xlsx, .ods, .csv, .tsv, and .txt with strict file, decompressed XML,
 // row, and repeated-cell bounds.
+import { FEET_PER_METER } from "./unit-conversion";
 
 export const MAX_INVENTORY_FILE_BYTES = 15 * 1024 * 1024; // 15 MB
 export const MAX_ZIP_ENTRIES = 2_000;
@@ -127,6 +128,89 @@ function detectColumn(
   return -1;
 }
 
+interface ParsedNumericCell {
+  value: number;
+  unit: "feet" | "meters" | null;
+}
+
+function parseFormattedNumber(raw: string): number | null {
+  // Spaces, NBSP, and narrow NBSP are used as thousands grouping separators.
+  const cleaned = raw.replace(/[\s\u00A0\u202F]/g, "");
+  if (!cleaned) return null;
+
+  const commaCount = (cleaned.match(/,/g) ?? []).length;
+  const dotCount = (cleaned.match(/\./g) ?? []).length;
+  let normalized = cleaned;
+
+  if (commaCount > 0 && dotCount > 0) {
+    // In mixed-separator values, the rightmost separator is decimal and the
+    // other separator must form valid three-digit groups.
+    const decimalSeparator = cleaned.lastIndexOf(",") > cleaned.lastIndexOf(".") ? "," : ".";
+    const groupingSeparator = decimalSeparator === "," ? "." : ",";
+    const decimalIndex = cleaned.lastIndexOf(decimalSeparator);
+    const integerPart = cleaned.slice(0, decimalIndex);
+    const fractionPart = cleaned.slice(decimalIndex + 1);
+    const escapedGroupingSeparator = groupingSeparator === "." ? "\\." : ",";
+    const isUngroupedInteger = /^[+-]?\d+$/.test(integerPart);
+    const isGroupedInteger = new RegExp(
+      `^[+-]?\\d{1,3}(?:${escapedGroupingSeparator}\\d{3})+$`,
+    ).test(integerPart);
+    if (!/^\d+$/.test(fractionPart) || (!isUngroupedInteger && !isGroupedInteger)) return null;
+    normalized = `${integerPart.replace(new RegExp(escapedGroupingSeparator, "g"), "")}.${fractionPart}`;
+  } else if (commaCount > 0) {
+    if (commaCount === 1 && /^[+-]?\d{1,3},\d{3}$/.test(cleaned)) {
+      // A three-digit group retains the established US-style interpretation
+      // (for example, 1,500 means 1500 rather than 1.5).
+      normalized = cleaned.replace(",", "");
+    } else if (commaCount === 1 && /^[+-]?\d+,\d+$/.test(cleaned)) {
+      normalized = cleaned.replace(",", ".");
+    } else if (/^[+-]?\d{1,3}(?:,\d{3})+$/.test(cleaned)) {
+      normalized = cleaned.replace(/,/g, "");
+    } else {
+      // Do not guess when repeated separators do not form valid groups.
+      return null;
+    }
+  }
+
+  const parsed = Number(normalized);
+  return Number.isFinite(parsed) ? parsed : null;
+}
+
+function parseNumericCellValue(raw: unknown): ParsedNumericCell | null {
+  if (raw == null) return null;
+  if (typeof raw === "number") {
+    return Number.isFinite(raw) ? { value: raw, unit: null } : null;
+  }
+  const str = String(raw).replace(/^\uFEFF/, "").trim();
+  if (!str) return null;
+  const lower = str.toLowerCase();
+  if (lower === "-" || lower === "—" || lower === "n/a" || lower === "na") {
+    return null;
+  }
+  const unitMatch = str.match(
+    /\s*(linear\s*(?:ft\.?|feet|foot)|lf|ft\.?|feet|foot|meters?|m|['′’])$/i,
+  );
+  const suffix = unitMatch?.[1]?.toLowerCase();
+  const unit =
+    suffix && /^(?:meters?|m)$/.test(suffix)
+      ? "meters"
+      : suffix
+        ? "feet"
+        : null;
+  const withoutUnit = unitMatch ? str.slice(0, unitMatch.index).trim() : str;
+  const isAccountingNegative = /^\(.*\)$/.test(withoutUnit);
+  const numberText = isAccountingNegative
+    ? withoutUnit.slice(1, -1).trim()
+    : withoutUnit;
+  const parsed = parseFormattedNumber(numberText);
+  if (parsed == null) return null;
+  return { value: isAccountingNegative ? -Math.abs(parsed) : parsed, unit };
+}
+
+function toBaseFeet(value: number): number {
+  return Math.round(value * FEET_PER_METER);
+}
+
 const INVENTORY_HEADER_KEYWORDS = {
   catalog: ["catalog", "catalog #", "catalog no", "catalog number", "wire type", "category", "part number", "part #", "sku", "item", "wire"],
   vendor: ["vendor code", "vendor_code", "vendorcode", "vendor", "manufacturer", "mfr"],
@@ -193,58 +277,9 @@ function findInventoryHeaderRow(rows: unknown[][]): number {
 }
 
 export function parseNumericCell(raw: unknown): number | null {
-  if (raw == null) return null;
-  if (typeof raw === "number") {
-    return Number.isFinite(raw) ? raw : null;
-  }
-  const str = String(raw).replace(/^\uFEFF/, "").trim();
-  if (!str) return null;
-  const lower = str.toLowerCase();
-  if (lower === "-" || lower === "—" || lower === "n/a" || lower === "na") {
-    return null;
-  }
-  // Remove common trailing length unit suffixes before interpreting separators.
-  const cleaned = str
-    .replace(/\s*(?:ft\.?|feet|meters?|m|')$/i, "")
-    .trim();
-  if (!cleaned) return null;
-
-  const commaCount = (cleaned.match(/,/g) ?? []).length;
-  const dotCount = (cleaned.match(/\./g) ?? []).length;
-  let normalized = cleaned;
-
-  if (commaCount > 0 && dotCount > 0) {
-    // In mixed-separator values, the rightmost separator is decimal and the
-    // other separator must form valid three-digit groups.
-    const decimalSeparator = cleaned.lastIndexOf(",") > cleaned.lastIndexOf(".") ? "," : ".";
-    const groupingSeparator = decimalSeparator === "," ? "." : ",";
-    const decimalIndex = cleaned.lastIndexOf(decimalSeparator);
-    const integerPart = cleaned.slice(0, decimalIndex);
-    const fractionPart = cleaned.slice(decimalIndex + 1);
-    const escapedGroupingSeparator = groupingSeparator === "." ? "\\." : ",";
-    const isUngroupedInteger = /^[+-]?\d+$/.test(integerPart);
-    const isGroupedInteger = new RegExp(
-      `^[+-]?\\d{1,3}(?:${escapedGroupingSeparator}\\d{3})+$`,
-    ).test(integerPart);
-    if (!/^\d+$/.test(fractionPart) || (!isUngroupedInteger && !isGroupedInteger)) return null;
-    normalized = `${integerPart.replace(new RegExp(escapedGroupingSeparator, "g"), "")}.${fractionPart}`;
-  } else if (commaCount > 0) {
-    if (commaCount === 1 && /^[+-]?\d{1,3},\d{3}$/.test(cleaned)) {
-      // A three-digit group retains the established US-style interpretation
-      // (for example, 1,500 means 1500 rather than 1.5).
-      normalized = cleaned.replace(",", "");
-    } else if (commaCount === 1 && /^[+-]?\d+,\d+$/.test(cleaned)) {
-      normalized = cleaned.replace(",", ".");
-    } else if (/^[+-]?\d{1,3}(?:,\d{3})+$/.test(cleaned)) {
-      normalized = cleaned.replace(/,/g, "");
-    } else {
-      // Do not guess when repeated separators do not form valid groups.
-      return null;
-    }
-  }
-
-  const n = Number(normalized);
-  return Number.isFinite(n) ? n : null;
+  const parsed = parseNumericCellValue(raw);
+  if (!parsed) return null;
+  return parsed.unit === "meters" ? toBaseFeet(parsed.value) : parsed.value;
 }
 
 export function parseInventorySheet(rows: unknown[][]): ParsedInventorySheet {
@@ -258,6 +293,8 @@ export function parseInventorySheet(rows: unknown[][]): ParsedInventorySheet {
 
   const hasReelCountColumn = reelIdx >= 0;
   const hasFootageColumn = footageIdx >= 0;
+  const footageHeader = footageIdx >= 0 ? normalizeHeader(headerRow[footageIdx]) : "";
+  const footageHeaderIsMeters = /\b(?:meters?|metres?|m)\b/.test(footageHeader);
 
   const results: InventoryRow[] = [];
   for (let i = headerRowIdx + 1; i < rows.length; i++) {
@@ -268,7 +305,13 @@ export function parseInventorySheet(rows: unknown[][]): ParsedInventorySheet {
     if (!catalog && !vendorCode) continue;
 
     const reelCount = hasReelCountColumn ? parseNumericCell(row[reelIdx]) : null;
-    const footage = hasFootageColumn ? parseNumericCell(row[footageIdx]) : null;
+    const parsedFootage = hasFootageColumn ? parseNumericCellValue(row[footageIdx]) : null;
+    const footage =
+      parsedFootage == null
+        ? null
+        : parsedFootage.unit === "meters" || (parsedFootage.unit == null && footageHeaderIsMeters)
+          ? toBaseFeet(parsedFootage.value)
+          : parsedFootage.value;
 
     results.push({ catalog, vendorCode, reelCount, footage });
   }
