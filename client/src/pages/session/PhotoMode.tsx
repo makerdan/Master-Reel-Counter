@@ -100,6 +100,8 @@ export default function PhotoMode({ sessionId, photos, navigateToPhotoId, naviga
   const uLabel = unitLabel(currentUnit);
   const [customCodeInput, setCustomCodeInput] = useState("");
   const [customCodePinId, setCustomCodePinId] = useState<string | null>(null);
+  const aisleInputValueRef = useRef("");
+  const sectionInputValueRef = useRef("");
   const fileInputRef = useRef<HTMLInputElement>(null);
   const cameraInputRef = useRef<HTMLInputElement>(null);
   const pendingRegistrationKeysRef = useRef(new Map<string, string>());
@@ -430,6 +432,12 @@ export default function PhotoMode({ sessionId, photos, navigateToPhotoId, naviga
 
   const currentPhoto = uploadedPhotos[currentPhotoIdx];
   activePinPhotoIdRef.current = currentPhoto?.dbId;
+  useEffect(() => {
+    aisleInputValueRef.current = aisle;
+  }, [aisle]);
+  useEffect(() => {
+    sectionInputValueRef.current = currentPhoto?.section || "";
+  }, [currentPhoto?.section, currentPhotoIdx]);
   const pinsLoaded = currentPhoto?.dbId != null && pinsLoadedPhotoId === currentPhoto.dbId;
   const savedStickerGeometry = pinsLoaded
     ? localPins.find((pin) => pin.stickerGeometry)?.stickerGeometry : undefined;
@@ -2250,6 +2258,72 @@ export default function PhotoMode({ sessionId, photos, navigateToPhotoId, naviga
     setPanY(0);
   };
 
+  const jumpToEnteredLocation = async (enteredAisle: string, enteredSection: string) => {
+    const orderedPhotos = uploadedPhotos
+      .map((photo, index) => ({ photo, index }))
+      .sort((a, b) => {
+        const aisleA = (a.photo.aisle || "").toLowerCase();
+        const aisleB = (b.photo.aisle || "").toLowerCase();
+        if (aisleA !== aisleB) return aisleA.localeCompare(aisleB);
+        const sectionA = parseInt(a.photo.section || "0", 10) || 0;
+        const sectionB = parseInt(b.photo.section || "0", 10) || 0;
+        if (sectionA !== sectionB) return sectionA - sectionB;
+        return (a.photo.dbId || 0) - (b.photo.dbId || 0);
+      });
+    const otherPhotos = orderedPhotos.filter(({ index }) => index !== currentPhotoIdx);
+    if (otherPhotos.length === 0) return;
+
+    const exactMatch = otherPhotos.find(({ photo }) =>
+      photo.aisle === enteredAisle && photo.section === enteredSection
+    );
+    const compareLocationToInput = (photo: typeof uploadedPhotos[number]) => {
+      const aisleOrder = (photo.aisle || "").toLowerCase()
+        .localeCompare((enteredAisle || "").toLowerCase());
+      if (aisleOrder !== 0) return aisleOrder;
+      const photoSection = parseInt(photo.section || "0", 10) || 0;
+      const enteredSectionOrder = parseInt(enteredSection || "0", 10) || 0;
+      return photoSection - enteredSectionOrder;
+    };
+    const target = exactMatch
+      ?? otherPhotos.find(({ photo }) => compareLocationToInput(photo) > 0)
+      ?? otherPhotos[0];
+
+    const pendingLocationUpdate: { aisle?: string; section?: string } = {};
+    if (aisleSaveTimer.current) {
+      clearTimeout(aisleSaveTimer.current);
+      aisleSaveTimer.current = null;
+      pendingLocationUpdate.aisle = enteredAisle;
+    }
+    if (sectionSaveTimer.current) {
+      clearTimeout(sectionSaveTimer.current);
+      sectionSaveTimer.current = null;
+      pendingLocationUpdate.section = enteredSection;
+    }
+    if (currentPhoto?.dbId && Object.keys(pendingLocationUpdate).length > 0) {
+      try {
+        await apiRequest("PATCH", `/api/photos/${currentPhoto.dbId}`, pendingLocationUpdate);
+      } catch (err) {
+        console.error("Failed to save photo location:", err);
+        toast({ title: "Could not save photo location", variant: "destructive" });
+      }
+    }
+
+    await flushSavePins();
+    skipAutoSave.current = true;
+    setLocalPins([]);
+    setViewingNearbyIdx(null);
+    setCurrentPhotoIdx(target.index);
+    resetView();
+  };
+
+  const handleLocationInputKeyDown = (
+    event: React.KeyboardEvent<HTMLInputElement>,
+  ) => {
+    if (event.key !== "Enter" && event.key !== "Return") return;
+    event.preventDefault();
+    void jumpToEnteredLocation(aisleInputValueRef.current, sectionInputValueRef.current);
+  };
+
   const navigateToNextIncomplete = async () => {
     if (!incompletePinsData || incompletePinsData.length === 0) return;
     const incompletePhotoIds = new Set(incompletePinsData.map(d => d.photoId));
@@ -2442,6 +2516,7 @@ export default function PhotoMode({ sessionId, photos, navigateToPhotoId, naviga
               onChange={(e) => {
                 let val = e.target.value;
                 if (val.toLowerCase() === "rec") val = "Receiving";
+                aisleInputValueRef.current = val;
                 setAisle(val);
                 setUploadedPhotos(prev => prev.map((p, i) => i === currentPhotoIdx ? { ...p, aisle: val } : p));
                 const photoDbId = currentPhoto?.dbId;
@@ -2457,6 +2532,7 @@ export default function PhotoMode({ sessionId, photos, navigateToPhotoId, naviga
                   }, 800);
                 }
               }}
+              onKeyDown={handleLocationInputKeyDown}
               placeholder="Aisle..."
               className={`w-24 border-2 !border-blue-600 dark:!border-blue-400 focus-visible:ring-blue-500 bg-white dark:bg-[hsl(215_10%_10%)] placeholder:text-blue-700 placeholder:font-semibold ${aisle.trim() ? "input-filled" : "input-pulse-empty"}`}
               enterKeyHint="next"
@@ -2470,6 +2546,7 @@ export default function PhotoMode({ sessionId, photos, navigateToPhotoId, naviga
               value={currentPhoto?.section || ""}
               onChange={(e) => {
                 const val = e.target.value;
+                sectionInputValueRef.current = val;
                 const photoDbId = currentPhoto?.dbId;
                 setUploadedPhotos((prev) =>
                   prev.map((p, i) => i === currentPhotoIdx ? { ...p, section: val } : p)
@@ -2486,6 +2563,7 @@ export default function PhotoMode({ sessionId, photos, navigateToPhotoId, naviga
                   }, 800);
                 }
               }}
+              onKeyDown={handleLocationInputKeyDown}
               placeholder="Sec..."
               className={`w-14 border-2 !border-blue-600 dark:!border-blue-400 focus-visible:ring-blue-500 bg-white dark:bg-[hsl(215_10%_10%)] placeholder:text-blue-700 placeholder:font-semibold ${(currentPhoto?.section || "").trim() ? "input-filled" : "input-pulse-empty"}`}
               enterKeyHint="done"
@@ -2676,6 +2754,7 @@ export default function PhotoMode({ sessionId, photos, navigateToPhotoId, naviga
                     value={currentPhoto?.section || ""}
                     onChange={(e) => {
                       const val = e.target.value;
+                      sectionInputValueRef.current = val;
                       const photoDbId = currentPhoto?.dbId;
                       setUploadedPhotos((prev) =>
                         prev.map((p, i) => i === currentPhotoIdx ? { ...p, section: val } : p)
@@ -2692,6 +2771,7 @@ export default function PhotoMode({ sessionId, photos, navigateToPhotoId, naviga
                         }, 800);
                       }
                     }}
+                    onKeyDown={handleLocationInputKeyDown}
                     placeholder="Section..."
                     className={`w-24 border-2 !border-blue-600 dark:!border-blue-400 focus-visible:ring-blue-500 bg-white dark:bg-[hsl(215_10%_10%)] placeholder:text-blue-700 placeholder:font-semibold ${(currentPhoto?.section || "").trim() ? "input-filled" : "input-pulse-empty"}`}
                     enterKeyHint="done"

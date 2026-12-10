@@ -1010,7 +1010,7 @@ const SingleEntryMode = forwardRef<SingleEntryModeHandle, SingleEntryModeProps>(
                     e.preventDefault();
                     applyCatalogMatch(s);
                   }}
-                  onMouseEnter={() => {
+                  onMouseMove={() => {
                     suggestionScrollFromKeyboard.current = false;
                     setActiveSuggestionIndex(idx);
                   }}

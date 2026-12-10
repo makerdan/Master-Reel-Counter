@@ -50,11 +50,12 @@ test.describe("pin label → entry position field @pin-position", () => {
   });
 
   /**
-   * LabelScannerTab commits through the server-side apply-job workflow. Verify
-   * its user-visible completion and persisted entry/pin state, not an obsolete
-   * direct entries POST from the browser.
+   * LabelScannerTab commits through the server-side background apply-job
+   * workflow. Verify job completion, user-visible confirmation, and the
+   * persisted entry/pin link instead of relying on an obsolete direct entries
+   * POST from the browser.
    */
-  test("LabelScannerTab commit sends pin label as position", async ({
+  test("LabelScannerTab commit persists pin label as position", async ({
     page,
     request,
     cleanupIds,
@@ -155,19 +156,26 @@ test.describe("pin label → entry position field @pin-position", () => {
       `/api/sessions/${sess.id}/entries`,
     );
     expect(entriesResponse.ok(), await entriesResponse.text()).toBe(true);
-    const photoEntries = (await entriesResponse.json()).filter(
-      (entry: { photoId: number }) => entry.photoId === photo.id,
-    );
+    const allEntries = (await entriesResponse.json()) as Array<{
+      id: number;
+      photoId: number;
+      position: string | null;
+    }>;
+    const photoEntries = allEntries.filter((entry) => entry.photoId === photo.id);
     expect(photoEntries, "the source pin must create exactly one entry").toHaveLength(1);
     expect(photoEntries[0].position).toBe("42");
 
     const pinsResponse = await request.get(`/api/photos/${photo.id}/pins`);
     expect(pinsResponse.ok(), await pinsResponse.text()).toBe(true);
-    const sourcePin = (await pinsResponse.json()).find(
-      (candidate: { id: number }) => candidate.id === pin.id,
-    );
+    const savedPins = (await pinsResponse.json()) as Array<{
+      id: number;
+      label: string | null;
+      entryId: number | null;
+    }>;
+    const sourcePin = savedPins.find((candidate) => candidate.id === pin.id);
     expect(sourcePin, "the source pin must remain persisted").toBeTruthy();
-    expect(sourcePin.entryId).toBe(photoEntries[0].id);
+    expect(sourcePin?.label).toBe("42");
+    expect(sourcePin?.entryId).toBe(photoEntries[0].id);
   });
 
   test("repeated entry POSTs with one idempotency key return the original entry", async ({

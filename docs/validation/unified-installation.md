@@ -110,14 +110,16 @@ requires coverage reassessment and amendment, even if the tier alias is unchange
 | `test-fast` | ~25 seconds; measured ~23s | 3 minutes | TypeScript and storage-lint contracts |
 | `test-standard` | ~2m40s; measured ~157s | 5 minutes | Fast + API/unit, ports, Clerk release contracts, live HMR, manifest parity |
 | `test-standard-plus` | ~3½–4 minutes; updated workload estimate | 7 minutes | Standard + serial-lock lifecycle and port authority |
-| `test-heavy` | Variable; no full-browser PASS claimed by budget maintenance | 34 minutes | Plus + startup/empty-DB contract, schema, workspace skills, HMR recovery, reentrancy/collision and browser checks |
+| `test-heavy` | About 35 minutes observed before the prior timeout; no complete PASS yet | 45 minutes | Plus + startup/empty-DB contract, schema, workspace skills, HMR recovery, reentrancy/collision and browser checks |
 
-The canonical heavy budget is 2,040,000 ms for the entire workload after resource
-acquisition, not 34 minutes per browser test. Both independent CI and task-bound
+The canonical heavy budget is 2,700,000 ms for the entire workload after resource
+acquisition, not 45 minutes per browser test. Both independent CI and task-bound
 runners derive it from the manifest. The enclosing GitHub `validate` job permits
-45 minutes for setup, validation and reporting. Other tier budgets, browser
+60 minutes for setup, validation and reporting. Other tier budgets, browser
 projects, retries and individual test timeouts are unchanged. Dependency auditing
-is separate in `.github/workflows/dependency-audit.yml`.
+is separate in `.github/workflows/dependency-audit.yml`. The 45-minute increase
+and its evidence are recorded in
+`docs/validation/heavy-budget-45-minute-update.md`.
 
 A timeout-policy change alters a heavy task's workload fingerprint. Preserve
 existing records and sealed plans. If its guard reports `tier workload changed`,

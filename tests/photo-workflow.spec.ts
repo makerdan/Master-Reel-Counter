@@ -1,4 +1,4 @@
-import { test, expect, createSessionViaApi } from "./fixtures";
+import { test, expect, createSessionViaApi, uploadTestPhoto } from "./fixtures";
 import type { Page } from "@playwright/test";
 
 const photoFile = {
@@ -28,9 +28,34 @@ async function openUpload(page: Page, sessionId: number, single: boolean) {
     });
   });
   await page.goto(`/session/${sessionId}`);
+  await expect(page.getByTestId("button-export")).toBeVisible();
+  const welcomeDialog = page.getByTestId("dialog-help-onboarding");
+  if (await welcomeDialog.isVisible().catch(() => false)) {
+    await welcomeDialog.getByRole("button", { name: "Not now", exact: true }).click();
+  }
+  await expect(welcomeDialog).toBeHidden();
+  const modeToggle = page.getByTestId("button-toggle-mobile");
+  const mobileFlowHeader = page.getByTestId("header-mobile-flow");
+  if (await mobileFlowHeader.isVisible().catch(() => false)) await modeToggle.click();
+  await expect(mobileFlowHeader).toBeHidden();
   await page.getByTestId("tab-photo-mode").click();
   if (single) await page.getByTestId("button-quick-entry-toggle").click();
   return page.getByTestId(single ? "input-single-file" : "input-photo-file");
+}
+
+async function createPhotosAtLocations(
+  request: Parameters<typeof createSessionViaApi>[0],
+  sessionId: number,
+  locations: Array<{ aisle: string; section: string }>,
+) {
+  const photos: Array<{ id: number }> = [];
+  for (const location of locations) {
+    const photo = await uploadTestPhoto(request, sessionId);
+    const response = await request.patch(`/api/photos/${photo.id}`, { data: location });
+    expect(response.ok(), await response.text()).toBe(true);
+    photos.push(photo);
+  }
+  return photos;
 }
 
 for (const single of [false, true]) {
@@ -156,3 +181,78 @@ for (const single of [false, true]) {
     expect(await photos.json()).toHaveLength(0);
   });
 }
+
+test("Reel IDs: Enter jumps to the first exact photo from either location field", async ({
+  page, request, cleanupIds,
+}) => {
+  await page.setViewportSize({ width: 1280, height: 900 });
+  const session = await createSessionViaApi(request, `Reel location exact ${Date.now()}`);
+  cleanupIds.push(session.id);
+  const [editedPhoto, firstMatch, secondMatch, firstAisleMatch, secondAisleMatch] = await createPhotosAtLocations(request, session.id, [
+    { aisle: "A", section: "1" },
+    { aisle: "A", section: "2" },
+    { aisle: "A", section: "2" },
+    { aisle: "B", section: "1" },
+    { aisle: "C", section: "2" },
+    { aisle: "C", section: "2" },
+  ]);
+
+  await openUpload(page, session.id, false);
+  const section = page.getByTestId("input-photo-section");
+  await expect(section).toBeVisible();
+  await section.fill("2");
+  await section.press("Enter");
+  await expect(page.getByTestId("input-photo-number-top")).toHaveValue("02");
+
+  const savedPhotos = await request.get(`/api/sessions/${session.id}/photos`);
+  expect(savedPhotos.ok()).toBe(true);
+  const saved = await savedPhotos.json() as Array<{ id: number; section: string }>;
+  expect(saved.find(photo => photo.id === editedPhoto.id)?.section).toBe("2");
+
+  const aisle = page.getByTestId("input-photo-aisle");
+  await aisle.fill("C");
+  await aisle.press("Enter");
+  await expect(page.getByTestId("input-photo-number-top")).toHaveValue("05");
+  const savedAfterAisleJump = await request.get(`/api/sessions/${session.id}/photos`);
+  expect(savedAfterAisleJump.ok()).toBe(true);
+  const finalPhotos = await savedAfterAisleJump.json() as Array<{ id: number; aisle: string }>;
+  expect(finalPhotos.find(photo => photo.id === firstMatch.id)?.aisle).toBe("C");
+  expect(firstMatch.id).toBeLessThan(secondMatch.id);
+  expect(firstAisleMatch.id).toBeLessThan(secondAisleMatch.id);
+});
+
+test("Reel IDs: Enter falls forward by location and wraps when no later location exists", async ({
+  page, request, cleanupIds,
+}) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  const session = await createSessionViaApi(request, `Reel location fallback ${Date.now()}`);
+  cleanupIds.push(session.id);
+  const [editedPhoto, nextLocation] = await createPhotosAtLocations(request, session.id, [
+    { aisle: "A", section: "1" },
+    { aisle: "B", section: "3" },
+    { aisle: "C", section: "1" },
+  ]);
+
+  await openUpload(page, session.id, false);
+  const section = page.getByTestId("input-photo-section-top");
+  await expect(section).toBeVisible();
+  await expect(section).toHaveAttribute("enterkeyhint", "done");
+  await section.fill("2");
+  await section.press("Enter");
+  await expect(page.getByTestId("input-photo-number")).toHaveValue("02");
+
+  const savedPhotos = await request.get(`/api/sessions/${session.id}/photos`);
+  expect(savedPhotos.ok()).toBe(true);
+  const saved = await savedPhotos.json() as Array<{ id: number; section: string }>;
+  expect(saved.find(photo => photo.id === editedPhoto.id)?.section).toBe("2");
+
+  const aisle = page.getByTestId("input-photo-aisle");
+  await aisle.fill("Z");
+  await aisle.press("Enter");
+  await expect(page.getByTestId("input-photo-number")).toHaveValue("01");
+
+  const savedAfterWrap = await request.get(`/api/sessions/${session.id}/photos`);
+  expect(savedAfterWrap.ok()).toBe(true);
+  const finalPhotos = await savedAfterWrap.json() as Array<{ id: number; aisle: string }>;
+  expect(finalPhotos.find(photo => photo.id === nextLocation.id)?.aisle).toBe("Z");
+});

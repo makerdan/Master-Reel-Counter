@@ -459,6 +459,19 @@ test("Edit Entry catalog suggestions support arrow navigation, Enter apply witho
     await expect(suggestions).toBeVisible();
     const scrollable = await suggestions.evaluate(el => el.scrollHeight > el.clientHeight);
     expect(scrollable).toBe(true);
+
+    // Place the pointer over the list, then close and reopen it without moving
+    // the pointer. Scrolling under that stationary pointer must not reset the
+    // keyboard's active option.
+    await options.nth(3).hover();
+    await expect(options.nth(3)).toHaveAttribute("aria-selected", "true");
+    await catalogInput.press("Escape");
+    await expect(suggestions).toBeHidden();
+    await catalogInput.fill("");
+    await catalogInput.fill("THHN");
+    await expect(suggestions).toBeVisible();
+    await expect(options.nth(0)).toHaveAttribute("aria-selected", "false");
+
     for (let i = 0; i < 8; i++) {
       await catalogInput.press("ArrowDown");
     }

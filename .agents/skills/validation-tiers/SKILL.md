@@ -40,11 +40,11 @@ These estimates exclude time queued for the shared validation lock:
 | `test-fast` | About 25 seconds; recently measured at 23 seconds | 3 minutes |
 | `test-standard` | About 2 minutes 40 seconds; recently completed successfully | 5 minutes |
 | `test-standard-plus` | About 3½–4 minutes after adding the Standard Clerk contract | 7 minutes |
-| `test-heavy` | 5–10 minute target, not yet measured as a successful full run | 15 minutes |
+| `test-heavy` | About 35 minutes observed before the prior timeout; a full pass is not yet measured | 45 minutes |
 
-The heavy estimate is provisional: its most recent run timed out during startup
-smoke, and a prior run failed the dependency audit. A timing estimate is not a
-claim that the tier currently passes.
+The prior full run reached 312 of 330 browser tests before the 34-minute budget
+expired. The 45-minute budget has not yet produced a complete passing-duration
+measurement.
 
 Retirement removed only the obsolete gate contract and package-parity steps.
 Keep the remaining application checks and audit threshold intact. A workload

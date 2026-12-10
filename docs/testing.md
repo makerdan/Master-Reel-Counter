@@ -257,13 +257,13 @@ so queue time is reported separately from test duration.
 | `npm run test-fast` | TypeScript, storage lint, and lint-contract tests | About 25 seconds | 3 minutes |
 | `npm run test-standard` | Fast checks, port scan, unit tests, Clerk release contract, Vite HMR, and manifest parity | About 2 minutes 40 seconds | 5 minutes |
 | `npm run test-standard-plus` | Standard checks plus serial-lock and port-authority tests | About 3½–4 minutes | 7 minutes |
-| `npm run test-heavy` | Standard-Plus, startup/database/schema checks, dependency audit, HMR recovery, collision checks, and browser tests | 5–10 minute target; successful full run not yet measured | 15 minutes |
+| `npm run test-heavy` | Standard-Plus, startup/database/schema checks, HMR recovery, collision checks, and browser tests | About 35 minutes observed before the prior timeout; a full pass is not yet measured | 45 minutes |
 
 The Standard-Plus workload includes every Standard step, including the Clerk
 release contract. Heavy additionally runs both the regular HMR test and its
-recovery variant. Its time range is provisional: recent runs failed at startup
-smoke or the high-severity dependency audit, so it is not a passing-duration
-measurement.
+recovery variant. The prior heavy run reached 312 of 330 browser tests before
+the old 34-minute budget expired; the new 45-minute budget has not yet produced
+a complete passing-duration measurement.
 
 Do not run tier scripts inside another tier step. The public tier command owns
 the lock; inner commands are deliberately unwrapped to avoid double-locking.
