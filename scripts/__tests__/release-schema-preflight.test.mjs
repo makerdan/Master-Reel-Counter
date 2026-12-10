@@ -26,6 +26,7 @@ import {
   REVIEWED_STICKER_GUEST_PUBLICATION_TRANSITION,
   REVIEWED_SCANNER_APPLY_JOBS_PUBLICATION_TRANSITION,
   REVIEWED_AI_MODEL_SETTINGS_PUBLICATION_TRANSITION,
+  REVIEWED_SESSION_INVENTORY_FILES_PUBLICATION_TRANSITION,
 } from "../release-schema-preflight.mjs";
 import {
   validateMigrationSet,
@@ -677,6 +678,14 @@ test("release-critical migration SQL executes against an isolated PostgreSQL tar
       await client.connect();
       await client.query(bootstrap.stdout);
       await executeReviewedMigrations(client);
+      const sessionInventoryFilesCandidate = await assertReleaseSchema(client);
+      assert.ok(
+        sessionInventoryFilesCandidate.schemaState.columns.some(
+          (c) => c.table_name === "session_inventory_files" && c.column_name === "object_path",
+        ),
+        "0043_session_inventory_files.sql must create session_inventory_files",
+      );
+      await client.query("DROP TABLE session_inventory_files");
       const aiModelSettingsCandidate = await assertReleaseSchema(client);
       assert.ok(
         aiModelSettingsCandidate.schemaState.columns.some(
@@ -1104,6 +1113,56 @@ test("release-critical migration SQL executes against an isolated PostgreSQL tar
         const drifted = structuredClone(aiModelSettingsCandidate);
         drifted.schemaState.columns.find(c => c.table_name === table && c.column_name === column).udt_name = "unreviewed_type";
         await assert.rejects(assertPublicationSchema(readOnlySchemaClient(scannerApplyCandidate), {
+          expectedSchema: drifted,
+        }), error => error.classification === "target-drift");
+      }
+      await client.query(await readFile(resolve(root, "migrations/0043_session_inventory_files.sql"), "utf8"));
+      assert.deepEqual(compareReleaseSchema(sessionInventoryFilesCandidate, await readReleaseSchema(client)), []);
+      // Reapplying the private inventory metadata migration is idempotent.
+      await client.query(await readFile(resolve(root, "migrations/0043_session_inventory_files.sql"), "utf8"));
+      assert.deepEqual(compareReleaseSchema(sessionInventoryFilesCandidate, await readReleaseSchema(client)), []);
+      assert.equal(
+        releaseSchemaFingerprint(sessionInventoryFilesCandidate),
+        REVIEWED_SESSION_INVENTORY_FILES_PUBLICATION_TRANSITION.candidateFingerprint,
+      );
+      assert.equal(
+        releaseSchemaFingerprint(aiModelSettingsCandidate),
+        REVIEWED_SESSION_INVENTORY_FILES_PUBLICATION_TRANSITION.legacyFingerprint,
+      );
+      for (const publication of [
+        aiModelSettingsCandidate,
+        scannerApplyCandidate,
+        combinedStickerGuestCandidate,
+        guestCandidate,
+        stickerOnly,
+        rebuiltDetailPhotoCandidate,
+        pdfCandidate,
+        schema,
+        legacy,
+        reviewedAdditivePublicationFixture(schema),
+      ]) {
+        assert.equal((await assertPublicationSchema(readOnlySchemaClient(publication), {
+          expectedSchema: sessionInventoryFilesCandidate,
+        })).mode, "reviewed-additive");
+        await assert.rejects(assertPublicationSchema(readOnlySchemaClient(publication), {
+          expectedSchema: sessionInventoryFilesCandidate,
+          transition: REVIEWED_AI_MODEL_SETTINGS_PUBLICATION_TRANSITION,
+        }), error => error.classification === "target-drift", "an explicit older pair cannot authorize the session inventory candidate");
+        for (const mutate of mutations) {
+          const badSource = structuredClone(publication);
+          mutate(badSource);
+          await assert.rejects(assertPublicationSchema(readOnlySchemaClient(badSource), {
+            expectedSchema: sessionInventoryFilesCandidate,
+          }), error => error.classification === "target-drift");
+        }
+      }
+      for (const [table, column] of [
+        ["session_inventory_files", "object_path"],
+        ["session_inventory_files", "file_size"],
+      ]) {
+        const drifted = structuredClone(sessionInventoryFilesCandidate);
+        drifted.schemaState.columns.find(c => c.table_name === table && c.column_name === column).udt_name = "unreviewed_type";
+        await assert.rejects(assertPublicationSchema(readOnlySchemaClient(aiModelSettingsCandidate), {
           expectedSchema: drifted,
         }), error => error.classification === "target-drift");
       }
