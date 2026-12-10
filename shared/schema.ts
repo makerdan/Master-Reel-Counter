@@ -595,6 +595,17 @@ export const storageCleanupRetries = pgTable("storage_cleanup_retries", {
 
 export type StorageCleanupRetry = typeof storageCleanupRetries.$inferSelect;
 
+export const sessionInventoryFiles = pgTable("session_inventory_files", {
+  sessionId: integer("session_id").primaryKey().references(() => countingSessions.id, { onDelete: "cascade" }),
+  objectPath: text("object_path").notNull().unique(),
+  originalFilename: text("original_filename").notNull(),
+  fileSize: integer("file_size").notNull(),
+  createdAt: timestamp("created_at").defaultNow().notNull(),
+  updatedAt: timestamp("updated_at").defaultNow().notNull(),
+});
+
+export type SessionInventoryFile = typeof sessionInventoryFiles.$inferSelect;
+
 // Export bytes stay in private object storage, never in this metadata table.
 export const pdfExportJobs = pgTable("pdf_export_jobs", {
   id: text("id").primaryKey(),

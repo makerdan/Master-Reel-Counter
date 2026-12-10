@@ -1,10 +1,11 @@
-import { useState, useMemo, useRef, useCallback } from "react";
+import { useState, useMemo, useRef, useCallback, useEffect } from "react";
 import { useQuery } from "@tanstack/react-query";
 import {
   BarChart2, ChevronDown, ChevronUp, X, CheckCircle2, AlertTriangle, XCircle, FileSpreadsheet, Info, Flag,
 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
+import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { PullToRefresh } from "@/components/PullToRefresh";
 import { queryClient } from "@/lib/queryClient";
 import { useToast } from "@/hooks/use-toast";
@@ -110,7 +111,11 @@ function StatusBadge({ status }: { status: MatchStatus | null }) {
 
 // ─── DropZone ────────────────────────────────────────────────────────────────
 
-function DropZone({ onFile }: { onFile: (file: File) => void }) {
+function DropZone({ onFile, compact = false, disabled = false }: {
+  onFile: (file: File) => void;
+  compact?: boolean;
+  disabled?: boolean;
+}) {
   const [dragging, setDragging] = useState(false);
   const inputRef = useRef<HTMLInputElement>(null);
 
@@ -129,11 +134,11 @@ function DropZone({ onFile }: { onFile: (file: File) => void }) {
 
   return (
     <div
-      className={`border-2 border-dashed rounded-lg p-8 text-center cursor-pointer transition-colors ${dragging ? "border-primary bg-primary/5" : "border-border hover:border-primary/50 hover:bg-muted/30"}`}
+      className={`${compact ? "border rounded-md px-3 py-2" : "border-2 border-dashed rounded-lg p-8"} text-center cursor-pointer transition-colors ${disabled ? "cursor-not-allowed opacity-60" : dragging ? "border-primary bg-primary/5" : "border-border hover:border-primary/50 hover:bg-muted/30"}`}
       onDragOver={e => { e.preventDefault(); setDragging(true); }}
       onDragLeave={() => setDragging(false)}
-      onDrop={handleDrop}
-      onClick={() => inputRef.current?.click()}
+      onDrop={e => { if (!disabled) handleDrop(e); }}
+      onClick={() => { if (!disabled) inputRef.current?.click(); }}
       data-testid="dropzone-inventory"
     >
       <input
@@ -141,13 +146,20 @@ function DropZone({ onFile }: { onFile: (file: File) => void }) {
         type="file"
         accept={INVENTORY_FILE_ACCEPT}
         className="hidden"
+        disabled={disabled}
         onChange={handleChange}
         data-testid="input-inventory-file"
       />
-      <FileSpreadsheet className="h-10 w-10 mx-auto mb-3 text-muted-foreground" />
-      <p className="text-sm font-medium mb-1">Upload inventory spreadsheet</p>
-      <p className="text-xs text-muted-foreground">Drag and drop or click to select</p>
-      <p className="text-xs text-muted-foreground mt-1">Accepts .xlsx, .ods, .csv, .tsv, .txt</p>
+      {compact ? (
+        <p className="text-xs font-medium">{disabled ? "Saving inventory…" : "Replace inventory spreadsheet"}</p>
+      ) : (
+        <>
+          <FileSpreadsheet className="h-10 w-10 mx-auto mb-3 text-muted-foreground" />
+          <p className="text-sm font-medium mb-1">Upload inventory spreadsheet</p>
+          <p className="text-xs text-muted-foreground">Drag and drop or click to select</p>
+          <p className="text-xs text-muted-foreground mt-1">Accepts .xlsx, .ods, .csv, .tsv, .txt</p>
+        </>
+      )}
     </div>
   );
 }
@@ -155,12 +167,11 @@ function DropZone({ onFile }: { onFile: (file: File) => void }) {
 // ─── FinalResultsTab ─────────────────────────────────────────────────────────
 
 export default function FinalResultsTab({
-  sessionId, entries, photos, onJumpToPin, onSwitchToFlagged, onSwitchToReview, refreshDisabled = false,
+  sessionId, entries, photos, onSwitchToFlagged, onSwitchToReview, refreshDisabled = false,
 }: {
   sessionId: number;
   entries: Entry[];
   photos: Photo[];
-  onJumpToPin?: (photoId: number, pinId: number) => void;
   onSwitchToFlagged?: (section: "pins" | "review") => void;
   onSwitchToReview?: () => void;
   refreshDisabled?: boolean;
@@ -205,6 +216,15 @@ export default function FinalResultsTab({
   const photoMap = useMemo(() => new Map(photos.map(p => [p.id, p])), [photos]);
 
   const entryMap = useMemo(() => new Map(entries.map(e => [e.id, e])), [entries]);
+  const pinMap = useMemo(() => new Map(sessionPins.map(pin => [pin.id, pin])), [sessionPins]);
+  const [locationPreview, setLocationPreview] = useState<{ photo: Photo; pin: Pin } | null>(null);
+  const showLocationPreview = useCallback((photoId: number, pinId: number) => {
+    const photo = photoMap.get(photoId);
+    const pin = pinMap.get(pinId);
+    if (photo && pin && photo.sessionId === sessionId && pin.photoId === photoId) {
+      setLocationPreview({ photo, pin });
+    }
+  }, [photoMap, pinMap, sessionId]);
 
   const tallyRows = useMemo<TallyRow[]>(() => {
     const map = new Map<string, TallyRow>();
@@ -245,31 +265,127 @@ export default function FinalResultsTab({
 
   const [inventory, setInventory] = useState<ParsedInventorySheet | null>(null);
   const [inventoryFileName, setInventoryFileName] = useState<string | null>(null);
+  const [inventoryError, setInventoryError] = useState<string | null>(null);
   const [parsing, setParsing] = useState(false);
+  const [restoringInventory, setRestoringInventory] = useState(false);
+  const [clearingInventory, setClearingInventory] = useState(false);
+  const [tallyExpanded, setTallyExpanded] = useState(true);
+
+  useEffect(() => {
+    let active = true;
+    setInventory(null);
+    setInventoryFileName(null);
+    setInventoryError(null);
+    setRestoringInventory(true);
+    const baseUrl = `/api/sessions/${sessionId}/inventory-file`;
+    void (async () => {
+      try {
+        const metadataResponse = await fetch(baseUrl, { credentials: "same-origin" });
+        if (metadataResponse.status === 404) return;
+        if (!metadataResponse.ok) {
+          throw new Error(`Could not load saved inventory (HTTP ${metadataResponse.status})`);
+        }
+        const metadata = await metadataResponse.json() as { originalFilename: string; fileSize: number };
+        if (!active) return;
+        setInventoryFileName(metadata.originalFilename);
+        const downloadResponse = await fetch(`${baseUrl}/download`, { credentials: "same-origin" });
+        if (!downloadResponse.ok) {
+          throw new Error(`Could not download saved inventory (HTTP ${downloadResponse.status})`);
+        }
+        const blob = await downloadResponse.blob();
+        const file = new File([blob], metadata.originalFilename, { type: "application/octet-stream" });
+        const parsed = await parseInventoryFile(file);
+        if (!parsed.rows.length) {
+          throw new Error("No usable rows were found in the saved spreadsheet.");
+        }
+        if (active) {
+          setInventory(parsed);
+          setInventoryError(null);
+        }
+      } catch (error) {
+        if (active) {
+          const message = error instanceof Error ? error.message : String(error);
+          setInventoryError(message);
+        }
+      } finally {
+        if (active) setRestoringInventory(false);
+      }
+    })();
+    return () => { active = false; };
+  }, [sessionId]);
 
   const handleFile = useCallback(async (file: File) => {
     setParsing(true);
+    setInventoryError(null);
     try {
       const parsed = await parseInventoryFile(file);
       if (!parsed.rows.length) {
-        toast({ title: "No data found", description: "Could not detect usable rows in the spreadsheet.", variant: "destructive" });
-        return;
+        throw new Error("Could not detect usable rows in the spreadsheet.");
       }
+      const response = await fetch(`/api/sessions/${sessionId}/inventory-file`, {
+        method: "POST",
+        credentials: "same-origin",
+        headers: {
+          "Content-Type": "application/octet-stream",
+          "X-Inventory-Filename": encodeURIComponent(file.name),
+        },
+        body: file,
+      });
+      if (!response.ok) {
+        let message = `Could not save inventory (HTTP ${response.status})`;
+        try {
+          const body = await response.json();
+          if (typeof body.message === "string") message = body.message;
+        } catch {}
+        throw new Error(message);
+      }
+      const saved = await response.json() as { originalFilename?: string };
       setInventory(parsed);
-      setInventoryFileName(file.name);
+      setInventoryFileName(saved.originalFilename || file.name);
+      setInventoryError(null);
       toast({ title: "File loaded", description: `${parsed.rows.length} inventory rows parsed from "${file.name}"` });
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
-      toast({ title: "Failed to parse file", description: message, variant: "destructive" });
+      setInventoryError(message);
+      toast({ title: "Failed to load or save inventory", description: message, variant: "destructive" });
     } finally {
       setParsing(false);
     }
-  }, [toast]);
+  }, [sessionId, toast]);
 
-  const clearInventory = () => {
-    setInventory(null);
-    setInventoryFileName(null);
-  };
+  const clearInventory = useCallback(async () => {
+    setClearingInventory(true);
+    try {
+      const response = await fetch(`/api/sessions/${sessionId}/inventory-file`, {
+        method: "DELETE",
+        credentials: "same-origin",
+      });
+      if (!response.ok) {
+        let message = `Could not clear inventory (HTTP ${response.status})`;
+        try {
+          const body = await response.json();
+          if (typeof body.message === "string") message = body.message;
+        } catch {}
+        throw new Error(message);
+      }
+      setInventory(null);
+      setInventoryFileName(null);
+      setInventoryError(null);
+      toast({ title: "Inventory cleared" });
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      setInventoryError(message);
+      toast({ title: "Failed to clear inventory", description: message, variant: "destructive" });
+    } finally {
+      setClearingInventory(false);
+    }
+  }, [sessionId, toast]);
+
+  const tallySummary = useMemo(() => {
+    const totalReels = tallyRows.reduce((total, row) => total + row.totalReels, 0);
+    const totalFootage = tallyRows.reduce((total, row) => total + row.totalFootage, 0);
+    return { totalReels, totalFootage, catalogVendorRows: tallyRows.length };
+  }, [tallyRows]);
 
   const comparedRows = useMemo<ComparedRow[]>(() => {
     return compareInventoryRows(tallyRows, inventory, (inv) => ({
@@ -426,34 +542,67 @@ export default function FinalResultsTab({
         </div>
       )}
 
-      {/* ── Tally Table ─────────────────────────────────────────────────── */}
-      <div className="space-y-3">
-        <div className="flex items-center gap-2">
-          <BarChart2 className="h-4 w-4 text-muted-foreground" />
-          <h2 className="text-sm font-semibold">Session Count Tally</h2>
-          <Badge variant="outline" className="text-xs">{tallyRows.length} catalog entries</Badge>
+      {/* ── Tally Summary and Table ─────────────────────────────────────── */}
+      <section className="space-y-3" aria-labelledby="heading-session-tally">
+        <div className="grid grid-cols-1 gap-2 sm:grid-cols-3" data-testid="summary-session-tally">
+          <div className="rounded-md border bg-muted/30 px-3 py-2">
+            <p className="text-xs text-muted-foreground">Total reels</p>
+            <p className="text-base font-semibold tabular-nums" data-testid="summary-total-reels">
+              {tallySummary.totalReels.toLocaleString()}
+            </p>
+          </div>
+          <div className="rounded-md border bg-muted/30 px-3 py-2">
+            <p className="text-xs text-muted-foreground">Total footage ({uLabel})</p>
+            <p className="text-base font-semibold tabular-nums" data-testid="summary-total-footage">
+              {toDisplayUnit(tallySummary.totalFootage, currentUnit).toLocaleString()}
+            </p>
+          </div>
+          <div className="rounded-md border bg-muted/30 px-3 py-2">
+            <p className="text-xs text-muted-foreground">Catalog/vendor rows</p>
+            <p className="text-base font-semibold tabular-nums" data-testid="summary-catalog-vendor-rows">
+              {tallySummary.catalogVendorRows.toLocaleString()}
+            </p>
+          </div>
         </div>
 
-        {tallyRows.length === 0 ? (
-          <div className="border border-dashed rounded-lg p-8 text-center text-muted-foreground text-sm" data-testid="text-no-tally">
-            No pins recorded in this session yet.
+        <div className="space-y-3">
+          <div className="flex items-center gap-2">
+            <BarChart2 className="h-4 w-4 text-muted-foreground" />
+            <h2 id="heading-session-tally" className="text-sm font-semibold">
+              <button
+                type="button"
+                className="flex items-center gap-1 rounded-sm hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2"
+                aria-expanded={tallyExpanded}
+                aria-controls="session-count-tally-content"
+                onClick={() => setTallyExpanded(value => !value)}
+                data-testid="button-toggle-session-tally"
+              >
+                {tallyExpanded ? <ChevronUp className="h-4 w-4" /> : <ChevronDown className="h-4 w-4" />}
+                Session Count Tally
+              </button>
+            </h2>
+            <Badge variant="outline" className="text-xs">{tallyRows.length} catalog/vendor rows</Badge>
           </div>
-        ) : (
+
+          {tallyExpanded && (
+          <div id="session-count-tally-content">
+          {tallyRows.length === 0 ? (
+            <div className="border border-dashed rounded-lg p-8 text-center text-muted-foreground text-sm" data-testid="text-no-tally">
+              No pins recorded in this session yet.
+            </div>
+          ) : (
           <div className="border border-blue-500 sm:border-blue-600/50 rounded-lg overflow-x-auto">
             <table className="w-full text-xs" data-testid="table-tally">
               <thead>
                 <tr className="border-b border-border bg-muted/50">
-                  <th className="text-left p-2 font-medium underline sm:no-underline after:content-[':'] sm:after:content-['']">Catalog</th>
-                  <th className="hidden sm:table-cell text-left p-2 font-medium">Vendor</th>
-                  <th className="hidden sm:table-cell text-right p-2 font-medium">Reels</th>
-                  <th className="text-right p-2 font-medium whitespace-nowrap underline sm:no-underline">
-                    <span className="sm:hidden">Total Footage:</span>
-                    <span className="hidden sm:inline">Footage ({uLabel})</span>
-                  </th>
+                  <th className="text-left p-2 font-bold underline">Catalog:</th>
+                  <th className="hidden sm:table-cell text-left p-2 font-bold underline">Vendor:</th>
+                  <th className="hidden sm:table-cell text-right p-2 font-bold underline"># of Reels:</th>
+                  <th className="text-right p-2 font-bold whitespace-nowrap underline">Total Footage Found:</th>
                   {inventory?.hasReelCountColumn && <th className="text-right p-2 font-medium underline sm:no-underline after:content-[':'] sm:after:content-['']">Inv. Reels</th>}
                   {inventory && <th className="text-right p-2 font-medium whitespace-nowrap underline sm:no-underline after:content-[':'] sm:after:content-['']">Inv. Footage</th>}
-                  {inventory && <th className="p-2 font-medium underline sm:no-underline after:content-[':'] sm:after:content-['']">Status</th>}
-                  <th className="text-left p-2 font-medium underline sm:no-underline after:content-[':'] sm:after:content-['']">Locations</th>
+                  {inventory && <th className="p-2 text-center font-bold underline">Status:</th>}
+                  <th className="text-left p-2 font-bold underline">Location:</th>
                 </tr>
               </thead>
               <tbody>
@@ -497,8 +646,8 @@ export default function FinalResultsTab({
                       </td>
                     )}
                     {inventory && (
-                      <td className="p-2" data-testid={`text-status-${i}`}>
-                        <StatusBadge status={row.status} />
+                      <td className="p-2 text-center" data-testid={`text-status-${i}`}>
+                        <div className="flex justify-center"><StatusBadge status={row.status} /></div>
                       </td>
                     )}
                     <td className="p-2">
@@ -506,7 +655,7 @@ export default function FinalResultsTab({
                         <LocationList
                           locations={row.locations}
                           currentUnit={currentUnit}
-                          onPinClick={onJumpToPin}
+                          onPinClick={showLocationPreview}
                         />
                       ) : (
                         <span className="text-xs text-muted-foreground">—</span>
@@ -517,8 +666,11 @@ export default function FinalResultsTab({
               </tbody>
             </table>
           </div>
-        )}
-      </div>
+          )}
+          </div>
+          )}
+        </div>
+      </section>
 
       {/* ── Inventory Comparison Section ─────────────────────────────────── */}
       <div className="space-y-3">
@@ -527,12 +679,13 @@ export default function FinalResultsTab({
             <FileSpreadsheet className="h-4 w-4 text-muted-foreground" />
             <h2 className="text-sm font-semibold">Inventory Comparison</h2>
           </div>
-          {inventory && (
+          {inventoryFileName && (
             <Button
               variant="ghost"
               size="sm"
               className="h-7 text-xs text-muted-foreground hover:text-foreground"
               onClick={clearInventory}
+              disabled={parsing || restoringInventory || clearingInventory}
               data-testid="button-clear-inventory"
             >
               <X className="h-3 w-3 mr-1" /> Clear
@@ -540,14 +693,13 @@ export default function FinalResultsTab({
           )}
         </div>
 
-        {inventory ? (
+        {inventoryFileName && (
           <div className="space-y-3">
             {/* File info */}
             <div className="flex items-center gap-2 text-xs text-muted-foreground bg-muted/40 rounded px-3 py-2">
               <FileSpreadsheet className="h-3.5 w-3.5 flex-shrink-0" />
               <span className="truncate" data-testid="text-inventory-filename">{inventoryFileName}</span>
-              <span>·</span>
-              <span>{inventory.rows.length} rows</span>
+              {inventory && <><span>·</span><span>{inventory.rows.length} rows</span></>}
             </div>
 
             {/* Summary bar */}
@@ -568,20 +720,78 @@ export default function FinalResultsTab({
               </div>
             )}
           </div>
-        ) : (
-          <div className="space-y-2">
-            <p className="text-xs text-muted-foreground">
-              Upload your master reel count spreadsheet to compare against the session tally. The file is parsed locally and not saved.
-            </p>
-            <DropZone onFile={handleFile} />
-            {parsing && (
-              <div className="text-center text-xs text-muted-foreground py-2" data-testid="text-parsing">
-                Parsing file…
-              </div>
-            )}
+        )}
+        <p className="text-xs text-muted-foreground">
+          Upload your master reel count spreadsheet to compare against the session tally. The original file is saved privately for this session.
+        </p>
+        {inventoryError && (
+          <div role="alert" className="rounded-md border border-destructive/40 bg-destructive/5 px-3 py-2 text-xs text-destructive" data-testid="text-inventory-error">
+            {inventoryError}
+          </div>
+        )}
+        {restoringInventory && (
+          <div className="text-center text-xs text-muted-foreground py-2" data-testid="text-restoring-inventory">
+            Restoring saved inventory…
+          </div>
+        )}
+        {!restoringInventory && (
+          <DropZone
+            onFile={handleFile}
+            compact={!!inventoryFileName}
+            disabled={parsing || clearingInventory}
+          />
+        )}
+        {parsing && (
+          <div className="text-center text-xs text-muted-foreground py-2" data-testid="text-parsing">
+            Parsing and saving file…
+          </div>
+        )}
+        {clearingInventory && (
+          <div className="text-center text-xs text-muted-foreground py-2" data-testid="text-clearing-inventory">
+            Clearing saved inventory…
           </div>
         )}
       </div>
+      <Dialog open={!!locationPreview} onOpenChange={open => { if (!open) setLocationPreview(null); }}>
+        {locationPreview && (
+          <DialogContent
+            className="w-[calc(100vw-2rem)] max-h-[90vh] max-w-3xl overflow-y-auto p-4 sm:p-6"
+            data-testid="dialog-tally-location-preview"
+          >
+            <DialogHeader>
+              <DialogTitle>Location preview</DialogTitle>
+              <DialogDescription>
+                {locationPreview.pin.label ? `Pin ${locationPreview.pin.label}` : "Selected pin"}
+                {" · "}Aisle {photoMap.get(locationPreview.photo.id)?.aisle || "—"}
+                {" · "}Section {photoMap.get(locationPreview.photo.id)?.section || "—"}
+              </DialogDescription>
+            </DialogHeader>
+            <div className="space-y-3">
+              <img
+                src={locationPreview.photo.objectStorageKey.startsWith("/uploads/") ||
+                  locationPreview.photo.objectStorageKey.startsWith("/objects/")
+                  ? locationPreview.photo.objectStorageKey
+                  : `/uploads/${locationPreview.photo.objectStorageKey}`}
+                alt={`Photo showing pin ${locationPreview.pin.label || "location"}`}
+                className="mx-auto max-h-[60vh] max-w-full rounded-md border bg-black object-contain"
+                data-testid="img-tally-location-preview"
+              />
+              <dl className="grid grid-cols-2 gap-x-4 gap-y-2 rounded-md border bg-muted/30 p-3 text-sm">
+                <dt className="text-muted-foreground">Pin</dt>
+                <dd data-testid="text-preview-pin">{locationPreview.pin.label || "Unlabeled"}</dd>
+                <dt className="text-muted-foreground">Catalog</dt>
+                <dd>{locationPreview.pin.wireDetails || "(uncataloged)"}</dd>
+                <dt className="text-muted-foreground">Vendor</dt>
+                <dd>{locationPreview.pin.vendorCode || "—"}</dd>
+                <dt className="text-muted-foreground">Aisle / section</dt>
+                <dd>{locationPreview.photo.aisle || "—"} / {locationPreview.photo.section || "—"}</dd>
+                <dt className="text-muted-foreground">Pin position</dt>
+                <dd>{locationPreview.pin.xPercent.toFixed(1)}%, {locationPreview.pin.yPercent.toFixed(1)}%</dd>
+              </dl>
+            </div>
+          </DialogContent>
+        )}
+      </Dialog>
     </div>
     </PullToRefresh>
   );

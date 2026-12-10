@@ -1342,17 +1342,11 @@ function SessionWorkspace({
 
               <TabsContent value="results">
                 <FinalResultsTab
+                  key={sessionId}
                   sessionId={sessionId}
                   entries={entries}
                   photos={photos}
                   refreshDisabled={parentBlockingRefresh}
-                  onJumpToPin={(photoId, pinId) => {
-                    setActiveReviewFlagContext(null);
-                    setNavigateToPhotoId(photoId);
-                    setNavigateToPinId(pinId);
-                    setMode("photo");
-                    window.scrollTo({ top: 0, behavior: "smooth" });
-                  }}
                   onSwitchToFlagged={(section) => {
                     setMode("flagged");
                     setTimeout(() => {

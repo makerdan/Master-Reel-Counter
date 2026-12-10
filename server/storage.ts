@@ -56,6 +56,8 @@ import {
   type UploadIntent,
   storageCleanupRetries,
   type StorageCleanupRetry,
+  sessionInventoryFiles,
+  type SessionInventoryFile,
   profileImageRevisions,
   profileImageCleanupJobs,
   type ProfileImageCleanupJob,
@@ -68,6 +70,8 @@ export function physicalObjectKeyAliases(objectPath: string): [string, string] {
   const physicalKey = canonicalPhysicalObjectKey(objectPath);
   return [physicalKey, `/objects${physicalKey}`];
 }
+
+const SESSION_INVENTORY_LOCK_NAMESPACE = 5_452_102;
 
 export type ProfileImageType = "avatar" | "logo";
 export const PROFILE_IMAGE_CLEANUP_MAX_RETRIES = 6;
@@ -208,6 +212,12 @@ export class PhotoRegistrationAccessError extends Error {
 export interface IStorage {
   createSession(session: InsertSession): Promise<Session>;
   getSession(id: number): Promise<Session | undefined>;
+  getSessionInventoryFile(sessionId: number): Promise<SessionInventoryFile | undefined>;
+  replaceSessionInventoryFile(sessionId: number, file: Pick<SessionInventoryFile, "objectPath" | "originalFilename" | "fileSize">): Promise<{
+    file: SessionInventoryFile;
+    previousObjectPath: string | null;
+  }>;
+  deleteSessionInventoryFile(sessionId: number): Promise<SessionInventoryFile | undefined>;
   getUserSessions(userId: string, options?: { trash?: boolean; limit?: number; offset?: number }): Promise<{ sessions: Session[]; total: number }>;
   updateSession(id: number, data: Partial<Session>): Promise<Session | undefined>;
   /**
@@ -227,7 +237,7 @@ export interface IStorage {
   updateSessionIfUnchanged(id: number, expectedLastUpdatedAt: Date, data: Partial<Session>): Promise<Session | undefined>;
   softDeleteSession(id: number): Promise<void>;
   restoreSession(id: number): Promise<void>;
-  deleteSession(id: number): Promise<void>;
+  deleteSession(id: number): Promise<string | null>;
   getExpiredTrashSessions(olderThanDays: number): Promise<Session[]>;
 
   createPhoto(photo: InsertPhoto): Promise<Photo>;
@@ -258,7 +268,7 @@ export interface IStorage {
    */
   deletePhoto(id: number, restoreUserId?: string): Promise<void>;
   isObjectKeyShared(key: string, excludePhotoIds: number | number[]): Promise<boolean>;
-  recordStorageCleanupRetry(key: string): Promise<void>;
+  recordStorageCleanupRetry(key: string, delayMs?: number): Promise<void>;
   getDueStorageCleanupRetries(limit?: number): Promise<StorageCleanupRetry[]>;
   deferStorageCleanupRetry(key: string): Promise<void>;
   completeStorageCleanupRetry(key: string): Promise<void>;
@@ -638,6 +648,54 @@ export class DatabaseStorage implements IStorage {
     return result;
   }
 
+  async getSessionInventoryFile(sessionId: number): Promise<SessionInventoryFile | undefined> {
+    const [result] = await db.select().from(sessionInventoryFiles)
+      .where(eq(sessionInventoryFiles.sessionId, sessionId));
+    return result;
+  }
+
+  async replaceSessionInventoryFile(
+    sessionId: number,
+    file: Pick<SessionInventoryFile, "objectPath" | "originalFilename" | "fileSize">,
+  ): Promise<{ file: SessionInventoryFile; previousObjectPath: string | null }> {
+    return db.transaction(async (tx) => {
+      // Serialize replacements for one session across server instances.
+      await tx.execute(sql`SELECT pg_advisory_xact_lock(${SESSION_INVENTORY_LOCK_NAMESPACE}, ${sessionId})`);
+      const [previous] = await tx.select({ objectPath: sessionInventoryFiles.objectPath })
+        .from(sessionInventoryFiles)
+        .where(eq(sessionInventoryFiles.sessionId, sessionId))
+        .for("update");
+      if (previous) {
+        await tx.insert(storageCleanupRetries)
+          .values({ objectPath: canonicalPhysicalObjectKey(previous.objectPath) })
+          .onConflictDoNothing({ target: storageCleanupRetries.objectPath });
+      }
+      const [saved] = await tx.insert(sessionInventoryFiles)
+        .values({ sessionId, ...file })
+        .onConflictDoUpdate({
+          target: sessionInventoryFiles.sessionId,
+          set: { ...file, updatedAt: new Date() },
+        })
+        .returning();
+      return { file: saved, previousObjectPath: previous?.objectPath ?? null };
+    });
+  }
+
+  async deleteSessionInventoryFile(sessionId: number): Promise<SessionInventoryFile | undefined> {
+    return db.transaction(async (tx) => {
+      await tx.execute(sql`SELECT pg_advisory_xact_lock(${SESSION_INVENTORY_LOCK_NAMESPACE}, ${sessionId})`);
+      const [current] = await tx.select().from(sessionInventoryFiles)
+        .where(eq(sessionInventoryFiles.sessionId, sessionId))
+        .for("update");
+      if (!current) return undefined;
+      await tx.insert(storageCleanupRetries)
+        .values({ objectPath: canonicalPhysicalObjectKey(current.objectPath) })
+        .onConflictDoNothing({ target: storageCleanupRetries.objectPath });
+      await tx.delete(sessionInventoryFiles).where(eq(sessionInventoryFiles.sessionId, sessionId));
+      return current;
+    });
+  }
+
   async getUserSessions(userId: string, options?: { trash?: boolean; limit?: number; offset?: number }): Promise<{ sessions: Session[]; total: number }> {
     const trash = options?.trash ?? false;
     const deletedCondition = trash
@@ -701,8 +759,23 @@ export class DatabaseStorage implements IStorage {
     return result;
   }
 
-  async deleteSession(id: number): Promise<void> {
-    await db.delete(countingSessions).where(eq(countingSessions.id, id));
+  async deleteSession(id: number): Promise<string | null> {
+    return db.transaction(async (tx) => {
+      // Share the upload/clear lock so deletion queues whichever workbook is
+      // current and cannot race a replacement between metadata read and cascade.
+      await tx.execute(sql`SELECT pg_advisory_xact_lock(${SESSION_INVENTORY_LOCK_NAMESPACE}, ${id})`);
+      const [inventory] = await tx.select({ objectPath: sessionInventoryFiles.objectPath })
+        .from(sessionInventoryFiles)
+        .where(eq(sessionInventoryFiles.sessionId, id))
+        .for("update");
+      if (inventory) {
+        await tx.insert(storageCleanupRetries)
+          .values({ objectPath: canonicalPhysicalObjectKey(inventory.objectPath) })
+          .onConflictDoNothing({ target: storageCleanupRetries.objectPath });
+      }
+      await tx.delete(countingSessions).where(eq(countingSessions.id, id));
+      return inventory?.objectPath ?? null;
+    });
   }
 
   async softDeleteSession(id: number): Promise<void> {
@@ -921,9 +994,12 @@ export class DatabaseStorage implements IStorage {
     return photoRows.length > 0 || logoRows.length > 0 || avatarRows.length > 0 || intentRows.length > 0;
   }
 
-  async recordStorageCleanupRetry(key: string): Promise<void> {
+  async recordStorageCleanupRetry(key: string, delayMs = 0): Promise<void> {
     await db.insert(storageCleanupRetries)
-      .values({ objectPath: canonicalPhysicalObjectKey(key) })
+      .values({
+        objectPath: canonicalPhysicalObjectKey(key),
+        nextAttemptAt: new Date(Date.now() + Math.max(0, delayMs)),
+      })
       .onConflictDoNothing({ target: storageCleanupRetries.objectPath });
   }
 
@@ -3622,12 +3698,15 @@ export class DatabaseStorage implements IStorage {
       .from(userSettings)
       .where(isNotNull(userSettings.companyLogoKey));
     for (const row of logoRows) if (row.key) keys.add(canonicalPhysicalObjectKey(row.key));
+    const inventoryFiles = await db.select({ key: sessionInventoryFiles.objectPath })
+      .from(sessionInventoryFiles);
+    for (const row of inventoryFiles) if (row.key) keys.add(canonicalPhysicalObjectKey(row.key));
     return keys;
   }
 
   async isStorageKeyReferenced(key: string): Promise<boolean> {
     const aliases = physicalObjectKeyAliases(key);
-    const [photoRows, logoRows, avatarRows, intentRows] = await Promise.all([
+    const [photoRows, logoRows, avatarRows, intentRows, inventoryRows] = await Promise.all([
       db.select({ id: photos.id })
         .from(photos)
         .where(inArray(photos.objectStorageKey, aliases))
@@ -3644,8 +3723,13 @@ export class DatabaseStorage implements IStorage {
         .from(uploadIntents)
         .where(inArray(uploadIntents.objectPath, aliases))
         .limit(1),
+      db.select({ sessionId: sessionInventoryFiles.sessionId })
+        .from(sessionInventoryFiles)
+        .where(inArray(sessionInventoryFiles.objectPath, aliases))
+        .limit(1),
     ]);
-    return photoRows.length > 0 || logoRows.length > 0 || avatarRows.length > 0 || intentRows.length > 0;
+    return photoRows.length > 0 || logoRows.length > 0 || avatarRows.length > 0 ||
+      intentRows.length > 0 || inventoryRows.length > 0;
   }
 
   async getExpiredUploadIntents(olderThanMs: number): Promise<Pick<UploadIntent, "id" | "objectPath" | "userId" | "createdAt">[]> {

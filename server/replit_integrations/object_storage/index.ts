@@ -2,6 +2,7 @@ export {
   ObjectStorageService,
   ObjectNotFoundError,
   canonicalPhysicalObjectKey,
+  deletePrivateObjectsAndVerify,
   objectStorageClient,
 } from "./objectStorage";
 

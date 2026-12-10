@@ -34,9 +34,15 @@ import type { UserCapability } from "./replit_integrations/auth/capabilities";
 import { authStorage } from "./replit_integrations/auth/storage";
 import {
   canonicalPhysicalObjectKey,
+  deletePrivateObjectsAndVerify,
   objectStorageClient,
   registerObjectStorageRoutes,
 } from "./replit_integrations/object_storage";
+import { resolvePrivateObjectFile } from "./replit_integrations/object_storage/objectStorageClient.mjs";
+import {
+  registerSessionInventoryFileRoutes,
+  deleteSessionAndCleanInventory,
+} from "./lib/sessionInventoryFiles";
 import { registerAudioRoutes } from "./replit_integrations/audio";
 import { registerImageRoutes } from "./replit_integrations/image";
 import { z } from "zod";
@@ -1506,6 +1512,10 @@ export async function registerRoutes(
   };
   const deleteStorageFile = async (key: string): Promise<void> => {
     const physicalKey = canonicalPhysicalObjectKey(key);
+    if (physicalKey.startsWith("/inventory-comparison/")) {
+      await deletePrivateObjectsAndVerify({ objectPaths: [physicalKey] });
+      return;
+    }
     const filename = physicalKey.startsWith("/uploads/") ? physicalKey.slice("/uploads/".length) : physicalKey.replace(/^\/+/, "");
     await objectStorageClient.bucket(BUCKET_NAME).file(toStorageObjectName(physicalKey)).delete({ ignoreNotFound: true });
     try {
@@ -1514,6 +1524,51 @@ export async function registerRoutes(
       if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
     }
   };
+  registerSessionInventoryFileRoutes(app, {
+    authenticate: isAuthenticated,
+    getUserId: (req) => resolveUserId(req),
+    authorize: verifySessionAccess,
+    store: {
+      get: (sessionId) => storage.getSessionInventoryFile(sessionId),
+      replace: (sessionId, file) => storage.replaceSessionInventoryFile(sessionId, file),
+      clear: (sessionId) => storage.deleteSessionInventoryFile(sessionId),
+      recordCleanup: (key, delayMs) => storage.recordStorageCleanupRetry(key, delayMs),
+      completeCleanup: (key) => storage.completeStorageCleanupRetry(key),
+    },
+    objects: {
+      async write(objectPath, bytes) {
+        const file = resolvePrivateObjectFile(objectStorageClient, privateDir, objectPath);
+        await file.save(bytes, {
+          resumable: false,
+          metadata: {
+            contentType: "application/octet-stream",
+            cacheControl: "private, no-store",
+          },
+        });
+      },
+      async read(objectPath) {
+        const file = resolvePrivateObjectFile(objectStorageClient, privateDir, objectPath);
+        const [exists] = await file.exists();
+        if (!exists) return null;
+        const [bytes] = await file.download();
+        return bytes;
+      },
+      async delete(objectPath) {
+        await deletePrivateObjectsAndVerify({ objectPaths: [objectPath] });
+      },
+    },
+    logError: (message, error) => console.error(`[inventory-file] ${message}`, error),
+  });
+  const deleteSessionAndCleanInventoryFile = (sessionId: number) =>
+    deleteSessionAndCleanInventory(sessionId, {
+      store: {
+        deleteSession: (id) => storage.deleteSession(id),
+        completeCleanup: (key) => storage.completeStorageCleanupRetry(key),
+        recordCleanup: (key) => storage.recordStorageCleanupRetry(key),
+      },
+      objects: { delete: (key) => deleteStorageFile(key) },
+      logError: (message, error) => console.warn(`[inventory-file] ${message}`, error),
+    });
   const deleteProfileImageObject = async (key: string): Promise<void> => {
     const physicalKey = canonicalPhysicalObjectKey(key);
     await objectStorageClient.bucket(BUCKET_NAME).file(toStorageObjectName(physicalKey)).delete({ ignoreNotFound: true });
@@ -1935,7 +1990,7 @@ export async function registerRoutes(
         deleteStorageFile,
         recordStorageCleanupRetry: (key) => storage.recordStorageCleanupRetry(key),
       });
-      await storage.deleteSession(access.session.id);
+      await deleteSessionAndCleanInventoryFile(access.session.id);
       const invalidation = invalidatePdfJobs(access.session.id);
       evictAllSessionSockets(access.session.id, "Session deleted");
       await invalidation;
@@ -2013,7 +2068,7 @@ export async function registerRoutes(
             deleteStorageFile,
             recordStorageCleanupRetry: (key) => storage.recordStorageCleanupRetry(key),
           });
-          await storage.deleteSession(id);
+          await deleteSessionAndCleanInventoryFile(id);
           evictAllSessionSockets(id, "Session deleted");
           results.push(id);
         }
@@ -8664,7 +8719,7 @@ Master Reel Counter helps users photograph pallet sections in warehouses, annota
             deleteStorageFile,
             recordStorageCleanupRetry: (key) => storage.recordStorageCleanupRetry(key),
           });
-          await storage.deleteSession(session.id);
+          await deleteSessionAndCleanInventoryFile(session.id);
           evictAllSessionSockets(session.id, "Session deleted");
           console.log(`Purged expired trashed session ${session.id} (${session.name})`);
         } catch (err) {
