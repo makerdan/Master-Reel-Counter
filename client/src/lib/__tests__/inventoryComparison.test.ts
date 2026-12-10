@@ -182,6 +182,66 @@ describe("inventoryComparison column detection & comparison", () => {
     assert.equal(compared[2].invFootage, 500);
   });
 
+  it("aggregates duplicate inventory rows for matched and unmatched catalog/vendor keys", () => {
+    const sheet = parseInventorySheet([
+      ["Catalog", "Vendor Code", "Reel Count", "Footage"],
+      ["THHN-12", "SW", "1", "500"],
+      ["THHN-12", "SW", "2", "1000"],
+      ["XHHW-6", "ENC", "3", "750"],
+      ["XHHW-6", "ENC", "4", "1250"],
+    ]);
+    const tally: TallyRowLike[] = [
+      { catalog: "THHN-12", vendorCode: "SW", totalReels: 3, totalFootage: 1500 },
+    ];
+
+    const compared = compareInventoryRows(tally, sheet, makeUnmatched);
+
+    assert.equal(compared.length, 2);
+    assert.equal(compared[0].status, "match");
+    assert.equal(compared[0].invReelCount, 3);
+    assert.equal(compared[0].invFootage, 1500);
+    assert.equal(compared[1].catalog, "XHHW-6");
+    assert.equal(compared[1].status, "unmatched");
+    assert.equal(compared[1].invReelCount, 7);
+    assert.equal(compared[1].invFootage, 2000);
+  });
+
+  it("sums numeric duplicate values and preserves null when all values are null", () => {
+    const sheet = {
+      rows: [
+        { catalog: "THHN-12", vendorCode: "SW", reelCount: null, footage: null },
+        { catalog: "THHN-12", vendorCode: "SW", reelCount: 2, footage: null },
+      ],
+      hasReelCountColumn: true,
+      hasFootageColumn: true,
+    };
+
+    const compared = compareInventoryRows(
+      [{ catalog: "THHN-12", vendorCode: "SW", totalReels: 2, totalFootage: 0 }],
+      sheet,
+      makeUnmatched,
+    );
+
+    assert.equal(compared[0].status, "match");
+    assert.equal(compared[0].invReelCount, 2);
+    assert.equal(compared[0].invFootage, null);
+  });
+
+  it("reports negative inventory footage against zero session footage as a discrepancy", () => {
+    const sheet = parseInventorySheet([
+      ["Catalog", "Vendor", "Footage"],
+      ["THHN-12", "SW", "-500"],
+    ]);
+    const tally: TallyRowLike[] = [
+      { catalog: "THHN-12", vendorCode: "SW", totalReels: 0, totalFootage: 0 },
+    ];
+
+    const compared = compareInventoryRows(tally, sheet, makeUnmatched);
+
+    assert.equal(compared[0].status, "discrepancy");
+    assert.equal(compared[0].invFootage, -500);
+  });
+
   it("parses formatted numeric cells safely", () => {
     assert.equal(parseNumericCell("1,500"), 1500);
     assert.equal(parseNumericCell("2,345.5 ft"), 2345.5);

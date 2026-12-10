@@ -214,7 +214,27 @@ export function compareInventoryRows<T extends TallyRowLike>(
   const invMap = new Map<string, InventoryRow>();
   for (const inv of inventory.rows) {
     const key = `${inv.catalog.trim()}|||${inv.vendorCode.trim()}`;
-    invMap.set(key, inv);
+    const existing = invMap.get(key);
+    if (!existing) {
+      invMap.set(key, { ...inv });
+      continue;
+    }
+
+    invMap.set(key, {
+      ...existing,
+      reelCount:
+        existing.reelCount == null
+          ? inv.reelCount
+          : inv.reelCount == null
+            ? existing.reelCount
+            : existing.reelCount + inv.reelCount,
+      footage:
+        existing.footage == null
+          ? inv.footage
+          : inv.footage == null
+            ? existing.footage
+            : existing.footage + inv.footage,
+    });
   }
 
   const sessionKeys = new Set<string>();
@@ -233,13 +253,8 @@ export function compareInventoryRows<T extends TallyRowLike>(
     // Compare footage when the uploaded sheet has a footage/stock column (or when no reel column exists)
     let footageMatch = true;
     if (inventory.hasFootageColumn || !inventory.hasReelCountColumn) {
-      const sessionHasFootage = row.totalFootage > 0;
       const invFootageVal = inv.footage ?? 0;
-      const invHasFootage = invFootageVal > 0;
-      footageMatch =
-        sessionHasFootage && invHasFootage
-          ? numbersEqual(invFootageVal, row.totalFootage)
-          : !sessionHasFootage && !invHasFootage;
+      footageMatch = numbersEqual(invFootageVal, row.totalFootage);
     }
 
     const status: MatchStatus = reelMatch && footageMatch ? "match" : "discrepancy";
@@ -251,7 +266,7 @@ export function compareInventoryRows<T extends TallyRowLike>(
     };
   });
 
-  for (const inv of inventory.rows) {
+  for (const inv of invMap.values()) {
     const key = `${inv.catalog.trim()}|||${inv.vendorCode.trim()}`;
     if (!sessionKeys.has(key)) {
       result.push({
