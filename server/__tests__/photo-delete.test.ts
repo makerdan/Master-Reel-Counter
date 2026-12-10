@@ -17,7 +17,7 @@
  *     broken reference. Verified against the real DB after the call.
  */
 
-import { test, describe, after } from "node:test";
+import { test, describe, before, after } from "node:test";
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import express from "express";
@@ -41,6 +41,7 @@ import { eq } from "drizzle-orm";
 import { canonicalPhysicalObjectKey } from "../replit_integrations/object_storage/index.js";
 import { authStorage } from "../replit_integrations/auth/storage.js";
 import { objectStorageClient } from "../replit_integrations/object_storage/objectStorageClient.mjs";
+import { createIsolatedTestSchema } from "./helpers/isolated-test-schema.js";
 
 // ---------------------------------------------------------------------------
 // Scenario 1: DB failure — storage must NOT be called
@@ -366,6 +367,18 @@ test("current-authority photo registration serializes with access reductions", {
 // ---------------------------------------------------------------------------
 
 describe("executePhotoDeletion — storage failure after successful DB delete", () => {
+  let disposeIsolatedSchema: (() => Promise<void>) | undefined;
+
+  before(async () => {
+    const isolated = await createIsolatedTestSchema({ prefix: "photo_delete" });
+    disposeIsolatedSchema = isolated.dispose;
+  });
+
+  after(async () => {
+    await disposeIsolatedSchema?.();
+    disposeIsolatedSchema = undefined;
+  });
+
   type PhotoFixture = {
     userId: string;
     sessionId: number;

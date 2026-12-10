@@ -2,9 +2,10 @@ import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { createServer, type Server } from "node:http";
 import express from "express";
-import { afterEach, describe, it } from "node:test";
+import pg from "pg";
+import { after, afterEach, describe, it } from "node:test";
 import { eq, inArray } from "drizzle-orm";
-import { db } from "../db";
+import { db, pool } from "../db";
 import { storage } from "../storage";
 import { countingSessions, storageCleanupRetries } from "../../shared/schema";
 import { executeStorageCleanupRetries } from "../routes";
@@ -15,6 +16,10 @@ import {
   SESSION_INVENTORY_MAX_BYTES,
   type SessionInventoryFileInfo,
 } from "../lib/sessionInventoryFiles";
+import {
+  setPoolSearchPath,
+  withIsolatedTestSchema,
+} from "./helpers/isolated-test-schema";
 
 type Fixture = Awaited<ReturnType<typeof createFixture>>;
 
@@ -253,63 +258,134 @@ describe("session inventory file routes", () => {
   });
 
   it("serializes concurrent replacements and never retries deletion of the current workbook", async () => {
-    const session = await storage.createSession({
-      userId: `inventory-test-${randomUUID()}`,
-      name: "Inventory replacement race",
-    });
-    const objectPaths = [0, 1, 2].map(() => `/inventory-comparison/${randomUUID()}`);
-    const deleted: string[] = [];
-    const cleanup = {
-      isObjectKeyReferenced: (key: string) => storage.isStorageKeyReferenced(key),
-      deleteStorageFile: async (key: string) => { deleted.push(key); },
-      deferRetry: (key: string) => storage.deferStorageCleanupRetry(key),
-      completeRetry: (key: string) => storage.completeStorageCleanupRetry(key),
-    };
-    try {
-      await storage.replaceSessionInventoryFile(session.id, {
-        objectPath: objectPaths[0],
-        originalFilename: "first.csv",
-        fileSize: 1,
-        updatedByUserId: "first-member",
+    await withIsolatedTestSchema("inventory_upload", async () => {
+      const session = await storage.createSession({
+        userId: `inventory-test-${randomUUID()}`,
+        name: "Inventory replacement race",
       });
-      await Promise.all(objectPaths.slice(1).map((objectPath, index) =>
-        storage.replaceSessionInventoryFile(session.id, {
-          objectPath,
-          originalFilename: `replacement-${index}.csv`,
-          fileSize: index + 2,
-          updatedByUserId: `member-${index}`,
-        }),
-      ));
+      const objectPaths = [0, 1, 2].map(() => `/inventory-comparison/${randomUUID()}`);
+      const deleted: string[] = [];
+      const cleanup = {
+        isObjectKeyReferenced: (key: string) => storage.isStorageKeyReferenced(key),
+        deleteStorageFile: async (key: string) => { deleted.push(key); },
+        deferRetry: (key: string) => storage.deferStorageCleanupRetry(key),
+        completeRetry: (key: string) => storage.completeStorageCleanupRetry(key),
+      };
+      try {
+        await storage.replaceSessionInventoryFile(session.id, {
+          objectPath: objectPaths[0],
+          originalFilename: "first.csv",
+          fileSize: 1,
+          updatedByUserId: "first-member",
+        });
+        await Promise.all(objectPaths.slice(1).map((objectPath, index) =>
+          storage.replaceSessionInventoryFile(session.id, {
+            objectPath,
+            originalFilename: `replacement-${index}.csv`,
+            fileSize: index + 2,
+            updatedByUserId: `member-${index}`,
+          }),
+        ));
 
-      const current = await storage.getSessionInventoryFile(session.id);
-      assert.ok(current);
-      assert.ok(objectPaths.includes(current.objectPath));
-      assert.ok(current.updatedByUserId?.startsWith("member-"), "replacement metadata stores its authenticated updater");
-      assert.equal(await storage.isStorageKeyReferenced(current.objectPath), true);
-      const stalePaths = objectPaths.filter(key => key !== current.objectPath);
-      for (const stalePath of stalePaths) {
-        assert.equal(await storage.isStorageKeyReferenced(stalePath), false);
+        const current = await storage.getSessionInventoryFile(session.id);
+        assert.ok(current);
+        assert.ok(objectPaths.includes(current.objectPath));
+        assert.ok(current.updatedByUserId?.startsWith("member-"), "replacement metadata stores its authenticated updater");
+        assert.equal(await storage.isStorageKeyReferenced(current.objectPath), true);
+        const stalePaths = objectPaths.filter(key => key !== current.objectPath);
+        for (const stalePath of stalePaths) {
+          assert.equal(await storage.isStorageKeyReferenced(stalePath), false);
+        }
+
+        await storage.recordStorageCleanupRetry(current.objectPath);
+        const activeRetry = await executeStorageCleanupRetries(
+          [{ objectPath: current.objectPath }],
+          cleanup,
+        );
+        assert.deepEqual(activeRetry, { removed: 0, deferred: 1 });
+        assert.deepEqual(deleted, []);
+
+        assert.equal(await storage.deleteSession(session.id), current.objectPath);
+        assert.equal(await storage.isStorageKeyReferenced(current.objectPath), false);
+        const finalRetry = await executeStorageCleanupRetries(
+          objectPaths.map(objectPath => ({ objectPath })),
+          cleanup,
+        );
+        assert.deepEqual(finalRetry, { removed: 3, deferred: 0 });
+        assert.deepEqual(deleted.sort(), [...objectPaths].sort());
+      } finally {
+        await db.delete(storageCleanupRetries).where(inArray(storageCleanupRetries.objectPath, objectPaths));
+        await db.delete(countingSessions).where(eq(countingSessions.id, session.id));
       }
+    });
+  });
 
-      await storage.recordStorageCleanupRetry(current.objectPath);
-      const activeRetry = await executeStorageCleanupRetries(
-        [{ objectPath: current.objectPath }],
-        cleanup,
-      );
-      assert.deepEqual(activeRetry, { removed: 0, deferred: 1 });
-      assert.deepEqual(deleted, []);
+  it("isolates storage checks from a lagged schema missing session_inventory_files and drops temporary schemas on completion or failure", async () => {
+    const laggedSchema = `lagged_public_${process.pid}_${randomUUID().replaceAll("-", "").slice(0, 12)}`;
+    const adminPool = new pg.Pool({ connectionString: process.env.DATABASE_URL });
+    const originalSearchPath = (await pool.query("SHOW search_path")).rows[0].search_path as string;
+    const poolOptions = (pool as unknown as { options: { options?: string } }).options;
+    const originalPoolOptions = poolOptions.options;
+    try {
+      await adminPool.query(`CREATE SCHEMA "${laggedSchema}"`);
+      poolOptions.options = [originalPoolOptions, `-c search_path=${laggedSchema}`].filter(Boolean).join(" ");
+      await setPoolSearchPath(pool, laggedSchema);
 
-      assert.equal(await storage.deleteSession(session.id), current.objectPath);
-      assert.equal(await storage.isStorageKeyReferenced(current.objectPath), false);
-      const finalRetry = await executeStorageCleanupRetries(
-        objectPaths.map(objectPath => ({ objectPath })),
-        cleanup,
+      await assert.rejects(
+        () => storage.getSessionInventoryFile(1),
+        (error: unknown) => {
+          const cause = (error as { cause?: { code?: string; message?: string } }).cause;
+          return cause?.code === "42P01" && /session_inventory_files/.test(cause.message ?? "");
+        },
+        "the lagged schema itself lacks session_inventory_files before isolation",
       );
-      assert.deepEqual(finalRetry, { removed: 3, deferred: 0 });
-      assert.deepEqual(deleted.sort(), [...objectPaths].sort());
+
+      let completedSchema = "";
+      await withIsolatedTestSchema("inv_regression", async ({ schema }) => {
+        completedSchema = schema;
+        const activePath = (await pool.query("SHOW search_path")).rows[0].search_path as string;
+        assert.equal(activePath, schema, "isolated search_path does not fall back to public or the lagged schema");
+        assert.equal(await storage.isStorageKeyReferenced("/inventory-comparison/missing-table-check"), false);
+        const session = await storage.createSession({
+          userId: `isolated-regression-${randomUUID()}`,
+          name: "Isolated schema regression",
+        });
+        const saved = await storage.replaceSessionInventoryFile(session.id, {
+          objectPath: `/inventory-comparison/${randomUUID()}`,
+          originalFilename: "isolated.csv",
+          fileSize: 12,
+          updatedByUserId: "regression-user",
+        });
+        assert.equal(await storage.isStorageKeyReferenced(saved.file.objectPath), true);
+      });
+
+      const afterSuccess = await adminPool.query(
+        "SELECT nspname FROM pg_namespace WHERE nspname = $1",
+        [completedSchema],
+      );
+      assert.equal(afterSuccess.rows.length, 0, "temporary schema is dropped on normal completion");
+      assert.equal((await pool.query("SHOW search_path")).rows[0].search_path, laggedSchema);
+
+      let failedSchema = "";
+      await assert.rejects(
+        () =>
+          withIsolatedTestSchema("inv_regression_err", async ({ schema }) => {
+            failedSchema = schema;
+            throw new Error("simulated test failure");
+          }),
+        /simulated test failure/,
+      );
+      const afterFailure = await adminPool.query(
+        "SELECT nspname FROM pg_namespace WHERE nspname = $1",
+        [failedSchema],
+      );
+      assert.equal(afterFailure.rows.length, 0, "temporary schema is dropped even when the test throws");
+      assert.equal((await pool.query("SHOW search_path")).rows[0].search_path, laggedSchema);
     } finally {
-      await db.delete(storageCleanupRetries).where(inArray(storageCleanupRetries.objectPath, objectPaths));
-      await db.delete(countingSessions).where(eq(countingSessions.id, session.id));
+      poolOptions.options = originalPoolOptions;
+      await setPoolSearchPath(pool, originalSearchPath).catch(() => {});
+      await adminPool.query(`DROP SCHEMA IF EXISTS "${laggedSchema}" CASCADE`).catch(() => {});
+      await adminPool.end();
     }
   });
 
@@ -400,4 +476,8 @@ describe("session inventory file routes", () => {
     assert.equal(fixture.objects.has(savedPath), false);
     assert.equal(fixture.retries.has(savedPath), false);
   });
+});
+
+after(async () => {
+  await pool.end().catch(() => {});
 });
