@@ -146,6 +146,76 @@ test("Final Results summarizes the tally, previews locations, and restores a pri
   expect((await request.get(`/api/sessions/${permanentSession.id}/inventory-file`)).status()).toBe(404);
 });
 
+test("Final Results hides empty comparison rows without changing session totals or visible status counts", async ({
+  page,
+  request,
+}) => {
+  const session = await createSessionViaApi(request, `Final Results Empty Inventory Rows ${Date.now()}`);
+  const photo = await uploadTestPhoto(request, session.id);
+
+  const originalPin = await request.post(`/api/photos/${photo.id}/pins`, {
+    data: {
+      xPercent: 10,
+      yPercent: 10,
+      label: "17",
+      wireDetails: "WIRE-12",
+      vendorCode: "VEND",
+      reelCount: 2,
+      footage: 250,
+    },
+  });
+  expect(originalPin.ok(), await originalPin.text()).toBe(true);
+
+  const additionalPins = [
+    { label: "18", wireDetails: "MATCH-ROW", reelCount: 1, footage: 75 },
+    { label: "19", wireDetails: "EMPTY-MATCH", reelCount: 0, footage: 0 },
+    { label: "20", wireDetails: "SESSION-ONLY", reelCount: 1, footage: 25 },
+  ];
+  for (const [index, pin] of additionalPins.entries()) {
+    const response = await request.post(`/api/photos/${photo.id}/pins`, {
+      data: {
+        xPercent: 15 + index * 20,
+        yPercent: 25 + index * 15,
+        vendorCode: "VEND",
+        ...pin,
+      },
+    });
+    expect(response.ok(), await response.text()).toBe(true);
+  }
+
+  await page.goto(`/session/${session.id}?tab=results`);
+  await dismissWelcome(page);
+  await page.getByTestId("input-inventory-file").setInputFiles({
+    name: "empty-row-cases.csv",
+    mimeType: "text/csv",
+    buffer: Buffer.from([
+      "Catalog,Vendor,Reel Count,Footage",
+      "WIRE-12,VEND,3,700",
+      "MATCH-ROW,VEND,1,75",
+      "EMPTY-MATCH,VEND,0,0",
+      "SPREADSHEET-ONLY,VEND,2,100",
+      "EMPTY-SHEET-ONLY,VEND,,",
+      "",
+    ].join("\n")),
+  });
+
+  const tally = page.getByTestId("table-tally");
+  await expect(tally.locator("tbody tr")).toHaveCount(4);
+  for (const catalog of ["WIRE-12", "MATCH-ROW", "SESSION-ONLY", "SPREADSHEET-ONLY"]) {
+    await expect(tally.getByText(catalog, { exact: true })).toBeVisible();
+  }
+  for (const catalog of ["EMPTY-MATCH", "EMPTY-SHEET-ONLY"]) {
+    await expect(tally.getByText(catalog, { exact: true })).toHaveCount(0);
+  }
+
+  await expect(page.getByTestId("summary-total-reels")).toHaveText("4");
+  await expect(page.getByTestId("summary-total-footage")).toHaveText("600");
+  await expect(page.getByTestId("summary-catalog-vendor-rows")).toHaveText("4");
+  await expect(page.getByTestId("summary-matched")).toHaveText("1 matched");
+  await expect(page.getByTestId("summary-discrepancies")).toHaveText("1 discrepancies");
+  await expect(page.getByTestId("summary-unmatched")).toHaveText("2 unmatched");
+});
+
 test("viewers can download the saved workbook but cannot change it or read another session's file", async ({
   browser,
   request,

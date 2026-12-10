@@ -456,13 +456,23 @@ export default function FinalResultsTab({
     }));
   }, [inventory, tallyRows]);
 
+  const visibleComparedRows = useMemo(
+    () => comparedRows.filter(row =>
+      row.totalReels !== 0 ||
+      row.totalFootage !== 0 ||
+      (row.invReelCount != null && row.invReelCount !== 0) ||
+      (row.invFootage != null && row.invFootage !== 0)
+    ),
+    [comparedRows],
+  );
+
   const summaryStats = useMemo(() => {
     if (!inventory) return null;
-    const matched = comparedRows.filter(r => r.status === "match").length;
-    const discrepancy = comparedRows.filter(r => r.status === "discrepancy").length;
-    const unmatched = comparedRows.filter(r => r.status === "unmatched").length;
+    const matched = visibleComparedRows.filter(r => r.status === "match").length;
+    const discrepancy = visibleComparedRows.filter(r => r.status === "discrepancy").length;
+    const unmatched = visibleComparedRows.filter(r => r.status === "unmatched").length;
     return { matched, discrepancy, unmatched };
-  }, [inventory, comparedRows]);
+  }, [inventory, visibleComparedRows]);
 
   const rowBg = (status: MatchStatus) => {
     if (!inventory) return "";
@@ -665,7 +675,7 @@ export default function FinalResultsTab({
                 </tr>
               </thead>
               <tbody>
-                {comparedRows.map((row, i) => (
+                {visibleComparedRows.map((row, i) => (
                   <tr
                     key={i}
                     className={`border-b border-border last:border-0 ${rowBg(row.status)}`}
