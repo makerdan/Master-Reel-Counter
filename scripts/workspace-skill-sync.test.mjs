@@ -248,18 +248,25 @@ test("all unrelated scripts, validation order/budgets and private-state ignore b
   // Exact authorized deltas: four retired aliases, the retained gate:migrate-storage
   // alias, approved test-heavy timeout increase, and merged migration-validation
   // aliases/steps, plus moving npm audit out of test-heavy into its dedicated
-  // workflow, the owner-approved 45-minute heavy budget, and registration of
-  // the deterministic uploadBackoff and invite-email unit tests. Other scripts,
-  // workloads, budgets and ignore rules remain protected.
+  // workflow, the owner-approved 45-minute heavy budget, registration of the
+  // deterministic uploadBackoff and invite-email unit tests, and registration
+  // of standalone validation contract suites (test:validation-contracts in
+  // standard/standard-plus/heavy and test:unified-gate-contract in heavy) with
+  // updated standard (8m) and standard-plus (10m) tier budgets.
+  // Other scripts, workloads, budgets and ignore rules remain protected.
   // Future policy amendments must update these assertions.
   assert.equal(sha(JSON.stringify(JSON.parse(readFileSync("package.json")).scripts)),
-    "437105d2b90825721d243b8cf3da69931188dacca675178acc472b7a3bcd48f7");
+    "7804879e939e848dd5e5bb01421e1f5d1f76bec8e2a40128f044c66b1ec57938");
   const scripts = JSON.parse(readFileSync("package.json")).scripts;
   assert.equal(scripts["test:migration-contract"], "node --test scripts/__tests__/migration-contract.test.mjs");
   assert.equal(scripts["test:release-schema-contract"], "node --test scripts/__tests__/release-schema-preflight.test.mjs");
+  assert.equal(
+    scripts["test:validation-contracts"],
+    "node --test scripts/__tests__/follow-up-source-selection.test.mjs scripts/__tests__/legacy-gate-retirement.test.mjs scripts/__tests__/unified-gate-retry.test.mjs scripts/__tests__/unified-gate-summaries.test.mjs scripts/__tests__/validation-contracts-registration.test.mjs",
+  );
+  assert.equal(scripts["test:unified-gate-contract"], "node --test scripts/__tests__/unified-gate.test.mjs");
   for (const [path, hash] of [
-    // Owner-approved byte-hash reconciliation: only the final newline changed.
-    ["docs/validation/manifest.json", "9b9fc2371535e7bd7ce0cff105b6b5e121781993e14c316557dc7e4cff9d810b"],
+    ["docs/validation/manifest.json", "cf9ad0e841e7d31d8e73829ea79045814df4fbcab6d3a58725ac5ee5465d8922"],
     [".gitignore", "bf0957e64dddaab8c18caeac8b9da5e975059598f3b1c4159fee2050b9ff869f"],
     [".replitignore", "201ae5654f40fb151fe08baf32dda4d323d8514cdc9e91d8f3fc82a6750b566d"],
   ]) assert.equal(sha(readFileSync(path)), hash, path);

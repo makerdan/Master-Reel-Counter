@@ -23,6 +23,8 @@
     "test:validation-reentrancy": "node scripts/ci-collision-test.mjs --non-smoke",
     "test:migration-contract": "node --test scripts/__tests__/migration-contract.test.mjs",
     "test:release-schema-contract": "node --test scripts/__tests__/release-schema-preflight.test.mjs",
+    "test:validation-contracts": "node --test scripts/__tests__/follow-up-source-selection.test.mjs scripts/__tests__/legacy-gate-retirement.test.mjs scripts/__tests__/unified-gate-retry.test.mjs scripts/__tests__/unified-gate-summaries.test.mjs scripts/__tests__/validation-contracts-registration.test.mjs",
+    "test:unified-gate-contract": "node --test scripts/__tests__/unified-gate.test.mjs",
     "workspace-skill:status": "node scripts/workspace-skill-sync.mjs status",
     "test:e2e": "node scripts/serial-lock.mjs --resource e2e-port --priority 3 --timeout-ms 900000 -- node scripts/run-typechecked-playwright.mjs",
     "verify:managed-clerk-release": "node scripts/serial-lock.mjs --resource managed-clerk-release --priority 3 --timeout-ms 900000 -- node scripts/run-typechecked-playwright.mjs --config playwright.release.config.ts",
