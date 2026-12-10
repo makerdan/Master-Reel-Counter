@@ -25,6 +25,7 @@ import {
   REVIEWED_GUEST_GREEN_STICKER_PUBLICATION_TRANSITION,
   REVIEWED_STICKER_GUEST_PUBLICATION_TRANSITION,
   REVIEWED_SCANNER_APPLY_JOBS_PUBLICATION_TRANSITION,
+  REVIEWED_AI_MODEL_SETTINGS_PUBLICATION_TRANSITION,
 } from "../release-schema-preflight.mjs";
 import {
   validateMigrationSet,
@@ -1057,6 +1058,52 @@ test("release-critical migration SQL executes against an isolated PostgreSQL tar
         const drifted = structuredClone(scannerApplyCandidate);
         drifted.schemaState.columns.find(c => c.table_name === table && c.column_name === column).udt_name = "unreviewed_type";
         await assert.rejects(assertPublicationSchema(readOnlySchemaClient(combinedStickerGuestCandidate), {
+          expectedSchema: drifted,
+        }), error => error.classification === "target-drift");
+      }
+      await client.query(await readFile(resolve(root, "migrations/0042_ai_model_settings.sql"), "utf8"));
+      assert.deepEqual(compareReleaseSchema(aiModelSettingsCandidate, await readReleaseSchema(client)), []);
+      // Reapplying the AI model settings migration preserves the singleton table.
+      await client.query(await readFile(resolve(root, "migrations/0042_ai_model_settings.sql"), "utf8"));
+      assert.deepEqual(compareReleaseSchema(aiModelSettingsCandidate, await readReleaseSchema(client)), []);
+      assert.equal(
+        releaseSchemaFingerprint(aiModelSettingsCandidate),
+        REVIEWED_AI_MODEL_SETTINGS_PUBLICATION_TRANSITION.candidateFingerprint,
+      );
+      assert.equal(
+        releaseSchemaFingerprint(scannerApplyCandidate),
+        REVIEWED_AI_MODEL_SETTINGS_PUBLICATION_TRANSITION.legacyFingerprint,
+      );
+      for (const publication of [
+        scannerApplyCandidate,
+        combinedStickerGuestCandidate,
+        guestCandidate,
+        stickerOnly,
+        rebuiltDetailPhotoCandidate,
+        pdfCandidate,
+        schema,
+        legacy,
+        reviewedAdditivePublicationFixture(schema),
+      ]) {
+        assert.equal((await assertPublicationSchema(readOnlySchemaClient(publication), {
+          expectedSchema: aiModelSettingsCandidate,
+        })).mode, "reviewed-additive");
+        await assert.rejects(assertPublicationSchema(readOnlySchemaClient(publication), {
+          expectedSchema: aiModelSettingsCandidate,
+          transition: REVIEWED_SCANNER_APPLY_JOBS_PUBLICATION_TRANSITION,
+        }), error => error.classification === "target-drift", "an explicit older pair cannot authorize the ai_model_settings candidate");
+        for (const mutate of mutations) {
+          const badSource = structuredClone(publication);
+          mutate(badSource);
+          await assert.rejects(assertPublicationSchema(readOnlySchemaClient(badSource), {
+            expectedSchema: aiModelSettingsCandidate,
+          }), error => error.classification === "target-drift");
+        }
+      }
+      for (const [table, column] of [["ai_model_settings", "scan_model_id"], ["ai_model_settings", "help_chat_model_id"]]) {
+        const drifted = structuredClone(aiModelSettingsCandidate);
+        drifted.schemaState.columns.find(c => c.table_name === table && c.column_name === column).udt_name = "unreviewed_type";
+        await assert.rejects(assertPublicationSchema(readOnlySchemaClient(scannerApplyCandidate), {
           expectedSchema: drifted,
         }), error => error.classification === "target-drift");
       }

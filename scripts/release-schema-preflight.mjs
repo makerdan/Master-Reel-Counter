@@ -126,6 +126,16 @@ export const REVIEWED_SCANNER_APPLY_JOBS_PUBLICATION_TRANSITION = Object.freeze(
   candidateFingerprint: "0e42eb86168150d8de5dc37e2ee95ff037fd84cd9e314e8e0663a7c8ce60ca27",
 });
 
+// Add the singleton ai_model_settings table to the exact prior scanner apply
+// jobs candidate. Both shapes are reconstructed and verified in the owned
+// PostgreSQL migration test; historical pairs stay unchanged and compose only
+// through exact reviewed edges.
+export const REVIEWED_AI_MODEL_SETTINGS_PUBLICATION_TRANSITION = Object.freeze({
+  schemaName: "public",
+  legacyFingerprint: "0e42eb86168150d8de5dc37e2ee95ff037fd84cd9e314e8e0663a7c8ce60ca27",
+  candidateFingerprint: "656da0fea7591d67ab56c7d2304e8ee5c7f292c26f6a66d3f2fa3865fa5539fb",
+});
+
 export class ReleaseSchemaPreflightError extends Error {
   constructor(classification, message, options = {}) {
     super(`${message} [classification: ${classification}]`, options);
@@ -479,6 +489,7 @@ export async function assertPublicationSchema(
         REVIEWED_GUEST_GREEN_STICKER_PUBLICATION_TRANSITION,
         REVIEWED_STICKER_GUEST_PUBLICATION_TRANSITION,
         REVIEWED_SCANNER_APPLY_JOBS_PUBLICATION_TRANSITION,
+        REVIEWED_AI_MODEL_SETTINGS_PUBLICATION_TRANSITION,
       ]
     : [transition];
   if (
@@ -531,6 +542,7 @@ export async function assertPublicationSchema(
           || pair === REVIEWED_GUEST_GREEN_STICKER_PUBLICATION_TRANSITION
           || pair === REVIEWED_STICKER_GUEST_PUBLICATION_TRANSITION
           || pair === REVIEWED_SCANNER_APPLY_JOBS_PUBLICATION_TRANSITION
+          || pair === REVIEWED_AI_MODEL_SETTINGS_PUBLICATION_TRANSITION
           ? "reviewed-additive" : "reviewed-legacy",
         schema: actual,
       };
