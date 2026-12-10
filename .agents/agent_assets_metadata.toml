@@ -140,3 +140,17 @@ mtime_ms = 1796330517917
 storage_uri = "gcs://replit-rams-assets-janeway/rams/assets/repl:49cb79aa-e0b4-43e3-9725-318db9cca44f/b590cf4d-9c63-4b06-bff0-76c760fec3b3/4597e9c8-d25e-4069-80a9-763cda469d24"
 storage_version_token = "1796331002832655"
 content_type = "text/markdown"
+
+[[outputs]]
+id = "s8M9VLFJ6RfnocYrcH7i3"
+uri = "file://generated-artifacts/lockfile-fix-f1dc7a86.zip"
+type = "unspecified"
+title = "Merged Lockfile Fix (f1dc7a86)"
+description = "Contains the git patch (f1dc7a86-connectors-sdk-lockfile-fix.patch) and the updated package-lock.json fixing the @replit/connectors-sdk tarball URL to https://registry.npmjs.org."
+logical_id = "6bbf91b0-fa87-4e11-ab1a-17d81f0ca200"
+content_hash = "sha256:6b89128810676983ed571f48f1d55f7f3597abceefddd250b7e6aaaec07b6e92"
+size = 102829
+mtime_ms = 1796921821642
+storage_uri = "gcs://replit-rams-assets-janeway/rams/assets/repl:49cb79aa-e0b4-43e3-9725-318db9cca44f/6bbf91b0-fa87-4e11-ab1a-17d81f0ca200/7040536a-4e4e-439b-838b-24aaa1d18d45"
+storage_version_token = "1796921830116352"
+content_type = "application/octet-stream"
