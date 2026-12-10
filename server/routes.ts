@@ -43,6 +43,11 @@ import {
   registerSessionInventoryFileRoutes,
   deleteSessionAndCleanInventory,
 } from "./lib/sessionInventoryFiles";
+import {
+  addExcelInventoryComparisonWorksheet,
+  loadSessionInventoryComparison,
+  renderPdfInventoryComparison,
+} from "./lib/inventoryComparisonExport";
 import { registerAudioRoutes } from "./replit_integrations/audio";
 import { registerImageRoutes } from "./replit_integrations/image";
 import { z } from "zod";
@@ -1524,6 +1529,14 @@ export async function registerRoutes(
       if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
     }
   };
+  const readPrivateInventoryFile = async (objectPath: string): Promise<Buffer | null> => {
+    const file = resolvePrivateObjectFile(objectStorageClient, privateDir, objectPath);
+    const [exists] = await file.exists();
+    if (!exists) return null;
+    const [bytes] = await file.download();
+    return bytes;
+  };
+
   registerSessionInventoryFileRoutes(app, {
     authenticate: isAuthenticated,
     getUserId: (req) => resolveUserId(req),
@@ -1555,13 +1568,7 @@ export async function registerRoutes(
           },
         });
       },
-      async read(objectPath) {
-        const file = resolvePrivateObjectFile(objectStorageClient, privateDir, objectPath);
-        const [exists] = await file.exists();
-        if (!exists) return null;
-        const [bytes] = await file.download();
-        return bytes;
-      },
+      read: readPrivateInventoryFile,
       async delete(objectPath) {
         await deletePrivateObjectsAndVerify({ objectPaths: [objectPath] });
       },
@@ -6677,6 +6684,39 @@ export async function registerRoutes(
       doc.rect(tableLeft, currentY, pageWidth, rowHeight).strokeColor("#000000").lineWidth(1.5).stroke();
       currentY += rowHeight;
 
+      // --- Inventory Comparison (when an inventory file is uploaded for the session) ---
+      const pdfInventoryComparison = await loadSessionInventoryComparison(
+        session.id,
+        sortedCatalogs.map((c) => ({
+          catalog: c.catalog,
+          vendorCode: c.vendorCode,
+          totalReels: c.reelCount,
+          totalFootage: c.totalFootage,
+        })),
+        {
+          getFile: (sid) => storage.getSessionInventoryFile(sid),
+          readBytes: readPrivateInventoryFile,
+          signal: controller.signal,
+          logError: (message, error) => console.warn(`[pdf-inventory-comparison] ${message}`, error),
+        },
+      );
+      if (pdfInventoryComparison) {
+        currentY = await renderPdfInventoryComparison({
+          doc,
+          comparison: pdfInventoryComparison,
+          tableLeft,
+          pageWidth,
+          maxY,
+          headerHeight,
+          accentHex,
+          headerBg,
+          borderColor,
+          unitLabel: pdfULabel,
+          formatFootage: fmtFootage,
+          checkpoint,
+        });
+      }
+
       // --- Audit Trail ---
       currentY += 20;
       if (currentY + (layout === "exploded" ? 200 : 90) > maxY) {
@@ -7330,6 +7370,34 @@ export async function registerRoutes(
         right: { style: "medium", color: { argb: accentHex } },
       };
       ws.mergeCells(row, 1, row, 4);
+
+      const excelInventoryComparison = await loadSessionInventoryComparison(
+        session.id,
+        allCatalogs.map((c) => ({
+          catalog: c.catalog,
+          vendorCode: c.vendorCode,
+          totalReels: c.reelCount,
+          totalFootage: c.totalFootage,
+        })),
+        {
+          getFile: (sid) => storage.getSessionInventoryFile(sid),
+          readBytes: readPrivateInventoryFile,
+          logError: (message, error) => console.warn(`[excel-inventory-comparison] ${message}`, error),
+        },
+      );
+      if (excelInventoryComparison) {
+        addExcelInventoryComparisonWorksheet({
+          workbook: wb,
+          comparison: excelInventoryComparison,
+          sessionName: session.name,
+          accentHex,
+          headerBg,
+          thinBorder,
+          unitLabel: xlULabel,
+          toDisplayFootage: xlFmt,
+          sanitizeString: safeStr,
+        });
+      }
 
       const formatExportTime = (d: Date) => {
         let h = d.getHours();

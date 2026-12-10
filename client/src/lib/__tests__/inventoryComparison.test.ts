@@ -6,11 +6,13 @@ import {
   MAX_INVENTORY_FILE_BYTES,
   compareInventoryRows,
   parseDelimitedText,
+  parseInventoryBytes,
   parseInventoryFile,
   parseInventorySheet,
   parseNumericCell,
   parseOdsBytes,
   parseXlsxBytes,
+  summarizeInventoryComparison,
   type TallyRowLike,
 } from "../inventoryComparison";
 
@@ -430,5 +432,28 @@ describe("inventoryComparison invalid, empty, and oversized file handling", () =
     const headerOnly = new File(["Catalog,Vendor,Stock\n"], "headers-only.csv");
     const parsed = await parseInventoryFile(headerOnly);
     assert.equal(parsed.rows.length, 0);
+  });
+
+  it("parses CSV bytes and enforces bounds via parseInventoryBytes", async () => {
+    const csvBytes = new TextEncoder().encode("Catalog,Vendor,Reel Count,Footage\nTHHN-12,SW,2,1000\n");
+    const parsed = await parseInventoryBytes(csvBytes, "stock.csv");
+    assert.equal(parsed.hasReelCountColumn, true);
+    assert.equal(parsed.hasFootageColumn, true);
+    assert.deepEqual(parsed.rows, [
+      { catalog: "THHN-12", vendorCode: "SW", reelCount: 2, footage: 1000 },
+    ]);
+
+    const summary = summarizeInventoryComparison(
+      compareInventoryRows(
+        [{ catalog: "THHN-12", vendorCode: "SW", totalReels: 2, totalFootage: 1000 }],
+        parsed,
+        makeUnmatched,
+      ),
+    );
+    assert.deepEqual(summary, { matched: 1, discrepancies: 0, unmatched: 0 });
+
+    await assert.rejects(() => parseInventoryBytes(new Uint8Array(0), "empty.csv"), /empty/i);
+    await assert.rejects(() => parseInventoryBytes(new TextEncoder().encode("not zip"), "bad.xlsx"), /not a valid \.xlsx/i);
+    await assert.rejects(() => parseInventoryBytes(new TextEncoder().encode("old"), "old.xls"), /Legacy \.xls/i);
   });
 });
