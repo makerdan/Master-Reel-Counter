@@ -50,6 +50,7 @@ import { getEditEntryInitialFocusField } from "@/lib/editEntryFocusTarget";
 import MobileCaptureView from "./session/MobileCaptureView";
 import ActivityLog from "./session/ActivityLog";
 import FlaggedReels, { type FlaggedPinDetailContext } from "./session/FlaggedReels";
+import type { ReviewFlagNavigationContext } from "./session/reviewPhotoContext";
 import PhotoStrip from "./session/PhotoStrip";
 import ReviewTab from "./session/ReviewTab";
 import FinalResultsTab from "./session/FinalResultsTab";
@@ -313,6 +314,10 @@ function SessionWorkspace({
   const [navigateAisle, setNavigateAisle] = useState<string>("");
   const [navigateSection, setNavigateSection] = useState<string>("");
   const [navigateToPinId, setNavigateToPinId] = useState<number | null>(null);
+  const [activeReviewFlagContext, setActiveReviewFlagContext] = useState<ReviewFlagNavigationContext | null>(null);
+  useEffect(() => {
+    setActiveReviewFlagContext(null);
+  }, [sessionId]);
   const [stripScrollToPhotoId, setStripScrollToPhotoId] = useState<number | null>(null);
   const syncedPhotoIdRef = useRef<number | null>(null);
   const lastPhotoModePhotoIdRef = useRef<number | null>(null);
@@ -1279,7 +1284,24 @@ function SessionWorkspace({
                     <button className="underline text-muted-foreground" onClick={() => window.location.reload()} data-testid="button-photo-mode-reload">Reload page</button>
                   </div>
                 }>
-                  <PhotoMode sessionId={sessionId} photos={photos} navigateToPhotoId={navigateToPhotoId} navigateAisle={navigateAisle} navigateSection={navigateSection} navigateToPinId={navigateToPinId} onNavigated={() => { setNavigateToPhotoId(null); setNavigateAisle(""); setNavigateSection(""); setNavigateToPinId(null); }} canEdit={canEditSession} initialPhotoIndex={session.lastPhotoIndex ?? 0} onPushUndo={pushUndo} onClearUndoHistory={clearHistory} undoRedoSignal={undoRedoSignal} onDraftPinsHint={(aisle, section) => setExclusiveExpandKey(`${aisle}-${section}`)} pinRefreshSignal={pinRefreshSignal} onCurrentPhotoChange={(photoId) => { lastPhotoModePhotoIdRef.current = photoId; }} isAdmin={isOwner} onPinDataChanged={triggerPinRefresh} onlineUsers={onlineUsers} initialScanPanelOpen={initialScanPanelOpen} onJumpToStripPhoto={(photoId) => { setStripScrollToPhotoId(photoId); setMode("strip"); }} flushRef={photoModeFlushRef} onScanApplied={(sectionKey) => { setExclusiveExpandKey(sectionKey); }} onPanStateChange={(active) => { panActiveRef.current = active; }} onTriggerUndo={() => undoWithSignalRef.current()} refreshDisabled={parentBlockingRefresh} />
+                  <PhotoMode sessionId={sessionId} photos={photos} navigateToPhotoId={navigateToPhotoId} navigateAisle={navigateAisle} navigateSection={navigateSection} navigateToPinId={navigateToPinId} onNavigated={() => { setNavigateToPhotoId(null); setNavigateAisle(""); setNavigateSection(""); setNavigateToPinId(null); }} canEdit={canEditSession} initialPhotoIndex={session.lastPhotoIndex ?? 0} onPushUndo={pushUndo} onClearUndoHistory={clearHistory} undoRedoSignal={undoRedoSignal} onDraftPinsHint={(aisle, section) => setExclusiveExpandKey(`${aisle}-${section}`)} pinRefreshSignal={pinRefreshSignal} onCurrentPhotoChange={(photoId) => { lastPhotoModePhotoIdRef.current = photoId; }} isAdmin={isOwner} onPinDataChanged={triggerPinRefresh} onlineUsers={onlineUsers} initialScanPanelOpen={initialScanPanelOpen} onJumpToStripPhoto={(photoId) => { setStripScrollToPhotoId(photoId); setMode("strip"); }} flushRef={photoModeFlushRef} onScanApplied={(sectionKey) => { setExclusiveExpandKey(sectionKey); }} onPanStateChange={(active) => { panActiveRef.current = active; }} onTriggerUndo={() => undoWithSignalRef.current()} refreshDisabled={parentBlockingRefresh} reviewFlagContext={activeReviewFlagContext} onDismissReviewFlagContext={() => setActiveReviewFlagContext(null)} onResolveReviewFlagAndReturn={async (ctx) => {
+                    await apiRequest("POST", `/api/sessions/${sessionId}/review-responses/resolve`, {
+                      entryId: ctx.entryId,
+                    });
+                    const marker = ctx.combinedReason
+                      ? `[Resolved from review flag: ${ctx.combinedReason}]`
+                      : "[Resolved from review flag]";
+                    const existingEntry = entries.find((e) => e.id === ctx.entryId);
+                    const updatedNotes = existingEntry?.notes ? `${existingEntry.notes}\n${marker}` : marker;
+                    await apiRequest("PATCH", `/api/entries/${ctx.entryId}`, { notes: updatedNotes });
+                    await Promise.all([
+                      queryClient.invalidateQueries({ queryKey: ["/api/sessions", sessionId.toString(), "review-responses"] }),
+                      queryClient.invalidateQueries({ queryKey: ["/api/sessions", sessionId.toString(), "entries"] }),
+                    ]);
+                    setActiveReviewFlagContext(null);
+                    setMode("flagged");
+                    toast({ title: "Resolved", description: "Review flag cleared." });
+                  }} />
                 </ErrorBoundary>
               </TabsContent>
 
@@ -1297,9 +1319,10 @@ function SessionWorkspace({
                     setCaptureMode(true);
                     setMobileFlowKey(k => k + 1);
                   }}
-                  onViewInPhoto={(photoId, pinId) => {
+                  onViewInPhoto={(photoId, pinId, reviewFlagContext) => {
                     setNavigateToPhotoId(photoId);
                     if (pinId) setNavigateToPinId(pinId);
+                    setActiveReviewFlagContext(reviewFlagContext ?? null);
                     setMode("photo");
                     window.scrollTo({ top: 0, behavior: "smooth" });
                   }}
@@ -1324,6 +1347,7 @@ function SessionWorkspace({
                   photos={photos}
                   refreshDisabled={parentBlockingRefresh}
                   onJumpToPin={(photoId, pinId) => {
+                    setActiveReviewFlagContext(null);
                     setNavigateToPhotoId(photoId);
                     setNavigateToPinId(pinId);
                     setMode("photo");

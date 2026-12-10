@@ -6,6 +6,16 @@ import { PullToRefresh } from "@/components/PullToRefresh";
 import { Badge } from "@/components/ui/badge";
 import { Input } from "@/components/ui/input";
 import { Textarea } from "@/components/ui/textarea";
+import {
+  AlertDialog,
+  AlertDialogAction,
+  AlertDialogCancel,
+  AlertDialogContent,
+  AlertDialogDescription,
+  AlertDialogFooter,
+  AlertDialogHeader,
+  AlertDialogTitle,
+} from "@/components/ui/alert-dialog";
 import { queryClient, apiRequest } from "@/lib/queryClient";
 import { createEntryWithOfflineFallback } from "@/lib/offlineEntryCreate";
 import { useToast } from "@/hooks/use-toast";
@@ -22,6 +32,10 @@ import { useEffectiveWireCatalog } from "@/hooks/use-effective-wire-catalog";
 import { SharedWireCatalogStatus } from "@/components/SharedWireCatalogStatus";
 import type { UndoAction } from "@/hooks/use-undo";
 import { orderFlaggedDetailPhotos, flaggedDetailCaption } from "./flaggedDetailPhotos";
+import {
+  buildReviewContextPhotos,
+  type ReviewFlagNavigationContext,
+} from "./reviewPhotoContext";
 
 interface FlaggedPin {
   id: number;
@@ -67,7 +81,7 @@ interface FlaggedReelsProps {
   sessionId: number;
   onBack: () => void;
   onReshoot?: (aisle: string, section: string, parentPhotoId: number, pinContext: FlaggedPinDetailContext) => void;
-  onViewInPhoto?: (photoId: number, pinId?: number) => void;
+  onViewInPhoto?: (photoId: number, pinId?: number, reviewFlagContext?: ReviewFlagNavigationContext) => void;
   pushUndo?: (action: UndoAction) => void;
   refreshDisabled?: boolean;
 }
@@ -429,8 +443,16 @@ export default function FlaggedReels({ sessionId, onBack: _onBack, onReshoot, on
   } | null>(null);
   const [reviewPhotoPreview, setReviewPhotoPreview] = useState<{
     sessionId: number;
+    entryId: number;
     photoId: number;
     pinLabel: string | null;
+  } | null>(null);
+  const [reviewImgLoaded, setReviewImgLoaded] = useState(false);
+  const [inlineReviewPhotoByEntry, setInlineReviewPhotoByEntry] = useState<Record<number, number>>({});
+  const [confirmUnflagReview, setConfirmUnflagReview] = useState<{
+    entryId: number;
+    label: string;
+    flagReason: string | null;
   } | null>(null);
   const [previewZoom, setPreviewZoom] = useState(1);
   const [previewPan, setPreviewPan] = useState({ x: 0, y: 0 });
@@ -486,16 +508,33 @@ export default function FlaggedReels({ sessionId, onBack: _onBack, onReshoot, on
 
   const reviewFlaggedItems = useMemo(() => {
     const entryMap = new Map(allEntries.map(e => [e.id, e]));
-    const seen = new Set<number>();
-    return reviewResponses
-      .filter(r => r.verdict === "flagged")
-      .filter(r => {
-        if (seen.has(r.entryId)) return false;
-        seen.add(r.entryId);
-        return true;
-      })
-      .map(r => ({ response: r, entry: entryMap.get(r.entryId) }))
-      .filter(item => item.entry);
+    const grouped = new Map<number, ReviewResponse[]>();
+    for (const r of reviewResponses) {
+      if (r.verdict !== "flagged") continue;
+      const existing = grouped.get(r.entryId);
+      if (existing) existing.push(r);
+      else grouped.set(r.entryId, [r]);
+    }
+    const items: Array<{
+      entry: Entry;
+      response: ReviewResponse;
+      responses: ReviewResponse[];
+      combinedReasons: string;
+    }> = [];
+    for (const [entryId, responses] of grouped.entries()) {
+      const entry = entryMap.get(entryId);
+      if (!entry) continue;
+      const uniqueReasons = Array.from(
+        new Set(responses.map(r => (r.flagReason || "").trim()).filter(Boolean)),
+      );
+      items.push({
+        entry,
+        response: responses[0],
+        responses,
+        combinedReasons: uniqueReasons.join("; "),
+      });
+    }
+    return items;
   }, [reviewResponses, allEntries]);
 
   const unflagMutation = useMutation({
@@ -652,7 +691,7 @@ export default function FlaggedReels({ sessionId, onBack: _onBack, onReshoot, on
     setActiveSuggestionIndex(-1);
   }, [currentUnit]);
 
-  const openReviewEditor = useCallback((entry: Entry, response: ReviewResponse) => {
+  const openReviewEditor = useCallback((entry: Entry, combinedReasons: string) => {
     setEditingReviewEntryId(entry.id);
     const rc = entry.reelCount && entry.reelCount > 0 ? entry.reelCount : 1;
     const totalFt = entry.footage ? Number(entry.footage) : null;
@@ -662,7 +701,7 @@ export default function FlaggedReels({ sessionId, onBack: _onBack, onReshoot, on
       vendorCode: entry.manufacturer || "",
       footage: perReelFt !== null ? String(toDisplayUnit(perReelFt, currentUnit)) : "",
       notes: entry.notes || "",
-      flagReason: response.flagReason || "",
+      flagReason: combinedReasons,
       reelCount: String(rc),
     });
     setReviewCatalogSuggestions([]);
@@ -801,23 +840,60 @@ export default function FlaggedReels({ sessionId, onBack: _onBack, onReshoot, on
   const previewIndex = previewPhotos.findIndex(p => p.id === linkedPreview?.photoId);
   const previewPhoto = previewPhotos[previewIndex];
   const previewPhotoUrl = previewPhoto ? photoUrl(previewPhoto.objectStorageKey) : null;
+  const reviewPreviewItem = reviewPhotoPreview?.sessionId === sessionId
+    ? reviewFlaggedItems.find(item => item.entry.id === reviewPhotoPreview.entryId)
+    : undefined;
+  const reviewPreviewPin = reviewPreviewItem
+    ? sessionPins.find(p => p.entryId === reviewPreviewItem.entry.id)
+    : undefined;
+  const reviewPreviewContext = useMemo(() => {
+    if (!reviewPreviewItem) return { items: [], primaryPhoto: undefined, parentPhoto: undefined };
+    return buildReviewContextPhotos({
+      entry: reviewPreviewItem.entry,
+      matchingPin: reviewPreviewPin,
+      sessionPhotos,
+    });
+  }, [reviewPreviewItem, reviewPreviewPin, sessionPhotos]);
+  const activeReviewContextIndex = reviewPhotoPreview
+    ? reviewPreviewContext.items.findIndex(item => item.photo.id === reviewPhotoPreview.photoId)
+    : -1;
+  const activeReviewContextItem = activeReviewContextIndex >= 0
+    ? reviewPreviewContext.items[activeReviewContextIndex]
+    : undefined;
   const reviewPreviewPhoto = reviewPhotoPreview?.sessionId === sessionId
     ? sessionPhotos.find(photo => photo.id === reviewPhotoPreview.photoId && photo.objectStorageKey)
     : undefined;
   const activePreviewPhoto = reviewPhotoPreview ? reviewPreviewPhoto : previewPhoto;
   const activePreviewPhotoUrl = activePreviewPhoto ? photoUrl(activePreviewPhoto.objectStorageKey) : null;
   const activePreviewKey = reviewPhotoPreview
-    ? `review:${reviewPhotoPreview.sessionId}:${reviewPhotoPreview.photoId}`
+    ? `review:${reviewPhotoPreview.sessionId}:${reviewPhotoPreview.entryId}:${reviewPhotoPreview.photoId}`
     : linkedPreview
       ? `linked:${linkedPreview.sessionId}:${linkedPreview.parentId}:${linkedPreview.photoId}`
       : null;
+  const showReviewPinMarker = Boolean(
+    reviewPhotoPreview &&
+    reviewPreviewPin &&
+    activePreviewPhoto &&
+    activePreviewPhoto.id === reviewPreviewPin.photoId &&
+    reviewImgLoaded,
+  );
 
   useEffect(() => {
     setPreviewZoom(1);
     setPreviewPan({ x: 0, y: 0 });
+    const img = previewImgRef.current;
+    setReviewImgLoaded(Boolean(img && img.complete && img.naturalWidth > 0 && img.src));
     isDragging.current = false;
     dragStart.current = { mouseX: 0, mouseY: 0, panX: 0, panY: 0 };
   }, [activePreviewKey, activePreviewPhotoUrl]);
+
+  const navigateReviewPreview = (offset: number) => {
+    if (!reviewPhotoPreview || activeReviewContextIndex < 0) return;
+    const next = reviewPreviewContext.items[activeReviewContextIndex + offset];
+    if (next) {
+      setReviewPhotoPreview({ ...reviewPhotoPreview, photoId: next.photo.id });
+    }
+  };
 
   useEffect(() => {
     if (!linkedPreview) return;
@@ -961,6 +1037,8 @@ export default function FlaggedReels({ sessionId, onBack: _onBack, onReshoot, on
     editingReviewEntryId !== null ||
     previewPin !== null ||
     previewPhotoUrl !== null ||
+    reviewPhotoPreview !== null ||
+    confirmUnflagReview !== null ||
     pendingDismissalCount > 0;
 
   return (
@@ -1842,127 +1920,372 @@ export default function FlaggedReels({ sessionId, onBack: _onBack, onReshoot, on
             </Badge>
           </div>
           <div className="divide-y divide-yellow-600/20">
-            {reviewFlaggedItems.map(({ response, entry }) => {
-              const matchingPin = sessionPins.find(p => p.entryId === entry!.id);
-              const reviewPhoto = entry!.photoId
-                ? sessionPhotos.find(photo => photo.id === entry!.photoId && photo.objectStorageKey)
+            {reviewFlaggedItems.map(({ response, responses, combinedReasons, entry }) => {
+              const matchingPin = sessionPins.find(p => p.entryId === entry.id);
+              const reviewContext = buildReviewContextPhotos({
+                entry,
+                matchingPin,
+                sessionPhotos,
+              });
+              const reviewPhoto = reviewContext.primaryPhoto;
+              const parentPhoto = reviewContext.parentPhoto;
+              const pinPhoto = matchingPin
+                ? sessionPhotos.find(photo => photo.id === matchingPin.photoId && photo.objectStorageKey)
                 : undefined;
-              const isEditing = editingReviewEntryId === entry!.id;
+              const isEditing = editingReviewEntryId === entry.id;
+              const isUnflaggingThis = unflagReviewMutation.isPending && unflagReviewMutation.variables?.entryId === entry.id;
+              const isSavingThis = saveReviewEntryMutation.isPending && saveReviewEntryMutation.variables?.entryId === entry.id;
+              const locationLabel = [entry.aisle && `Aisle ${entry.aisle}`, entry.section && `Section ${entry.section}`].filter(Boolean).join(" · ") || "No location";
+              const reviewFlagNavContext: ReviewFlagNavigationContext | undefined = entry.photoId
+                ? {
+                    entryId: entry.id,
+                    photoId: entry.photoId,
+                    pinId: matchingPin?.id,
+                    pinLabel: matchingPin?.label ?? null,
+                    reasons: responses.map(r => ({
+                      username: r.username || "unknown",
+                      flagReason: r.flagReason ?? null,
+                    })),
+                    combinedReason: combinedReasons || null,
+                  }
+                : undefined;
+
+              const selectedInlinePhotoId = inlineReviewPhotoByEntry[entry.id];
+              const inlinePhotoItem =
+                reviewContext.items.find(item => item.photo.id === selectedInlinePhotoId) ??
+                reviewContext.items[0];
+
+              const missingReviewFields: string[] = [];
+              if (!reviewEditState.wireDetails.trim()) missingReviewFields.push("Catalog / Wire Details");
+              if (!reviewEditState.vendorCode.trim()) missingReviewFields.push("Vendor Code");
+              if (!reviewEditState.footage.trim()) missingReviewFields.push("Footage");
+              if (!reviewEditState.reelCount.trim() || parseInt(reviewEditState.reelCount, 10) < 1) {
+                missingReviewFields.push("Number of Reels");
+              }
+              const canSaveAndResolveReview = missingReviewFields.length === 0;
+
+              const openPreviewAt = (photoId: number) => {
+                setLinkedPreview(null);
+                setReviewPhotoPreview({
+                  sessionId,
+                  entryId: entry.id,
+                  photoId,
+                  pinLabel: matchingPin?.label ?? null,
+                });
+              };
+
               return (
-              <div key={response.id} className="px-3 py-2.5 min-w-0" data-testid={`review-flagged-entry-${response.entryId}`}>
-                <div className="flex flex-col sm:flex-row sm:items-center gap-2.5 sm:gap-3 min-w-0">
-                  <div className="w-full sm:w-auto sm:flex-1 min-w-0" data-testid={`review-flagged-content-${response.entryId}`}>
-                    <div className="flex items-center gap-2 flex-wrap min-w-0">
-                      {matchingPin?.label && (
-                        onViewInPhoto && entry!.photoId ? (
-                          <button
-                            className="font-mono text-sm font-bold text-blue-500 hover:text-blue-400 underline underline-offset-2 cursor-pointer bg-transparent border-none p-0 max-w-full text-left break-words [overflow-wrap:anywhere]"
-                            onClick={() => onViewInPhoto(entry!.photoId!, matchingPin.id)}
-                            data-testid={`link-pin-review-flagged-${response.entryId}`}
+              <div key={entry.id} className="px-3 py-3 min-w-0" data-testid={`review-flagged-entry-${entry.id}`}>
+                <div className="flex flex-col sm:flex-row sm:items-start gap-2.5 sm:gap-3 min-w-0">
+                  <div className="flex items-start gap-2.5 sm:gap-3 w-full sm:w-auto sm:flex-1 min-w-0" data-testid={`review-flagged-content-${entry.id}`}>
+                    {pinPhoto && matchingPin ? (
+                      <PinLocationPhoto
+                        photoUrl={photoUrl(pinPhoto.objectStorageKey)}
+                        xPercent={matchingPin.xPercent}
+                        yPercent={matchingPin.yPercent}
+                        photoFilename={pinPhoto.originalFilename || undefined}
+                        onClick={() => openPreviewAt(reviewPhoto?.id ?? pinPhoto.id)}
+                        containerClass="w-16 h-16 sm:w-20 sm:h-20 rounded overflow-hidden border border-yellow-600/50 shrink-0 cursor-pointer bg-muted"
+                        dotClass="w-5 h-5 rounded-full animate-pulse"
+                        loading="lazy"
+                        cacheIdentityId={identityId}
+                        testId={`review-flagged-thumb-${entry.id}`}
+                      >
+                        <div className="absolute inset-0 flex items-center justify-center opacity-0 hover:opacity-100 bg-black/30 transition-opacity pointer-events-none">
+                          <Eye className="h-4 w-4 text-white" />
+                        </div>
+                      </PinLocationPhoto>
+                    ) : reviewPhoto ? (
+                      <button
+                        type="button"
+                        className="relative w-16 h-16 sm:w-20 sm:h-20 rounded overflow-hidden border border-yellow-600/50 shrink-0 cursor-pointer bg-muted p-0"
+                        onClick={() => openPreviewAt(reviewPhoto.id)}
+                        aria-label={`Inspect photo for entry ${entry.id}`}
+                        data-testid={`review-flagged-thumb-${entry.id}`}
+                      >
+                        <img
+                          src={photoUrl(reviewPhoto.objectStorageKey)}
+                          alt={reviewPhoto.originalFilename || "Review photo"}
+                          className="w-full h-full object-cover"
+                          loading="lazy"
+                        />
+                      </button>
+                    ) : null}
+
+                    <div className="flex-1 min-w-0 space-y-1">
+                      <div className="flex items-center gap-1.5 flex-wrap min-w-0">
+                        {matchingPin?.label && (
+                          onViewInPhoto && entry.photoId ? (
+                            <button
+                              type="button"
+                              className="font-mono text-sm font-bold text-blue-500 hover:text-blue-400 underline underline-offset-2 cursor-pointer bg-transparent border-none p-0 max-w-full text-left break-words [overflow-wrap:anywhere]"
+                              onClick={() => onViewInPhoto(entry.photoId!, matchingPin.id, reviewFlagNavContext)}
+                              data-testid={`link-pin-review-flagged-${entry.id}`}
+                            >
+                              P{matchingPin.label}
+                            </button>
+                          ) : (
+                            <span className="font-mono text-sm font-bold text-blue-500 max-w-full break-words [overflow-wrap:anywhere]">P{matchingPin.label}</span>
+                          )
+                        )}
+                        <span
+                          className="font-mono text-sm font-semibold min-w-0 max-w-full break-words [overflow-wrap:anywhere]"
+                          data-testid={`text-review-flagged-location-${entry.id}`}
+                        >
+                          {locationLabel}
+                        </span>
+                        {entry.reelTag && (
+                          <Badge
+                            variant="outline"
+                            className="text-[10px] font-mono whitespace-normal break-words [overflow-wrap:anywhere] max-w-full text-left"
+                            data-testid={`badge-review-flagged-reel-tag-${entry.id}`}
                           >
-                            P{matchingPin.label}
-                          </button>
-                        ) : (
-                          <span className="font-mono text-sm font-bold text-blue-500 max-w-full break-words [overflow-wrap:anywhere]">P{matchingPin.label}</span>
-                        )
-                      )}
-                      <span className="font-mono text-sm font-semibold min-w-0 max-w-full break-words [overflow-wrap:anywhere]" data-testid={`text-review-flagged-location-${response.entryId}`}>
-                        {[entry!.aisle && `Aisle ${entry!.aisle}`, entry!.section && `Section ${entry!.section}`].filter(Boolean).join(" · ") || "No location"}
-                      </span>
-                      {entry!.reelTag && (
-                        <Badge
-                          variant="outline"
-                          className="text-[10px] font-mono whitespace-normal break-words [overflow-wrap:anywhere] max-w-full text-left"
-                          data-testid={`badge-review-flagged-reel-tag-${response.entryId}`}
+                            {entry.reelTag}
+                          </Badge>
+                        )}
+                        {entry.manufacturer && (
+                          <Badge
+                            variant="outline"
+                            className="text-[10px] whitespace-normal break-words [overflow-wrap:anywhere] max-w-full text-left"
+                            data-testid={`badge-review-flagged-manufacturer-${entry.id}`}
+                          >
+                            {entry.manufacturer}
+                          </Badge>
+                        )}
+                      </div>
+
+                      {(Boolean(entry.reelCount && entry.reelCount > 0) || (entry.footage !== null && entry.footage !== undefined && String(entry.footage) !== "")) && (
+                        <div
+                          className="flex items-center gap-x-3 gap-y-0.5 flex-wrap text-xs font-mono text-muted-foreground min-w-0"
+                          data-testid={`review-flagged-meta-${entry.id}`}
                         >
-                          {entry!.reelTag}
-                        </Badge>
+                          {entry.reelCount && entry.reelCount > 0 && (
+                            <span>{entry.reelCount} reel{entry.reelCount !== 1 ? "s" : ""}</span>
+                          )}
+                          {entry.footage !== null && entry.footage !== undefined && String(entry.footage) !== "" && Number.isFinite(Number(entry.footage)) && (
+                            <span>{toDisplayUnit(Number(entry.footage), currentUnit).toLocaleString()} {uLabel}</span>
+                          )}
+                        </div>
                       )}
-                      {entry!.manufacturer && (
-                        <Badge
-                          variant="outline"
-                          className="text-[10px] whitespace-normal break-words [overflow-wrap:anywhere] max-w-full text-left"
-                          data-testid={`badge-review-flagged-manufacturer-${response.entryId}`}
+
+                      {entry.notes?.trim() && (
+                        <p
+                          className="text-xs text-muted-foreground line-clamp-2 break-words [overflow-wrap:anywhere]"
+                          data-testid={`text-review-notes-${entry.id}`}
                         >
-                          {entry!.manufacturer}
-                        </Badge>
+                          Notes: {entry.notes}
+                        </p>
+                      )}
+
+                      {responses.length > 1 ? (
+                        <div className="space-y-0.5 pt-0.5 min-w-0" data-testid={`review-flagged-reasons-${entry.id}`}>
+                          {responses.map((r, idx) => (
+                            <p
+                              key={r.id}
+                              className="text-xs text-yellow-700 dark:text-yellow-400 break-words [overflow-wrap:anywhere]"
+                              data-testid={idx === 0 ? `text-review-flagged-reason-${entry.id}` : undefined}
+                            >
+                              <AlertTriangle className="h-3 w-3 inline mr-1 shrink-0 align-text-bottom" />
+                              <span className="font-semibold">{r.username || "unknown"}:</span>{" "}
+                              {r.flagReason?.trim() || "Flagged during review"}
+                            </p>
+                          ))}
+                          <p
+                            className="text-[10px] text-muted-foreground break-words [overflow-wrap:anywhere]"
+                            data-testid={`text-review-flagged-attribution-${entry.id}`}
+                          >
+                            Flagged by {responses.length} reviewers during review
+                          </p>
+                        </div>
+                      ) : (
+                        <div className="space-y-0.5 pt-0.5 min-w-0" data-testid={`review-flagged-reasons-${entry.id}`}>
+                          {response.flagReason && (
+                            <p
+                              className="text-xs text-yellow-700 dark:text-yellow-400 break-words [overflow-wrap:anywhere]"
+                              data-testid={`text-review-flagged-reason-${entry.id}`}
+                            >
+                              <AlertTriangle className="h-3 w-3 inline mr-1 shrink-0 align-text-bottom" />
+                              {response.flagReason}
+                            </p>
+                          )}
+                          <p
+                            className="text-[10px] text-muted-foreground break-words [overflow-wrap:anywhere]"
+                            data-testid={`text-review-flagged-attribution-${entry.id}`}
+                          >
+                            Flagged by {response.username || "unknown"} during review
+                          </p>
+                        </div>
                       )}
                     </div>
-                    {response.flagReason && (
-                      <p
-                        className="text-xs text-yellow-700 dark:text-yellow-400 mt-0.5 break-words [overflow-wrap:anywhere]"
-                        data-testid={`text-review-flagged-reason-${response.entryId}`}
-                      >
-                        <AlertTriangle className="h-3 w-3 inline mr-1 shrink-0 align-text-bottom" />
-                        {response.flagReason}
-                      </p>
-                    )}
-                    <p
-                      className="text-[10px] text-muted-foreground mt-0.5 break-words [overflow-wrap:anywhere]"
-                      data-testid={`text-review-flagged-attribution-${response.entryId}`}
-                    >
-                      Flagged by {response.username || "unknown"} during review
-                    </p>
                   </div>
-                  <div className="flex flex-wrap items-center gap-2 w-full sm:w-auto sm:shrink-0" data-testid={`review-flagged-actions-${response.entryId}`}>
+
+                  <div
+                    className="flex flex-wrap items-center gap-1.5 sm:gap-2 w-full sm:w-auto sm:max-w-[46%] sm:justify-end sm:shrink-0"
+                    data-testid={`review-flagged-actions-${entry.id}`}
+                  >
                     {reviewPhoto && (
                       <Button
+                        type="button"
                         variant="outline"
                         size="sm"
-                        className="!border-black dark:!border-white"
-                        onClick={() => {
-                          setLinkedPreview(null);
-                          setReviewPhotoPreview({
-                            sessionId,
-                            photoId: reviewPhoto.id,
-                            pinLabel: matchingPin?.label ?? null,
-                          });
-                        }}
-                        aria-label={`Preview photo for entry ${entry!.id}`}
-                        title="Preview photo"
-                        data-testid={`button-preview-review-flagged-${response.entryId}`}
+                        className="!border-black dark:!border-white text-xs h-8 px-2.5 max-w-full"
+                        onClick={() => openPreviewAt(reviewPhoto.id)}
+                        aria-label={`Preview photo for entry ${entry.id}`}
+                        title="Inspect photo"
+                        data-testid={`button-preview-review-flagged-${entry.id}`}
                       >
-                        <ImageIcon className="h-4 w-4" />
+                        <ImageIcon className="h-3.5 w-3.5 mr-1 shrink-0" />
+                        <span>Inspect Photo</span>
                       </Button>
                     )}
-                    {onViewInPhoto && entry!.photoId && (
+                    {onViewInPhoto && entry.photoId && (
                       <Button
+                        type="button"
                         variant="outline"
                         size="sm"
-                        className="!border-black dark:!border-white"
-                        onClick={() => onViewInPhoto(entry!.photoId!, matchingPin?.id)}
-                        data-testid={`button-view-review-flagged-${response.entryId}`}
+                        className="!border-black dark:!border-white text-xs h-8 px-2.5 max-w-full"
+                        onClick={() => onViewInPhoto(entry.photoId!, matchingPin?.id, reviewFlagNavContext)}
+                        data-testid={`button-view-review-flagged-${entry.id}`}
                       >
-                        <Eye className="h-4 w-4 sm:mr-1" />
-                        <span className="hidden sm:inline">View in Reel IDs</span>
+                        <Eye className="h-3.5 w-3.5 mr-1 shrink-0" />
+                        <span>View in Reel IDs</span>
                       </Button>
                     )}
                     <Button
+                      type="button"
                       variant="outline"
                       size="sm"
-                      className="!border-black dark:!border-white"
-                      onClick={() => isEditing ? setEditingReviewEntryId(null) : openReviewEditor(entry!, response)}
-                      data-testid={`button-edit-review-flagged-${response.entryId}`}
+                      className="!border-black dark:!border-white text-xs h-8 px-2.5 max-w-full"
+                      onClick={() => isEditing ? setEditingReviewEntryId(null) : openReviewEditor(entry, combinedReasons || response.flagReason || "")}
+                      data-testid={`button-edit-review-flagged-${entry.id}`}
                     >
-                      <Pencil className="h-4 w-4 sm:mr-1" />
-                      <span className="hidden sm:inline">{isEditing ? "Close w/o Saving" : "Edit Reel Data"}</span>
+                      <Pencil className="h-3.5 w-3.5 mr-1 shrink-0" />
+                      <span>{isEditing ? "Close w/o Saving" : "Edit Reel Data"}</span>
                     </Button>
+                    {onReshoot && parentPhoto && (
+                      <Button
+                        type="button"
+                        variant="outline"
+                        size="sm"
+                        className="!border-black dark:!border-white text-xs h-8 px-2.5 max-w-full"
+                        onClick={() => onReshoot(
+                          parentPhoto.aisle || entry.aisle || "",
+                          parentPhoto.section || entry.section || "",
+                          parentPhoto.id,
+                          {
+                            pinId: matchingPin?.id ?? 0,
+                            pinLabel: matchingPin?.label ?? entry.reelTag ?? `Entry #${entry.id}`,
+                            flagReason: combinedReasons || response.flagReason || null,
+                            entryId: entry.id,
+                            existingNotes: entry.notes || null,
+                            resolve: () => unflagReviewMutation.mutateAsync({
+                              entryId: entry.id,
+                              flagReason: combinedReasons || response.flagReason || null,
+                            }),
+                          },
+                        )}
+                        data-testid={`button-reshoot-review-flagged-${entry.id}`}
+                      >
+                        <Camera className="h-3.5 w-3.5 mr-1 shrink-0" />
+                        <span>Take Detail Photo</span>
+                      </Button>
+                    )}
                     <Button
+                      type="button"
                       variant="outline"
                       size="sm"
-                      className="!border-black dark:!border-white"
-                      onClick={() => unflagReviewMutation.mutate({ entryId: entry!.id, flagReason: response.flagReason })}
-                      disabled={unflagReviewMutation.isPending}
-                      data-testid={`button-unflag-review-${response.entryId}`}
+                      className="!border-black dark:!border-white text-xs h-8 px-2.5 max-w-full"
+                      onClick={() => setConfirmUnflagReview({
+                        entryId: entry.id,
+                        label: matchingPin?.label ? `Pin ${matchingPin.label.trim()} (${locationLabel})` : locationLabel,
+                        flagReason: combinedReasons || response.flagReason || null,
+                      })}
+                      disabled={isUnflaggingThis}
+                      data-testid={`button-unflag-review-${entry.id}`}
                     >
-                      {unflagReviewMutation.isPending ? <Loader2 className="h-4 w-4 sm:mr-1 animate-spin" /> : <Check className="h-4 w-4 sm:mr-1" />}
-                      <span className="hidden sm:inline">Un-Flag</span>
+                      {isUnflaggingThis ? <Loader2 className="h-3.5 w-3.5 mr-1 shrink-0 animate-spin" /> : <Check className="h-3.5 w-3.5 mr-1 shrink-0" />}
+                      <span>Un-Flag</span>
                     </Button>
                   </div>
                 </div>
+
                 {isEditing && (
-                  <div className="border-t border-yellow-600/30 pt-3 mt-2 min-w-0" data-testid={`form-review-edit-${entry!.id}`}>
-                    <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-4 gap-3 mb-3 min-w-0">
+                  <div className="border-t border-yellow-600/30 pt-3 mt-3 space-y-3 min-w-0" data-testid={`review-edit-workspace-${entry.id}`}>
+                    {reviewContext.items.length > 0 && inlinePhotoItem && (
+                      <div className="rounded-md border border-yellow-600/30 bg-muted/30 p-2.5 space-y-2 min-w-0" data-testid={`review-inline-photos-${entry.id}`}>
+                        <div className="flex items-center justify-between gap-2 flex-wrap">
+                          <span className="text-xs font-medium text-muted-foreground break-words">
+                            Photo Context · {inlinePhotoItem.label}
+                          </span>
+                          <Button
+                            type="button"
+                            variant="outline"
+                            size="sm"
+                            className="h-7 text-xs px-2"
+                            onClick={() => openPreviewAt(inlinePhotoItem.photo.id)}
+                            data-testid={`button-zoom-inline-review-${entry.id}`}
+                          >
+                            <ZoomIn className="h-3.5 w-3.5 mr-1" />
+                            Zoom / Pan
+                          </Button>
+                        </div>
+                        <div className="relative w-full max-h-56 overflow-hidden rounded bg-black flex items-center justify-center">
+                          {inlinePhotoItem.isPinPhoto && matchingPin ? (
+                            <PinLocationPhoto
+                              photoUrl={photoUrl(inlinePhotoItem.photo.objectStorageKey)}
+                              xPercent={matchingPin.xPercent}
+                              yPercent={matchingPin.yPercent}
+                              photoFilename={inlinePhotoItem.photo.originalFilename || undefined}
+                              onClick={() => openPreviewAt(inlinePhotoItem.photo.id)}
+                              containerClass="inline-block max-w-full max-h-56 cursor-pointer"
+                              imgClass="block max-w-full max-h-56 w-auto h-auto object-contain"
+                              dotClass="w-8 h-8 rounded-full animate-pulse"
+                              cacheIdentityId={identityId}
+                              testId={`review-inline-active-photo-${entry.id}`}
+                            />
+                          ) : (
+                            <img
+                              src={photoUrl(inlinePhotoItem.photo.objectStorageKey)}
+                              alt={inlinePhotoItem.label}
+                              className="block max-w-full max-h-56 w-auto h-auto object-contain cursor-pointer"
+                              onClick={() => openPreviewAt(inlinePhotoItem.photo.id)}
+                              data-testid={`review-inline-active-photo-${entry.id}`}
+                            />
+                          )}
+                        </div>
+                        {reviewContext.items.length > 1 && (
+                          <div className="flex gap-1.5 overflow-x-auto pb-1" data-testid={`review-inline-strip-${entry.id}`}>
+                            {reviewContext.items.map((item) => {
+                              const active = item.photo.id === inlinePhotoItem.photo.id;
+                              return (
+                                <button
+                                  key={item.photo.id}
+                                  type="button"
+                                  onClick={() => setInlineReviewPhotoByEntry(prev => ({ ...prev, [entry.id]: item.photo.id }))}
+                                  className={`relative w-16 h-16 rounded overflow-hidden border-2 shrink-0 p-0 cursor-pointer transition-all ${
+                                    active ? "border-yellow-500 ring-1 ring-yellow-500" : "border-border hover:border-yellow-500/60"
+                                  }`}
+                                  data-testid={`button-inline-context-photo-${entry.id}-${item.photo.id}`}
+                                  title={item.label}
+                                >
+                                  <img
+                                    src={photoUrl(item.photo.objectStorageKey)}
+                                    alt={item.label}
+                                    className="w-full h-full object-cover"
+                                  />
+                                  <span className="absolute bottom-0 left-0 right-0 bg-black/75 text-white text-[9px] leading-3 px-0.5 py-px truncate">
+                                    {item.label}
+                                  </span>
+                                </button>
+                              );
+                            })}
+                          </div>
+                        )}
+                      </div>
+                    )}
+
+                    <div className="min-w-0 space-y-3" data-testid={`form-review-edit-${entry.id}`}>
+                    <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-4 gap-3 min-w-0">
                       <div className="relative min-w-0">
                         <label className="text-[11px] font-medium text-muted-foreground mb-1 block break-words">Catalog / Wire Details</label>
                         <Input
@@ -2010,7 +2333,7 @@ export default function FlaggedReels({ sessionId, onBack: _onBack, onReshoot, on
                           }}
                           className="uppercase w-full min-w-0"
                           autoComplete="off"
-                          data-testid={`input-review-wire-details-${entry!.id}`}
+                          data-testid={`input-review-wire-details-${entry.id}`}
                         />
                         {showReviewCatalogSuggestions && reviewCatalogSuggestions.length > 0 && (
                           <div className="absolute left-0 right-0 z-50 w-full max-w-full mt-1 bg-popover border border-border rounded-md shadow-lg max-h-48 overflow-y-auto overflow-x-hidden" data-testid="review-catalog-suggestions">
@@ -2039,7 +2362,7 @@ export default function FlaggedReels({ sessionId, onBack: _onBack, onReshoot, on
                           className="uppercase w-full min-w-0"
                           maxLength={3}
                           list="vendor-code-suggestions"
-                          data-testid={`input-review-vendor-code-${entry!.id}`}
+                          data-testid={`input-review-vendor-code-${entry.id}`}
                         />
                       </div>
                       <div className="min-w-0">
@@ -2049,7 +2372,7 @@ export default function FlaggedReels({ sessionId, onBack: _onBack, onReshoot, on
                           value={reviewEditState.footage}
                           onChange={(e) => setReviewEditState(s => ({ ...s, footage: e.target.value }))}
                           className="w-full min-w-0"
-                          data-testid={`input-review-footage-${entry!.id}`}
+                          data-testid={`input-review-footage-${entry.id}`}
                         />
                       </div>
                       <div className="min-w-0">
@@ -2061,61 +2384,72 @@ export default function FlaggedReels({ sessionId, onBack: _onBack, onReshoot, on
                           min={1}
                           inputMode="numeric"
                           className="w-full min-w-0"
-                          data-testid={`input-review-reel-count-${entry!.id}`}
+                          data-testid={`input-review-reel-count-${entry.id}`}
                         />
                       </div>
                     </div>
-                    <div className="mb-3 min-w-0">
+                    <div className="min-w-0">
                       <label className="text-[11px] font-medium text-muted-foreground mb-1 block break-words">Notes</label>
                       <Textarea
                         value={reviewEditState.notes}
                         onChange={(e) => setReviewEditState(s => ({ ...s, notes: e.target.value }))}
                         rows={2}
                         className="w-full min-w-0"
-                        data-testid={`input-review-notes-${entry!.id}`}
+                        data-testid={`input-review-notes-${entry.id}`}
                       />
                     </div>
-                    <div className="mb-3 min-w-0">
+                    <div className="min-w-0">
                       <label className="text-[11px] font-medium text-muted-foreground mb-1 block break-words">Flag Reason:</label>
                       <Input
                         value={reviewEditState.flagReason}
                         onChange={(e) => setReviewEditState(s => ({ ...s, flagReason: e.target.value }))}
                         className="w-full min-w-0"
-                        data-testid={`input-review-flag-reason-${entry!.id}`}
+                        data-testid={`input-review-flag-reason-${entry.id}`}
                         disabled
                       />
                     </div>
-                    <div className="flex flex-wrap justify-end gap-2" data-testid={`review-edit-footer-${entry!.id}`}>
-                      <Button
-                        variant="outline"
-                        size="sm"
-                        className="!border-black dark:!border-white max-w-full"
-                        onClick={() => saveReviewEntryMutation.mutate({
-                          entryId: entry!.id,
-                          data: reviewEditState,
-                        })}
-                        disabled={saveReviewEntryMutation.isPending}
-                        data-testid={`button-save-review-edit-${entry!.id}`}
-                      >
-                        {saveReviewEntryMutation.isPending ? <Loader2 className="h-4 w-4 mr-1 animate-spin" /> : <Save className="h-4 w-4 mr-1" />}
-                        Save Details
-                      </Button>
-                      {reviewEditState.wireDetails.trim() && reviewEditState.vendorCode.trim() && reviewEditState.footage.trim() && reviewEditState.reelCount.trim() && (
+                    <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2 min-w-0" data-testid={`review-edit-footer-${entry.id}`}>
+                      {!canSaveAndResolveReview ? (
+                        <p
+                          className="text-xs text-muted-foreground break-words [overflow-wrap:anywhere]"
+                          data-testid={`hint-save-resolve-review-${entry.id}`}
+                        >
+                          Fill {missingReviewFields.join(", ")} to enable Save &amp; Resolve.
+                        </p>
+                      ) : <span />}
+                      <div className="flex flex-wrap justify-end gap-2">
                         <Button
+                          type="button"
+                          variant="outline"
+                          size="sm"
+                          className="!border-black dark:!border-white max-w-full"
+                          onClick={() => saveReviewEntryMutation.mutate({
+                            entryId: entry.id,
+                            data: reviewEditState,
+                          })}
+                          disabled={isSavingThis}
+                          data-testid={`button-save-review-edit-${entry.id}`}
+                        >
+                          {isSavingThis ? <Loader2 className="h-4 w-4 mr-1 animate-spin" /> : <Save className="h-4 w-4 mr-1" />}
+                          Save Details
+                        </Button>
+                        <Button
+                          type="button"
                           size="sm"
                           className="max-w-full"
                           onClick={() => saveReviewEntryMutation.mutate({
-                            entryId: entry!.id,
+                            entryId: entry.id,
                             data: reviewEditState,
                             resolve: true,
                           })}
-                          disabled={saveReviewEntryMutation.isPending}
-                          data-testid={`button-save-resolve-review-${entry!.id}`}
+                          disabled={isSavingThis || !canSaveAndResolveReview}
+                          data-testid={`button-save-resolve-review-${entry.id}`}
                         >
-                          {saveReviewEntryMutation.isPending ? <Loader2 className="h-4 w-4 mr-1 animate-spin" /> : <CheckCircle2 className="h-4 w-4 mr-1" />}
+                          {isSavingThis ? <Loader2 className="h-4 w-4 mr-1 animate-spin" /> : <CheckCircle2 className="h-4 w-4 mr-1" />}
                           Save &amp; Resolve
                         </Button>
-                      )}
+                      </div>
+                    </div>
                     </div>
                   </div>
                 )}
@@ -2125,9 +2459,41 @@ export default function FlaggedReels({ sessionId, onBack: _onBack, onReshoot, on
         </div>
       )}
 
+      <AlertDialog
+        open={confirmUnflagReview !== null}
+        onOpenChange={(open) => { if (!open) setConfirmUnflagReview(null); }}
+      >
+        <AlertDialogContent data-testid="dialog-confirm-unflag-review">
+          <AlertDialogHeader>
+            <AlertDialogTitle>Un-flag without editing?</AlertDialogTitle>
+            <AlertDialogDescription>
+              {confirmUnflagReview
+                ? `Clear the review flag for ${confirmUnflagReview.label} without editing its reel details?${confirmUnflagReview.flagReason ? ` Flag reason: "${confirmUnflagReview.flagReason}"` : ""}`
+                : ""}
+            </AlertDialogDescription>
+          </AlertDialogHeader>
+          <AlertDialogFooter>
+            <AlertDialogCancel data-testid="button-cancel-unflag-review">Cancel</AlertDialogCancel>
+            <AlertDialogAction
+              data-testid="button-confirm-unflag-review"
+              onClick={() => {
+                if (!confirmUnflagReview) return;
+                unflagReviewMutation.mutate({
+                  entryId: confirmUnflagReview.entryId,
+                  flagReason: confirmUnflagReview.flagReason,
+                });
+                setConfirmUnflagReview(null);
+              }}
+            >
+              Un-Flag Entry
+            </AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
+
       {activePreviewPhotoUrl && (
         <div
-          className="fixed inset-0 z-50 bg-black/80 flex items-center justify-center p-4"
+          className="fixed inset-0 z-50 bg-black/80 flex items-center justify-center p-2 sm:p-4"
           onClick={() => {
             setLinkedPreview(null);
             setReviewPhotoPreview(null);
@@ -2138,179 +2504,297 @@ export default function FlaggedReels({ sessionId, onBack: _onBack, onReshoot, on
           aria-label={reviewPhotoPreview ? "Review-flagged photo preview" : "Linked detail photo preview"}
         >
           <div
-            ref={previewContainerRef}
-            className="relative max-w-3xl w-full h-[90dvh] overflow-hidden rounded-lg shadow-2xl border border-blue-400 bg-black flex items-center justify-center"
-            data-testid={reviewPhotoPreview ? "review-photo-preview-stage" : "detail-photo-preview-stage"}
+            className={`relative max-w-4xl w-full h-[90dvh] overflow-hidden rounded-lg shadow-2xl border ${reviewPhotoPreview ? "border-yellow-500/70" : "border-blue-400"} bg-black flex flex-col`}
             onClick={(e) => e.stopPropagation()}
-            onMouseDown={(e) => {
-              if (previewZoom <= 1) return;
-              e.preventDefault();
-              isDragging.current = true;
-              dragStart.current = { mouseX: e.clientX, mouseY: e.clientY, panX: previewPan.x, panY: previewPan.y };
-            }}
-            onMouseMove={(e) => {
-              if (!isDragging.current) return;
-              const dx = e.clientX - dragStart.current.mouseX;
-              const dy = e.clientY - dragStart.current.mouseY;
-              const imgRect = previewImgRef.current?.getBoundingClientRect();
-              const containerRect = previewContainerRef.current?.getBoundingClientRect();
-              const maxX = imgRect && containerRect ? Math.max(0, (imgRect.width - containerRect.width) / 2) : 0;
-              const maxY = imgRect && containerRect ? Math.max(0, (imgRect.height - containerRect.height) / 2) : 0;
-              setPreviewPan({
-                x: Math.max(-maxX, Math.min(maxX, dragStart.current.panX + dx)),
-                y: Math.max(-maxY, Math.min(maxY, dragStart.current.panY + dy)),
-              });
-            }}
-            onMouseUp={() => { isDragging.current = false; }}
-            onMouseLeave={() => { isDragging.current = false; }}
-            onTouchStart={(e) => {
-              e.stopPropagation();
-              if (previewZoom <= 1 || e.touches.length !== 1) return;
-              isDragging.current = true;
-              dragStart.current = { mouseX: e.touches[0].clientX, mouseY: e.touches[0].clientY, panX: previewPan.x, panY: previewPan.y };
-            }}
-            onTouchMove={(e) => {
-              e.stopPropagation();
-              if (!isDragging.current || e.touches.length !== 1) return;
-              e.preventDefault();
-              const dx = e.touches[0].clientX - dragStart.current.mouseX;
-              const dy = e.touches[0].clientY - dragStart.current.mouseY;
-              const imgRect = previewImgRef.current?.getBoundingClientRect();
-              const containerRect = previewContainerRef.current?.getBoundingClientRect();
-              const maxX = imgRect && containerRect ? Math.max(0, (imgRect.width - containerRect.width) / 2) : 0;
-              const maxY = imgRect && containerRect ? Math.max(0, (imgRect.height - containerRect.height) / 2) : 0;
-              setPreviewPan({
-                x: Math.max(-maxX, Math.min(maxX, dragStart.current.panX + dx)),
-                y: Math.max(-maxY, Math.min(maxY, dragStart.current.panY + dy)),
-              });
-            }}
-            onTouchEnd={(e) => { e.stopPropagation(); isDragging.current = false; }}
-            onTouchCancel={(e) => { e.stopPropagation(); isDragging.current = false; }}
-            style={{ cursor: previewZoom > 1 ? "grab" : "default", touchAction: previewZoom > 1 ? "none" : "auto" }}
           >
-            <img
-              ref={previewImgRef}
-              src={activePreviewPhotoUrl}
-              alt={activePreviewPhoto?.originalFilename || "Photo preview"}
-              className="max-w-full max-h-full w-auto h-auto object-contain select-none"
-              draggable={false}
-              style={{
-                transform: `scale(${previewZoom}) translate(${previewPan.x / previewZoom}px, ${previewPan.y / previewZoom}px)`,
-                transformOrigin: "center center",
-                transition: isDragging.current ? "none" : "transform 0.15s ease",
+            <div
+              ref={previewContainerRef}
+              className="relative flex-1 min-h-0 w-full overflow-hidden bg-black flex items-center justify-center"
+              data-testid={reviewPhotoPreview ? "review-photo-preview-stage" : "detail-photo-preview-stage"}
+              onMouseDown={(e) => {
+                if (previewZoom <= 1) return;
+                e.preventDefault();
+                isDragging.current = true;
+                dragStart.current = { mouseX: e.clientX, mouseY: e.clientY, panX: previewPan.x, panY: previewPan.y };
               }}
-              data-testid={reviewPhotoPreview ? "img-review-flag-preview" : "img-detail-preview"}
-              data-photo-id={activePreviewPhoto?.id}
-              data-zoom={previewZoom}
-              data-pan-x={previewPan.x}
-              data-pan-y={previewPan.y}
-            />
-            {reviewPhotoPreview?.pinLabel && (
-              <div className="absolute left-2 top-2 z-10 rounded bg-black/70 px-2 py-1 text-sm text-white">
-                Pin {reviewPhotoPreview.pinLabel}
+              onMouseMove={(e) => {
+                if (!isDragging.current) return;
+                const dx = e.clientX - dragStart.current.mouseX;
+                const dy = e.clientY - dragStart.current.mouseY;
+                const imgRect = previewImgRef.current?.getBoundingClientRect();
+                const containerRect = previewContainerRef.current?.getBoundingClientRect();
+                const maxX = imgRect && containerRect ? Math.max(0, (imgRect.width - containerRect.width) / 2) : 0;
+                const maxY = imgRect && containerRect ? Math.max(0, (imgRect.height - containerRect.height) / 2) : 0;
+                setPreviewPan({
+                  x: Math.max(-maxX, Math.min(maxX, dragStart.current.panX + dx)),
+                  y: Math.max(-maxY, Math.min(maxY, dragStart.current.panY + dy)),
+                });
+              }}
+              onMouseUp={() => { isDragging.current = false; }}
+              onMouseLeave={() => { isDragging.current = false; }}
+              onTouchStart={(e) => {
+                e.stopPropagation();
+                if (previewZoom <= 1 || e.touches.length !== 1) return;
+                isDragging.current = true;
+                dragStart.current = { mouseX: e.touches[0].clientX, mouseY: e.touches[0].clientY, panX: previewPan.x, panY: previewPan.y };
+              }}
+              onTouchMove={(e) => {
+                e.stopPropagation();
+                if (!isDragging.current || e.touches.length !== 1) return;
+                e.preventDefault();
+                const dx = e.touches[0].clientX - dragStart.current.mouseX;
+                const dy = e.touches[0].clientY - dragStart.current.mouseY;
+                const imgRect = previewImgRef.current?.getBoundingClientRect();
+                const containerRect = previewContainerRef.current?.getBoundingClientRect();
+                const maxX = imgRect && containerRect ? Math.max(0, (imgRect.width - containerRect.width) / 2) : 0;
+                const maxY = imgRect && containerRect ? Math.max(0, (imgRect.height - containerRect.height) / 2) : 0;
+                setPreviewPan({
+                  x: Math.max(-maxX, Math.min(maxX, dragStart.current.panX + dx)),
+                  y: Math.max(-maxY, Math.min(maxY, dragStart.current.panY + dy)),
+                });
+              }}
+              onTouchEnd={(e) => { e.stopPropagation(); isDragging.current = false; }}
+              onTouchCancel={(e) => { e.stopPropagation(); isDragging.current = false; }}
+              style={{ cursor: previewZoom > 1 ? "grab" : "default", touchAction: previewZoom > 1 ? "none" : "auto" }}
+            >
+              {reviewPhotoPreview ? (
+                <div
+                  className="relative inline-block max-w-full"
+                  style={{
+                    transform: `scale(${previewZoom}) translate(${previewPan.x / previewZoom}px, ${previewPan.y / previewZoom}px)`,
+                    transformOrigin: "center center",
+                    transition: isDragging.current ? "none" : "transform 0.15s ease",
+                  }}
+                >
+                  <img
+                    ref={previewImgRef}
+                    src={activePreviewPhotoUrl}
+                    alt={activePreviewPhoto?.originalFilename || "Photo preview"}
+                    className={`block max-w-full ${reviewPreviewContext.items.length > 0 ? "max-h-[68dvh]" : "max-h-[86dvh]"} w-auto h-auto object-contain select-none`}
+                    draggable={false}
+                    onLoad={() => setReviewImgLoaded(true)}
+                    data-testid="img-review-flag-preview"
+                    data-photo-id={activePreviewPhoto?.id}
+                    data-zoom={previewZoom}
+                    data-pan-x={previewPan.x}
+                    data-pan-y={previewPan.y}
+                  />
+                  {showReviewPinMarker && reviewPreviewPin && (
+                    <div
+                      className="absolute pointer-events-none"
+                      data-testid="review-photo-pin-marker"
+                      data-pin-x={reviewPreviewPin.xPercent}
+                      data-pin-y={reviewPreviewPin.yPercent}
+                      style={{
+                        left: `${reviewPreviewPin.xPercent}%`,
+                        top: `${reviewPreviewPin.yPercent}%`,
+                        transform: "translate(-50%, -50%)",
+                      }}
+                    >
+                      <div className="w-10 h-10 rounded-full animate-pulse" style={{ border: "4px solid #f97316" }} />
+                      <div className="absolute inset-0 w-10 h-10 rounded-full border-2 border-white" />
+                    </div>
+                  )}
+                </div>
+              ) : (
+                <img
+                  ref={previewImgRef}
+                  src={activePreviewPhotoUrl}
+                  alt={activePreviewPhoto?.originalFilename || "Photo preview"}
+                  className="max-w-full max-h-full w-auto h-auto object-contain select-none"
+                  draggable={false}
+                  style={{
+                    transform: `scale(${previewZoom}) translate(${previewPan.x / previewZoom}px, ${previewPan.y / previewZoom}px)`,
+                    transformOrigin: "center center",
+                    transition: isDragging.current ? "none" : "transform 0.15s ease",
+                  }}
+                  data-testid="img-detail-preview"
+                  data-photo-id={activePreviewPhoto?.id}
+                  data-zoom={previewZoom}
+                  data-pan-x={previewPan.x}
+                  data-pan-y={previewPan.y}
+                />
+              )}
+
+              {(reviewPhotoPreview?.pinLabel || activeReviewContextItem) && (
+                <div className="absolute left-2 top-2 z-10 flex items-center gap-1.5 flex-wrap max-w-[calc(100%-4rem)]">
+                  {reviewPhotoPreview?.pinLabel && (
+                    <div className="rounded bg-black/75 px-2 py-1 text-xs sm:text-sm text-white">
+                      Pin {reviewPhotoPreview.pinLabel}
+                    </div>
+                  )}
+                  {activeReviewContextItem && (
+                    <div
+                      className="rounded bg-yellow-600/90 px-2 py-1 text-xs text-white font-medium"
+                      data-testid="badge-review-preview-context"
+                    >
+                      {activeReviewContextItem.label}
+                    </div>
+                  )}
+                </div>
+              )}
+
+              <div
+                className="absolute inset-0 pointer-events-none"
+                onMouseDown={e => e.stopPropagation()}
+                onTouchStart={e => e.stopPropagation()}
+                onTouchMove={e => e.stopPropagation()}
+              >
+                <Button
+                  size="sm"
+                  variant="secondary"
+                  className="!absolute top-2 right-2 z-10 w-11 h-11 p-0 pointer-events-auto"
+                  aria-label={reviewPhotoPreview ? "Close photo preview" : "Close detail photo"}
+                  onClick={() => {
+                    setLinkedPreview(null);
+                    setReviewPhotoPreview(null);
+                  }}
+                  data-testid={reviewPhotoPreview ? "button-close-review-photo-preview" : "button-close-detail-preview"}
+                >
+                  <X className="h-4 w-4" />
+                </Button>
+
+                {linkedPreview && (
+                  <>
+                    <Button
+                      variant="secondary"
+                      className="!absolute bottom-2 left-2 w-11 h-11 p-0 pointer-events-auto disabled:!pointer-events-auto"
+                      aria-label="Previous linked photo"
+                      data-testid="button-previous-detail-preview"
+                      disabled={previewIndex <= 0}
+                      onClick={() => navigateLinkedPreview(-1)}
+                    ><ChevronLeft className="h-5 w-5" /></Button>
+                    <Button
+                      variant="secondary"
+                      className="!absolute bottom-2 right-2 w-11 h-11 p-0 pointer-events-auto disabled:!pointer-events-auto"
+                      aria-label="Next linked photo"
+                      data-testid="button-next-detail-preview"
+                      disabled={previewIndex >= previewPhotos.length - 1}
+                      onClick={() => navigateLinkedPreview(1)}
+                    ><ChevronRight className="h-5 w-5" /></Button>
+                  </>
+                )}
+
+                {reviewPhotoPreview && reviewPreviewContext.items.length > 1 && (
+                  <>
+                    <Button
+                      variant="secondary"
+                      className="!absolute bottom-2 left-2 w-11 h-11 p-0 pointer-events-auto disabled:!pointer-events-auto"
+                      aria-label="Previous context photo"
+                      data-testid="button-previous-review-context"
+                      disabled={activeReviewContextIndex <= 0}
+                      onClick={() => navigateReviewPreview(-1)}
+                    ><ChevronLeft className="h-5 w-5" /></Button>
+                    <Button
+                      variant="secondary"
+                      className="!absolute bottom-2 right-2 w-11 h-11 p-0 pointer-events-auto disabled:!pointer-events-auto"
+                      aria-label="Next context photo"
+                      data-testid="button-next-review-context"
+                      disabled={activeReviewContextIndex < 0 || activeReviewContextIndex >= reviewPreviewContext.items.length - 1}
+                      onClick={() => navigateReviewPreview(1)}
+                    ><ChevronRight className="h-5 w-5" /></Button>
+                  </>
+                )}
+
+                <div className="absolute right-2 top-16 flex flex-col gap-[52px] z-10 [@media(max-height:360px)]:right-1/2 [@media(max-height:360px)]:translate-x-1/2 [@media(max-height:360px)]:top-1/2 [@media(max-height:360px)]:-translate-y-1/2">
+                  <Button
+                    size="sm"
+                    variant="secondary"
+                    className="w-11 h-11 p-0 pointer-events-auto disabled:!pointer-events-auto"
+                    aria-label="Zoom in"
+                    onClick={() => {
+                      const next = Math.min(5, parseFloat((previewZoom + 0.5).toFixed(1)));
+                      setPreviewZoom(next);
+                      const img = previewImgRef.current;
+                      const container = previewContainerRef.current;
+                      if (img && container) {
+                        const maxX = Math.max(0, (img.offsetWidth * next - container.offsetWidth) / 2);
+                        const maxY = Math.max(0, (img.offsetHeight * next - container.offsetHeight) / 2);
+                        setPreviewPan(p => ({
+                          x: Math.max(-maxX, Math.min(maxX, p.x)),
+                          y: Math.max(-maxY, Math.min(maxY, p.y)),
+                        }));
+                      }
+                    }}
+                    disabled={previewZoom >= 5}
+                    data-testid="button-zoom-in"
+                  >
+                    <ZoomIn className="h-4 w-4" />
+                  </Button>
+                  <Button
+                    size="sm"
+                    variant="secondary"
+                    className="w-11 h-11 p-0 pointer-events-auto disabled:!pointer-events-auto"
+                    aria-label="Zoom out"
+                    onClick={() => {
+                      const next = Math.max(1, parseFloat((previewZoom - 0.5).toFixed(1)));
+                      setPreviewZoom(next);
+                      if (next <= 1) {
+                        setPreviewPan({ x: 0, y: 0 });
+                      } else {
+                        const img = previewImgRef.current;
+                        const container = previewContainerRef.current;
+                        if (img && container) {
+                          const maxX = Math.max(0, (img.offsetWidth * next - container.offsetWidth) / 2);
+                          const maxY = Math.max(0, (img.offsetHeight * next - container.offsetHeight) / 2);
+                          setPreviewPan(p => ({
+                            x: Math.max(-maxX, Math.min(maxX, p.x)),
+                            y: Math.max(-maxY, Math.min(maxY, p.y)),
+                          }));
+                        }
+                      }
+                    }}
+                    disabled={previewZoom <= 1}
+                    data-testid="button-zoom-out"
+                  >
+                    <ZoomOut className="h-4 w-4" />
+                  </Button>
+                  {previewZoom > 1 && (
+                    <span className="absolute top-full right-0 mt-2 text-[10px] text-white/70 text-center font-mono leading-none">
+                      {previewZoom.toFixed(1)}×
+                    </span>
+                  )}
+                </div>
+              </div>
+            </div>
+
+            {reviewPhotoPreview && reviewPreviewContext.items.length > 0 && (
+              <div
+                className="shrink-0 border-t border-white/15 bg-zinc-950/95 px-2.5 py-2"
+                data-testid="review-preview-photo-strip"
+              >
+                <div className="flex items-center gap-2 overflow-x-auto pb-0.5">
+                  {reviewPreviewContext.items.map((item) => {
+                    const active = item.photo.id === reviewPhotoPreview.photoId;
+                    return (
+                      <button
+                        key={item.photo.id}
+                        type="button"
+                        onClick={() => setReviewPhotoPreview(prev => prev ? { ...prev, photoId: item.photo.id } : null)}
+                        className={`relative w-20 h-16 rounded overflow-hidden border-2 shrink-0 p-0 cursor-pointer transition-all ${
+                          active
+                            ? "border-yellow-400 ring-1 ring-yellow-400"
+                            : "border-white/25 hover:border-white/60"
+                        }`}
+                        data-testid={`review-context-photo-${item.photo.id}`}
+                        data-context-category={item.category}
+                        aria-pressed={active}
+                        title={item.label}
+                      >
+                        <img
+                          src={photoUrl(item.photo.objectStorageKey)}
+                          alt={item.label}
+                          className="w-full h-full object-cover"
+                        />
+                        <span className="absolute bottom-0 left-0 right-0 bg-black/80 text-white text-[9px] leading-3 px-1 py-0.5 truncate">
+                          {item.label}
+                        </span>
+                      </button>
+                    );
+                  })}
+                </div>
               </div>
             )}
-
-            <div
-              className="absolute inset-0 pointer-events-none"
-              onMouseDown={e => e.stopPropagation()}
-              onTouchStart={e => e.stopPropagation()}
-              onTouchMove={e => e.stopPropagation()}
-            >
-            <Button
-              size="sm"
-              variant="secondary"
-              className="!absolute top-2 right-2 z-10 w-11 h-11 p-0 pointer-events-auto"
-              aria-label={reviewPhotoPreview ? "Close photo preview" : "Close detail photo"}
-              onClick={() => {
-                setLinkedPreview(null);
-                setReviewPhotoPreview(null);
-              }}
-              data-testid={reviewPhotoPreview ? "button-close-review-photo-preview" : "button-close-detail-preview"}
-            >
-              <X className="h-4 w-4" />
-            </Button>
-
-            {linkedPreview && (
-              <>
-            <Button
-              variant="secondary"
-              className="!absolute bottom-2 left-2 w-11 h-11 p-0 pointer-events-auto disabled:!pointer-events-auto"
-              aria-label="Previous linked photo"
-              data-testid="button-previous-detail-preview"
-              disabled={previewIndex <= 0}
-              onClick={() => navigateLinkedPreview(-1)}
-            ><ChevronLeft className="h-5 w-5" /></Button>
-            <Button
-              variant="secondary"
-              className="!absolute bottom-2 right-2 w-11 h-11 p-0 pointer-events-auto disabled:!pointer-events-auto"
-              aria-label="Next linked photo"
-              data-testid="button-next-detail-preview"
-              disabled={previewIndex >= previewPhotos.length - 1}
-              onClick={() => navigateLinkedPreview(1)}
-            ><ChevronRight className="h-5 w-5" /></Button>
-              </>
-            )}
-            <div className="absolute right-2 top-16 flex flex-col gap-[52px] z-10 [@media(max-height:360px)]:right-1/2 [@media(max-height:360px)]:translate-x-1/2 [@media(max-height:360px)]:top-1/2 [@media(max-height:360px)]:-translate-y-1/2">
-              <Button
-                size="sm"
-                variant="secondary"
-                className="w-11 h-11 p-0 pointer-events-auto disabled:!pointer-events-auto"
-                aria-label="Zoom in"
-                onClick={() => {
-                  const next = Math.min(5, parseFloat((previewZoom + 0.5).toFixed(1)));
-                  setPreviewZoom(next);
-                  const img = previewImgRef.current;
-                  const container = previewContainerRef.current;
-                  if (img && container) {
-                    const maxX = Math.max(0, (img.offsetWidth * next - container.offsetWidth) / 2);
-                    const maxY = Math.max(0, (img.offsetHeight * next - container.offsetHeight) / 2);
-                    setPreviewPan(p => ({
-                      x: Math.max(-maxX, Math.min(maxX, p.x)),
-                      y: Math.max(-maxY, Math.min(maxY, p.y)),
-                    }));
-                  }
-                }}
-                disabled={previewZoom >= 5}
-                data-testid="button-zoom-in"
-              >
-                <ZoomIn className="h-4 w-4" />
-              </Button>
-              <Button
-                size="sm"
-                variant="secondary"
-                className="w-11 h-11 p-0 pointer-events-auto disabled:!pointer-events-auto"
-                aria-label="Zoom out"
-                onClick={() => {
-                  const next = Math.max(1, parseFloat((previewZoom - 0.5).toFixed(1)));
-                  setPreviewZoom(next);
-                  if (next <= 1) {
-                    setPreviewPan({ x: 0, y: 0 });
-                  } else {
-                    const img = previewImgRef.current;
-                    const container = previewContainerRef.current;
-                    if (img && container) {
-                      const maxX = Math.max(0, (img.offsetWidth * next - container.offsetWidth) / 2);
-                      const maxY = Math.max(0, (img.offsetHeight * next - container.offsetHeight) / 2);
-                      setPreviewPan(p => ({
-                        x: Math.max(-maxX, Math.min(maxX, p.x)),
-                        y: Math.max(-maxY, Math.min(maxY, p.y)),
-                      }));
-                    }
-                  }
-                }}
-                disabled={previewZoom <= 1}
-                data-testid="button-zoom-out"
-              >
-                <ZoomOut className="h-4 w-4" />
-              </Button>
-              {previewZoom > 1 && (
-                <span className="absolute top-full right-0 mt-2 text-[10px] text-white/70 text-center font-mono leading-none">
-                  {previewZoom.toFixed(1)}×
-                </span>
-              )}
-            </div>
-            </div>
           </div>
         </div>
       )}

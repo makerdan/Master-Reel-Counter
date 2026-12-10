@@ -4,8 +4,9 @@ import {
   Camera, Plus, Trash2, RotateCw, ZoomIn, ZoomOut, ChevronLeft, ChevronRight,
   Loader2, RotateCcw, AlertTriangle, Move, StickyNote, Focus, Eye, EyeOff,
   AlertCircle, Flag, ImagePlus, Pencil, ListPlus, ChevronDown, ChevronUp,
-  ScanLine, X as PanelCloseX, Pipette, Link2,
+  ScanLine, X as PanelCloseX, Pipette, Link2, CheckCircle2,
 } from "lucide-react";
+import type { ReviewFlagNavigationContext } from "./reviewPhotoContext";
 import { Button } from "@/components/ui/button";
 import { PullToRefresh } from "@/components/PullToRefresh";
 import { Skeleton } from "@/components/ui/skeleton";
@@ -79,7 +80,8 @@ const BLUE_SHADES_CSS = [
 
 type OnlineUser = { userId: string; username: string };
 
-export default function PhotoMode({ sessionId, photos, navigateToPhotoId, navigateAisle, navigateSection, navigateToPinId, onNavigated, canEdit = true, initialPhotoIndex = 0, onPushUndo, onClearUndoHistory, undoRedoSignal, onDraftPinsHint, pinRefreshSignal, onCurrentPhotoChange, isAdmin = false, onPinDataChanged, onlineUsers = [], initialScanPanelOpen = false, onJumpToStripPhoto, flushRef, onScanApplied, onPanStateChange, onTriggerUndo, refreshDisabled = false }: { sessionId: number; photos: Photo[]; navigateToPhotoId?: number | null; navigateAisle?: string; navigateSection?: string; navigateToPinId?: number | null; onNavigated?: () => void; canEdit?: boolean; initialPhotoIndex?: number; onPushUndo?: (action: any) => void; onClearUndoHistory?: () => void; undoRedoSignal?: number; onDraftPinsHint?: (aisle: string, section: string) => void; pinRefreshSignal?: number; onCurrentPhotoChange?: (photoId: number | null) => void; isAdmin?: boolean; onPinDataChanged?: () => void; onlineUsers?: OnlineUser[]; initialScanPanelOpen?: boolean; onJumpToStripPhoto?: (photoId: number) => void; flushRef?: React.MutableRefObject<(() => Promise<void>) | null>; onScanApplied?: (sectionKey: string) => void; onPanStateChange?: (active: boolean) => void; onTriggerUndo?: () => void; refreshDisabled?: boolean }) {
+export default function PhotoMode({ sessionId, photos, navigateToPhotoId, navigateAisle, navigateSection, navigateToPinId, onNavigated, canEdit = true, initialPhotoIndex = 0, onPushUndo, onClearUndoHistory, undoRedoSignal, onDraftPinsHint, pinRefreshSignal, onCurrentPhotoChange, isAdmin = false, onPinDataChanged, onlineUsers = [], initialScanPanelOpen = false, onJumpToStripPhoto, flushRef, onScanApplied, onPanStateChange, onTriggerUndo, refreshDisabled = false, reviewFlagContext = null, onDismissReviewFlagContext, onResolveReviewFlagAndReturn }: { sessionId: number; photos: Photo[]; navigateToPhotoId?: number | null; navigateAisle?: string; navigateSection?: string; navigateToPinId?: number | null; onNavigated?: () => void; canEdit?: boolean; initialPhotoIndex?: number; onPushUndo?: (action: any) => void; onClearUndoHistory?: () => void; undoRedoSignal?: number; onDraftPinsHint?: (aisle: string, section: string) => void; pinRefreshSignal?: number; onCurrentPhotoChange?: (photoId: number | null) => void; isAdmin?: boolean; onPinDataChanged?: () => void; onlineUsers?: OnlineUser[]; initialScanPanelOpen?: boolean; onJumpToStripPhoto?: (photoId: number) => void; flushRef?: React.MutableRefObject<(() => Promise<void>) | null>; onScanApplied?: (sectionKey: string) => void; onPanStateChange?: (active: boolean) => void; onTriggerUndo?: () => void; refreshDisabled?: boolean; reviewFlagContext?: ReviewFlagNavigationContext | null; onDismissReviewFlagContext?: () => void; onResolveReviewFlagAndReturn?: (ctx: ReviewFlagNavigationContext) => Promise<void> }) {
+  const [resolvingReviewFlag, setResolvingReviewFlag] = useState(false);
   const tz = useTimezone();
   const { identityId, isGuest } = useAuth();
   const { toast } = useToast();
@@ -2330,6 +2332,79 @@ export default function PhotoMode({ sessionId, photos, navigateToPhotoId, naviga
     <div className="rounded-lg border border-blue-500 sm:!border-blue-600/50 bg-[hsl(210_10%_96%)] dark:bg-[hsl(215_10%_13%)] p-4 overflow-hidden">
       <div className="space-y-4 min-w-0">
       <SharedWireCatalogStatus error={sharedError} retry={retryShared} />
+      {reviewFlagContext && (
+        <div
+          className="rounded-md border border-yellow-600/50 bg-yellow-500/10 px-3 py-2 flex flex-col sm:flex-row sm:items-center justify-between gap-2"
+          data-testid="banner-reel-ids-review-flag"
+        >
+          <div className="min-w-0 flex-1 space-y-0.5">
+            <div className="flex items-center gap-1.5 flex-wrap">
+              <Flag className="h-3.5 w-3.5 text-yellow-600 dark:text-yellow-400 shrink-0" />
+              <span className="text-xs font-semibold text-yellow-800 dark:text-yellow-300">
+                Review Flag{reviewFlagContext.pinLabel?.trim() ? ` · P${reviewFlagContext.pinLabel.trim()}` : ""}
+              </span>
+            </div>
+            <div className="text-xs text-yellow-900/90 dark:text-yellow-200/90 break-words space-y-0.5">
+              {reviewFlagContext.reasons.length > 1 ? (
+                reviewFlagContext.reasons.map((item, idx) => (
+                  <p key={`${item.username}-${idx}`} className="leading-snug">
+                    <span className="font-medium">{item.username}:</span>{" "}
+                    {item.flagReason?.trim() || "Flagged during review"}
+                  </p>
+                ))
+              ) : (
+                <p className="leading-snug">
+                  {reviewFlagContext.combinedReason || "Flagged during review"}
+                  {reviewFlagContext.reasons[0]?.username ? (
+                    <span className="text-muted-foreground ml-1">({reviewFlagContext.reasons[0].username})</span>
+                  ) : null}
+                </p>
+              )}
+            </div>
+          </div>
+          <div className="flex items-center gap-1.5 flex-wrap shrink-0">
+            {onResolveReviewFlagAndReturn && (
+              <Button
+                type="button"
+                size="sm"
+                className="h-8 text-xs"
+                disabled={resolvingReviewFlag}
+                onClick={async () => {
+                  setResolvingReviewFlag(true);
+                  try {
+                    await onResolveReviewFlagAndReturn(reviewFlagContext);
+                  } catch {
+                    toast({ title: "Could not resolve review flag", variant: "destructive" });
+                  } finally {
+                    setResolvingReviewFlag(false);
+                  }
+                }}
+                data-testid="button-resolve-return-flagged"
+              >
+                {resolvingReviewFlag ? (
+                  <Loader2 className="h-3.5 w-3.5 mr-1 animate-spin" />
+                ) : (
+                  <CheckCircle2 className="h-3.5 w-3.5 mr-1" />
+                )}
+                Resolve &amp; Return to Flagged
+              </Button>
+            )}
+            {onDismissReviewFlagContext && (
+              <Button
+                type="button"
+                variant="ghost"
+                size="sm"
+                className="h-8 w-8 p-0 shrink-0"
+                aria-label="Dismiss review flag banner"
+                onClick={onDismissReviewFlagContext}
+                data-testid="button-dismiss-review-flag-banner"
+              >
+                <PanelCloseX className="h-4 w-4" />
+              </Button>
+            )}
+          </div>
+        </div>
+      )}
       <input
         ref={fileInputRef}
         type="file"

@@ -331,6 +331,8 @@ function MobileCaptureView({ sessionId, photos, initialAisle, initialSection, de
       await Promise.all([
         queryClient.invalidateQueries({ queryKey: ["/api/sessions", sessionId.toString(), "photos"] }),
         queryClient.invalidateQueries({ queryKey: ["/api/sessions", sessionId.toString(), "flagged-pins"] }),
+        queryClient.invalidateQueries({ queryKey: ["/api/sessions", sessionId.toString(), "review-responses"] }),
+        queryClient.invalidateQueries({ queryKey: ["/api/sessions", sessionId.toString(), "entries"] }),
       ]);
       toast({ title: unflagSelectedPin ? "Detail shot saved and reel un-flagged" : "Detail shot saved" });
       closeDetailReview();
@@ -357,6 +359,7 @@ function MobileCaptureView({ sessionId, photos, initialAisle, initialSection, de
         queryClient.invalidateQueries({ queryKey: ["/api/sessions", sessionId.toString(), "pins"] }),
         queryClient.invalidateQueries({ queryKey: ["/api/sessions", sessionId.toString(), "incomplete-pins"] }),
         queryClient.invalidateQueries({ queryKey: ["/api/sessions", sessionId.toString(), "flagged-pins"] }),
+        queryClient.invalidateQueries({ queryKey: ["/api/sessions", sessionId.toString(), "review-responses"] }),
       ]);
       onClearUndoHistory?.();
       toast({ title: "Detail photo canceled" });

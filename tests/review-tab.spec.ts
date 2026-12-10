@@ -12,10 +12,18 @@ import {
   uploadTestPhoto,
 } from "./fixtures";
 import {
-  createReviewEvidence, enterReview, expectLinkedSet, expectOverviewCrop, openReview,
+  addPhoto, createReviewEvidence, enterReview, expectLinkedSet, expectOverviewCrop, openReview,
 } from "./review-linked-photo-fixtures";
 import pg from "pg";
 import { observeReview, secondReviewClient, trackNativeSockets } from "./review-sync-fixtures";
+
+
+/**
+ * @feature review
+ * Guards reviewer-position persistence: the current entry index is stored in
+ * sessionStorage and must be restored after a hard page reload so a reviewer
+ * does not lose their place.
+ */
 
 test("R1 R2 two collaborators refresh committed decisions and recover after readmission @review", async ({
   page, context, browser, request, secondApprovedIdentity,
@@ -746,5 +754,233 @@ test.describe("Review linked evidence @review", () => {
     expect(desktopActionsBox.x, "desktop actions sit beside entry content").toBeGreaterThanOrEqual(
       desktopContentBox.x + desktopContentBox.width - 1,
     );
+  });
+
+  test("flagged during review workspace supports pin highlight, neighbor sections, inline edit, reshoot, un-flag confirm, reel ids banner, and 320px fit", async ({
+    page, browser, request, secondApprovedIdentity, cleanupIds,
+  }) => {
+    const session = await createSessionViaApi(request, `Review workspace ${Date.now()}`);
+    cleanupIds.push(session.id);
+
+    const added = await request.post(`/api/sessions/${session.id}/collaborators`, {
+      data: { username: secondApprovedIdentity.userId, role: "editor" },
+    });
+    expect(added.ok(), await added.text()).toBe(true);
+
+    const prevSecPhoto = await addPhoto(request, session.id, "#225588", {
+      aisle: "B", section: "1", originalFilename: "aisle-b-sec-1.png",
+    });
+    const primaryPhoto = await addPhoto(request, session.id, "#149650", {
+      aisle: "B", section: "2", originalFilename: "aisle-b-sec-2-primary.png",
+    });
+    const sameSecPhoto = await addPhoto(request, session.id, "#558822", {
+      aisle: "B", section: "2", originalFilename: "aisle-b-sec-2-extra.png",
+    });
+    const nextSecPhoto = await addPhoto(request, session.id, "#884422", {
+      aisle: "B", section: "10", originalFilename: "aisle-b-sec-10.png",
+    });
+    const detailPhoto = await addPhoto(request, session.id, "#cc2222", {
+      aisle: "B",
+      section: "2",
+      isDetailShot: true,
+      parentPhotoId: primaryPhoto.id,
+      linkedPinLabel: "007",
+      linkReason: "Close-up tag",
+      originalFilename: "aisle-b-sec-2-detail.png",
+    });
+
+    const entry = await createEntryViaApi(request, session.id, {
+      aisle: "B",
+      section: "2",
+      reelTag: "WIRE-500",
+      manufacturer: "SOU",
+      reelCount: 2,
+      footage: 1500,
+      photoId: primaryPhoto.id,
+      notes: "Verify jacket markings on bottom flange",
+    });
+    const pinRes = await request.post(`/api/photos/${primaryPhoto.id}/pins`, {
+      data: { xPercent: 40, yPercent: 60, label: "007", entryId: entry.id },
+    });
+    expect(pinRes.ok(), await pinRes.text()).toBe(true);
+
+    const entry2 = await createEntryViaApi(request, session.id, {
+      aisle: "B",
+      section: "2",
+      reelTag: "WIRE-900",
+      manufacturer: "ENC",
+      reelCount: 1,
+      footage: 400,
+      photoId: sameSecPhoto.id,
+    });
+
+    // Two different reviewers flag the same entry, plus a second entry flagged by owner.
+    const ownerFlag1 = await request.post(`/api/sessions/${session.id}/review-responses`, {
+      data: { entryId: entry.id, verdict: "flagged", flagReason: "Footage looks low" },
+    });
+    expect(ownerFlag1.ok(), await ownerFlag1.text()).toBe(true);
+
+    const editor = await secondReviewClient(browser, secondApprovedIdentity);
+    try {
+      const editorFlag1 = await editor.context.request.post(`/api/sessions/${session.id}/review-responses`, {
+        data: { entryId: entry.id, verdict: "flagged", flagReason: "Check vendor stamp" },
+      });
+      expect(editorFlag1.ok(), await editorFlag1.text()).toBe(true);
+    } finally {
+      await editor.context.close();
+    }
+
+    const ownerFlag2 = await request.post(`/api/sessions/${session.id}/review-responses`, {
+      data: { entryId: entry2.id, verdict: "flagged", flagReason: "Needs quick check" },
+    });
+    expect(ownerFlag2.ok(), await ownerFlag2.text()).toBe(true);
+
+    // Verify at 320px narrow mobile viewport
+    await page.setViewportSize({ width: 320, height: 740 });
+    await openReview(page, session.id);
+
+    const flaggedTab = page.getByTestId("tab-flagged-mode");
+    await flaggedTab.click();
+    await expect(flaggedTab).toHaveAttribute("aria-selected", "true");
+
+    const card = page.getByTestId(`review-flagged-entry-${entry.id}`);
+    await expect(card).toBeVisible();
+    await expect(page.getByTestId("badge-review-flagged-count")).toHaveText("2");
+
+    // Inline thumbnail with pin marker, metadata, notes preview, and multi-reviewer reasons
+    await expect(page.getByTestId(`review-flagged-thumb-${entry.id}`)).toBeVisible();
+    await expect(page.getByTestId(`review-flagged-thumb-${entry.id}-pin-marker`)).toBeVisible();
+    await expect(card).toContainText("P007");
+    await expect(card).toContainText("Aisle B · Section 2");
+    await expect(card).toContainText("WIRE-500");
+    await expect(card).toContainText("SOU");
+    await expect(page.getByTestId(`review-flagged-meta-${entry.id}`)).toContainText("2 reels");
+    await expect(page.getByTestId(`review-flagged-meta-${entry.id}`)).toContainText("1,500 ft");
+    await expect(page.getByTestId(`text-review-notes-${entry.id}`)).toContainText("Verify jacket markings on bottom flange");
+    await expect(page.getByTestId(`review-flagged-reasons-${entry.id}`)).toContainText("Footage looks low");
+    await expect(page.getByTestId(`review-flagged-reasons-${entry.id}`)).toContainText("Check vendor stamp");
+    await expect(page.getByTestId(`review-flagged-reasons-${entry.id}`)).toContainText("2 reviewers");
+
+    // Readable action button labels and no horizontal overflow at 320px
+    for (const [testId, label] of [
+      [`button-preview-review-flagged-${entry.id}`, "Inspect Photo"],
+      [`button-view-review-flagged-${entry.id}`, "View in Reel IDs"],
+      [`button-edit-review-flagged-${entry.id}`, "Edit Reel Data"],
+      [`button-reshoot-review-flagged-${entry.id}`, "Take Detail Photo"],
+      [`button-unflag-review-${entry.id}`, "Un-Flag"],
+    ] as const) {
+      const btn = page.getByTestId(testId);
+      await expect(btn).toBeVisible();
+      await expect(btn).toContainText(label);
+    }
+    const cardRight = await card.evaluate(el => el.getBoundingClientRect().right);
+    expect(cardRight).toBeLessThanOrEqual(321);
+    const scrollWidthCollapsed = await page.evaluate(() => document.documentElement.scrollWidth);
+    expect(scrollWidthCollapsed).toBeLessThanOrEqual(321);
+
+    // Open contextual photo preview modal: pin highlight + switching across detail, same-section, prev/next sections + zoom/pan
+    await page.getByTestId(`button-preview-review-flagged-${entry.id}`).click();
+    const modal = page.getByTestId("modal-review-photo-preview");
+    const previewImg = page.getByTestId("img-review-flag-preview");
+    const stage = page.getByTestId("review-photo-preview-stage");
+    await expect(modal).toBeVisible();
+    const pinMarker = page.getByTestId("review-photo-pin-marker");
+    await expect(pinMarker).toBeVisible();
+    await expect(pinMarker).toHaveAttribute("data-pin-x", "40");
+    await expect(pinMarker).toHaveAttribute("data-pin-y", "60");
+
+    const strip = page.getByTestId("review-preview-photo-strip");
+    await expect(strip).toBeVisible();
+    await expect(page.getByTestId(`review-context-photo-${primaryPhoto.id}`)).toHaveAttribute("data-context-category", "primary");
+    await expect(page.getByTestId(`review-context-photo-${detailPhoto.id}`)).toHaveAttribute("data-context-category", "detail");
+    await expect(page.getByTestId(`review-context-photo-${sameSecPhoto.id}`)).toHaveAttribute("data-context-category", "same-section");
+    await expect(page.getByTestId(`review-context-photo-${prevSecPhoto.id}`)).toHaveAttribute("data-context-category", "prev-section");
+    await expect(page.getByTestId(`review-context-photo-${prevSecPhoto.id}`)).toContainText("Prev · Sec 1");
+    await expect(page.getByTestId(`review-context-photo-${nextSecPhoto.id}`)).toHaveAttribute("data-context-category", "next-section");
+    await expect(page.getByTestId(`review-context-photo-${nextSecPhoto.id}`)).toContainText("Next · Sec 10");
+
+    // Switch to same-section photo, zoom & pan
+    await page.getByTestId(`review-context-photo-${sameSecPhoto.id}`).click();
+    await expect(previewImg).toHaveAttribute("src", sameSecPhoto.objectStorageKey);
+    await expect(pinMarker).toHaveCount(0);
+    const zoomIn = modal.getByRole("button", { name: "Zoom in" });
+    for (let i = 0; i < 6; i++) await zoomIn.click();
+    await expect(previewImg).toHaveAttribute("data-zoom", "4");
+    const stageBox = (await stage.boundingBox())!;
+    await page.mouse.move(stageBox.x + 15, stageBox.y + stageBox.height / 2);
+    await page.mouse.down();
+    await page.mouse.move(stageBox.x + stageBox.width - 15, stageBox.y + stageBox.height / 2, { steps: 4 });
+    await page.mouse.up();
+    await expect.poll(() => previewImg.evaluate(el => Number(el.getAttribute("data-pan-x")))).toBeGreaterThan(0);
+
+    // Switch to prev-section and next-section photos (resets zoom/pan)
+    await page.getByTestId(`review-context-photo-${prevSecPhoto.id}`).click();
+    await expect(previewImg).toHaveAttribute("src", prevSecPhoto.objectStorageKey);
+    await expect(previewImg).toHaveAttribute("data-zoom", "1");
+    await expect(page.getByTestId("badge-review-preview-context")).toContainText("Prev · Sec 1");
+
+    await page.getByTestId(`review-context-photo-${nextSecPhoto.id}`).click();
+    await expect(previewImg).toHaveAttribute("src", nextSecPhoto.objectStorageKey);
+    await expect(page.getByTestId("badge-review-preview-context")).toContainText("Next · Sec 10");
+
+    // Switch back to primary photo and confirm pin marker returns
+    await page.getByTestId(`review-context-photo-${primaryPhoto.id}`).click();
+    await expect(previewImg).toHaveAttribute("src", primaryPhoto.objectStorageKey);
+    await expect(pinMarker).toBeVisible();
+    await modal.getByRole("button", { name: "Close photo preview" }).click();
+    await expect(modal).toBeHidden();
+
+    // Expand inline edit workspace and verify Save & Resolve stays visible + disabled hint + 320px fit
+    await page.getByTestId(`button-edit-review-flagged-${entry.id}`).click();
+    await expect(page.getByTestId(`review-edit-workspace-${entry.id}`)).toBeVisible();
+    await expect(page.getByTestId(`review-inline-photos-${entry.id}`)).toBeVisible();
+    const scrollWidthExpanded = await page.evaluate(() => document.documentElement.scrollWidth);
+    expect(scrollWidthExpanded).toBeLessThanOrEqual(321);
+
+    const vendorInput = page.getByTestId(`input-review-vendor-code-${entry.id}`);
+    const saveResolveBtn = page.getByTestId(`button-save-resolve-review-${entry.id}`);
+    await expect(saveResolveBtn).toBeVisible();
+    await expect(saveResolveBtn).toBeEnabled();
+    await vendorInput.fill("");
+    await expect(saveResolveBtn).toBeVisible();
+    await expect(saveResolveBtn).toBeDisabled();
+    await expect(page.getByTestId(`hint-save-resolve-review-${entry.id}`)).toContainText("Vendor Code");
+    await vendorInput.fill("SOU");
+    await expect(saveResolveBtn).toBeEnabled();
+    await expect(page.getByTestId(`hint-save-resolve-review-${entry.id}`)).toHaveCount(0);
+    await page.getByTestId(`button-save-review-edit-${entry.id}`).click();
+    await expect(page.getByTestId(`review-edit-workspace-${entry.id}`)).toBeHidden();
+
+    // Take Detail Photo wiring into MobileCaptureView and back to Flagged
+    await page.getByTestId(`button-reshoot-review-flagged-${entry.id}`).click();
+    await expect(page.getByTestId("text-detail-shot-banner")).toBeVisible();
+    await page.getByTestId("button-back-to-flagged").click();
+    await expect(flaggedTab).toHaveAttribute("aria-selected", "true");
+
+    // Confirmation required before direct un-flag without edits
+    await page.getByTestId(`button-unflag-review-${entry2.id}`).click();
+    const confirmDialog = page.getByTestId("dialog-confirm-unflag-review");
+    await expect(confirmDialog).toBeVisible();
+    await page.getByTestId("button-cancel-unflag-review").click();
+    await expect(confirmDialog).toBeHidden();
+    await expect(page.getByTestId(`review-flagged-entry-${entry2.id}`)).toBeVisible();
+
+    await page.getByTestId(`button-unflag-review-${entry2.id}`).click();
+    await expect(confirmDialog).toBeVisible();
+    await page.getByTestId("button-confirm-unflag-review").click();
+    await expect(page.getByTestId(`review-flagged-entry-${entry2.id}`)).toHaveCount(0);
+
+    // View in Reel IDs preserves review-flag context banner and Resolve & Return to Flagged clears it
+    await page.getByTestId(`button-view-review-flagged-${entry.id}`).click();
+    await expect(page.getByTestId("tab-photo-mode")).toHaveAttribute("aria-selected", "true");
+    const banner = page.getByTestId("banner-reel-ids-review-flag");
+    await expect(banner).toBeVisible();
+    await expect(banner).toContainText("P007");
+    await expect(banner).toContainText("Footage looks low");
+    await expect(banner).toContainText("Check vendor stamp");
+
+    await page.getByTestId("button-resolve-return-flagged").click();
+    await expect(flaggedTab).toHaveAttribute("aria-selected", "true");
+    await expect(page.getByTestId(`review-flagged-entry-${entry.id}`)).toHaveCount(0);
   });
 });

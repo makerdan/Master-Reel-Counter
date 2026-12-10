@@ -10,7 +10,7 @@ export type ReviewPhoto = {
   createdAt: string;
 };
 
-async function addPhoto(
+export async function addPhoto(
   request: APIRequestContext,
   sessionId: number,
   color: string,
