@@ -427,6 +427,11 @@ export default function FlaggedReels({ sessionId, onBack: _onBack, onReshoot, on
     parentId: number;
     photoId: number;
   } | null>(null);
+  const [reviewPhotoPreview, setReviewPhotoPreview] = useState<{
+    sessionId: number;
+    photoId: number;
+    pinLabel: string | null;
+  } | null>(null);
   const [previewZoom, setPreviewZoom] = useState(1);
   const [previewPan, setPreviewPan] = useState({ x: 0, y: 0 });
   const previewContainerRef = useRef<HTMLDivElement>(null);
@@ -796,13 +801,23 @@ export default function FlaggedReels({ sessionId, onBack: _onBack, onReshoot, on
   const previewIndex = previewPhotos.findIndex(p => p.id === linkedPreview?.photoId);
   const previewPhoto = previewPhotos[previewIndex];
   const previewPhotoUrl = previewPhoto ? photoUrl(previewPhoto.objectStorageKey) : null;
+  const reviewPreviewPhoto = reviewPhotoPreview?.sessionId === sessionId
+    ? sessionPhotos.find(photo => photo.id === reviewPhotoPreview.photoId && photo.objectStorageKey)
+    : undefined;
+  const activePreviewPhoto = reviewPhotoPreview ? reviewPreviewPhoto : previewPhoto;
+  const activePreviewPhotoUrl = activePreviewPhoto ? photoUrl(activePreviewPhoto.objectStorageKey) : null;
+  const activePreviewKey = reviewPhotoPreview
+    ? `review:${reviewPhotoPreview.sessionId}:${reviewPhotoPreview.photoId}`
+    : linkedPreview
+      ? `linked:${linkedPreview.sessionId}:${linkedPreview.parentId}:${linkedPreview.photoId}`
+      : null;
 
   useEffect(() => {
     setPreviewZoom(1);
     setPreviewPan({ x: 0, y: 0 });
     isDragging.current = false;
     dragStart.current = { mouseX: 0, mouseY: 0, panX: 0, panY: 0 };
-  }, [linkedPreview?.sessionId, linkedPreview?.parentId, linkedPreview?.photoId, previewPhotoUrl]);
+  }, [activePreviewKey, activePreviewPhotoUrl]);
 
   useEffect(() => {
     if (!linkedPreview) return;
@@ -1829,6 +1844,9 @@ export default function FlaggedReels({ sessionId, onBack: _onBack, onReshoot, on
           <div className="divide-y divide-yellow-600/20">
             {reviewFlaggedItems.map(({ response, entry }) => {
               const matchingPin = sessionPins.find(p => p.entryId === entry!.id);
+              const reviewPhoto = entry!.photoId
+                ? sessionPhotos.find(photo => photo.id === entry!.photoId && photo.objectStorageKey)
+                : undefined;
               const isEditing = editingReviewEntryId === entry!.id;
               return (
               <div key={response.id} className="px-3 py-2.5" data-testid={`review-flagged-entry-${response.entryId}`}>
@@ -1869,6 +1887,26 @@ export default function FlaggedReels({ sessionId, onBack: _onBack, onReshoot, on
                     </p>
                   </div>
                   <div className="flex gap-2 shrink-0">
+                    {reviewPhoto && (
+                      <Button
+                        variant="outline"
+                        size="sm"
+                        className="!border-black dark:!border-white"
+                        onClick={() => {
+                          setLinkedPreview(null);
+                          setReviewPhotoPreview({
+                            sessionId,
+                            photoId: reviewPhoto.id,
+                            pinLabel: matchingPin?.label ?? null,
+                          });
+                        }}
+                        aria-label={`Preview photo for entry ${entry!.id}`}
+                        title="Preview photo"
+                        data-testid={`button-preview-review-flagged-${response.entryId}`}
+                      >
+                        <ImageIcon className="h-4 w-4" />
+                      </Button>
+                    )}
                     {onViewInPhoto && entry!.photoId && (
                       <Button
                         variant="outline"
@@ -2064,15 +2102,22 @@ export default function FlaggedReels({ sessionId, onBack: _onBack, onReshoot, on
         </div>
       )}
 
-      {previewPhotoUrl && (
+      {activePreviewPhotoUrl && (
         <div
           className="fixed inset-0 z-50 bg-black/80 flex items-center justify-center p-4"
-          onClick={() => setLinkedPreview(null)}
-          data-testid="modal-detail-photo-preview"
+          onClick={() => {
+            setLinkedPreview(null);
+            setReviewPhotoPreview(null);
+          }}
+          data-testid={reviewPhotoPreview ? "modal-review-photo-preview" : "modal-detail-photo-preview"}
+          role="dialog"
+          aria-modal="true"
+          aria-label={reviewPhotoPreview ? "Review-flagged photo preview" : "Linked detail photo preview"}
         >
           <div
             ref={previewContainerRef}
             className="relative max-w-3xl w-full h-[90dvh] overflow-hidden rounded-lg shadow-2xl border border-blue-400 bg-black flex items-center justify-center"
+            data-testid={reviewPhotoPreview ? "review-photo-preview-stage" : "detail-photo-preview-stage"}
             onClick={(e) => e.stopPropagation()}
             onMouseDown={(e) => {
               if (previewZoom <= 1) return;
@@ -2122,8 +2167,8 @@ export default function FlaggedReels({ sessionId, onBack: _onBack, onReshoot, on
           >
             <img
               ref={previewImgRef}
-              src={previewPhotoUrl}
-              alt="Detail photo"
+              src={activePreviewPhotoUrl}
+              alt={activePreviewPhoto?.originalFilename || "Photo preview"}
               className="max-w-full max-h-full w-auto h-auto object-contain select-none"
               draggable={false}
               style={{
@@ -2131,9 +2176,17 @@ export default function FlaggedReels({ sessionId, onBack: _onBack, onReshoot, on
                 transformOrigin: "center center",
                 transition: isDragging.current ? "none" : "transform 0.15s ease",
               }}
-              data-testid="img-detail-preview"
-              data-photo-id={previewPhoto.id}
+              data-testid={reviewPhotoPreview ? "img-review-flag-preview" : "img-detail-preview"}
+              data-photo-id={activePreviewPhoto?.id}
+              data-zoom={previewZoom}
+              data-pan-x={previewPan.x}
+              data-pan-y={previewPan.y}
             />
+            {reviewPhotoPreview?.pinLabel && (
+              <div className="absolute left-2 top-2 z-10 rounded bg-black/70 px-2 py-1 text-sm text-white">
+                Pin {reviewPhotoPreview.pinLabel}
+              </div>
+            )}
 
             <div
               className="absolute inset-0 pointer-events-none"
@@ -2145,13 +2198,18 @@ export default function FlaggedReels({ sessionId, onBack: _onBack, onReshoot, on
               size="sm"
               variant="secondary"
               className="!absolute top-2 right-2 z-10 w-11 h-11 p-0 pointer-events-auto"
-              aria-label="Close detail photo"
-              onClick={() => setLinkedPreview(null)}
-              data-testid="button-close-detail-preview"
+              aria-label={reviewPhotoPreview ? "Close photo preview" : "Close detail photo"}
+              onClick={() => {
+                setLinkedPreview(null);
+                setReviewPhotoPreview(null);
+              }}
+              data-testid={reviewPhotoPreview ? "button-close-review-photo-preview" : "button-close-detail-preview"}
             >
               <X className="h-4 w-4" />
             </Button>
 
+            {linkedPreview && (
+              <>
             <Button
               variant="secondary"
               className="!absolute bottom-2 left-2 w-11 h-11 p-0 pointer-events-auto disabled:!pointer-events-auto"
@@ -2168,6 +2226,8 @@ export default function FlaggedReels({ sessionId, onBack: _onBack, onReshoot, on
               disabled={previewIndex >= previewPhotos.length - 1}
               onClick={() => navigateLinkedPreview(1)}
             ><ChevronRight className="h-5 w-5" /></Button>
+              </>
+            )}
             <div className="absolute right-2 top-16 flex flex-col gap-[52px] z-10 [@media(max-height:360px)]:right-1/2 [@media(max-height:360px)]:translate-x-1/2 [@media(max-height:360px)]:top-1/2 [@media(max-height:360px)]:-translate-y-1/2">
               <Button
                 size="sm"

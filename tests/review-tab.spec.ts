@@ -207,6 +207,127 @@ test.describe("review tab persistence @review", () => {
 test.describe("Review linked evidence @review", () => {
   test.setTimeout(120_000);
 
+  test("review-flagged photos preview in place with bounded zoom and pan", async ({ page, request }) => {
+    const fixture = await createReviewEvidence(request);
+    await page.setViewportSize({ width: 402, height: 874 });
+    await openReview(page, fixture.session.id);
+
+    for (const entry of [fixture.entry, fixture.noLinkEntry, fixture.noPhotoEntry]) {
+      const response = await request.post(`/api/sessions/${fixture.session.id}/review-responses`, {
+        data: { entryId: entry.id, verdict: "flagged", flagReason: "Inspect this photo" },
+      });
+      expect(response.ok(), await response.text()).toBe(true);
+    }
+
+    const flaggedTab = page.getByTestId("tab-flagged-mode");
+    await flaggedTab.click();
+    await expect(flaggedTab).toHaveAttribute("aria-selected", "true");
+    const firstPreviewButton = page.getByTestId(`button-preview-review-flagged-${fixture.entry.id}`);
+    const reelIdsButton = page.getByTestId(`button-view-review-flagged-${fixture.entry.id}`);
+    await expect(firstPreviewButton).toBeVisible();
+    await expect(reelIdsButton).toBeVisible();
+    expect(await reelIdsButton.evaluate(element => element.previousElementSibling?.getAttribute("data-testid")))
+      .toBe(`button-preview-review-flagged-${fixture.entry.id}`);
+
+    await firstPreviewButton.click();
+    const modal = page.getByTestId("modal-review-photo-preview");
+    const preview = page.getByTestId("img-review-flag-preview");
+    const stage = page.getByTestId("review-photo-preview-stage");
+    await expect(modal).toBeVisible();
+    await expect(modal).toContainText("Pin Reel A");
+    await expect(preview).toHaveAttribute("src", fixture.expected[0].objectStorageKey);
+    await expect.poll(() => preview.evaluate((image: HTMLImageElement) => image.naturalWidth)).toBe(160);
+    await expect(preview).toHaveAttribute("data-zoom", "1");
+    await expect(preview).toHaveAttribute("data-pan-x", "0");
+    await expect(flaggedTab).toHaveAttribute("aria-selected", "true");
+
+    const zoomIn = modal.getByRole("button", { name: "Zoom in" });
+    const zoomOut = modal.getByRole("button", { name: "Zoom out" });
+    for (let index = 0; index < 8; index++) await zoomIn.click();
+    await expect(preview).toHaveAttribute("data-zoom", "5");
+    await expect(zoomIn).toBeDisabled();
+    const stageBox = (await stage.boundingBox())!;
+    await page.mouse.move(stageBox.x + 10, stageBox.y + stageBox.height / 2);
+    await page.mouse.down();
+    await page.mouse.move(stageBox.x + stageBox.width - 10, stageBox.y + stageBox.height / 2, { steps: 4 });
+    await page.mouse.up();
+    await expect.poll(() => preview.evaluate(image => Number(image.getAttribute("data-pan-x")))).toBeGreaterThan(0);
+    let imageBox = (await preview.boundingBox())!;
+    let cropBox = (await stage.boundingBox())!;
+    expect(imageBox.x).toBeLessThanOrEqual(cropBox.x + 1);
+    expect(imageBox.x + imageBox.width).toBeGreaterThanOrEqual(cropBox.x + cropBox.width - 1);
+
+    await page.mouse.move(cropBox.x + cropBox.width - 10, cropBox.y + cropBox.height / 2);
+    await page.mouse.down();
+    await page.mouse.move(cropBox.x + 10, cropBox.y + cropBox.height / 2, { steps: 4 });
+    await page.mouse.up();
+    await expect.poll(() => preview.evaluate(image => Number(image.getAttribute("data-pan-x")))).toBeLessThan(0);
+    imageBox = (await preview.boundingBox())!;
+    cropBox = (await stage.boundingBox())!;
+    expect(imageBox.x).toBeLessThanOrEqual(cropBox.x + 1);
+    expect(imageBox.x + imageBox.width).toBeGreaterThanOrEqual(cropBox.x + cropBox.width - 1);
+
+    const dispatchTouchDrag = (fromX: number, toX: number) => stage.evaluate((element, point) => {
+      const fire = (type: string, x: number, active: boolean) => {
+        const touch = new Touch({
+          identifier: 1,
+          target: element,
+          clientX: x,
+          clientY: point.y,
+        });
+        element.dispatchEvent(new TouchEvent(type, {
+          touches: active ? [touch] : [],
+          targetTouches: active ? [touch] : [],
+          changedTouches: [touch],
+          bubbles: true,
+          cancelable: true,
+        }));
+      };
+      fire("touchstart", point.fromX, true);
+      fire("touchmove", point.toX, true);
+      fire("touchend", point.toX, false);
+    }, { fromX, toX, y: cropBox.y + cropBox.height / 2 });
+    const panBeforeTouch = Number(await preview.getAttribute("data-pan-x"));
+    await dispatchTouchDrag(cropBox.x + 10, cropBox.x + cropBox.width - 10);
+    await expect.poll(() => preview.evaluate(image => Number(image.getAttribute("data-pan-x"))))
+      .not.toBe(panBeforeTouch);
+    imageBox = (await preview.boundingBox())!;
+    cropBox = (await stage.boundingBox())!;
+    expect(imageBox.x).toBeLessThanOrEqual(cropBox.x + 1);
+    expect(imageBox.x + imageBox.width).toBeGreaterThanOrEqual(cropBox.x + cropBox.width - 1);
+
+    for (let index = 0; index < 8; index++) await zoomOut.click();
+    await expect(preview).toHaveAttribute("data-zoom", "1");
+    await expect(preview).toHaveAttribute("data-pan-x", "0");
+    await expect(preview).toHaveAttribute("data-pan-y", "0");
+    await expect(zoomOut).toBeDisabled();
+
+    for (let index = 0; index < 8; index++) await zoomIn.click();
+    await page.mouse.move(cropBox.x + 10, cropBox.y + cropBox.height / 2);
+    await page.mouse.down();
+    await page.mouse.move(cropBox.x + cropBox.width - 10, cropBox.y + cropBox.height / 2, { steps: 4 });
+    await page.mouse.up();
+    await expect.poll(() => preview.evaluate(image => Number(image.getAttribute("data-pan-x")))).not.toBe(0);
+    await modal.getByRole("button", { name: "Close photo preview" }).click();
+    await expect(modal).toBeHidden();
+    await expect(flaggedTab).toHaveAttribute("aria-selected", "true");
+
+    const secondPreviewButton = page.getByTestId(`button-preview-review-flagged-${fixture.noLinkEntry.id}`);
+    await secondPreviewButton.click();
+    const secondModal = page.getByTestId("modal-review-photo-preview");
+    const secondPreview = page.getByTestId("img-review-flag-preview");
+    await expect(secondModal).toBeVisible();
+    await expect(secondModal).toContainText("Pin NO-LINKS");
+    await expect(secondPreview).toHaveAttribute("src", fixture.otherParent.objectStorageKey);
+    await expect(secondPreview).toHaveAttribute("data-zoom", "1");
+    await expect(secondPreview).toHaveAttribute("data-pan-x", "0");
+    await secondModal.getByRole("button", { name: "Close photo preview" }).click();
+
+    await expect(page.getByTestId(`button-preview-review-flagged-${fixture.noPhotoEntry.id}`)).toHaveCount(0);
+    await page.getByTestId(`button-view-review-flagged-${fixture.entry.id}`).click();
+    await expect(page.getByTestId("tab-photo-mode")).toHaveAttribute("aria-selected", "true");
+  });
+
   test("R1 zoomed linked preview survives portrait landscape portrait resizing", async ({ page, request }) => {
     const fixture = await createReviewEvidence(request);
     const portrait = { width: 390, height: 844 };
