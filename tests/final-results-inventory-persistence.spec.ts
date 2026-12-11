@@ -197,6 +197,61 @@ test("Final Results summarizes the tally, previews locations, and restores a pri
   expect((await request.get(`/api/sessions/${permanentSession.id}/inventory-file`)).status()).toBe(404);
 });
 
+test("Final Results keeps meter inventory matched and displays it in the selected unit", async ({
+  page,
+  request,
+}) => {
+  test.setTimeout(120_000);
+  const settingsResponse = await request.get("/api/settings");
+  expect(settingsResponse.ok(), await settingsResponse.text()).toBe(true);
+  const settings = await settingsResponse.json() as { defaultUnit?: string };
+
+  try {
+    const feetSetting = await request.patch("/api/settings", { data: { defaultUnit: "feet" } });
+    expect(feetSetting.ok(), await feetSetting.text()).toBe(true);
+
+    const session = await createSessionViaApi(request, `Meter Inventory Results ${Date.now()}`);
+    const photo = await uploadTestPhoto(request, session.id);
+    const pinResponse = await request.post(`/api/photos/${photo.id}/pins`, {
+      data: {
+        xPercent: 50,
+        yPercent: 50,
+        label: "1",
+        reelCount: 1,
+        wireDetails: "WIRE-12",
+        vendorCode: "VEND",
+        footage: 100,
+      },
+    });
+    expect(pinResponse.ok(), await pinResponse.text()).toBe(true);
+
+    await page.goto(`/session/${session.id}?tab=results`);
+    await dismissWelcome(page);
+    await page.getByTestId("input-inventory-file").setInputFiles({
+      name: "meter-stock.csv",
+      mimeType: "text/csv",
+      buffer: Buffer.from("Catalog,Vendor,Reel Count,Footage\nWIRE-12,VEND,1,30.48 m\n"),
+    });
+    await expect(page.getByTestId("text-inventory-filename")).toHaveText("meter-stock.csv");
+    await expect(page.getByTestId("text-footage-0")).toHaveText("100");
+    await expect(page.getByTestId("text-inv-footage-0")).toHaveText("100");
+    await expect(page.getByTestId("text-status-0").getByTestId("badge-match")).toBeVisible();
+
+    const metersSetting = await request.patch("/api/settings", { data: { defaultUnit: "meters" } });
+    expect(metersSetting.ok(), await metersSetting.text()).toBe(true);
+    await page.reload();
+    await dismissWelcome(page);
+    await expect(page.getByTestId("text-footage-0")).toHaveText("30");
+    await expect(page.getByTestId("text-inv-footage-0")).toHaveText("30");
+    await expect(page.getByTestId("text-status-0").getByTestId("badge-match")).toBeVisible();
+  } finally {
+    const restoreSettings = await request.patch("/api/settings", {
+      data: { defaultUnit: settings.defaultUnit ?? "feet" },
+    });
+    expect(restoreSettings.ok(), await restoreSettings.text()).toBe(true);
+  }
+});
+
 test("Final Results hides empty comparison rows without changing session totals or visible status counts", async ({
   page,
   request,
