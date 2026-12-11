@@ -58,6 +58,33 @@ export interface InventoryVarianceSummary {
   matched: number;
 }
 
+export interface InventoryVarianceDelta {
+  footageDelta: number | null;
+  reelDelta: number | null;
+}
+
+export type InventoryFilter = "all" | "issues" | "over" | "under" | "unmatched" | "matched";
+
+export type InventorySort = "catalog" | "issues" | "location";
+
+export interface TallyLocationLike {
+  aisle: string;
+  section: string;
+}
+
+export type FilterableComparedRow<T extends TallyRowLike = TallyRowLike> = ComparedRow<T> & {
+  locations?: readonly TallyLocationLike[];
+};
+
+export interface InventoryFilterCounts {
+  all: number;
+  issues: number;
+  over: number;
+  under: number;
+  unmatched: number;
+  matched: number;
+}
+
 export function getInventoryVarianceDirection(
   row: Pick<ComparedRow, "status" | "totalFootage" | "totalReels" | "invFootage" | "invReelCount">,
 ): VarianceDirection {
@@ -81,6 +108,37 @@ export function getInventoryVarianceDirection(
   }
 
   return "neutral";
+}
+
+function normalizeDelta(value: number): number {
+  return Math.abs(value) <= FLOAT_EPSILON ? 0 : value;
+}
+
+export function getInventoryVarianceDelta(
+  row: Pick<ComparedRow, "status" | "totalFootage" | "totalReels" | "invFootage" | "invReelCount">,
+): InventoryVarianceDelta {
+  let footageDelta: number | null = null;
+  if (row.invFootage != null) {
+    footageDelta = normalizeDelta(row.totalFootage - row.invFootage);
+  } else if (
+    (row.status === "discrepancy" || row.status === "unmatched") &&
+    !numbersEqual(row.totalFootage, 0)
+  ) {
+    footageDelta = normalizeDelta(row.totalFootage);
+  }
+
+  let reelDelta: number | null = null;
+  if (row.invReelCount != null) {
+    reelDelta = normalizeDelta(row.totalReels - row.invReelCount);
+  } else if (
+    row.invReelCount === null &&
+    row.status === "discrepancy" &&
+    !numbersEqual(row.totalReels, 0)
+  ) {
+    reelDelta = normalizeDelta(row.totalReels);
+  }
+
+  return { footageDelta, reelDelta };
 }
 
 export function summarizeInventoryComparison(
@@ -113,6 +171,177 @@ export function summarizeInventoryVariances(
     }
   }
   return { positiveVariances, negativeVariances, matched };
+}
+
+export function getInventoryFilterCounts(
+  rows: readonly Pick<ComparedRow, "status" | "totalFootage" | "totalReels" | "invFootage" | "invReelCount">[],
+): InventoryFilterCounts {
+  const counts: InventoryFilterCounts = {
+    all: rows.length,
+    issues: 0,
+    over: 0,
+    under: 0,
+    unmatched: 0,
+    matched: 0,
+  };
+  for (const row of rows) {
+    if (row.status === "match") {
+      counts.matched++;
+      continue;
+    }
+    counts.issues++;
+    if (row.status === "unmatched") {
+      counts.unmatched++;
+    } else {
+      const direction = getInventoryVarianceDirection(row);
+      if (direction === "over") counts.over++;
+      else if (direction === "under") counts.under++;
+    }
+  }
+  return counts;
+}
+
+export function matchesInventoryFilter(
+  row: Pick<ComparedRow, "status" | "totalFootage" | "totalReels" | "invFootage" | "invReelCount">,
+  filter: InventoryFilter,
+): boolean {
+  if (filter === "all") return true;
+  if (filter === "matched") return row.status === "match";
+  if (filter === "issues") return row.status !== "match";
+  if (filter === "unmatched") return row.status === "unmatched";
+  if (row.status !== "discrepancy") return false;
+  const direction = getInventoryVarianceDirection(row);
+  return filter === "over" ? direction === "over" : direction === "under";
+}
+
+export function matchesInventorySearch(
+  row: Pick<FilterableComparedRow, "catalog" | "vendorCode" | "locations">,
+  rawQuery: string,
+): boolean {
+  const trimmed = rawQuery.trim().toLowerCase();
+  if (!trimmed) return true;
+  const terms = trimmed.match(/(?:aisle|section|sec)\s+\S+|\S+/g) ?? [];
+  if (terms.length === 0) return true;
+
+  const parts: string[] = [
+    row.catalog,
+    row.vendorCode,
+    row.vendorCode ? `${row.catalog}-${row.vendorCode}` : "",
+  ];
+  if (row.locations) {
+    for (const loc of row.locations) {
+      const aisle = loc.aisle.trim();
+      const section = loc.section.trim();
+      if (aisle) parts.push(aisle, `aisle ${aisle}`);
+      if (section) parts.push(section, `sec ${section}`, `section ${section}`);
+      if (aisle && section) parts.push(`${aisle}/${section}`, `${aisle} / ${section}`);
+    }
+  }
+  const haystack = parts.join(" ").toLowerCase();
+  return terms.every((term) => haystack.includes(term));
+}
+
+function compareCatalogVendor(a: TallyRowLike, b: TallyRowLike): number {
+  const catalogCmp = a.catalog.localeCompare(b.catalog);
+  if (catalogCmp !== 0) return catalogCmp;
+  return a.vendorCode.localeCompare(b.vendorCode);
+}
+
+function normalizeLocationSortToken(value: string): string {
+  const trimmed = value.trim();
+  if (!trimmed) return "";
+  if (/^-?\d+(?:\.\d+)?$/.test(trimmed)) {
+    const num = Number(trimmed);
+    if (Number.isFinite(num)) {
+      return String(num).padStart(10, "0");
+    }
+  }
+  return trimmed.toLowerCase();
+}
+
+function compareLocationPair(a: TallyLocationLike, b: TallyLocationLike): number {
+  const aisleCmp = normalizeLocationSortToken(a.aisle).localeCompare(normalizeLocationSortToken(b.aisle));
+  if (aisleCmp !== 0) return aisleCmp;
+  return normalizeLocationSortToken(a.section).localeCompare(normalizeLocationSortToken(b.section));
+}
+
+function getPrimaryLocation(row: Pick<FilterableComparedRow, "locations">): TallyLocationLike | null {
+  if (!row.locations || row.locations.length === 0) return null;
+  let best = row.locations[0];
+  for (let i = 1; i < row.locations.length; i++) {
+    if (compareLocationPair(row.locations[i], best) < 0) {
+      best = row.locations[i];
+    }
+  }
+  return best;
+}
+
+function getIssuePriorityRank(
+  row: Pick<ComparedRow, "status" | "totalFootage" | "totalReels" | "invFootage" | "invReelCount">,
+): number {
+  if (row.status === "match") return 3;
+  if (row.status === "unmatched") return 2;
+  const direction = getInventoryVarianceDirection(row);
+  if (direction === "under") return 0;
+  return 1;
+}
+
+export function sortInventoryComparisonRows<T extends FilterableComparedRow>(
+  rows: readonly T[],
+  sort: InventorySort,
+): T[] {
+  const sorted = [...rows];
+  if (sort === "catalog") {
+    sorted.sort(compareCatalogVendor);
+    return sorted;
+  }
+
+  if (sort === "issues") {
+    sorted.sort((a, b) => {
+      const rankDiff = getIssuePriorityRank(a) - getIssuePriorityRank(b);
+      if (rankDiff !== 0) return rankDiff;
+      const deltaA = getInventoryVarianceDelta(a);
+      const deltaB = getInventoryVarianceDelta(b);
+      const magA = Math.abs(deltaA.footageDelta ?? 0);
+      const magB = Math.abs(deltaB.footageDelta ?? 0);
+      if (!numbersEqual(magA, magB)) return magB - magA;
+      const reelMagA = Math.abs(deltaA.reelDelta ?? 0);
+      const reelMagB = Math.abs(deltaB.reelDelta ?? 0);
+      if (!numbersEqual(reelMagA, reelMagB)) return reelMagB - reelMagA;
+      return compareCatalogVendor(a, b);
+    });
+    return sorted;
+  }
+
+  sorted.sort((a, b) => {
+    const locA = getPrimaryLocation(a);
+    const locB = getPrimaryLocation(b);
+    if (locA && locB) {
+      const locCmp = compareLocationPair(locA, locB);
+      if (locCmp !== 0) return locCmp;
+    } else if (locA) {
+      return -1;
+    } else if (locB) {
+      return 1;
+    }
+    return compareCatalogVendor(a, b);
+  });
+  return sorted;
+}
+
+export function filterAndSortInventoryRows<T extends FilterableComparedRow>(
+  rows: readonly T[],
+  options: {
+    filter?: InventoryFilter;
+    search?: string;
+    sort?: InventorySort;
+  } = {},
+): T[] {
+  const { filter = "all", search = "", sort = "catalog" } = options;
+  const filtered = rows.filter(
+    (row) => matchesInventoryFilter(row, filter) && matchesInventorySearch(row, search),
+  );
+  return sortInventoryComparisonRows(filtered, sort);
 }
 
 // ─── Column detection & numeric parsing ──────────────────────────────────────

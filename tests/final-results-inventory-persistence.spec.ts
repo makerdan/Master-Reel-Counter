@@ -412,3 +412,207 @@ test("viewers can download the saved workbook but cannot change it or read anoth
     await viewer.context.close();
   }
 });
+
+test("Final Results renders mobile comparison cards with zero overflow, filtering, search, sorting, and photo preview", async ({
+  page,
+  request,
+}) => {
+  test.setTimeout(120_000);
+  await page.setViewportSize({ width: 390, height: 844 });
+
+  const session = await createSessionViaApi(request, `Mobile Inventory Comparison ${Date.now()}`);
+  const pngBuffer = Buffer.from(
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==",
+    "base64",
+  );
+  const uploadAtLocation = async (aisle: string, section: string) => {
+    const uploadResponse = await request.post("/api/uploads/direct", {
+      multipart: {
+        file: { name: `aisle-${aisle}-sec-${section}.png`, mimeType: "image/png", buffer: pngBuffer },
+      },
+    });
+    expect(uploadResponse.ok(), await uploadResponse.text()).toBe(true);
+    const { objectPath } = await uploadResponse.json() as { objectPath: string };
+    const photoResponse = await request.post(`/api/sessions/${session.id}/photos`, {
+      data: {
+        objectStorageKey: objectPath,
+        originalFilename: `aisle-${aisle}-sec-${section}.png`,
+        mimeType: "image/png",
+        fileSize: pngBuffer.byteLength,
+        aisle,
+        section,
+        notes: "",
+        isDetailShot: false,
+      },
+    });
+    expect(photoResponse.ok(), await photoResponse.text()).toBe(true);
+    return await photoResponse.json() as { id: number };
+  };
+
+  const photoA10S2 = await uploadAtLocation("10", "2");
+  const photoA2S1 = await uploadAtLocation("2", "1");
+  const photoA2S4 = await uploadAtLocation("2", "4");
+
+  const pinsToCreate = [
+    { photoId: photoA2S4.id, label: "11", wireDetails: "OVER-WIRE", vendorCode: "ENC", reelCount: 3, footage: 250 },
+    { photoId: photoA2S1.id, label: "12", wireDetails: "UNDER-WIRE", vendorCode: "COP", reelCount: 1, footage: 200 },
+    { photoId: photoA10S2.id, label: "13", wireDetails: "MATCH-WIRE", vendorCode: "SW", reelCount: 2, footage: 250 },
+    { photoId: photoA10S2.id, label: "14", wireDetails: "SESSION-ONLY", vendorCode: "VEND", reelCount: 1, footage: 300 },
+  ];
+  for (const [index, pin] of pinsToCreate.entries()) {
+    const response = await request.post(`/api/photos/${pin.photoId}/pins`, {
+      data: {
+        xPercent: 25 + index * 15,
+        yPercent: 30 + index * 10,
+        label: pin.label,
+        reelCount: pin.reelCount,
+        wireDetails: pin.wireDetails,
+        vendorCode: pin.vendorCode,
+        footage: pin.footage,
+      },
+    });
+    expect(response.ok(), await response.text()).toBe(true);
+  }
+
+  await page.goto(`/session/${session.id}?tab=results`);
+  await dismissWelcome(page);
+  await page.getByTestId("button-toggle-mobile").click();
+  await expect(page.getByTestId("final-results-tab")).toBeVisible();
+
+  // Compact single-row summary cards on mobile
+  const summaryCardsAligned = await page.getByTestId("summary-session-tally").evaluate((grid) => {
+    const cards = Array.from(grid.children).map((el) => el.getBoundingClientRect());
+    if (cards.length !== 3) return false;
+    const baseTop = cards[0].top;
+    return cards.every((rect) => Math.abs(rect.top - baseTop) < 2 && rect.width > 0);
+  });
+  expect(summaryCardsAligned).toBe(true);
+
+  await expect(page.getByTestId("mobile-tally-list")).toBeVisible();
+  await expect(page.getByTestId("table-tally")).toBeHidden();
+
+  await page.getByTestId("input-inventory-file").setInputFiles({
+    name: "mobile-warehouse.csv",
+    mimeType: "text/csv",
+    buffer: Buffer.from([
+      "Catalog,Vendor,Reel Count,Footage",
+      "OVER-WIRE,ENC,2,500",
+      "UNDER-WIRE,COP,3,700",
+      "MATCH-WIRE,SW,2,500",
+      "SHEET-ONLY,VEND,2,800",
+    ].join("\n")),
+  });
+  await expect(page.getByTestId("text-inventory-filename")).toHaveText("mobile-warehouse.csv");
+  await expect(page.getByTestId("inventory-comparison-controls")).toBeVisible();
+
+  // Zero horizontal overflow on page and Final Results container
+  const overflowMetrics = await page.evaluate(() => {
+    const doc = document.documentElement;
+    const tab = document.querySelector('[data-testid="final-results-tab"]');
+    return {
+      docOverflow: doc.scrollWidth - doc.clientWidth,
+      tabOverflow: tab ? tab.scrollWidth - tab.clientWidth : 0,
+    };
+  });
+  expect(overflowMetrics.docOverflow).toBeLessThanOrEqual(0);
+  expect(overflowMetrics.tabOverflow).toBeLessThanOrEqual(0);
+
+  // Inventory Comparison header actions wrap cleanly with comfortable tap targets
+  const downloadBox = await page.getByTestId("button-download-inventory").boundingBox();
+  const clearBox = await page.getByTestId("button-clear-inventory").boundingBox();
+  expect(downloadBox).not.toBeNull();
+  expect(clearBox).not.toBeNull();
+  expect(downloadBox!.height).toBeGreaterThanOrEqual(38);
+  expect(clearBox!.height).toBeGreaterThanOrEqual(38);
+  expect(downloadBox!.x + downloadBox!.width).toBeLessThanOrEqual(390);
+  expect(clearBox!.x + clearBox!.width).toBeLessThanOrEqual(390);
+
+  // Default state: All filter active, sorted by Catalog
+  await expect(page.getByTestId("filter-inventory-all")).toHaveAttribute("aria-pressed", "true");
+  await expect(page.getByTestId("select-inventory-sort")).toHaveValue("catalog");
+  const mobileList = page.getByTestId("mobile-tally-list");
+  const getVisibleCatalogs = () =>
+    mobileList.locator("article").evaluateAll((els) => els.map((el) => el.getAttribute("data-catalog")));
+
+  expect(await getVisibleCatalogs()).toEqual([
+    "MATCH-WIRE",
+    "OVER-WIRE",
+    "SESSION-ONLY",
+    "SHEET-ONLY",
+    "UNDER-WIRE",
+  ]);
+
+  // Verify signed variance deltas and direction badges on cards
+  await expect(page.getByTestId("mobile-tally-card-1")).toHaveAttribute("data-variance", "over");
+  await expect(page.getByTestId("mobile-variance-delta-1")).toHaveText("+250 ft (+1 reel)");
+  await expect(page.getByTestId("mobile-tally-card-4")).toHaveAttribute("data-variance", "under");
+  await expect(page.getByTestId("mobile-variance-delta-4")).toHaveText("-500 ft (-2 reels)");
+
+  // One-tap filtering
+  await page.getByTestId("filter-inventory-issues").click();
+  expect(await getVisibleCatalogs()).toEqual(["OVER-WIRE", "SESSION-ONLY", "SHEET-ONLY", "UNDER-WIRE"]);
+
+  await page.getByTestId("filter-inventory-over").click();
+  expect(await getVisibleCatalogs()).toEqual(["OVER-WIRE"]);
+
+  await page.getByTestId("filter-inventory-under").click();
+  expect(await getVisibleCatalogs()).toEqual(["UNDER-WIRE"]);
+
+  await page.getByTestId("filter-inventory-unmatched").click();
+  expect(await getVisibleCatalogs()).toEqual(["SESSION-ONLY", "SHEET-ONLY"]);
+
+  await page.getByTestId("filter-inventory-matched").click();
+  expect(await getVisibleCatalogs()).toEqual(["MATCH-WIRE"]);
+
+  await page.getByTestId("filter-inventory-all").click();
+  expect(await getVisibleCatalogs()).toHaveLength(5);
+
+  // Search by vendor, aisle/section, and empty-filter reset
+  const searchInput = page.getByTestId("input-inventory-search");
+  await searchInput.fill("COP");
+  expect(await getVisibleCatalogs()).toEqual(["UNDER-WIRE"]);
+
+  await searchInput.fill("Aisle 2 Sec 4");
+  expect(await getVisibleCatalogs()).toEqual(["OVER-WIRE"]);
+
+  await searchInput.fill("NO-SUCH-WIRE");
+  await expect(page.getByTestId("empty-filtered-tally")).toBeVisible();
+  await page.getByTestId("button-reset-inventory-filters").click();
+  await expect(searchInput).toHaveValue("");
+  expect(await getVisibleCatalogs()).toHaveLength(5);
+
+  // Sorting: Issues first, then Aisle / Section
+  const sortSelect = page.getByTestId("select-inventory-sort");
+  await sortSelect.selectOption("issues");
+  expect(await getVisibleCatalogs()).toEqual([
+    "UNDER-WIRE",
+    "OVER-WIRE",
+    "SHEET-ONLY",
+    "SESSION-ONLY",
+    "MATCH-WIRE",
+  ]);
+
+  await sortSelect.selectOption("location");
+  expect(await getVisibleCatalogs()).toEqual([
+    "UNDER-WIRE",
+    "OVER-WIRE",
+    "MATCH-WIRE",
+    "SESSION-ONLY",
+    "SHEET-ONLY",
+  ]);
+
+  // Tap collapsible location link on mobile card to open zoomable pin photo preview
+  await page.getByTestId("mobile-toggle-locations-0").click();
+  const locationBtn = page.getByTestId("mobile-link-pin-location-0-0");
+  await expect(locationBtn).toBeVisible();
+  const locationBtnBox = await locationBtn.boundingBox();
+  expect(locationBtnBox).not.toBeNull();
+  expect(locationBtnBox!.height).toBeGreaterThanOrEqual(40);
+  await locationBtn.click();
+
+  await expect(page.getByTestId("dialog-tally-location-preview")).toBeVisible();
+  await expect(page.getByTestId("img-tally-location-preview")).toBeVisible();
+  await expect(page.getByTestId("text-preview-pin")).toHaveText("12");
+  await page.keyboard.press("Escape");
+  await expect(page.getByTestId("dialog-tally-location-preview")).toBeHidden();
+});

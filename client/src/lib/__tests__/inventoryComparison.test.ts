@@ -5,7 +5,12 @@ import ExcelJS from "exceljs";
 import {
   MAX_INVENTORY_FILE_BYTES,
   compareInventoryRows,
+  filterAndSortInventoryRows,
+  getInventoryFilterCounts,
+  getInventoryVarianceDelta,
   getInventoryVarianceDirection,
+  matchesInventoryFilter,
+  matchesInventorySearch,
   parseDelimitedText,
   parseInventoryBytes,
   parseInventoryFile,
@@ -13,8 +18,10 @@ import {
   parseNumericCell,
   parseOdsBytes,
   parseXlsxBytes,
+  sortInventoryComparisonRows,
   summarizeInventoryComparison,
   summarizeInventoryVariances,
+  type FilterableComparedRow,
   type TallyRowLike,
 } from "../inventoryComparison";
 import { FEET_PER_METER } from "../../../../shared/unit-conversion";
@@ -886,5 +893,229 @@ describe("inventoryComparison variance direction", () => {
       negativeVariances: 2,
       matched: 2,
     });
+  });
+});
+
+describe("inventoryComparison variance deltas, filtering, search, and sorting", () => {
+  it("computes signed footage and reel deltas across matches, discrepancies, and unmatched rows", () => {
+    assert.deepEqual(
+      getInventoryVarianceDelta({
+        status: "match",
+        totalReels: 2,
+        totalFootage: 500,
+        invReelCount: 2,
+        invFootage: 500,
+      }),
+      { footageDelta: 0, reelDelta: 0 },
+    );
+
+    assert.deepEqual(
+      getInventoryVarianceDelta({
+        status: "discrepancy",
+        totalReels: 3,
+        totalFootage: 750,
+        invReelCount: 2,
+        invFootage: 500,
+      }),
+      { footageDelta: 250, reelDelta: 1 },
+    );
+
+    assert.deepEqual(
+      getInventoryVarianceDelta({
+        status: "discrepancy",
+        totalReels: 1,
+        totalFootage: 200,
+        invReelCount: undefined,
+        invFootage: 700,
+      }),
+      { footageDelta: -500, reelDelta: null },
+    );
+
+    assert.deepEqual(
+      getInventoryVarianceDelta({
+        status: "unmatched",
+        totalReels: 2,
+        totalFootage: 450,
+        invReelCount: undefined,
+        invFootage: undefined,
+      }),
+      { footageDelta: 450, reelDelta: null },
+    );
+
+    assert.deepEqual(
+      getInventoryVarianceDelta({
+        status: "unmatched",
+        totalReels: 0,
+        totalFootage: 0,
+        invReelCount: 2,
+        invFootage: 600,
+      }),
+      { footageDelta: -600, reelDelta: -2 },
+    );
+
+    assert.deepEqual(
+      getInventoryVarianceDelta({
+        status: "discrepancy",
+        totalReels: 3,
+        totalFootage: 400,
+        invReelCount: null,
+        invFootage: null,
+      }),
+      { footageDelta: 400, reelDelta: 3 },
+    );
+  });
+
+  const sampleRows: FilterableComparedRow[] = [
+    {
+      catalog: "MATCH-Z",
+      vendorCode: "SW",
+      totalReels: 2,
+      totalFootage: 500,
+      invReelCount: 2,
+      invFootage: 500,
+      status: "match",
+      locations: [{ aisle: "10", section: "2" }],
+    },
+    {
+      catalog: "OVER-B",
+      vendorCode: "ENC",
+      totalReels: 3,
+      totalFootage: 750,
+      invReelCount: 2,
+      invFootage: 500,
+      status: "discrepancy",
+      locations: [{ aisle: "2", section: "4" }],
+    },
+    {
+      catalog: "UNDER-A",
+      vendorCode: "COP",
+      totalReels: 1,
+      totalFootage: 200,
+      invReelCount: 3,
+      invFootage: 700,
+      status: "discrepancy",
+      locations: [{ aisle: "2", section: "1" }],
+    },
+    {
+      catalog: "UNDER-SMALL",
+      vendorCode: "COP",
+      totalReels: 1,
+      totalFootage: 450,
+      invReelCount: 1,
+      invFootage: 500,
+      status: "discrepancy",
+      locations: [{ aisle: "1", section: "3" }],
+    },
+    {
+      catalog: "UNMATCHED-SESSION",
+      vendorCode: "VEND",
+      totalReels: 1,
+      totalFootage: 300,
+      invReelCount: undefined,
+      invFootage: undefined,
+      status: "unmatched",
+      locations: [{ aisle: "B", section: "2" }],
+    },
+    {
+      catalog: "UNMATCHED-SHEET",
+      vendorCode: "VEND",
+      totalReels: 0,
+      totalFootage: 0,
+      invReelCount: 2,
+      invFootage: 800,
+      status: "unmatched",
+      locations: [],
+    },
+  ];
+
+  it("computes accurate filter counts and filters rows by every category", () => {
+    assert.deepEqual(getInventoryFilterCounts(sampleRows), {
+      all: 6,
+      issues: 5,
+      over: 1,
+      under: 2,
+      unmatched: 2,
+      matched: 1,
+    });
+
+    assert.equal(sampleRows.filter((row) => matchesInventoryFilter(row, "all")).length, 6);
+    assert.deepEqual(
+      sampleRows.filter((row) => matchesInventoryFilter(row, "issues")).map((r) => r.catalog),
+      ["OVER-B", "UNDER-A", "UNDER-SMALL", "UNMATCHED-SESSION", "UNMATCHED-SHEET"],
+    );
+    assert.deepEqual(
+      sampleRows.filter((row) => matchesInventoryFilter(row, "over")).map((r) => r.catalog),
+      ["OVER-B"],
+    );
+    assert.deepEqual(
+      sampleRows.filter((row) => matchesInventoryFilter(row, "under")).map((r) => r.catalog),
+      ["UNDER-A", "UNDER-SMALL"],
+    );
+    assert.deepEqual(
+      sampleRows.filter((row) => matchesInventoryFilter(row, "unmatched")).map((r) => r.catalog),
+      ["UNMATCHED-SESSION", "UNMATCHED-SHEET"],
+    );
+    assert.deepEqual(
+      sampleRows.filter((row) => matchesInventoryFilter(row, "matched")).map((r) => r.catalog),
+      ["MATCH-Z"],
+    );
+  });
+
+  it("searches rows by catalog, vendor code, combined token, and aisle/section", () => {
+    assert.deepEqual(
+      sampleRows.filter((row) => matchesInventorySearch(row, "over-b")).map((r) => r.catalog),
+      ["OVER-B"],
+    );
+    assert.deepEqual(
+      sampleRows.filter((row) => matchesInventorySearch(row, "COP")).map((r) => r.catalog),
+      ["UNDER-A", "UNDER-SMALL"],
+    );
+    assert.deepEqual(
+      sampleRows.filter((row) => matchesInventorySearch(row, "aisle 2 sec 4")).map((r) => r.catalog),
+      ["OVER-B"],
+    );
+    assert.deepEqual(
+      sampleRows.filter((row) => matchesInventorySearch(row, "B/2")).map((r) => r.catalog),
+      ["UNMATCHED-SESSION"],
+    );
+    assert.deepEqual(
+      sampleRows.filter((row) => matchesInventorySearch(row, "MATCH-Z-SW")).map((r) => r.catalog),
+      ["MATCH-Z"],
+    );
+  });
+
+  it("sorts rows by catalog, issues first, and numeric-aware aisle/section without mutating input", () => {
+    const originalOrder = sampleRows.map((r) => r.catalog);
+
+    assert.deepEqual(
+      sortInventoryComparisonRows(sampleRows, "catalog").map((r) => r.catalog),
+      ["MATCH-Z", "OVER-B", "UNDER-A", "UNDER-SMALL", "UNMATCHED-SESSION", "UNMATCHED-SHEET"],
+    );
+
+    // Issues first: shortages by magnitude desc, overages by magnitude desc, unmatched by magnitude desc, then matched
+    assert.deepEqual(
+      sortInventoryComparisonRows(sampleRows, "issues").map((r) => r.catalog),
+      ["UNDER-A", "UNDER-SMALL", "OVER-B", "UNMATCHED-SHEET", "UNMATCHED-SESSION", "MATCH-Z"],
+    );
+
+    // Aisle / Section: numeric aisles 1, 2/1, 2/4, 10/2 before alpha B/2, and rows without locations last
+    assert.deepEqual(
+      sortInventoryComparisonRows(sampleRows, "location").map((r) => r.catalog),
+      ["UNDER-SMALL", "UNDER-A", "OVER-B", "MATCH-Z", "UNMATCHED-SESSION", "UNMATCHED-SHEET"],
+    );
+
+    assert.deepEqual(sampleRows.map((r) => r.catalog), originalOrder);
+  });
+
+  it("combines filter, search, and sort in filterAndSortInventoryRows", () => {
+    const result = filterAndSortInventoryRows(sampleRows, {
+      filter: "issues",
+      search: "aisle 2",
+      sort: "issues",
+    });
+    assert.deepEqual(
+      result.map((r) => r.catalog),
+      ["UNDER-A", "OVER-B"],
+    );
   });
 });

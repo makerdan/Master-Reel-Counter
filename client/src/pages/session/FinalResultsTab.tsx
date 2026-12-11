@@ -1,10 +1,11 @@
 import { useState, useMemo, useRef, useCallback, useEffect } from "react";
 import { useQuery } from "@tanstack/react-query";
 import {
-  BarChart2, ChevronDown, ChevronUp, X, CheckCircle2, AlertTriangle, XCircle, FileSpreadsheet, Info, Flag, Download,
+  BarChart2, ChevronDown, ChevronUp, X, CheckCircle2, AlertTriangle, XCircle, FileSpreadsheet, Info, Flag, Download, Search, MapPin, ArrowUpDown,
 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
+import { Input } from "@/components/ui/input";
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { PullToRefresh } from "@/components/PullToRefresh";
 import { queryClient } from "@/lib/queryClient";
@@ -16,10 +17,15 @@ import type { UnitType } from "@/lib/unit-conversion";
 import {
   INVENTORY_FILE_ACCEPT,
   compareInventoryRows,
+  filterAndSortInventoryRows,
+  getInventoryFilterCounts,
+  getInventoryVarianceDelta,
   getInventoryVarianceDirection,
   parseInventoryFile,
   summarizeInventoryVariances,
   type ComparedRow as BaseComparedRow,
+  type InventoryFilter,
+  type InventorySort,
   type MatchStatus,
   type ParsedInventorySheet,
   type VarianceDirection,
@@ -39,17 +45,95 @@ type ComparedRow = BaseComparedRow<TallyRow>;
 
 // ─── LocationList (collapsible) ──────────────────────────────────────────────
 
-function LocationList({ locations, currentUnit, onPinClick }: {
+function sortLocations(locations: TallyRow["locations"]) {
+  return [...locations].sort((a, b) => {
+    const aisleA = isNaN(Number(a.aisle)) ? a.aisle : String(Number(a.aisle)).padStart(10, "0");
+    const aisleB = isNaN(Number(b.aisle)) ? b.aisle : String(Number(b.aisle)).padStart(10, "0");
+    const ac = aisleA.localeCompare(aisleB);
+    if (ac !== 0) return ac;
+    const secA = isNaN(Number(a.section)) ? a.section : String(Number(a.section)).padStart(10, "0");
+    const secB = isNaN(Number(b.section)) ? b.section : String(Number(b.section)).padStart(10, "0");
+    return secA.localeCompare(secB);
+  });
+}
+
+function LocationList({
+  locations,
+  currentUnit,
+  onPinClick,
+  variant = "desktop",
+  rowIndex,
+}: {
   locations: TallyRow["locations"];
   currentUnit: UnitType;
   onPinClick?: (photoId: number, pinId: number) => void;
+  variant?: "desktop" | "mobile";
+  rowIndex?: number;
 }) {
   const [open, setOpen] = useState(false);
   const uLabel = unitLabel(currentUnit);
-  if (!locations.length) return <span className="text-xs text-muted-foreground">—</span>;
+  if (!locations.length) {
+    return (
+      <span className="text-xs text-muted-foreground">
+        {variant === "mobile" ? "No session pin locations" : "—"}
+      </span>
+    );
+  }
+  const sortedLocations = sortLocations(locations);
+
+  if (variant === "mobile") {
+    return (
+      <div className="space-y-1.5">
+        <button
+          type="button"
+          className="w-full min-h-[40px] flex items-center justify-between gap-2 rounded-md border border-border/80 bg-background/80 px-3 py-2 text-xs font-medium text-foreground active:bg-muted/60 transition-colors"
+          onClick={() => setOpen(o => !o)}
+          aria-expanded={open}
+          data-testid={`mobile-toggle-locations-${rowIndex ?? 0}`}
+        >
+          <span className="flex items-center gap-1.5 min-w-0">
+            <MapPin className="h-3.5 w-3.5 text-muted-foreground shrink-0" />
+            <span>
+              {locations.length} location{locations.length !== 1 ? "s" : ""}
+            </span>
+          </span>
+          {open ? <ChevronUp className="h-4 w-4 text-muted-foreground shrink-0" /> : <ChevronDown className="h-4 w-4 text-muted-foreground shrink-0" />}
+        </button>
+        {open && (
+          <ul className="space-y-1.5">
+            {sortedLocations.map((loc, i) => {
+              const label = `${loc.pinLabel ? `${loc.pinLabel} — ` : ""}Aisle ${loc.aisle} / Sec ${loc.section}${loc.reelCount > 1 ? ` ×${loc.reelCount}` : ""}${loc.footage != null ? ` — ${toDisplayUnit(loc.footage, currentUnit).toLocaleString()} ${uLabel}` : ""}`;
+              const canLink = onPinClick && loc.photoId != null && loc.pinId != null;
+              return (
+                <li key={i} className="text-xs font-mono">
+                  {canLink ? (
+                    <button
+                      type="button"
+                      className="w-full min-h-[44px] flex items-center justify-between gap-2 rounded-md border border-blue-500/30 bg-blue-500/5 px-3 py-2 text-left text-xs font-mono text-blue-700 dark:text-blue-400 active:bg-blue-500/15 transition-colors break-words"
+                      onClick={() => onPinClick!(loc.photoId!, loc.pinId!)}
+                      data-testid={`mobile-link-pin-location-${rowIndex ?? 0}-${i}`}
+                    >
+                      <span className="min-w-0 break-words">{label}</span>
+                      <span className="text-[11px] font-sans font-medium shrink-0 underline">Photo</span>
+                    </button>
+                  ) : (
+                    <div className="w-full rounded-md border border-border/60 bg-muted/30 px-3 py-2 text-muted-foreground break-words">
+                      {label}
+                    </div>
+                  )}
+                </li>
+              );
+            })}
+          </ul>
+        )}
+      </div>
+    );
+  }
+
   return (
     <div>
       <button
+        type="button"
         className="flex items-center gap-1 text-xs text-muted-foreground hover:text-foreground transition-colors"
         onClick={() => setOpen(o => !o)}
         data-testid="button-toggle-locations"
@@ -59,21 +143,14 @@ function LocationList({ locations, currentUnit, onPinClick }: {
       </button>
       {open && (
         <ul className="mt-1 space-y-0.5 pl-1">
-          {[...locations].sort((a, b) => {
-            const aisleA = isNaN(Number(a.aisle)) ? a.aisle : String(Number(a.aisle)).padStart(10, "0");
-            const aisleB = isNaN(Number(b.aisle)) ? b.aisle : String(Number(b.aisle)).padStart(10, "0");
-            const ac = aisleA.localeCompare(aisleB);
-            if (ac !== 0) return ac;
-            const secA = isNaN(Number(a.section)) ? a.section : String(Number(a.section)).padStart(10, "0");
-            const secB = isNaN(Number(b.section)) ? b.section : String(Number(b.section)).padStart(10, "0");
-            return secA.localeCompare(secB);
-          }).map((loc, i) => {
+          {sortedLocations.map((loc, i) => {
             const label = `${loc.pinLabel ? `${loc.pinLabel} — ` : ""}Aisle ${loc.aisle} / Sec ${loc.section}${loc.reelCount > 1 ? ` ×${loc.reelCount}` : ""}${loc.footage != null ? ` — ${toDisplayUnit(loc.footage, currentUnit).toLocaleString()} ${uLabel}` : ""}`;
             const canLink = onPinClick && loc.photoId != null && loc.pinId != null;
             return (
               <li key={i} className="text-xs font-mono">
                 {canLink ? (
                   <button
+                    type="button"
                     className="text-blue-600 dark:text-blue-400 underline hover:text-blue-800 dark:hover:text-blue-300 cursor-pointer transition-colors text-left"
                     onClick={() => onPinClick!(loc.photoId!, loc.pinId!)}
                     data-testid={`link-pin-location-${i}`}
@@ -94,12 +171,21 @@ function LocationList({ locations, currentUnit, onPinClick }: {
 
 // ─── StatusBadge ─────────────────────────────────────────────────────────────
 
-function StatusBadge({ status, direction }: { status: MatchStatus | null; direction: VarianceDirection }) {
+function StatusBadge({
+  status,
+  direction,
+  mobile = false,
+}: {
+  status: MatchStatus | null;
+  direction: VarianceDirection;
+  mobile?: boolean;
+}) {
   if (!status) return null;
+  const prefix = mobile ? "mobile-" : "";
   if (status === "match") return (
     <Badge
       className="bg-muted text-muted-foreground border border-border text-[10px]"
-      data-testid="badge-match"
+      data-testid={`${prefix}badge-match`}
       data-variance="neutral"
     >
       <CheckCircle2 className="h-3 w-3 mr-0.5" /> Match
@@ -112,26 +198,61 @@ function StatusBadge({ status, direction }: { status: MatchStatus | null; direct
         : direction === "under"
           ? "bg-red-500/20 text-red-700 dark:text-red-400 border border-red-500/30 text-[10px]"
           : "bg-muted text-muted-foreground border border-border text-[10px]";
+    const label = mobile
+      ? direction === "over"
+        ? "Over"
+        : direction === "under"
+          ? "Under"
+          : "Differs"
+      : "Differs";
     return (
       <Badge
         className={discrepancyClass}
-        data-testid="badge-discrepancy"
+        data-testid={`${prefix}badge-discrepancy`}
         data-variance={direction}
       >
-        <AlertTriangle className="h-3 w-3 mr-0.5" /> Differs
+        <AlertTriangle className="h-3 w-3 mr-0.5" /> {label}
       </Badge>
     );
   }
   return (
     <Badge
       className="bg-red-500/20 text-red-700 dark:text-red-400 border border-red-500/30 text-[10px]"
-      data-testid="badge-unmatched"
+      data-testid={`${prefix}badge-unmatched`}
       data-variance="unmatched"
     >
       <XCircle className="h-3 w-3 mr-0.5" /> Unmatched
     </Badge>
   );
 }
+
+function toSignedDisplayUnit(feetDelta: number, unit: UnitType): number {
+  if (feetDelta === 0) return 0;
+  const converted = toDisplayUnit(Math.abs(feetDelta), unit);
+  return feetDelta < 0 ? -converted : converted;
+}
+
+function formatSignedNumber(value: number, suffix: string): string {
+  const abs = Math.abs(value).toLocaleString();
+  if (value > 0) return `+${abs} ${suffix}`;
+  if (value < 0) return `-${abs} ${suffix}`;
+  return `0 ${suffix}`;
+}
+
+function formatSignedReelDelta(reelDelta: number): string {
+  const abs = Math.abs(reelDelta);
+  const label = abs === 1 ? "reel" : "reels";
+  return formatSignedNumber(reelDelta, label);
+}
+
+const INVENTORY_FILTER_OPTIONS: { value: InventoryFilter; label: string }[] = [
+  { value: "all", label: "All" },
+  { value: "issues", label: "Issues" },
+  { value: "over", label: "Over (+)" },
+  { value: "under", label: "Under (-)" },
+  { value: "unmatched", label: "Unmatched" },
+  { value: "matched", label: "Matched" },
+];
 
 // ─── DropZone ────────────────────────────────────────────────────────────────
 
@@ -298,6 +419,9 @@ export default function FinalResultsTab({
   const [clearingInventory, setClearingInventory] = useState(false);
   const [downloadingInventory, setDownloadingInventory] = useState(false);
   const [tallyExpanded, setTallyExpanded] = useState(true);
+  const [inventoryFilter, setInventoryFilter] = useState<InventoryFilter>("all");
+  const [inventorySearch, setInventorySearch] = useState("");
+  const [inventorySort, setInventorySort] = useState<InventorySort>("catalog");
 
   useEffect(() => {
     let active = true;
@@ -306,6 +430,9 @@ export default function FinalResultsTab({
     setInventoryUpdatedBy(null);
     setInventoryUpdatedAt(null);
     setInventoryError(null);
+    setInventoryFilter("all");
+    setInventorySearch("");
+    setInventorySort("catalog");
     setRestoringInventory(true);
     const baseUrl = `/api/sessions/${sessionId}/inventory-file`;
     void (async () => {
@@ -454,6 +581,9 @@ export default function FinalResultsTab({
       setInventoryUpdatedBy(null);
       setInventoryUpdatedAt(null);
       setInventoryError(null);
+      setInventoryFilter("all");
+      setInventorySearch("");
+      setInventorySort("catalog");
       toast({ title: "Inventory cleared" });
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
@@ -503,11 +633,39 @@ export default function FinalResultsTab({
     return summarizeInventoryVariances(visibleComparedRows);
   }, [inventory, visibleComparedRows]);
 
+  const filterCounts = useMemo(
+    () => getInventoryFilterCounts(visibleComparedRows),
+    [visibleComparedRows],
+  );
+
+  const displayedRows = useMemo(() => {
+    if (!inventory) return visibleComparedRows;
+    return filterAndSortInventoryRows(visibleComparedRows, {
+      filter: inventoryFilter,
+      search: inventorySearch,
+      sort: inventorySort,
+    });
+  }, [inventory, visibleComparedRows, inventoryFilter, inventorySearch, inventorySort]);
+
+  const hasActiveFilters = inventoryFilter !== "all" || inventorySearch.trim().length > 0;
+
+  const resetInventoryFilters = useCallback(() => {
+    setInventoryFilter("all");
+    setInventorySearch("");
+  }, []);
+
   const rowBg = (direction: VarianceDirection) => {
     if (!inventory) return "";
     if (direction === "neutral") return "bg-muted/30 dark:bg-muted/20";
     if (direction === "over") return "bg-green-500/8 dark:bg-green-500/10";
     return "bg-red-500/8 dark:bg-red-500/10";
+  };
+
+  const mobileCardTone = (direction: VarianceDirection) => {
+    if (!inventory) return "border-blue-500/50 bg-card";
+    if (direction === "neutral") return "border-border bg-muted/30 dark:bg-muted/20";
+    if (direction === "over") return "border-green-600/40 border-l-4 border-l-green-600 bg-green-500/8 dark:bg-green-500/10";
+    return "border-red-500/40 border-l-4 border-l-red-500 bg-red-500/8 dark:bg-red-500/10";
   };
 
   const incompleteCount = useMemo(
@@ -642,30 +800,30 @@ export default function FinalResultsTab({
 
       {/* ── Tally Summary and Table ─────────────────────────────────────── */}
       <section className="space-y-3" aria-labelledby="heading-session-tally">
-        <div className="grid grid-cols-1 gap-2 sm:grid-cols-3" data-testid="summary-session-tally">
-          <div className="rounded-md border bg-muted/30 px-3 py-2">
-            <p className="text-xs text-muted-foreground">Total reels</p>
-            <p className="text-base font-semibold tabular-nums" data-testid="summary-total-reels">
+        <div className="grid grid-cols-3 gap-2" data-testid="summary-session-tally">
+          <div className="min-w-0 rounded-md border bg-muted/30 px-2.5 py-2 sm:px-3">
+            <p className="text-[11px] sm:text-xs text-muted-foreground leading-tight truncate">Total reels</p>
+            <p className="text-sm sm:text-base font-semibold tabular-nums" data-testid="summary-total-reels">
               {tallySummary.totalReels.toLocaleString()}
             </p>
           </div>
-          <div className="rounded-md border bg-muted/30 px-3 py-2">
-            <p className="text-xs text-muted-foreground">Total footage ({uLabel})</p>
-            <p className="text-base font-semibold tabular-nums" data-testid="summary-total-footage">
+          <div className="min-w-0 rounded-md border bg-muted/30 px-2.5 py-2 sm:px-3">
+            <p className="text-[11px] sm:text-xs text-muted-foreground leading-tight truncate">Total footage ({uLabel})</p>
+            <p className="text-sm sm:text-base font-semibold tabular-nums" data-testid="summary-total-footage">
               {toDisplayUnit(tallySummary.totalFootage, currentUnit).toLocaleString()}
             </p>
           </div>
-          <div className="rounded-md border bg-muted/30 px-3 py-2">
-            <p className="text-xs text-muted-foreground">Catalog/vendor rows</p>
-            <p className="text-base font-semibold tabular-nums" data-testid="summary-catalog-vendor-rows">
+          <div className="min-w-0 rounded-md border bg-muted/30 px-2.5 py-2 sm:px-3">
+            <p className="text-[11px] sm:text-xs text-muted-foreground leading-tight truncate">Catalog/vendor rows</p>
+            <p className="text-sm sm:text-base font-semibold tabular-nums" data-testid="summary-catalog-vendor-rows">
               {tallySummary.catalogVendorRows.toLocaleString()}
             </p>
           </div>
         </div>
 
         <div className="space-y-3">
-          <div className="flex items-center gap-2">
-            <BarChart2 className="h-4 w-4 text-muted-foreground" />
+          <div className="flex flex-wrap items-center gap-2">
+            <BarChart2 className="h-4 w-4 text-muted-foreground shrink-0" />
             <h2 id="heading-session-tally" className="text-sm font-semibold">
               <button
                 type="button"
@@ -709,13 +867,242 @@ export default function FinalResultsTab({
           )}
 
           {tallyExpanded && (
-          <div id="session-count-tally-content">
-          {tallyRows.length === 0 ? (
+          <div id="session-count-tally-content" className="space-y-3">
+          {inventory && visibleComparedRows.length > 0 && (
+            <div className="space-y-2.5" data-testid="inventory-comparison-controls">
+              <div
+                className="flex flex-wrap items-center gap-1.5"
+                role="group"
+                aria-label="Filter inventory comparison rows"
+                data-testid="inventory-filter-pills"
+              >
+                {INVENTORY_FILTER_OPTIONS.map((option) => {
+                  const count = filterCounts[option.value];
+                  const active = inventoryFilter === option.value;
+                  return (
+                    <button
+                      key={option.value}
+                      type="button"
+                      aria-pressed={active}
+                      onClick={() => setInventoryFilter(option.value)}
+                      data-testid={`filter-inventory-${option.value}`}
+                      className={`inline-flex items-center gap-1.5 min-h-[36px] rounded-full border px-2.5 py-1 text-xs font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring ${
+                        active
+                          ? "border-primary bg-primary text-primary-foreground"
+                          : "border-border bg-background text-foreground hover:bg-muted/60"
+                      }`}
+                    >
+                      <span>{option.label}</span>
+                      <span
+                        className={`rounded-full px-1.5 py-0.5 text-[11px] leading-none tabular-nums ${
+                          active
+                            ? "bg-primary-foreground/20 text-primary-foreground"
+                            : "bg-muted text-muted-foreground"
+                        }`}
+                      >
+                        {count}
+                      </span>
+                    </button>
+                  );
+                })}
+              </div>
+
+              <div className="flex flex-col gap-2 sm:flex-row sm:items-center">
+                <div className="relative flex-1 min-w-0">
+                  <Search className="pointer-events-none absolute left-2.5 top-1/2 h-4 w-4 -translate-y-1/2 text-muted-foreground" />
+                  <Input
+                    type="text"
+                    value={inventorySearch}
+                    onChange={(e) => setInventorySearch(e.target.value)}
+                    placeholder="Search catalog, vendor, aisle, section…"
+                    aria-label="Search comparison rows"
+                    className="min-h-[40px] sm:h-9 sm:min-h-0 pl-8 pr-9 text-base sm:text-xs"
+                    data-testid="input-inventory-search"
+                  />
+                  {inventorySearch && (
+                    <button
+                      type="button"
+                      onClick={() => setInventorySearch("")}
+                      aria-label="Clear search"
+                      data-testid="button-clear-inventory-search"
+                      className="absolute right-1 top-1/2 -translate-y-1/2 inline-flex h-8 w-8 items-center justify-center rounded-md text-muted-foreground hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                    >
+                      <X className="h-4 w-4" />
+                    </button>
+                  )}
+                </div>
+
+                <div className="flex items-center gap-1.5 shrink-0">
+                  <ArrowUpDown className="h-3.5 w-3.5 text-muted-foreground shrink-0" />
+                  <label htmlFor="inventory-sort-select" className="text-xs text-muted-foreground whitespace-nowrap">
+                    Sort:
+                  </label>
+                  <select
+                    id="inventory-sort-select"
+                    value={inventorySort}
+                    onChange={(e) => setInventorySort(e.target.value as InventorySort)}
+                    aria-label="Sort comparison rows"
+                    data-testid="select-inventory-sort"
+                    className="min-h-[40px] sm:h-9 sm:min-h-0 flex-1 sm:flex-initial rounded-md border border-input bg-background px-2.5 text-base sm:text-xs font-medium text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                  >
+                    <option value="catalog">Catalog</option>
+                    <option value="issues">Issues first</option>
+                    <option value="location">Aisle / Section</option>
+                  </select>
+                </div>
+              </div>
+            </div>
+          )}
+
+          {tallyRows.length === 0 && visibleComparedRows.length === 0 ? (
             <div className="border border-dashed rounded-lg p-8 text-center text-muted-foreground text-sm" data-testid="text-no-tally">
               No pins recorded in this session yet.
             </div>
+          ) : displayedRows.length === 0 ? (
+            <div
+              className="border border-dashed rounded-lg p-6 text-center space-y-3"
+              data-testid="empty-filtered-tally"
+            >
+              <p className="text-sm text-muted-foreground">
+                No comparison rows match the current filter or search.
+              </p>
+              {hasActiveFilters && (
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  className="min-h-[40px] sm:min-h-0"
+                  onClick={resetInventoryFilters}
+                  data-testid="button-reset-inventory-filters"
+                >
+                  Reset filters
+                </Button>
+              )}
+            </div>
           ) : (
-          <div className="border border-blue-500 sm:border-blue-600/50 rounded-lg overflow-x-auto">
+          <>
+          {/* Mobile card list (zero horizontal overflow) */}
+          <div className="sm:hidden space-y-2.5" data-testid="mobile-tally-list">
+            {displayedRows.map((row, i) => {
+              const varianceDirection = getInventoryVarianceDirection(row);
+              const delta = inventory ? getInventoryVarianceDelta(row) : null;
+              const displayFootageDelta =
+                delta?.footageDelta != null ? toSignedDisplayUnit(delta.footageDelta, currentUnit) : null;
+              const showReelDelta =
+                inventory?.hasReelCountColumn && delta?.reelDelta != null && delta.reelDelta !== 0;
+              const primaryDeltaText =
+                displayFootageDelta != null && (displayFootageDelta !== 0 || !showReelDelta)
+                  ? formatSignedNumber(displayFootageDelta, uLabel)
+                  : showReelDelta && delta?.reelDelta != null
+                    ? formatSignedReelDelta(delta.reelDelta)
+                    : null;
+              const secondaryReelDeltaText =
+                displayFootageDelta != null && displayFootageDelta !== 0 && showReelDelta && delta?.reelDelta != null
+                  ? formatSignedReelDelta(delta.reelDelta)
+                  : null;
+              const deltaToneClass =
+                varianceDirection === "over"
+                  ? "text-green-700 dark:text-green-400"
+                  : varianceDirection === "under" || varianceDirection === "unmatched"
+                    ? "text-red-700 dark:text-red-400"
+                    : "text-muted-foreground";
+
+              return (
+                <article
+                  key={`${row.catalog}|||${row.vendorCode}|||${i}`}
+                  className={`rounded-lg border p-3.5 space-y-3 overflow-hidden ${mobileCardTone(varianceDirection)}`}
+                  data-testid={`mobile-tally-card-${i}`}
+                  data-variance={inventory ? varianceDirection : "none"}
+                  data-catalog={row.catalog}
+                >
+                  <div className="flex items-start justify-between gap-2">
+                    <div className="min-w-0 flex-1">
+                      <div className="font-mono text-sm font-semibold break-words" data-testid={`mobile-text-catalog-${i}`}>
+                        {row.catalog === "(uncataloged)" ? (
+                          <span className="inline-flex items-center gap-1 text-muted-foreground italic">
+                            <span>(uncataloged)</span>
+                            <Info className="h-3.5 w-3.5 shrink-0" />
+                          </span>
+                        ) : (
+                          row.catalog
+                        )}
+                      </div>
+                      <p className="text-xs font-mono text-muted-foreground truncate" data-testid={`mobile-text-vendor-${i}`}>
+                        Vendor: {row.vendorCode || "—"}
+                      </p>
+                    </div>
+                    {inventory && (
+                      <div className="shrink-0 flex flex-col items-end gap-1">
+                        <StatusBadge status={row.status} direction={varianceDirection} mobile />
+                        {primaryDeltaText && (
+                          <span
+                            className={`text-xs font-mono font-semibold tabular-nums ${deltaToneClass}`}
+                            data-testid={`mobile-variance-delta-${i}`}
+                          >
+                            {primaryDeltaText}
+                            {secondaryReelDeltaText ? ` (${secondaryReelDeltaText})` : ""}
+                          </span>
+                        )}
+                      </div>
+                    )}
+                  </div>
+
+                  {inventory ? (
+                    <div className="grid grid-cols-2 gap-2">
+                      <div className="min-w-0 rounded-md border border-border/60 bg-background/70 px-2.5 py-2">
+                        <p className="text-[11px] text-muted-foreground">Found</p>
+                        <p className="text-sm font-mono font-semibold tabular-nums" data-testid={`mobile-text-footage-${i}`}>
+                          {row.totalFootage > 0 ? `${toDisplayUnit(row.totalFootage, currentUnit).toLocaleString()} ${uLabel}` : "—"}
+                        </p>
+                        {(row.totalReels > 0 || inventory.hasReelCountColumn) && (
+                          <p className="text-xs font-mono text-muted-foreground tabular-nums" data-testid={`mobile-text-reels-${i}`}>
+                            {row.totalReels > 0 ? `${row.totalReels} ${row.totalReels === 1 ? "reel" : "reels"}` : "—"}
+                          </p>
+                        )}
+                      </div>
+                      <div className="min-w-0 rounded-md border border-border/60 bg-background/70 px-2.5 py-2">
+                        <p className="text-[11px] text-muted-foreground">Inventory</p>
+                        <p className="text-sm font-mono font-semibold tabular-nums" data-testid={`mobile-text-inv-footage-${i}`}>
+                          {row.invFootage != null ? `${toDisplayUnit(row.invFootage, currentUnit).toLocaleString()} ${uLabel}` : "—"}
+                        </p>
+                        {inventory.hasReelCountColumn && (
+                          <p className="text-xs font-mono text-muted-foreground tabular-nums" data-testid={`mobile-text-inv-reels-${i}`}>
+                            {row.invReelCount != null ? `${row.invReelCount} ${row.invReelCount === 1 ? "reel" : "reels"}` : "—"}
+                          </p>
+                        )}
+                      </div>
+                    </div>
+                  ) : (
+                    <div className="grid grid-cols-2 gap-2">
+                      <div className="min-w-0 rounded-md border border-border/60 bg-muted/30 px-2.5 py-2">
+                        <p className="text-[11px] text-muted-foreground">Total Footage Found</p>
+                        <p className="text-sm font-mono font-semibold tabular-nums" data-testid={`mobile-text-footage-${i}`}>
+                          {row.totalFootage > 0 ? `${toDisplayUnit(row.totalFootage, currentUnit).toLocaleString()} ${uLabel}` : "—"}
+                        </p>
+                      </div>
+                      <div className="min-w-0 rounded-md border border-border/60 bg-muted/30 px-2.5 py-2">
+                        <p className="text-[11px] text-muted-foreground"># of Reels</p>
+                        <p className="text-sm font-mono font-semibold tabular-nums" data-testid={`mobile-text-reels-${i}`}>
+                          {row.totalReels > 0 ? row.totalReels : "—"}
+                        </p>
+                      </div>
+                    </div>
+                  )}
+
+                  <LocationList
+                    locations={row.locations}
+                    currentUnit={currentUnit}
+                    onPinClick={showLocationPreview}
+                    variant="mobile"
+                    rowIndex={i}
+                  />
+                </article>
+              );
+            })}
+          </div>
+
+          {/* Desktop table (preserved layout and test identifiers) */}
+          <div className="hidden sm:block border border-blue-500 sm:border-blue-600/50 rounded-lg overflow-x-auto">
             <table className="w-full text-xs" data-testid="table-tally">
               <thead>
                 <tr className="border-b border-border bg-muted/50">
@@ -730,11 +1117,11 @@ export default function FinalResultsTab({
                 </tr>
               </thead>
               <tbody>
-                {visibleComparedRows.map((row, i) => {
+                {displayedRows.map((row, i) => {
                   const varianceDirection = getInventoryVarianceDirection(row);
                   return (
                   <tr
-                    key={i}
+                    key={`${row.catalog}|||${row.vendorCode}|||${i}`}
                     className={`border-b border-border last:border-0 ${rowBg(varianceDirection)}`}
                     data-testid={`row-tally-${i}`}
                   >
@@ -793,6 +1180,7 @@ export default function FinalResultsTab({
               </tbody>
             </table>
           </div>
+          </>
           )}
           </div>
           )}
@@ -801,33 +1189,33 @@ export default function FinalResultsTab({
 
       {/* ── Inventory Comparison Section ─────────────────────────────────── */}
       <div className="space-y-3">
-        <div className="flex items-center justify-between gap-2">
-          <div className="flex items-center gap-2">
-            <FileSpreadsheet className="h-4 w-4 text-muted-foreground" />
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex items-center gap-2 min-w-0">
+            <FileSpreadsheet className="h-4 w-4 text-muted-foreground shrink-0" />
             <h2 className="text-sm font-semibold">Inventory Comparison</h2>
           </div>
           {inventoryFileName && (
-            <div className="flex items-center gap-1">
+            <div className="flex flex-wrap items-center gap-2 w-full sm:w-auto">
               <Button
                 variant="outline"
                 size="sm"
-                className="h-7 text-xs"
+                className="min-h-[40px] sm:min-h-0 sm:h-7 text-xs flex-1 sm:flex-initial"
                 onClick={downloadInventoryFile}
                 disabled={parsing || restoringInventory || downloadingInventory || clearingInventory}
                 data-testid="button-download-inventory"
               >
-                <Download className="h-3 w-3 mr-1" /> Download original
+                <Download className="h-3.5 w-3.5 sm:h-3 sm:w-3 mr-1" /> Download original
               </Button>
               {canEdit && (
                 <Button
                   variant="ghost"
                   size="sm"
-                  className="h-7 text-xs text-muted-foreground hover:text-foreground"
+                  className="min-h-[40px] sm:min-h-0 sm:h-7 text-xs text-muted-foreground hover:text-foreground"
                   onClick={clearInventory}
                   disabled={parsing || restoringInventory || clearingInventory || downloadingInventory}
                   data-testid="button-clear-inventory"
                 >
-                  <X className="h-3 w-3 mr-1" /> Clear
+                  <X className="h-3.5 w-3.5 sm:h-3 sm:w-3 mr-1" /> Clear
                 </Button>
               )}
             </div>
