@@ -1,9 +1,8 @@
-import type { Express, Request, Response as ExpressResponse, RequestHandler } from "express";
+import type { Express, Response as ExpressResponse, RequestHandler } from "express";
 import { type Server } from "http";
 import { WebSocketServer, WebSocket, type RawData } from "ws";
 import { LiveConnectionTracker, type LiveConnectionLease } from "./lib/live-connections";
 import { attachWebSocketServerAtPath } from "./websocket-upgrade";
-import rateLimit, { ipKeyGenerator } from "express-rate-limit";
 import {
   storage,
   pinRetryStats,
@@ -18,19 +17,15 @@ import { createPageViewHandler } from "./pageview-tracking";
 import { registerSharedWireCatalogRoutes } from "./shared-wire-catalogs";
 import {
   authenticateWebSocketRequest,
-  isAuthenticated as isAccountAuthenticated,
 } from "./replit_integrations/auth";
 import {
   registerAuthRoutes,
   getIdentityAuthorizationOutcome,
-  isApproved as isAccountApproved,
   isWebSocketIdentityAuthorized,
   isOwnerIdentity,
   adminOnly,
   ownerOnly,
-  requireUserCapability,
 } from "./replit_integrations/auth/routes";
-import type { UserCapability } from "./replit_integrations/auth/capabilities";
 import { authStorage } from "./replit_integrations/auth/storage";
 import {
   canonicalPhysicalObjectKey,
@@ -54,7 +49,7 @@ import { z } from "zod";
 import { and, eq, isNull, or, sql } from "drizzle-orm";
 import { db } from "./db";
 import {
-  aggregateSections, sectionKey, createResourceProtection, loadBoundedExcelData,
+  aggregateSections, sectionKey, loadBoundedExcelData,
   selectBackfillBatch, ExportWorkLimitError, RESOURCE_WORK_LIMITS,
 } from "./lib/boundedResourceWork";
 import { cleanupSupersededProfileImage, retryProfileImageCleanup } from "./lib/profileImageCleanup";
@@ -97,22 +92,14 @@ import {
 import { pdfCloudPhotos } from "./lib/pdfCloudPhoto";
 import { toDisplayUnit, unitLabel, type UnitType } from "./unit-conversion";
 import sharp from "sharp";
-import { randomUUID, createHash } from "crypto";
+import { randomUUID } from "crypto";
 import path from "path";
 import fs from "fs/promises";
 import {
-  guestBoundary, registerGuestRoutes, findLiveGuest, guestCookie,
+  findLiveGuest, guestCookie,
   guestProjection, reserveGuestUpload, expireGuestCredentials, createCollisionSafeInvite,
   guestRequestOrigin, GuestAccessError, type Guest,
 } from "./guest-sessions";
-import { validateGreenStickerGeometry, type GreenStickerGeometry } from "@shared/greenStickerGeometry";
-
-// A guest may only reach these adapters after the explicit resource allowlist
-// has authorized this request. Imported account guards remain unchanged.
-const isAuthenticated: RequestHandler = (req: any, res, next) =>
-  req.guest ? next() : isAccountAuthenticated(req, res, next);
-const isApproved: RequestHandler = (req: any, res, next) =>
-  req.guest ? next() : isAccountApproved(req, res, next);
 import { createReadStream } from "node:fs";
 import { Writable } from "stream";
 import {
@@ -125,44 +112,108 @@ import {
   STALE_UNCOMMITTED_PINS_QUERY,
 } from "./admin-integrity";
 import {
-  evictAllSessionSockets as evictAllSessionSocketsFromRoom,
-  evictSessionUserSockets as evictSessionUserSocketsFromRoom,
-  evictUserSockets as evictUserSocketsFromRooms,
   registerAuthorizationChangeHandler,
-  RealtimeAuthorizationTracker,
   joinRealtimeRoom,
-  broadcastRealtimeRoom,
   PRE_AUTH_WEBSOCKET_LIMITS,
   PreAuthWebSocketBuffer,
-  type AuthorizationChangeOutcome,
 } from "./realtime-authorization";
 import { HELP_SOURCE_TEXT } from "@shared/help-content";
+import { validateGreenStickerGeometry } from "@shared/greenStickerGeometry";
 import {
   CLERK_PROXY_HEALTH_PATH,
   clerkProxyHealth,
 } from "./middlewares/clerkProxyMiddleware";
+import {
+  accountCapabilityMiddleware,
+  acquireSharedEncodingLock,
+  canEdit,
+  checkLocked,
+  deriveAdvisoryLockKeys,
+  encodingToggleInProgress,
+  getCurrentPdfJobAccess,
+  getEncryptionKey,
+  getTesterOwner,
+  isAuthenticated,
+  isApproved,
+  isOwner,
+  logActivity,
+  resolveUserId,
+  verifySessionAccess,
+} from "./routes/context";
+import {
+  broadcastPresence,
+  broadcastToSession,
+  broadcastToSessionOwners,
+  evictAllSessionSockets,
+  evictSessionUserSockets,
+  evictUserSockets,
+  getOnlineUsers,
+  realtimeAuthorization,
+  sessionRooms,
+  wsUserMap,
+} from "./routes/realtime";
+import {
+  backfillProtection,
+  cropAiRateLimiter,
+  detectReceivedProtection,
+  excelProtection,
+  helpChatRateLimiter,
+  pageviewRateLimiter,
+  resourceRateLimiter,
+  samplePixelProtection,
+} from "./routes/rate-limiters";
+import {
+  MAX_PINS_PER_CROP_REQUEST,
+  resolveStickerScanPins,
+  StaleStickerGeometryError,
+  StickerNeedsCorrectionError,
+} from "./routes/sticker-scan";
+import {
+  entryPinCommitSchema,
+  patchEntrySchema,
+  patchPhotoSchema,
+  patchPinFlagSchema,
+  patchPinSchema,
+  patchSessionSchema,
+  typed,
+} from "./routes/schemas";
+import {
+  type AuthenticatedRequest,
+  type EntryCreateBody,
+  type PhotoCreateBody,
+  type PinCreateBody,
+  type UploadBody,
+} from "./routes/request-types";
+import {
+  executePhotoDeletion,
+  executeSessionPhotoFileCleanup,
+  executeStorageCleanupRetries,
+  resolveLocalUploadPath,
+} from "./routes/cleanup";
+import { registerGlobalApiMiddleware } from "./routes/middleware";
 
-export function resolveLocalUploadPath(
-  uploadsDir: string,
-  objectStorageKey: string,
-): { filename: string; path: string } | undefined {
-  const physicalKey = canonicalPhysicalObjectKey(objectStorageKey);
-  if (!physicalKey.startsWith("/uploads/")) return undefined;
-
-  const filename = physicalKey.slice("/uploads/".length);
-  if (
-    filename.length === 0
-    || filename.length > 255
-    || !/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(filename)
-  ) {
-    return undefined;
-  }
-
-  const root = path.resolve(uploadsDir);
-  const localPath = path.resolve(root, filename);
-  if (path.dirname(localPath) !== root) return undefined;
-  return { filename, path: localPath };
-}
+export {
+  accountCapabilityMiddleware,
+  canEdit,
+  executePhotoDeletion,
+  executeSessionPhotoFileCleanup,
+  executeStorageCleanupRetries,
+  getCurrentPdfJobAccess,
+  helpChatRateLimiter,
+  entryPinCommitSchema,
+  patchEntrySchema,
+  patchPhotoSchema,
+  patchPinFlagSchema,
+  patchPinSchema,
+  patchSessionSchema,
+  resolveLocalUploadPath,
+  typed,
+};
+export type {
+  PhotoDeletionDeps,
+  SessionPhotoFileCleanupDeps,
+  StorageCleanupRetryDeps,
+} from "./routes/cleanup";
 
 // Fire-and-forget helper: records one AI API call to ai_usage_logs.
 // Errors are suppressed so logging never disrupts the caller's flow.
@@ -369,159 +420,6 @@ function formatPinLabel(label: string): string {
     return `P${m[1].padStart(3, "0")}${m[2] || ""}`;
   }
   return `P${label}`;
-}
-
-const sessionRooms = new Map<number, Set<WebSocket>>();
-const wsUserMap = new Map<WebSocket, { sessionId: number | null; userId: string | null; username: string | null; role: string | null; revoked?: boolean }>();
-const realtimeAuthorization = new RealtimeAuthorizationTracker();
-const encodingToggleInProgress = new Set<string>();
-
-function evictSessionUserSockets(
-  sessionId: number,
-  userId: string,
-  reason: string,
-  outcome: AuthorizationChangeOutcome = "removed_collaborator",
-): void {
-  realtimeAuthorization.invalidate(sessionId);
-  evictSessionUserSocketsFromRoom(
-    sessionRooms,
-    wsUserMap,
-    sessionId,
-    userId,
-    WebSocket.OPEN,
-    reason,
-    outcome,
-  );
-  broadcastPresence(sessionId);
-}
-
-function evictAllSessionSockets(sessionId: number, reason: string): void {
-  realtimeAuthorization.invalidate(sessionId);
-  evictAllSessionSocketsFromRoom(sessionRooms, wsUserMap, sessionId, WebSocket.OPEN, reason);
-}
-
-function evictUserSockets(userId: string, outcome: AuthorizationChangeOutcome): void {
-  const reasonByOutcome: Record<string, string> = {
-    account_rejected: "Account access rejected",
-    approval_removed: "Account approval removed",
-    rejected_users_cleared: "Account access changed",
-  };
-  const affectedSessionIds = new Set(
-    [...wsUserMap.values()]
-      .filter((info) => info.userId === userId && info.sessionId !== null)
-      .map((info) => info.sessionId as number),
-  );
-  evictUserSocketsFromRooms(
-    sessionRooms,
-    wsUserMap,
-    userId,
-    WebSocket.OPEN,
-    reasonByOutcome[outcome] || "Authorization changed",
-    outcome,
-  );
-  for (const sessionId of affectedSessionIds) broadcastPresence(sessionId);
-}
-/** Derive stable int32 advisory lock keys from a userId (SHA-256, two int4 values). */
-function deriveAdvisoryLockKeys(userId: string): [number, number] {
-  const h = createHash("sha256").update(userId).digest();
-  return [h.readInt32BE(0), h.readInt32BE(4)];
-}
-
-type EncodingTx = Parameters<Parameters<typeof db.transaction>[0]>[0];
-
-/**
- * Acquire a shared advisory lock for the given user's encoding toggle.
- * Shared locks coexist with each other (concurrent writes are fine)
- * but conflict with the exclusive lock held by the toggle transaction.
- * Throws "ENCODING_TOGGLE_IN_PROGRESS" if the toggle holds the lock.
- * Must be called as the first statement inside a db.transaction() callback.
- */
-async function acquireSharedEncodingLock(
-  tx: EncodingTx,
-  lk1: number,
-  lk2: number
-): Promise<void> {
-  const lockResult = await tx.execute(
-    sql`SELECT pg_try_advisory_xact_lock_shared(${lk1}, ${lk2}) AS acquired`
-  );
-  if (!(lockResult.rows[0] as { acquired: boolean }).acquired) {
-    throw new Error("ENCODING_TOGGLE_IN_PROGRESS");
-  }
-}
-
-function broadcastToSession(sessionId: number, message: any, excludeWs?: WebSocket) {
-  broadcastRealtimeRoom(sessionRooms, sessionId, message, WebSocket.OPEN, excludeWs);
-}
-
-function broadcastToSessionOwners(sessionId: number, message: any, excludeWs?: WebSocket) {
-  const room = sessionRooms.get(sessionId);
-  if (!room) return;
-  const data = JSON.stringify(message);
-  for (const ws of room) {
-    if (ws !== excludeWs && ws.readyState === WebSocket.OPEN) {
-      const info = wsUserMap.get(ws);
-      if (info?.role === "owner") {
-        ws.send(data);
-      }
-    }
-  }
-}
-
-function getOnlineUsers(sessionId: number): { userId: string; username: string }[] {
-  const users: { userId: string; username: string }[] = [];
-  const seen = new Set<string>();
-  for (const [ws, info] of wsUserMap) {
-    if (info.sessionId === sessionId && info.userId && ws.readyState === WebSocket.OPEN && !seen.has(info.userId)) {
-      seen.add(info.userId);
-      users.push({ userId: info.userId, username: info.username || info.userId });
-    }
-  }
-  return users;
-}
-
-function broadcastPresence(sessionId: number) {
-  const users = getOnlineUsers(sessionId);
-  const room = sessionRooms.get(sessionId);
-  if (!room) return;
-  const data = JSON.stringify({ type: "presence", users });
-  for (const ws of room) {
-    if (ws.readyState === WebSocket.OPEN) ws.send(data);
-  }
-}
-
-async function logActivity(sessionId: number, userId: string, username: string | undefined, action: string, entityType?: string, entityId?: number, details?: string) {
-  try {
-    await storage.createActivityLog({ sessionId, userId, username: username || null, action, entityType: entityType || null, entityId: entityId || null, details: details || null });
-    broadcastToSession(sessionId, { type: "activity", action, entityType, entityId, userId, username });
-  } catch (err) { console.error("logActivity failed:", err); }
-}
-
-async function verifySessionAccess(sessionId: number, userId: string, _legacyOwnerUserId?: undefined, allowTrashed = false): Promise<{ session: any; role: "owner" | "editor" | "viewer" } | null> {
-  if (userId.startsWith("guest_")) {
-    const guest = await findLiveGuest({ id: userId });
-    if (!guest || guest.sessionId !== sessionId || allowTrashed) return null;
-  }
-  const session = await storage.getSession(sessionId);
-  if (!session) return null;
-  if (!allowTrashed && session.deletedAt) return null;
-  if (session.userId === userId) return { session, role: "owner" };
-  const collab = await storage.getCollaborator(sessionId, userId);
-  if (collab) return { session, role: collab.role as "editor" | "viewer" };
-  return null;
-}
-
-export async function getCurrentPdfJobAccess<T>(
-  job: { userId: string; sessionId: number },
-  routeSessionId: number,
-  userId: string,
-  accessChecker: (sessionId: number, userId: string) => Promise<T | null>,
-): Promise<T | null> {
-  if (job.userId !== userId || job.sessionId !== routeSessionId) return null;
-  return accessChecker(routeSessionId, userId);
-}
-
-export function canEdit(role: string): boolean {
-  return role === "owner" || role === "editor";
 }
 
 export type ScanResult = {
@@ -822,464 +720,10 @@ function abortedOrEnded(res: any): boolean {
   return res.writableEnded === true || res.destroyed === true;
 }
 
-function isOwner(role: string): boolean {
-  return role === "owner";
-}
-
-function checkLocked(session: any, role: string): string | null {
-  if (session.isLocked && !isOwner(role)) {
-    return "This session is locked";
-  }
-  return null;
-}
-
-function resolveUserId(req: AuthenticatedRequest | any): string {
-  return (req as AuthenticatedRequest).user.claims.sub;
-}
-
-async function requireCapability(
-  req: AuthenticatedRequest | any,
-  res: ExpressResponse,
-  capability: UserCapability,
-): Promise<boolean> {
-  return requireUserCapability(req, res, capability);
-}
-
-export const accountCapabilityMiddleware: RequestHandler = async (req: any, res, next) => {
-  if (req.guest) return next(); // guestBoundary already denied non-editor operations.
-  const path = req.originalUrl.split("?")[0];
-  let capability: UserCapability | undefined;
-  if (
-    req.method === "POST" &&
-    (path === "/api/sessions" || /^\/api\/sessions\/[^/]+\/duplicate\/?$/i.test(path))
-  ) capability = "session_create";
-  else if (
-    req.method === "POST" &&
-    /^\/api\/photos\/[^/]+\/duplicate\/?$/i.test(path)
-  ) capability = "photo_management";
-  else if (
-    (req.method === "DELETE" && /^\/api\/sessions\/[^/]+(?:\/(?:permanent))?$/.test(path)) ||
-    (req.method === "POST" && (
-      path === "/api/sessions/bulk/delete" ||
-      /^\/api\/sessions\/[^/]+\/restore$/.test(path) ||
-      /^\/api\/sessions\/[^/]+\/reset-to-photos\/?$/i.test(path)
-    ))
-  ) capability = "session_delete";
-  else if (path.includes("/export")) capability = "exports";
-  else if (path === "/api/stats") capability = "statistics";
-  else if (
-    path === "/api/settings" ||
-    path.startsWith("/api/settings/")
-  ) capability = "account_settings";
-  else if (path.includes("analyze-labels")) capability = "ai_scanning";
-  else if (
-    path === "/api/uploads/direct" ||
-    path.includes("/photos") ||
-    path.includes("/pins") ||
-    path.includes("/dismissed-duplicates")
-  ) {
-    if (req.method !== "GET" && req.method !== "HEAD") capability = "photo_management";
-  } else if (
-    path.includes("/collaborators") ||
-    path.includes("/invite-links") ||
-    path === "/api/invite-links" ||
-    path.endsWith("/transfer-ownership")
-  ) {
-    capability = "collaborator_management";
-  } else if (path.includes("/scan")) {
-    capability = "ai_scanning";
-  }
-  if (!capability) return next();
-  if (await requireCapability(req, res, capability)) return next();
-};
-function getTesterOwner(_req: AuthenticatedRequest | any): undefined {
-  return undefined;
-}
-
 function correctEntryFootage(entries: any[]): any[] {
   return entries;
 }
 
-
-async function getEncryptionKey(userId: string): Promise<Buffer | null> {
-  const settings = await storage.getUserSettings(userId);
-  if (!settings?.encodingEnabled || !settings.encryptionKey || !settings.encryptionSalt) return null;
-  const kek = deriveKEK(settings.encryptionSalt);
-  return unwrapKey(settings.encryptionKey, kek);
-}
-
-// Per-IP limit for expensive PDF export work. Direct photo uploads are
-// intentionally not limited here: their memory is bounded by the one-at-a-time
-// image admission slot, and Mobile Flow waits out its busy (503) replies.
-const resourceRateLimiter = rateLimit({
-  windowMs: 15 * 60 * 1000,
-  max: 30,
-  standardHeaders: true,
-  legacyHeaders: false,
-  message: { message: "Too many requests, please try again later." },
-  skip: (req) =>
-    process.env.NODE_ENV !== "production"
-    && req.get("x-replit-e2e") === "1",
-});
-
-const excelProtection = createResourceProtection(resolveUserId, 5, 2);
-const backfillProtection = createResourceProtection(resolveUserId, 2, 2);
-const samplePixelProtection = createResourceProtection(resolveUserId, 10, 2);
-const detectReceivedProtection = createResourceProtection(resolveUserId, 5, 1);
-
-const MAX_PINS_PER_CROP_REQUEST = 50;
-class StaleStickerGeometryError extends Error {}
-class StickerNeedsCorrectionError extends Error {}
-
-async function resolveStickerScanPins(
-  pinData: any[],
-  forcedPhotoId?: number,
-  expectedSessionId?: number,
-) {
-  const resolved = [];
-  for (const pin of pinData) {
-    const pinId = Number(pin?.pinId);
-    const stored = Number.isInteger(pinId) ? await storage.getPin(pinId) : undefined;
-    const photoId = forcedPhotoId ?? Number(pin?.photoId);
-    const storedPhoto = stored ? await storage.getPhoto(stored.photoId) : undefined;
-    const inScope = !!stored && stored.photoId === photoId &&
-      (!expectedSessionId || storedPhoto?.sessionId === expectedSessionId);
-    let geometry: GreenStickerGeometry | null = null;
-    if (inScope && stored?.stickerGeometry) {
-      geometry = validateGreenStickerGeometry(stored.stickerGeometry);
-      if (pin.geometryRevision !== undefined && pin.geometryRevision !== geometry.revision) {
-        throw new StaleStickerGeometryError("Sticker region changed. Refresh it before scanning.");
-      }
-      if (geometry.needsCorrection) {
-        throw new StickerNeedsCorrectionError("Sticker calibration is uncertain. Correct its box before scanning.");
-      }
-    } else if (inScope && pin.geometryRevision !== undefined && pin.geometryRevision !== null) {
-      throw new StaleStickerGeometryError("Sticker region was removed. Refresh it before scanning.");
-    }
-    resolved.push({
-      ...pin,
-      photoId,
-      sourceRect: geometry?.reading,
-      sourceWidth: geometry?.sourceWidth,
-      sourceHeight: geometry?.sourceHeight,
-      geometryRevision: geometry?.revision ?? null,
-    });
-  }
-  return resolved;
-}
-
-const cropAiRateLimiter = rateLimit({
-  windowMs: 60 * 1000,
-  max: 10,
-  standardHeaders: true,
-  legacyHeaders: false,
-  keyGenerator: (req: any) => (req as AuthenticatedRequest).user?.claims?.sub ?? ipKeyGenerator(req),
-  message: { message: "Too many scan requests. Please wait a moment before trying again." },
-});
-
-export const helpChatRateLimiter = rateLimit({
-  windowMs: 15 * 60 * 1000,
-  max: 20,
-  standardHeaders: true,
-  legacyHeaders: false,
-  keyGenerator: (req: any) => (req as AuthenticatedRequest).user?.claims?.sub ?? ipKeyGenerator(req),
-  message: { message: "Too many chat requests. Please wait a few minutes before sending more messages." },
-});
-
-// Public endpoint rate limiter: prevents DB flooding on unauthenticated routes.
-// Uses ipKeyGenerator (proxy-aware, IPv6-safe) from express-rate-limit so it
-// behaves correctly behind Replit's reverse proxy without IPv6 validation errors.
-const pageviewRateLimiter = rateLimit({
-  windowMs: 60 * 1000,
-  max: 60,
-  standardHeaders: true,
-  legacyHeaders: false,
-  keyGenerator: (req) => ipKeyGenerator(req.ip ?? ""),
-  message: { ok: false, message: "Too many pageview requests, please try again later." },
-});
-
-/**
- * Typed wrapper for Express requests that have been authenticated.
- * Replaces `req: any` on high-risk route handlers so TypeScript can catch
- * missing-field bugs at compile time. Apply incrementally — handlers still
- * using `req: any` are marked with // TODO(req-typing).
- */
-interface AuthenticatedUser {
-  claims: {
-    sub: string;
-    email?: string;
-    first_name?: string;
-    last_name?: string;
-    username?: string;
-  };
-}
-
-/** Generic authenticated request — TBody types req.body for compile-time safety.
- *  Params defaults to Record<string,string> so req.params.id is always string. */
-interface AuthenticatedRequest<TBody = Record<string, unknown>> extends Request<Record<string, string>> {
-  user: AuthenticatedUser;
-  body: TBody;
-}
-
-/** Body shape for POST /api/uploads/direct (multipart; body fields are minimal). */
-interface UploadBody {
-  sessionId?: string;
-}
-
-/** Body shape for POST /api/sessions/:sessionId/photos */
-interface PhotoCreateBody {
-  registrationKey?: string;
-  objectStorageKey?: string;
-  originalFilename?: string;
-  objectPath?: string;
-  mimeType?: string;
-  aisle?: string;
-  section?: string;
-  notes?: string;
-  isReceiving?: boolean | string;
-  isOnFloor?: boolean | string;
-  fileSize?: number;
-  rotation?: number;
-  capturedAt?: string;
-  width?: number;
-  height?: number;
-}
-
-/** Body shape for POST /api/sessions/:sessionId/entries */
-interface EntryCreateBody {
-  aisle?: string;
-  section?: string;
-  category?: string;
-  footage?: number;
-  manufacturer?: string;
-  reelCount?: number;
-  notes?: string;
-  reelTag?: string;
-  photoId?: number;
-  position?: string;
-  unitType?: string;
-  pinCommit?: EntryPinCommit;
-}
-
-interface EntryPinCommit {
-  photoId: number;
-  draftClientId: string;
-  xPercent: number;
-  yPercent: number;
-  label?: string | null;
-  reelCount?: number;
-  wireDetails?: string | null;
-  vendorCode?: string | null;
-  footage?: number | null;
-  flagged?: boolean;
-  flagReason?: string | null;
-}
-/** Body shape for POST /api/photos/:photoId/pins */
-interface PinCreateBody {
-  x?: number;
-  y?: number;
-  label?: string;
-  notes?: string;
-  photoUrl?: string;
-  isDraft?: boolean;
-  scale?: number;
-}
-
-const patchSessionSchema = z.object({
-  name: z.string().min(1).max(500).optional(),
-  description: z.string().max(5000).nullable().optional(),
-  location: z.string().max(500).nullable().optional(),
-  status: z.enum(["active", "completed"]).optional(),
-  isLocked: z.boolean().optional(),
-  completedAt: z.union([z.string().datetime(), z.null()]).optional(),
-  lastPhotoIndex: z.number().int().min(0).optional(),
-  folderId: z.number().int().nullable().optional(),
-  expectedLastUpdatedAt: z.union([z.string().datetime(), z.number()]).optional(),
-}).strict();
-
-export const patchPhotoSchema = z.object({
-  aisle: z.string().optional(),
-  section: z.string().optional(),
-  rotation: z.number().optional(),
-  notes: z.string().nullable().optional(),
-  isDetailShot: z.boolean().optional(),
-  parentPhotoId: z.number().int().positive().nullable().optional(),
-  pinScale: z.number().optional(),
-  linkReason: z.string().nullable().optional(),
-  linkedPinLabel: z.string().nullable().optional(),
-  intentionalUnassigned: z.boolean().optional(),
-});
-
-export const patchPinSchema = z.object({
-  xPercent: z.number().optional(),
-  yPercent: z.number().optional(),
-  label: z.string().optional(),
-  reelCount: z.number().nullable().optional(),
-  wireDetails: z.string().nullable().optional(),
-  vendorCode: z.string().nullable().optional(),
-  footage: z.number().nullable().optional(),
-  entryId: z.number().nullable().optional(),
-  flagged: z.boolean().optional(),
-  serverUpdatedAt: z.union([z.string(), z.number()]).optional(),
-});
-
-export const patchPinFlagSchema = z.object({
-  flagged: z.boolean().optional(),
-  flagReason: z.string().nullable().optional(),
-  serverUpdatedAt: z.union([z.string(), z.number()]).optional(),
-});
-
-export const patchEntrySchema = z.object({
-  aisle: z.string().optional(),
-  section: z.string().optional(),
-  position: z.string().nullable().optional(),
-  palletId: z.string().nullable().optional(),
-  reelTag: z.string().nullable().optional(),
-  wireType: z.string().nullable().optional(),
-  gauge: z.string().nullable().optional(),
-  footage: z.number().nullable().optional(),
-  reelCount: z.number().nullable().optional(),
-  color: z.string().nullable().optional(),
-  manufacturer: z.string().nullable().optional(),
-  notes: z.string().nullable().optional(),
-  conductors: z.string().nullable().optional(),
-  photoId: z.number().nullable().optional(),
-  serverUpdatedAt: z.union([z.string(), z.number()]).optional(),
-});
-
-/** Typed-request wrapper: allows `req` to be declared as AuthenticatedRequest in
- *  handler bodies without hitting Express's TS2769 contravariance error at the
- *  call-site where RequestHandler is expected.
- */
-function typed<TBody = Record<string, unknown>>(
-  handler: (req: AuthenticatedRequest<TBody>, res: ExpressResponse) => Promise<any>
-): RequestHandler {
-  return handler as unknown as RequestHandler;
-}
-
-/**
- * Injectable dependencies for executePhotoDeletion.
- * Separating these enables unit tests to mock the DB and storage layers
- * independently, exercising the two-step sequencing without real infrastructure.
- */
-export interface PhotoDeletionDeps {
-  /** Step 1 — DB cascade. Throwing here aborts deletion; storage is NOT touched. */
-  deletePhotoFromDb: (photoId: number) => Promise<void>;
-  /** Returns true if any retained database reference reuses the same storage key. */
-  isObjectKeyShared: (key: string, excludePhotoId: number) => Promise<boolean>;
-  /**
-   * Step 2 — file removal (cloud + local). Throwing here is swallowed so the
-   * caller still returns success — the DB row is gone so the UI has no broken
-   * reference. Failures are persisted for the scheduled cleanup retry.
-   */
-  deleteStorageFile: (key: string) => Promise<void>;
-  /** Persist retry work if reference checking or storage deletion fails. */
-  recordStorageCleanupRetry: (key: string) => Promise<void>;
-}
-
-/**
- * Core photo deletion logic — DB cascade first, then storage file removal.
- * Exported so tests can inject mocks at both boundaries without re-implementing
- * the sequencing logic.
- *
- * Throws if Step 1 (DB) fails; callers should return HTTP 500.
- * Swallows failures from Step 2 (storage); callers should return HTTP 200.
- */
-export async function executePhotoDeletion(
-  photo: { id: number; objectStorageKey: string },
-  deps: PhotoDeletionDeps,
-  keepFile: boolean = false
-): Promise<void> {
-  // Step 1: DB cascade first — if this throws, no file is removed.
-  await deps.deletePhotoFromDb(photo.id);
-
-  // Step 2: Remove the file from storage only after the DB delete succeeds.
-  // A failure here leaves an orphaned blob but the DB record is already gone,
-  // so the UI has no broken references. Log and continue rather than re-throw.
-  if (!keepFile) {
-    try {
-      const key = photo.objectStorageKey;
-      const shared = await deps.isObjectKeyShared(key, photo.id);
-      if (!shared) {
-        await deps.deleteStorageFile(key);
-      }
-    } catch (err) {
-      console.warn("Orphaned storage blob after DB delete (photo %d, key %s):", photo.id, photo.objectStorageKey, err);
-      try {
-        await deps.recordStorageCleanupRetry(canonicalPhysicalObjectKey(photo.objectStorageKey));
-      } catch (queueError) {
-        console.error("Could not record photo storage cleanup retry (photo %d, key %s):", photo.id, photo.objectStorageKey, queueError);
-      }
-    }
-  }
-}
-
-export interface SessionPhotoFileCleanupDeps {
-  isObjectKeyShared: (key: string, excludePhotoIds: number[]) => Promise<boolean>;
-  deleteStorageFile: (key: string) => Promise<void>;
-  recordStorageCleanupRetry: (key: string) => Promise<void>;
-}
-
-export async function executeSessionPhotoFileCleanup(
-  sessionPhotos: Array<{ id: number; objectStorageKey: string }>,
-  deps: SessionPhotoFileCleanupDeps,
-): Promise<void> {
-  const excludedPhotoIds = sessionPhotos.map((photo) => photo.id);
-  const uniquePhysicalKeys = new Set(
-    sessionPhotos.map((photo) => canonicalPhysicalObjectKey(photo.objectStorageKey)),
-  );
-
-  for (const key of uniquePhysicalKeys) {
-    try {
-      const shared = await deps.isObjectKeyShared(key, excludedPhotoIds);
-      if (!shared) await deps.deleteStorageFile(key);
-    } catch (err) {
-      console.warn("Could not delete session photo file:", err);
-      try {
-        await deps.recordStorageCleanupRetry(key);
-      } catch (queueError) {
-        console.error("Could not record session photo storage cleanup retry:", queueError);
-      }
-    }
-  }
-}
-
-export interface StorageCleanupRetryDeps {
-  isObjectKeyReferenced: (key: string) => Promise<boolean>;
-  deleteStorageFile: (key: string) => Promise<void>;
-  deferRetry: (key: string) => Promise<void>;
-  completeRetry: (key: string) => Promise<void>;
-}
-
-export async function executeStorageCleanupRetries(
-  retries: Array<{ objectPath: string }>,
-  deps: StorageCleanupRetryDeps,
-): Promise<{ removed: number; deferred: number }> {
-  let removed = 0;
-  let deferred = 0;
-  for (const retry of retries) {
-    const key = canonicalPhysicalObjectKey(retry.objectPath);
-    try {
-      if (await deps.isObjectKeyReferenced(key)) {
-        await deps.deferRetry(key);
-        deferred += 1;
-        continue;
-      }
-      await deps.deleteStorageFile(key);
-      await deps.completeRetry(key);
-      removed += 1;
-    } catch (error) {
-      console.warn("Photo storage cleanup retry failed for %s:", key, error);
-      try {
-        await deps.deferRetry(key);
-      } catch (queueError) {
-        console.error("Could not defer photo storage cleanup retry for %s:", key, queueError);
-      }
-      deferred += 1;
-    }
-  }
-  return { removed, deferred };
-}
 
 export interface SessionCreationDeps {
   getFolder: (folderId: number) => Promise<{ userId: string } | undefined>;
@@ -1450,43 +894,12 @@ export async function registerRoutes(
   app: Express,
   liveConnections = new LiveConnectionTracker(),
 ): Promise<Server> {
-  app.use("/api", (_req, res, next) => {
-    res.set("Cache-Control", "no-store, no-cache, must-revalidate, proxy-revalidate");
-    res.set("Pragma", "no-cache");
-    res.set("Expires", "0");
-    next();
-  });
-
-  registerAuthorizationChangeHandler((userId, outcome) => {
-    invalidatePdfJobsForUser(pdfJobs, userId);
-    evictUserSockets(userId, outcome);
-  });
-
-  registerGuestRoutes(app);
-  app.use(["/api", "/uploads", "/objects"], guestBoundary);
-
-  app.use("/api", (req, res, next) => {
-    const skipPaths = [
-      "/api/auth/user",
-      "/api/track/pageview",
-      "/api/healthz",
-    ];
-    const matchesSkip = skipPaths.some(p => req.originalUrl === p || req.originalUrl.startsWith(p + "/") || req.originalUrl.startsWith(p + "?"));
-    if (matchesSkip) return next();
-    isAuthenticated(req, res, (authError?: unknown) => {
-      if (authError) return next(authError);
-      isApproved(req, res, next);
+  registerGlobalApiMiddleware(app, () => {
+    registerAuthorizationChangeHandler((userId, outcome) => {
+      invalidatePdfJobsForUser(pdfJobs, userId);
+      evictUserSockets(userId, outcome);
     });
   });
-
-  // Account capabilities are a second, server-authoritative boundary after
-  // authentication and approval. The client may hide controls, but it cannot
-  // grant access by replaying a request with a hidden feature enabled.
-  app.use("/api", accountCapabilityMiddleware);
-
-  // All admin operations share one deny-by-default owner boundary. Individual
-  // handlers still validate their own inputs and resource scope.
-  app.use("/api/admin", ownerOnly);
   app.get("/api/admin/ai-health", isAuthenticated, adminOnly, createAdminAiHealthHandler());
   app.get("/api/admin/ai-models", isAuthenticated, adminOnly, createAdminAiModelsGetHandler());
   app.patch("/api/admin/ai-models", isAuthenticated, adminOnly, createAdminAiModelsPatchHandler());
@@ -9498,20 +8911,6 @@ export function respondWithScanResultsPersistenceFailure(
 ): ReturnType<ExpressResponse["status"]> {
   return res.status(503).json(SCAN_RESULTS_PERSISTENCE_ERROR);
 }
-
-const entryPinCommitSchema = z.object({
-  photoId: z.number().int().positive(),
-  draftClientId: z.string().min(1).max(128),
-  xPercent: z.number().min(0).max(100),
-  yPercent: z.number().min(0).max(100),
-  label: z.string().max(128).nullable().optional(),
-  reelCount: z.number().int().positive().optional(),
-  wireDetails: z.string().nullable().optional(),
-  vendorCode: z.string().nullable().optional(),
-  footage: z.number().int().nullable().optional(),
-  flagged: z.boolean().optional(),
-  flagReason: z.string().nullable().optional(),
-}).strict();
 
 function boundHelpChatHistory(messages: PoeTextMessage[]): PoeTextMessage[] {
   const currentQuestion = messages[messages.length - 1];

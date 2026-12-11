@@ -162,9 +162,9 @@ test("photo storage timeout diagnosis with isolated route and internal reads", {
   diagnosePhotoStorageTimeouts);
 
 test("upload limiter investigation records shared IP budget and retry headers", async (t) => {
-  // Evaluate only the unchanged limiter declaration, not the application or DB.
+  // Evaluate the actual shared limiter declaration, not a duplicate policy.
   const { rateLimit } = await import("express-rate-limit");
-  const source = readFileSync("server/routes.ts", "utf8");
+  const source = readFileSync("server/routes/rate-limiters.ts", "utf8");
   const declaration = source.match(/const resourceRateLimiter = (rateLimit\(\{[\s\S]*?\n\}\));/);
   assert.ok(declaration, "locate the actual source policy rather than duplicate it");
   const limiter = new Function("rateLimit", "process", `return ${declaration[1]}`)(
