@@ -705,7 +705,7 @@ describe("label scan resource boundaries", () => {
   });
 
   test("both production scan routes acquire before preparation, reject resource failures, and always release", () => {
-    const source = readFileSync("server/routes.ts", "utf8");
+    const source = readFileSync("server/routes/scanner.ts", "utf8");
     for (const route of ["/api/photos/:photoId/analyze-labels", "/api/sessions/:sessionId/analyze-labels"]) {
       const start = source.indexOf(`app.post("${route}"`);
       assert.ok(start > 0);
@@ -6716,7 +6716,7 @@ describe("Admin AI model selection authorization, persistence, and dispatch", ()
   });
 
   test("R1 & R3 both Scan routes and Help Chat dispatch persisted admin models and ignore client overrides", async () => {
-    const source = readFileSync("server/routes.ts", "utf8");
+    const source = readFileSync("server/routes/scanner.ts", "utf8");
     const photoScanStart = source.indexOf('app.post("/api/photos/:photoId/analyze-labels"');
     const sessionScanStart = source.indexOf('app.post("/api/sessions/:sessionId/analyze-labels"');
     assert.ok(photoScanStart > 0 && sessionScanStart > photoScanStart);

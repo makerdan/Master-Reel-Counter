@@ -19,7 +19,7 @@ import { LabelScanResourceError, readBoundedScanImage } from "../lib/labelScanRe
 export async function diagnosePhotoStorageTimeouts(t: TestContext) {
   const photoRoutesSource = readFileSync("server/routes/photos.ts", "utf8");
   const photoRoutesAst = ts.createSourceFile("photos.ts", photoRoutesSource, ts.ScriptTarget.Latest, true);
-  const routesSource = readFileSync("server/routes.ts", "utf8");
+  const routesSource = readFileSync("server/routes/scanner.ts", "utf8");
   const routesAst = ts.createSourceFile("routes.ts", routesSource, ts.ScriptTarget.Latest, true);
   let route: ts.Node | undefined;
   let loader: ts.Node | undefined;
@@ -180,5 +180,5 @@ export async function diagnosePhotoStorageTimeouts(t: TestContext) {
       }
     }
   }
-  t.diagnostic(JSON.stringify({ source: "server/routes/photos.ts and server/routes.ts AST bodies", outcomes }));
+  t.diagnostic(JSON.stringify({ source: "server/routes/photos.ts and server/routes/scanner.ts AST bodies", outcomes }));
 }
