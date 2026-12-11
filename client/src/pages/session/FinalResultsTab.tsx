@@ -18,6 +18,7 @@ import {
   compareInventoryRows,
   getInventoryVarianceDirection,
   parseInventoryFile,
+  summarizeInventoryVariances,
   type ComparedRow as BaseComparedRow,
   type MatchStatus,
   type ParsedInventorySheet,
@@ -497,6 +498,11 @@ export default function FinalResultsTab({
     return { matched, discrepancy, unmatched };
   }, [inventory, visibleComparedRows]);
 
+  const varianceStats = useMemo(() => {
+    if (!inventory) return null;
+    return summarizeInventoryVariances(visibleComparedRows);
+  }, [inventory, visibleComparedRows]);
+
   const rowBg = (direction: VarianceDirection) => {
     if (!inventory) return "";
     if (direction === "neutral") return "bg-muted/30 dark:bg-muted/20";
@@ -675,6 +681,32 @@ export default function FinalResultsTab({
             </h2>
             <Badge variant="outline" className="text-xs">{tallyRows.length} catalog/vendor rows</Badge>
           </div>
+
+          {varianceStats && (
+            <div className="flex flex-wrap items-center gap-2" data-testid="tally-variance-stats">
+              <div
+                className="flex items-center gap-1.5 text-xs bg-green-600/20 text-green-700 dark:text-green-400 border border-green-600/30 rounded px-2 py-1"
+                data-testid="stat-positive-variances"
+              >
+                <span>Positive Variances:</span>{" "}
+                <span className="font-semibold tabular-nums">{varianceStats.positiveVariances.toLocaleString()}</span>
+              </div>
+              <div
+                className="flex items-center gap-1.5 text-xs bg-red-500/20 text-red-700 dark:text-red-400 border border-red-500/30 rounded px-2 py-1"
+                data-testid="stat-negative-variances"
+              >
+                <span>Negative Variances:</span>{" "}
+                <span className="font-semibold tabular-nums">{varianceStats.negativeVariances.toLocaleString()}</span>
+              </div>
+              <div
+                className="flex items-center gap-1.5 text-xs bg-muted text-muted-foreground border border-border rounded px-2 py-1"
+                data-testid="stat-matched-variances"
+              >
+                <span>Matched:</span>{" "}
+                <span className="font-semibold tabular-nums">{varianceStats.matched.toLocaleString()}</span>
+              </div>
+            </div>
+          )}
 
           {tallyExpanded && (
           <div id="session-count-tally-content">

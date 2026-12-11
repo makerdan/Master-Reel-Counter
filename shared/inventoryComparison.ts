@@ -52,6 +52,12 @@ export interface InventoryComparisonSummary {
   unmatched: number;
 }
 
+export interface InventoryVarianceSummary {
+  positiveVariances: number;
+  negativeVariances: number;
+  matched: number;
+}
+
 export function getInventoryVarianceDirection(
   row: Pick<ComparedRow, "status" | "totalFootage" | "totalReels" | "invFootage" | "invReelCount">,
 ): VarianceDirection {
@@ -89,6 +95,24 @@ export function summarizeInventoryComparison(
     else unmatched++;
   }
   return { matched, discrepancies, unmatched };
+}
+
+export function summarizeInventoryVariances(
+  rows: readonly Pick<ComparedRow, "status" | "totalFootage" | "totalReels" | "invFootage" | "invReelCount">[],
+): InventoryVarianceSummary {
+  let positiveVariances = 0;
+  let negativeVariances = 0;
+  let matched = 0;
+  for (const row of rows) {
+    if (row.status === "match") {
+      matched++;
+    } else if (row.status === "discrepancy") {
+      const direction = getInventoryVarianceDirection(row);
+      if (direction === "over") positiveVariances++;
+      else if (direction === "under") negativeVariances++;
+    }
+  }
+  return { positiveVariances, negativeVariances, matched };
 }
 
 // ─── Column detection & numeric parsing ──────────────────────────────────────

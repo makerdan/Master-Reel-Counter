@@ -14,6 +14,7 @@ import {
   parseOdsBytes,
   parseXlsxBytes,
   summarizeInventoryComparison,
+  summarizeInventoryVariances,
   type TallyRowLike,
 } from "../inventoryComparison";
 import { FEET_PER_METER } from "../../../../shared/unit-conversion";
@@ -854,5 +855,36 @@ describe("inventoryComparison variance direction", () => {
       }),
       "over",
     );
+  });
+
+  it("summarizes positive variances, negative variances, and matched rows while excluding unmatched rows", () => {
+    assert.deepEqual(summarizeInventoryVariances([]), {
+      positiveVariances: 0,
+      negativeVariances: 0,
+      matched: 0,
+    });
+
+    const summary = summarizeInventoryVariances([
+      // Positive variance by footage
+      { status: "discrepancy", totalReels: 2, totalFootage: 600, invReelCount: 2, invFootage: 500 },
+      // Positive variance by reel count when footage matches
+      { status: "discrepancy", totalReels: 4, totalFootage: 500, invReelCount: 2, invFootage: 500 },
+      // Negative variance by footage
+      { status: "discrepancy", totalReels: 3, totalFootage: 400, invReelCount: 2, invFootage: 500 },
+      // Negative variance by reel count when footage is absent
+      { status: "discrepancy", totalReels: 1, totalFootage: 1000, invReelCount: 3, invFootage: null },
+      // Matched rows
+      { status: "match", totalReels: 2, totalFootage: 500, invReelCount: 2, invFootage: 500 },
+      { status: "match", totalReels: 1, totalFootage: 250, invReelCount: undefined, invFootage: 250 },
+      // Unmatched rows (session-only and inventory-only) must not be counted
+      { status: "unmatched", totalReels: 1, totalFootage: 250, invReelCount: undefined, invFootage: undefined },
+      { status: "unmatched", totalReels: 0, totalFootage: 0, invReelCount: 2, invFootage: 300 },
+    ]);
+
+    assert.deepEqual(summary, {
+      positiveVariances: 2,
+      negativeVariances: 2,
+      matched: 2,
+    });
   });
 });

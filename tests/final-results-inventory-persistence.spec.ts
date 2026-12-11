@@ -31,6 +31,7 @@ test("Final Results summarizes the tally, previews locations, and restores a pri
 
   const tallyToggle = page.getByTestId("button-toggle-session-tally");
   await expect(tallyToggle).toHaveAttribute("aria-expanded", "true");
+  await expect(page.getByTestId("tally-variance-stats")).toHaveCount(0);
   const tally = page.getByTestId("table-tally");
   await expect(tally.getByRole("columnheader", { name: "Catalog:" })).toBeVisible();
   await expect(tally.getByRole("columnheader", { name: "Vendor:" })).toBeVisible();
@@ -63,6 +64,19 @@ test("Final Results summarizes the tally, previews locations, and restores a pri
     buffer: Buffer.from("Catalog,Vendor,Reel Count,Footage\nWIRE-12,VEND,2,500\n"),
   });
   await expect(page.getByTestId("text-inventory-filename")).toHaveText("session-stock.csv");
+  const varianceStats = page.getByTestId("tally-variance-stats");
+  await expect(varianceStats).toBeVisible();
+  await expect(page.getByTestId("stat-positive-variances")).toHaveText("Positive Variances: 0");
+  await expect(page.getByTestId("stat-negative-variances")).toHaveText("Negative Variances: 0");
+  await expect(page.getByTestId("stat-matched-variances")).toHaveText("Matched: 1");
+  const isDirectlyBelowHeader = await page.evaluate(() => {
+    const header = document.getElementById("heading-session-tally")?.getBoundingClientRect();
+    const stats = document.querySelector('[data-testid="tally-variance-stats"]')?.getBoundingClientRect();
+    const table = document.querySelector('[data-testid="table-tally"]')?.getBoundingClientRect();
+    if (!header || !stats || !table) return false;
+    return stats.top >= header.bottom - 1 && stats.bottom <= table.top + 1;
+  });
+  expect(isDirectlyBelowHeader).toBe(true);
   const ownerDownloadPromise = page.waitForEvent("download");
   await page.getByTestId("button-download-inventory").click();
   const ownerDownload = await ownerDownloadPromise;
@@ -147,6 +161,9 @@ test("Final Results summarizes the tally, previews locations, and restores a pri
   await expect(overBadge).toHaveAttribute("data-variance", "over");
   await expect(overBadge).toHaveClass(/bg-green-600/);
   await expect(page.getByTestId("row-tally-0")).toHaveClass(/bg-green-500/);
+  await expect(page.getByTestId("stat-positive-variances")).toHaveText("Positive Variances: 1");
+  await expect(page.getByTestId("stat-negative-variances")).toHaveText("Negative Variances: 0");
+  await expect(page.getByTestId("stat-matched-variances")).toHaveText("Matched: 0");
 
   await page.getByTestId("input-inventory-file").setInputFiles({
     name: "replacement.csv",
@@ -159,6 +176,9 @@ test("Final Results summarizes the tally, previews locations, and restores a pri
   await expect(underBadge).toHaveAttribute("data-variance", "under");
   await expect(underBadge).toHaveClass(/bg-red-500/);
   await expect(page.getByTestId("row-tally-0")).toHaveClass(/bg-red-500/);
+  await expect(page.getByTestId("stat-positive-variances")).toHaveText("Positive Variances: 0");
+  await expect(page.getByTestId("stat-negative-variances")).toHaveText("Negative Variances: 1");
+  await expect(page.getByTestId("stat-matched-variances")).toHaveText("Matched: 0");
 
   const trashed = await request.delete(`/api/sessions/${session.id}`);
   expect(trashed.ok(), await trashed.text()).toBe(true);
@@ -174,6 +194,7 @@ test("Final Results summarizes the tally, previews locations, and restores a pri
   await expect(page.getByTestId("text-inventory-filename")).toHaveText("replacement.csv");
   await page.getByTestId("button-clear-inventory").click();
   await expect(page.getByTestId("text-inventory-filename")).toHaveCount(0);
+  await expect(page.getByTestId("tally-variance-stats")).toHaveCount(0);
   const missing = await request.get(`/api/sessions/${session.id}/inventory-file`);
   expect(missing.status()).toBe(404);
   await page.reload();
@@ -320,6 +341,9 @@ test("Final Results hides empty comparison rows without changing session totals 
   await expect(page.getByTestId("summary-matched")).toHaveText("1 matched");
   await expect(page.getByTestId("summary-discrepancies")).toHaveText("1 discrepancies");
   await expect(page.getByTestId("summary-unmatched")).toHaveText("2 unmatched");
+  await expect(page.getByTestId("stat-positive-variances")).toHaveText("Positive Variances: 0");
+  await expect(page.getByTestId("stat-negative-variances")).toHaveText("Negative Variances: 1");
+  await expect(page.getByTestId("stat-matched-variances")).toHaveText("Matched: 1");
 });
 
 test("viewers can download the saved workbook but cannot change it or read another session's file", async ({
