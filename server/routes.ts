@@ -71,12 +71,11 @@ import { pdfJobRepository, PDF_GENERATION_MS } from "./lib/pdfJobRepository";
 import {
   scannerApplyJobRepository,
 } from "./lib/scannerApplyJobRepository";
-import { pdfOutputStorage, PdfOutputError } from "./lib/pdfOutput";
-import { loadPdfPhoto, PdfPhotoError, readPdfPhoto } from "./lib/pdfPhoto";
+import { pdfOutputStorage } from "./lib/pdfOutput";
+import { loadPdfPhoto, readPdfPhoto } from "./lib/pdfPhoto";
 import {
   getPdfExportFailure,
   PDF_EXPORT_FAILURE_CODES,
-  type PdfExportFailure,
 } from "@shared/pdf-export-errors";
 import { pdfCloudPhotos } from "./lib/pdfCloudPhoto";
 import { toDisplayUnit, unitLabel, type UnitType } from "./unit-conversion";
@@ -143,7 +142,6 @@ import {
   excelProtection,
   helpChatRateLimiter,
   pageviewRateLimiter,
-  resourceRateLimiter,
 } from "./routes/rate-limiters";
 import {
   entryPinCommitSchema,
@@ -177,6 +175,7 @@ import {
   registerReviewRoutes,
 } from "./routes/entries-pins";
 import { registerScannerRoutes } from "./routes/scanner";
+import { registerPdfExportRoutes } from "./routes/pdf-exports";
 export {
   buildScanResultsForPins,
   SCAN_RESULTS_PERSISTENCE_ERROR,
@@ -240,177 +239,26 @@ import {
 } from "./providers/approved-models";
 import { streamHelpChat } from "./providers/help-chat";
 import { replitTextProvider, type ReplitTextProvider } from "./providers/replit-text";
-import { PdfExportJobStore, PdfExportBusyError } from "./lib/pdfExportCapacity";
 import {
   createInviteEmailHandler,
   inviteEmailRateLimiter,
   sendInviteEmail,
 } from "./lib/inviteEmail";
-
-export type PdfExportJob = {
-  id?: string;
-  objectPath?: string;
-  generationTimer?: NodeJS.Timeout;
-  done: number;
-  total: number;
-  complete: boolean;
-  failure?: PdfExportFailure;
-  buffer?: Buffer;
-  filename?: string;
-  quality?: "full" | "standard";
-  companyName?: string;
-  footerText?: string;
-  createdAt: number;
-  completedAt?: number;
-  userId: string;
-  sessionId: number;
-  layout?: "exploded";
-  controller?: AbortController;
-  running?: boolean;
-};
-
-const pdfJobs = new PdfExportJobStore<PdfExportJob>();
-
-export function abortPdfExportsForShutdown(): void {
-  for (const job of pdfJobs.values()) if (job.running) job.controller?.abort();
-}
-
-function pdfJobOptions(req: any) {
-  return {
-    quality: req.query.quality === "full" ? "full" : "standard",
-    companyName: typeof req.query.companyName === "string" ? req.query.companyName : undefined,
-    footerText: typeof req.query.footerText === "string" ? req.query.footerText : undefined,
-    filename: typeof req.query.filename === "string" && /^[a-zA-Z0-9 ._'()-]{1,236}\.pdf$/.test(req.query.filename)
-      ? req.query.filename : undefined,
-  };
-}
-
-async function loadPdfJob(id: string): Promise<PdfExportJob | undefined> {
-  const row = await pdfJobRepository.get(id);
-  if (!row) {
-    pdfJobs.get(id)?.controller?.abort();
-    pdfJobs.delete(id);
-    return undefined;
-  }
-  let job = pdfJobs.get(id);
-  if (job?.running && row.state === "running") return job;
-  if (!job) {
-    job = { id, userId: row.user_id, sessionId: row.session_id,
-      createdAt: row.created_at.getTime(), complete: false, done: 0, total: 0 };
-    if (!pdfJobs.restore(id, job)) throw new PdfExportBusyError();
-  }
-  // Durable state wins over metadata in any instance's cache.
-  Object.assign(job, row.payload, { id, objectPath: row.object_path ?? undefined,
-    complete: row.state === "ready" || row.state === "failed",
-    completedAt: row.completed_at?.getTime() });
-  if (job.complete && !job.running) pdfJobs.settle(job);
-  return job;
-}
-
-async function beginPdfGeneration(id: string, job: PdfExportJob): Promise<boolean> {
-  const key = pdfOutputStorage.key();
-  if (!await pdfJobRepository.begin(id, key)) return false;
-  job.id = id;
-  job.objectPath = key;
-  if (pdfJobs.begin(job)) return true;
-  await pdfJobRepository.stopped(id, getPdfExportFailure("PDF_EXPORT_INTERRUPTED"), false);
-  return false;
-}
-
-function removePdfJobs<T extends PdfExportJob>(
-  jobs: Map<string, T>,
-  shouldRemove: (job: T) => boolean,
-): number {
-  let removed = 0;
-  for (const [jobId, job] of jobs) {
-    if (shouldRemove(job)) {
-      job.controller?.abort();
-      job.buffer = undefined;
-      jobs.delete(jobId);
-      removed += 1;
-    }
-  }
-  return removed;
-}
-
-function invalidatePdfJobs(sessionId: number, userId?: string): Promise<void> {
-  const persisted = pdfJobRepository.invalidate(sessionId, userId);
-  // Keep fire-and-forget callers handled, but let deletion await the original
-  // promise so success cannot race durable capacity release or hide failure.
-  void persisted.catch(() => console.error("[pdf] Could not persist invalidation"));
-  removePdfJobs(
-    pdfJobs,
-    (job) => job.sessionId === sessionId && (!userId || job.userId === userId),
-  );
-  return persisted;
-}
-
-export function invalidatePdfJobsForUser(
-  jobs: Map<string, PdfExportJob>,
-  userId: string,
-): number {
-  if (jobs === pdfJobs) void pdfJobRepository.invalidate(undefined, userId)
-    .catch(() => console.error("[pdf] Could not persist account invalidation"));
-  return removePdfJobs(jobs, (job) => job.userId === userId);
-}
-
-export type PdfJobDownloadResult =
-  | { kind: "not_found" }
-  | { kind: "not_ready" }
-  | { kind: "failed"; failure: PdfExportFailure }
-  | { kind: "ready"; buffer?: Buffer; objectPath?: string; filename: string };
-
-function safePdfFailureForError(error: unknown): PdfExportFailure {
-  if (error instanceof PdfOutputError) return getPdfExportFailure(error.code);
-  if (error instanceof PdfExportBusyError) {
-    return getPdfExportFailure(PDF_EXPORT_FAILURE_CODES.PDF_EXPORT_BUSY);
-  }
-  if (error instanceof PdfPhotoError) {
-    return getPdfExportFailure(PDF_EXPORT_FAILURE_CODES.PHOTO_UNAVAILABLE, error.photoId);
-  }
-  return getPdfExportFailure(PDF_EXPORT_FAILURE_CODES.PDF_EXPORT_FAILED);
-}
-
-export async function resolvePdfJobDownload(
-  jobs: Map<string, PdfExportJob>,
-  jobId: string,
-  routeSessionId: number,
-  userId: string,
-  accessChecker: (sessionId: number, userId: string) => Promise<unknown | null>,
-): Promise<PdfJobDownloadResult> {
-  const job = jobs.get(jobId);
-  const access = job && await getCurrentPdfJobAccess(
-    job,
-    routeSessionId,
-    userId,
-    accessChecker,
-  );
-  if (job && jobs.get(jobId) !== job) return { kind: "not_found" };
-  if (!access) {
-    if (job?.userId === userId && job.sessionId === routeSessionId) {
-      removePdfJobs(
-        jobs,
-        (candidate) => candidate.sessionId === routeSessionId && candidate.userId === userId,
-      );
-    }
-    return { kind: "not_found" };
-  }
-  if (!job.complete) return { kind: "not_ready" };
-  if (job.failure) {
-    return { kind: "failed", failure: job.failure };
-  }
-  if (!job.buffer && !job.objectPath) {
-    return { kind: "failed", failure: getPdfExportFailure(undefined) };
-  }
-  return {
-    kind: "ready",
-    buffer: job.buffer,
-    ...(job.objectPath ? { objectPath: job.objectPath } : {}),
-    filename: job.filename || "export.pdf",
-  };
-}
-
-let pdfCleanupRunning = false;
+import {
+  beginPdfGeneration,
+  invalidatePdfJobs,
+  invalidatePdfJobsForUser,
+  pdfJobs,
+  runPdfExportCleanup,
+  safePdfFailureForError,
+  type PdfExportJob,
+} from "./routes/pdf-jobs";
+export {
+  abortPdfExportsForShutdown,
+  invalidatePdfJobsForUser,
+  resolvePdfJobDownload,
+} from "./routes/pdf-jobs";
+export type { PdfExportJob, PdfJobDownloadResult } from "./routes/pdf-jobs";
 
 function formatPinLabel(label: string): string {
   if (/^\d+$/.test(label)) {
@@ -2078,160 +1926,20 @@ export async function registerRoutes(
     }
   });
 
-  // Every instance hydrates authorization/progress from durable state.
-  app.use("/api/sessions/:id/export/pdf", async (req: any, res, next) => {
-    try {
-      const candidate = typeof req.query.jobId === "string" ? req.query.jobId
-        : /^\/(?:progress\/|download\/)?([^/]+)$/.exec(req.path)?.[1];
-      if (candidate && /^[a-f0-9-]{36}$/.test(candidate)) await loadPdfJob(candidate);
-      next();
-    } catch { res.status(503).json({ failure: getPdfExportFailure("PDF_EXPORT_STORAGE") }); }
-  });
-
-  // POST /api/sessions/:id/export/pdf/exploded/start — create a linked-photo PDF job.
-  app.post("/api/sessions/:id/export/pdf/exploded/start", isAuthenticated, resourceRateLimiter, async (req: any, res) => {
-    try {
-      const userId = resolveUserId(req as AuthenticatedRequest);
-      const sessionId = parseInt(req.params.id);
-      const access = await verifySessionAccess(sessionId, userId, getTesterOwner(req as AuthenticatedRequest));
-      if (!access) return res.status(404).json({ message: "Session not found" });
-      const jobId = randomUUID();
-      if (!await pdfJobRepository.create(jobId, userId, sessionId, {
-        ...pdfJobOptions(req), layout: "exploded",
-      })) {
-        res.setHeader("Retry-After", "5");
-        return res.status(503).json({ failure: getPdfExportFailure("PDF_EXPORT_BUSY") });
-      }
-      const admitted = pdfJobs.restore(jobId, {
-        id: jobId,
-        done: 0,
-        total: 0,
-        complete: false,
-        createdAt: Date.now(),
-        userId,
-        sessionId,
-        layout: "exploded",
-      });
-      if (!admitted) {
-        await pdfJobRepository.cancel(jobId);
-        res.setHeader("Retry-After", "5");
-        return res.status(503).json({ failure: getPdfExportFailure(PDF_EXPORT_FAILURE_CODES.PDF_EXPORT_BUSY) });
-      }
-      res.json({ jobId });
-    } catch {
-      res.status(500).json({ message: "Failed to create exploded photo PDF job" });
-    }
-  });
-
-  // POST /api/sessions/:id/export/pdf/start — create a background PDF job, returns {jobId}
-  app.post("/api/sessions/:id/export/pdf/start", isAuthenticated, resourceRateLimiter, async (req: any, res) => {
-    try {
-      const userId = resolveUserId(req as AuthenticatedRequest);
-      const access = await verifySessionAccess(parseInt(req.params.id), userId, getTesterOwner(req as AuthenticatedRequest));
-      if (!access) return res.status(404).json({ message: "Session not found" });
-      const jobId = randomUUID();
-      const sessionId = parseInt(req.params.id);
-      if (!await pdfJobRepository.create(jobId, userId, sessionId, {
-        ...pdfJobOptions(req),
-      })) {
-        res.setHeader("Retry-After", "5");
-        return res.status(503).json({ failure: getPdfExportFailure("PDF_EXPORT_BUSY") });
-      }
-      if (!pdfJobs.restore(jobId, { id: jobId, done: 0, total: 0, complete: false, createdAt: Date.now(), userId, sessionId })) {
-        await pdfJobRepository.cancel(jobId);
-        res.setHeader("Retry-After", "5");
-        return res.status(503).json({ failure: getPdfExportFailure(PDF_EXPORT_FAILURE_CODES.PDF_EXPORT_BUSY) });
-      }
-      res.json({ jobId });
-    } catch {
-      res.status(500).json({ message: "Failed to create PDF job" });
-    }
-  });
-
-  // Ownership and current session access are both required; never disclose foreign jobs.
-  app.delete("/api/sessions/:id/export/pdf/:jobId", isAuthenticated, async (req: any, res) => {
-    try {
-      const userId = resolveUserId(req as AuthenticatedRequest);
-      const sessionId = parseInt(req.params.id);
-      const job = pdfJobs.get(req.params.jobId);
-      const access = job && await getCurrentPdfJobAccess(job, sessionId, userId,
-        (id, owner) => verifySessionAccess(id, owner, getTesterOwner(req as AuthenticatedRequest)));
-      if (!access || pdfJobs.get(req.params.jobId) !== job) {
-        return res.status(404).json({ error: "Job not found" });
-      }
-      job.controller?.abort();
-      job.buffer = undefined;
-      await pdfJobRepository.cancel(req.params.jobId);
-      pdfJobs.delete(req.params.jobId);
-      res.status(204).end();
-    } catch {
-      res.status(500).json({ message: "Failed to cancel PDF export" });
-    }
-  });
-
-  // GET /api/sessions/:id/export/pdf/progress/:jobId — poll generation progress
-  app.get("/api/sessions/:id/export/pdf/progress/:jobId", isAuthenticated, async (req: any, res) => {
-    const userId = resolveUserId(req as AuthenticatedRequest);
-    const routeSessionId = parseInt(req.params.id);
-    const job = pdfJobs.get(req.params.jobId);
-    const access = job && await getCurrentPdfJobAccess(
-      job,
-      routeSessionId,
-      userId,
-      (sessionId, candidateUserId) => verifySessionAccess(sessionId, candidateUserId, getTesterOwner(req as AuthenticatedRequest)),
-    );
-    if (job && pdfJobs.get(req.params.jobId) !== job) return res.status(404).json({ error: "Job not found" });
-    if (!access) {
-      if (job?.userId === userId && job.sessionId === routeSessionId) {
-        invalidatePdfJobs(routeSessionId, userId);
-      }
-      return res.status(404).json({ error: "Job not found" });
-    }
-    res.json({
-      done: job.done,
-      total: job.total,
-      complete: job.complete,
-      failure: job.failure ?? null,
-    });
-  });
-
-  // Authenticated, renewable access; PDF bytes never pass through a browser Blob.
-  app.get("/api/sessions/:id/export/pdf/download/:jobId", isAuthenticated, async (req: any, res) => {
-    const userId = resolveUserId(req as AuthenticatedRequest);
-    const routeSessionId = parseInt(req.params.id);
-    const result = await resolvePdfJobDownload(
-      pdfJobs,
-      req.params.jobId,
-      routeSessionId,
-      userId,
-      (sessionId, candidateUserId) => verifySessionAccess(sessionId, candidateUserId, getTesterOwner(req as AuthenticatedRequest)),
-    );
-    if (result.kind === "not_found") {
-      return res.status(404).json({ error: "Job not found" });
-    }
-    if (result.kind === "not_ready") return res.status(202).json({ message: "Not ready" });
-    if (result.kind === "failed") return res.status(500).json({ failure: result.failure });
-    if (!result.objectPath) return res.status(500).json({ failure: getPdfExportFailure("PDF_EXPORT_STORAGE") });
-    let url: string;
-    try { url = await pdfOutputStorage.grant(result.objectPath); }
-    catch { return res.status(503).json({ failure: getPdfExportFailure("PDF_EXPORT_STORAGE") }); }
-    res.setHeader("Cache-Control", "private, no-store");
-    res.setHeader("Referrer-Policy", "no-referrer");
-    if (req.query.access === "1") return res.json({ url });
-    res.redirect(302, url);
-  });
-
-  app.get("/api/sessions/:id/export/pdf/exploded", isAuthenticated, resourceRateLimiter, async (req: any, res) => {
-    return generatePdfReport(req, res, "exploded");
-  });
-
-  app.get("/api/sessions/:id/export/pdf", isAuthenticated, resourceRateLimiter, async (req: any, res) => {
-    return generatePdfReport(req, res, "standard");
+  registerPdfExportRoutes(app, {
+    readPrivateInventoryFile,
+    generatePdfReport: (req, res, layout, readInventoryFile) =>
+      generatePdfReport(req, res, layout, readInventoryFile),
   });
 
   // Both layouts share one inventory preparation/rendering path, not HTTP calls
   // or separately generated PDFs. Only their photo/associated-table stage differs.
-  const generatePdfReport = async (req: any, res: ExpressResponse, layout: "standard" | "exploded") => {
+  const generatePdfReport = async (
+    req: any,
+    res: ExpressResponse,
+    layout: "standard" | "exploded",
+    readPrivateInventoryFile: (objectPath: string) => Promise<Buffer | null>,
+  ) => {
     const _sid = parseInt(req.params.id);
     taskTracker.increment();
     // Hoist jobId/job outside try so the catch block can safely mark the job failed
@@ -6953,15 +6661,7 @@ export async function registerRoutes(
   });
 
   registerRouteCleanupTimers(httpServer, {
-    runPdfCleanup: () => {
-      pdfJobs.expire();
-      if (pdfCleanupRunning) return;
-      pdfCleanupRunning = true;
-      void Promise.all([
-        pdfJobRepository.cleanup().catch(() => console.error("[pdf] Cleanup pass unavailable")),
-        scannerApplyJobRepository.pruneExpired().catch(() => console.error("[scanner-apply] Cleanup pass unavailable")),
-      ]).finally(() => { pdfCleanupRunning = false; });
-    },
+    runPdfCleanup: () => runPdfExportCleanup(() => scannerApplyJobRepository.pruneExpired()),
     runTrashCleanup: purgeExpiredTrash,
     pdfIntervalMs: 60 * 1000,
     trashIntervalMs: TRASH_PURGE_INTERVAL_MS,
