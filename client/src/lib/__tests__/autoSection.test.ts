@@ -4,6 +4,7 @@ import {
   getNextAutoSection,
   getQuickEntryDefaultSection,
   isAutoNumberedAisle,
+  reserveAutoSectionRange,
   shouldUpdateQuickEntrySection,
 } from "../autoSection";
 
@@ -105,5 +106,37 @@ describe("auto section numbering", () => {
       "001",
     );
     assert.equal(getNextAutoSection("Receiving", [{ aisle: "receiving", section: "008" }]), "009");
+  });
+
+  it("reserves disjoint ranges for overlapping transactions in Receiving and Damages", async () => {
+    for (const aisle of ["Receiving", "Damages"]) {
+      let storedNextSection: number | undefined;
+      let transactionTail = Promise.resolve();
+      const reserve = (minimumNextSection: number, count: number) => {
+        const pending = transactionTail.then(() => {
+          const range = reserveAutoSectionRange(storedNextSection, minimumNextSection, count);
+          storedNextSection = range.nextSection;
+          return range.sections;
+        });
+        transactionTail = pending.then(() => undefined);
+        return pending;
+      };
+
+      const [firstBatch, secondBatch] = await Promise.all([
+        reserve(1, 2),
+        reserve(1, 2),
+      ]);
+
+      assert.deepEqual(firstBatch, ["001", "002"], `${aisle} first overlapping batch`);
+      assert.deepEqual(secondBatch, ["003", "004"], `${aisle} second overlapping batch`);
+      assert.equal(new Set([...firstBatch, ...secondBatch]).size, 4, `${aisle} reservations are unique`);
+    }
+  });
+
+  it("starts ranges above both persisted counters and current server records", () => {
+    assert.deepEqual(reserveAutoSectionRange(8, 6, 2, 3), {
+      sections: ["008", "011"],
+      nextSection: 14,
+    });
   });
 });

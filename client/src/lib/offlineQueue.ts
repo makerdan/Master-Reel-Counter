@@ -1,8 +1,11 @@
+import { reserveAutoSectionRange } from "./autoSection";
+
 const DB_NAME = "reel-counter-offline";
-const DB_VERSION = 3;
+const DB_VERSION = 4;
 const PHOTO_STORE = "photo-queue";
 const ENTRY_STORE = "entry-queue";
 const PHOTO_COOLDOWN_STORE = "photo-upload-cooldowns";
+const AUTO_SECTION_STORE = "auto-section-counters";
 
 const QUEUE_CHANGE_EVENT = "offline-queue-change";
 
@@ -76,6 +79,8 @@ export interface QueuedPhoto {
   notes: string;
   isReceiving: boolean;
   isOnFloor: boolean;
+  autoSection?: boolean;
+  autoSectionStep?: number;
   createdAt: number;
   inFlight?: boolean;
   claimedAt?: number;
@@ -111,6 +116,11 @@ interface PhotoUploadCooldown {
   updatedAt: number;
 }
 
+interface AutoSectionCounter {
+  key: string;
+  nextSection: number;
+}
+
 export function dispatchEntrySynced(
   placeholderId: number,
   realId: number,
@@ -126,6 +136,7 @@ export function dispatchEntrySynced(
 
 function openDB(): Promise<IDBDatabase> {
   return new Promise((resolve, reject) => {
+    let settled = false;
     const req = indexedDB.open(DB_NAME, DB_VERSION);
     req.onupgradeneeded = () => {
       const db = req.result;
@@ -138,9 +149,93 @@ function openDB(): Promise<IDBDatabase> {
       if (!db.objectStoreNames.contains(PHOTO_COOLDOWN_STORE)) {
         db.createObjectStore(PHOTO_COOLDOWN_STORE, { keyPath: "ownerId" });
       }
+      if (!db.objectStoreNames.contains(AUTO_SECTION_STORE)) {
+        db.createObjectStore(AUTO_SECTION_STORE, { keyPath: "key" });
+      }
     };
-    req.onsuccess = () => resolve(req.result);
-    req.onerror = () => reject(req.error);
+    req.onblocked = () => {
+      if (settled) return;
+      settled = true;
+      reject(new Error("Offline storage upgrade is blocked by another open tab. Close other app tabs and retry."));
+    };
+    req.onsuccess = () => {
+      if (settled) {
+        req.result.close();
+        return;
+      }
+      settled = true;
+      req.result.onversionchange = () => req.result.close();
+      resolve(req.result);
+    };
+    req.onerror = () => {
+      if (settled) return;
+      settled = true;
+      reject(req.error);
+    };
+  });
+}
+
+/**
+ * Reserves a section range in a single IndexedDB read/write transaction.
+ * Read/write transactions on this store serialize across same-origin tabs.
+ */
+export async function reserveAutoSections(
+  sessionId: number,
+  userId: string,
+  aisle: string,
+  minimumNextSection: number,
+  count: number,
+  step = 1,
+): Promise<string[]> {
+  if (!userId) throw new Error("Cannot reserve photo sections without an authenticated application identity");
+  const normalizedAisle = aisle.trim().toLowerCase();
+  if (!normalizedAisle) throw new Error("Cannot reserve photo sections without an aisle");
+  const key = JSON.stringify([userId, sessionId, normalizedAisle]);
+  const db = await openDB();
+
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    let sections: string[] = [];
+    let allocationError: unknown;
+    const tx = db.transaction(AUTO_SECTION_STORE, "readwrite");
+    const store = tx.objectStore(AUTO_SECTION_STORE);
+    const request = store.get(key);
+
+    const fail = (error: unknown) => {
+      if (settled) return;
+      settled = true;
+      db.close();
+      reject(error instanceof Error ? error : new Error("Could not reserve automatic photo sections"));
+    };
+
+    request.onsuccess = () => {
+      try {
+        const counter = request.result as AutoSectionCounter | undefined;
+        const reservation = reserveAutoSectionRange(
+          counter?.nextSection,
+          minimumNextSection,
+          count,
+          step,
+        );
+        sections = reservation.sections;
+        store.put({ key, nextSection: reservation.nextSection } satisfies AutoSectionCounter);
+      } catch (error) {
+        allocationError = error;
+        tx.abort();
+      }
+    };
+    request.onerror = () => {
+      allocationError = request.error;
+      tx.abort();
+    };
+    tx.oncomplete = () => {
+      if (settled) return;
+      settled = true;
+      db.close();
+      resolve(sections);
+    };
+    tx.onerror = () => fail(allocationError ?? tx.error);
+    tx.onabort = () => fail(allocationError ?? tx.error);
   });
 }
 

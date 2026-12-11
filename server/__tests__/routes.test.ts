@@ -3797,6 +3797,114 @@ test("stale photo-registration HTTP denial contracts preserve pending uploads", 
   }
 });
 
+test("concurrent online and queued photo registrations reconcile sections per aisle", { timeout: 45000 }, async (t) => {
+  const context = await buildProductionPatchRouteContext(false, true);
+  t.after(async () => {
+    t.mock.restoreAll();
+    await context.cleanup();
+  });
+  const session = await storage.createSession({
+    userId: context.userId,
+    name: `automatic section race ${randomUUID()}`,
+  });
+  await storage.createPhoto({
+    sessionId: session.id,
+    userId: context.userId,
+    objectStorageKey: `/uploads/${randomUUID()}.jpg`,
+    aisle: "Receiving",
+    section: "004",
+  });
+  await storage.createPhoto({
+    sessionId: session.id,
+    userId: context.userId,
+    objectStorageKey: `/uploads/${randomUUID()}.jpg`,
+    aisle: "Damages",
+    section: "002",
+  });
+  await db.insert(databaseSchema.entries).values([
+    { sessionId: session.id, userId: context.userId, aisle: " receiving ", section: "006" },
+    { sessionId: session.id, userId: context.userId, aisle: "DAMAGES", section: "002" },
+  ]);
+
+  const batches = [
+    // Direct uploads carry their local reservation; queued uploads let the
+    // server reconcile the durable offline reservation against current rows.
+    { aisle: "Receiving", section: "007" },
+    { aisle: "Receiving", section: "" },
+    { aisle: "Damages", section: "003" },
+    { aisle: "Damages", section: "" },
+  ];
+  const uploads = batches.map(({ aisle, section }) => ({
+    aisle,
+    section,
+    objectStorageKey: `/uploads/${randomUUID()}.jpg`,
+    registrationKey: randomUUID(),
+  }));
+  for (const upload of uploads) await storage.createUploadIntent(upload.objectStorageKey, context.userId);
+
+  const register = storage.atomicCreatePhoto.bind(storage);
+  let arrivals = 0;
+  let release!: () => void;
+  let reached!: () => void;
+  const held = new Promise<void>(resolve => { release = resolve; });
+  const atBoundary = new Promise<void>(resolve => { reached = resolve; });
+  const registrationMock = t.mock.method(storage, "atomicCreatePhoto", async (...args: Parameters<typeof register>) => {
+    if (++arrivals === uploads.length) reached();
+    await held;
+    return register(...args);
+  });
+  const responses = uploads.map(upload => fetch(
+    `${context.baseUrl}/api/sessions/${session.id}/photos`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ ...upload, autoSection: true, autoSectionStep: 1 }),
+      signal: AbortSignal.timeout(15000),
+    },
+  ));
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    await Promise.race([atBoundary, new Promise<never>((_resolve, reject) => {
+      timer = setTimeout(() => reject(new Error("Overlapping photo requests did not reach registration")), 5000);
+    })]);
+    release();
+    const results = await Promise.all(responses.map(async responsePromise => {
+      const response = await responsePromise;
+      return { status: response.status, photo: await response.json() };
+    }));
+    assert.equal(arrivals, uploads.length);
+    for (const result of results) assert.equal(result.status, 200);
+
+    for (const [aisle, expected] of [["Receiving", ["007", "008"]], ["Damages", ["003", "004"]]] as const) {
+      const actual = results
+        .filter(result => result.photo.aisle === aisle)
+        .map(result => result.photo.section)
+        .sort();
+      assert.deepEqual(actual, [...expected].sort(), `${aisle} uses the entry/photo maximum and avoids duplicate sections`);
+    }
+
+    const manualKey = `/uploads/${randomUUID()}.jpg`;
+    await storage.createUploadIntent(manualKey, context.userId);
+    const manualResponse = await fetch(`${context.baseUrl}/api/sessions/${session.id}/photos`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        objectStorageKey: manualKey,
+        registrationKey: randomUUID(),
+        aisle: "Receiving",
+        section: "001",
+      }),
+      signal: AbortSignal.timeout(15000),
+    });
+    assert.equal(manualResponse.status, 200);
+    assert.equal((await manualResponse.json()).section, "001", "manual section values are not reconciled");
+  } finally {
+    if (timer) clearTimeout(timer);
+    release();
+    await Promise.allSettled(responses);
+    registrationMock.mock.restore();
+  }
+});
+
 test("PDF cancellation stops owned reads, releases work and rejects foreign users and sessions", { timeout: 30_000 }, async (t) => {
   const context = await buildProductionPatchRouteContext(false, false, (req) =>
     typeof req.headers["x-test-identity"] === "string" ? req.headers["x-test-identity"] : null,

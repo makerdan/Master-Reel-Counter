@@ -246,7 +246,11 @@ export interface IStorage {
   getExpiredTrashSessions(olderThanDays: number): Promise<Session[]>;
 
   createPhoto(photo: InsertPhoto): Promise<Photo>;
-  atomicCreatePhoto(photo: InsertPhoto, ext: string): Promise<Photo>;
+  atomicCreatePhoto(
+    photo: InsertPhoto,
+    ext: string,
+    autoSection?: { autoSection?: boolean; autoSectionStep?: number },
+  ): Promise<Photo>;
   getPhoto(id: number): Promise<Photo | undefined>;
   getPhotoByStorageKey(key: string): Promise<Photo | undefined>;
   getSessionPhotos(sessionId: number): Promise<Photo[]>;
@@ -809,7 +813,11 @@ export class DatabaseStorage implements IStorage {
     return result;
   }
 
-  async atomicCreatePhoto(photo: InsertPhoto, ext: string): Promise<Photo> {
+  async atomicCreatePhoto(
+    photo: InsertPhoto,
+    ext: string,
+    autoSection?: { autoSection?: boolean; autoSectionStep?: number },
+  ): Promise<Photo> {
     return db.transaction(async (tx) => {
       // Serialize with membership reductions and session lock/trash updates.
       // The route's earlier snapshot cannot authorize an independent callback.
@@ -842,16 +850,45 @@ export class DatabaseStorage implements IStorage {
       if (role !== "owner" && role !== "editor") throw new PhotoRegistrationAccessError("forbidden");
       if (session.isLocked && session.userId !== photo.userId) throw new PhotoRegistrationAccessError("locked");
 
-      const insert = tx.insert(photos).values(photo);
-      const [inserted] = photo.registrationKey
+      let photoToInsert = photo;
+      const normalizedAisle = (photo.aisle ?? "").trim().toLowerCase();
+      if (autoSection?.autoSection && (normalizedAisle === "receiving" || normalizedAisle === "damages")) {
+        const step = Number.isInteger(autoSection.autoSectionStep) && (autoSection.autoSectionStep ?? 0) > 0
+          ? Math.min(autoSection.autoSectionStep!, 100)
+          : 1;
+        const photoSections = await tx.select({ section: photos.section })
+          .from(photos)
+          .where(and(
+            eq(photos.sessionId, photo.sessionId),
+            sql`LOWER(TRIM(COALESCE(${photos.aisle}, ''))) = ${normalizedAisle}`,
+          ));
+        const entrySections = await tx.select({ section: entries.section })
+          .from(entries)
+          .where(and(
+            eq(entries.sessionId, photo.sessionId),
+            sql`LOWER(TRIM(${entries.aisle})) = ${normalizedAisle}`,
+          ));
+        const existingSections = [...photoSections, ...entrySections]
+          .map(record => Number.parseInt(String(record.section ?? "0"), 10))
+          .filter(Number.isFinite);
+        const highestSection = existingSections.length > 0 ? Math.max(...existingSections) : 0;
+        const requestedSection = Number.parseInt(String(photo.section ?? ""), 10);
+        const section = Number.isFinite(requestedSection) && requestedSection > highestSection
+          ? photo.section
+          : String(highestSection + step).padStart(3, "0");
+        photoToInsert = { ...photo, section };
+      }
+
+      const insert = tx.insert(photos).values(photoToInsert);
+      const [inserted] = photoToInsert.registrationKey
         ? await insert.onConflictDoNothing({
             target: [photos.sessionId, photos.registrationKey],
           }).returning()
         : await insert.returning();
-      if (!inserted && photo.registrationKey) {
+      if (!inserted && photoToInsert.registrationKey) {
         const [existing] = await tx.select().from(photos).where(and(
-          eq(photos.sessionId, photo.sessionId),
-          eq(photos.registrationKey, photo.registrationKey),
+          eq(photos.sessionId, photoToInsert.sessionId),
+          eq(photos.registrationKey, photoToInsert.registrationKey),
         ));
         if (existing) {
           // A registration key is a retry identity, not authority to claim a
@@ -869,7 +906,9 @@ export class DatabaseStorage implements IStorage {
       // A photo row may only claim an upload that this user created. Locking
       // the matching intent prevents the same upload from being registered
       // concurrently in multiple sessions.
-      const consumedIntent = await consumePhotoUploadIntent(tx, photo.objectStorageKey, photo.userId, photo.sessionId);
+      const consumedIntent = await consumePhotoUploadIntent(
+        tx, photoToInsert.objectStorageKey, photoToInsert.userId, photoToInsert.sessionId,
+      );
 
       const uniqueFilename = `S${inserted.sessionId}_P${String(inserted.id).padStart(4, "0")}${ext}`;
       const [updated] = await tx.update(photos)

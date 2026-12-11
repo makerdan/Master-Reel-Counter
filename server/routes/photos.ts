@@ -474,12 +474,13 @@ export function registerPhotoRoutes(app: Express, context: PhotoRouteContext): v
         ? `${r.user.claims.first_name} ${r.user.claims.last_name || ""}`.trim()
         : r.user.claims.email || userId;
       const ext = (parsed.data.originalFilename || "photo.jpg").match(/\.[^.]+$/)?.[0] || ".jpg";
+      const { autoSection, autoSectionStep, ...photoData } = parsed.data;
       const photo = await storage.atomicCreatePhoto({
-        ...parsed.data,
+        ...photoData,
         sessionId: access.session.id,
         userId,
         uploadedBy: displayName,
-      }, ext);
+      }, ext, { autoSection, autoSectionStep });
       console.log(`Photo uploaded: id=${photo.id}, user=${userId}`);
       logActivity(access.session.id, userId, displayName, "photo_uploaded", "photo", photo.id, photo.originalFilename || undefined);
       broadcastToSession(access.session.id, { type: "sync", entity: "photos", sessionId: access.session.id });

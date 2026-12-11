@@ -38,6 +38,7 @@ import {
   onQueueChange,
   saveToQueue,
   type QueuedPhoto,
+  reserveAutoSections,
 } from "@/lib/offlineQueue";
 import { getNextAutoSection, isAutoNumberedAisle, type AutoSectionRecord } from "@/lib/autoSection";
 import { useUpload } from "@/hooks/use-upload";
@@ -1428,18 +1429,40 @@ export default function PhotoMode({ sessionId, photos, navigateToPhotoId, naviga
         console.error("Failed to read queued photos for section numbering:", error);
         toast({
           title: "Could not check pending photo sections",
-          description: "No photos were uploaded. Check your connection or device storage and try again.",
+          description: error instanceof Error && error.message.includes("another open tab")
+            ? "Close other app tabs and try uploading again."
+            : "No photos were uploaded. Check your connection or device storage and try again.",
           variant: "destructive",
         });
         if (fileInputRef.current) fileInputRef.current.value = "";
         return;
       }
     }
-    let nextAutoSectionNum = autoNumberedAisle
-      ? parseInt(getNextAutoSectionForAisle(aisle, [], queuedPhotosForNumbering), 10)
-      : 0;
+    let automaticSections: string[] = [];
+    if (autoNumberedAisle) {
+      try {
+        automaticSections = await reserveAutoSections(
+          sessionId,
+          identityId ?? "",
+          aisle,
+          Number.parseInt(getNextAutoSectionForAisle(aisle, [], queuedPhotosForNumbering), 10),
+          files.length,
+        );
+      } catch (error) {
+        console.error("Failed to reserve automatic photo sections:", error);
+        toast({
+          title: "Could not check pending photo sections",
+          description: error instanceof Error && error.message.includes("another open tab")
+            ? "Close other app tabs and try uploading again."
+            : "No photos were uploaded. Check your connection or device storage and try again.",
+          variant: "destructive",
+        });
+        if (fileInputRef.current) fileInputRef.current.value = "";
+        return;
+      }
+    }
 
-    for (const file of files) {
+    for (const [fileIndex, file] of files.entries()) {
       if (uploadBatchCancelledRef.current) break;
       const fileKey = await directPhotoFileKey(file);
       if (uploadBatchCancelledRef.current) break;
@@ -1455,9 +1478,12 @@ export default function PhotoMode({ sessionId, photos, navigateToPhotoId, naviga
             if (uploadResult.networkError) {
               const blob = file.slice(0, file.size, file.type);
               const queueId = `photo-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
-              let sectionVal = "";
-              if (autoNumberedAisle) { sectionVal = String(nextAutoSectionNum).padStart(3, "0"); nextAutoSectionNum++; }
-              await saveToQueue({ id: queueId, registrationKey: queueId, sessionId, userId: identityId, blob, aisle, section: sectionVal, notes: "", isReceiving: isRec, isOnFloor: false, createdAt: Date.now() });
+              const sectionVal = autoNumberedAisle ? automaticSections[fileIndex] : "";
+              await saveToQueue({
+                id: queueId, registrationKey: queueId, sessionId, userId: identityId, blob,
+                aisle, section: sectionVal, notes: "", isReceiving: isRec, isOnFloor: false,
+                autoSection: autoNumberedAisle, autoSectionStep: 1, createdAt: Date.now(),
+              });
               toast({ title: "Photo queued", description: `${file.name} will upload when back online` });
             } else {
               toast({ title: "Upload failed", description: `Could not upload ${file.name}. Please try again.`, variant: "destructive" });
@@ -1467,11 +1493,7 @@ export default function PhotoMode({ sessionId, photos, navigateToPhotoId, naviga
           result = uploadResult.data;
           pendingUploadResultsRef.current.set(fileKey, result);
         }
-        let sectionVal = "";
-        if (autoNumberedAisle) {
-          sectionVal = String(nextAutoSectionNum).padStart(3, "0");
-          nextAutoSectionNum++;
-        }
+        const sectionVal = autoNumberedAisle ? automaticSections[fileIndex] : "";
         const res = await apiRequest("POST", `/api/sessions/${sessionId}/photos`, {
           registrationKey,
           objectStorageKey: result.objectPath,
@@ -1480,6 +1502,8 @@ export default function PhotoMode({ sessionId, photos, navigateToPhotoId, naviga
           fileSize: result.metadata?.size || file.size,
           aisle,
           section: sectionVal,
+          autoSection: autoNumberedAisle,
+          autoSectionStep: 1,
         });
         const savedPhoto = await res.json();
         pendingRegistrationKeysRef.current.delete(fileKey);

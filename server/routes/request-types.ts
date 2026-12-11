@@ -31,6 +31,8 @@ export interface PhotoCreateBody {
   mimeType?: string;
   aisle?: string;
   section?: string;
+  autoSection?: boolean;
+  autoSectionStep?: number;
   notes?: string;
   isReceiving?: boolean | string;
   isOnFloor?: boolean | string;

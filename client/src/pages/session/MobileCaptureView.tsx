@@ -43,6 +43,7 @@ import {
   initializeOfflineQueueIdentity,
   deferPhotoUpload,
   isPhotoWaiting,
+  reserveAutoSections,
 } from "@/lib/offlineQueue";
 import { UploadWaitError, computeUploadWaitMs, isUploadWaitStatus } from "@/lib/uploadBackoff";
 import { MobileImageFormatError, prepareMobileImage } from "@/lib/prepareMobileImage";
@@ -79,6 +80,8 @@ type UploadQueueItem = {
   blobUrl: string;
   aisle: string;
   section: string;
+  autoSection: boolean;
+  autoSectionStep?: number;
   notes: string;
   isOnFloor: boolean;
   status: "pending" | "uploading" | "waiting" | "failed" | "terminal";
@@ -470,6 +473,8 @@ function MobileCaptureView({ sessionId, photos, initialAisle, initialSection, de
         blobUrl: URL.createObjectURL(item.blob),
         aisle: item.aisle,
         section: item.section,
+        autoSection: item.autoSection === true,
+        autoSectionStep: item.autoSectionStep,
         notes: (item as any).notes || "",
         isOnFloor: item.isOnFloor ?? false,
         status: "pending" as const,
@@ -654,7 +659,9 @@ function MobileCaptureView({ sessionId, photos, initialAisle, initialSection, de
           width: nextItem.width,
           height: nextItem.height,
           aisle: nextItem.aisle,
-          section: nextItem.section,
+          section: claimedPhoto.autoSection ? "" : nextItem.section,
+          autoSection: claimedPhoto.autoSection === true,
+          autoSectionStep: claimedPhoto.autoSectionStep ?? 1,
           notes: nextItem.notes || undefined,
         };
         // Use the durable claimed capture, never the currently active screen.
@@ -968,7 +975,35 @@ function MobileCaptureView({ sessionId, photos, initialAisle, initialSection, de
         console.error("Failed to read queued photos for section numbering:", error);
         toast({
           title: "Could not check pending photo sections",
-          description: "No photos were captured. Check your connection or device storage and try again.",
+          description: error instanceof Error && error.message.includes("another open tab")
+            ? "Close other app tabs and try capturing again."
+            : "No photos were captured. Check your connection or device storage and try again.",
+          variant: "destructive",
+        });
+        if (fileInputRef.current) fileInputRef.current.value = "";
+        if (cameraInputRef.current) cameraInputRef.current.value = "";
+        return;
+      }
+    }
+    const sectionAdvanceStep = captureSettings?.sectionAdvanceStep ?? 1;
+    let automaticSections: string[] = [];
+    if (autoNumberedAisle && !captureSection.trim()) {
+      try {
+        automaticSections = await reserveAutoSections(
+          sessionId,
+          identityId ?? "",
+          captureAisle,
+          Number.parseInt(getNextAutoSectionForAisle(captureAisle, durableQueuedPhotos), 10),
+          selectedFiles.length,
+          sectionAdvanceStep,
+        );
+      } catch (error) {
+        console.error("Failed to reserve automatic photo sections:", error);
+        toast({
+          title: "Could not check pending photo sections",
+          description: error instanceof Error && error.message.includes("another open tab")
+            ? "Close other app tabs and try capturing again."
+            : "No photos were captured. Check your connection or device storage and try again.",
           variant: "destructive",
         });
         if (fileInputRef.current) fileInputRef.current.value = "";
@@ -980,14 +1015,10 @@ function MobileCaptureView({ sessionId, photos, initialAisle, initialSection, de
     if (fileInputRef.current) fileInputRef.current.value = "";
     if (cameraInputRef.current) cameraInputRef.current.value = "";
     let queuedCount = 0;
-    let nextAutoSectionNum = autoNumberedAisle && !captureSection.trim()
-      ? parseInt(getNextAutoSectionForAisle(captureAisle, durableQueuedPhotos), 10)
-      : 0;
     for (const [index, sourceFile] of selectedFiles.entries()) {
       let sectionValue = captureSection;
       if (autoNumberedAisle && !captureSection.trim()) {
-        sectionValue = String(nextAutoSectionNum).padStart(3, "0");
-        nextAutoSectionNum++;
+        sectionValue = automaticSections[index];
       }
       const queueId = `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
       try {
@@ -1006,6 +1037,8 @@ function MobileCaptureView({ sessionId, photos, initialAisle, initialSection, de
           blobUrl,
           aisle: captureAisle,
           section: sectionValue,
+          autoSection: autoNumberedAisle && !captureSection.trim(),
+          autoSectionStep: sectionAdvanceStep,
           notes: notesForPhoto(index),
           isOnFloor: captureOnFloor,
           status: "pending",
@@ -1027,6 +1060,8 @@ function MobileCaptureView({ sessionId, photos, initialAisle, initialSection, de
           notes: item.notes,
           isReceiving: item.aisle.toLowerCase() === "receiving",
           isOnFloor: item.isOnFloor,
+          autoSection: item.autoSection,
+          autoSectionStep: item.autoSectionStep,
           ...detailMetadata,
           createdAt: Date.now(),
         });
@@ -1047,6 +1082,8 @@ function MobileCaptureView({ sessionId, photos, initialAisle, initialSection, de
           blobUrl,
           aisle: captureAisle,
           section: sectionValue,
+          autoSection: autoNumberedAisle && !captureSection.trim(),
+          autoSectionStep: sectionAdvanceStep,
           notes: notesForPhoto(index),
           isOnFloor: captureOnFloor,
           status: "terminal",

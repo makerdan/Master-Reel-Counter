@@ -363,6 +363,8 @@ export const insertPhotoBodySchema = insertPhotoSchema.pick({
     /^\/uploads\/[A-Za-z0-9][A-Za-z0-9._-]{0,254}$/,
     "Must be a direct-upload path within /uploads",
   ),
+  autoSection: z.boolean().optional(),
+  autoSectionStep: z.number().int().min(1).max(100).optional(),
 });
 
 export const insertEntrySchema = createInsertSchema(entries).omit({

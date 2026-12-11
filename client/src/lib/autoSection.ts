@@ -42,3 +42,29 @@ export function getNextAutoSection(
   const maxSection = sections.length > 0 ? Math.max(...sections) : 0;
   return String(maxSection + step).padStart(3, "0");
 }
+
+export function reserveAutoSectionRange(
+  storedNextSection: number | undefined,
+  minimumNextSection: number,
+  count: number,
+  step = 1,
+): { sections: string[]; nextSection: number } {
+  if (!Number.isInteger(minimumNextSection) || minimumNextSection < 1) {
+    throw new Error("The minimum automatic section must be a positive integer");
+  }
+  if (!Number.isInteger(count) || count < 0) {
+    throw new Error("The automatic section reservation count must be a non-negative integer");
+  }
+  if (!Number.isInteger(step) || step < 1) {
+    throw new Error("The automatic section advance step must be a positive integer");
+  }
+  if (storedNextSection !== undefined && (!Number.isInteger(storedNextSection) || storedNextSection < 1)) {
+    throw new Error("The stored automatic section must be a positive integer");
+  }
+
+  const firstSection = Math.max(storedNextSection ?? 1, minimumNextSection);
+  const sections = Array.from({ length: count }, (_, index) =>
+    String(firstSection + index * step).padStart(3, "0"),
+  );
+  return { sections, nextSection: firstSection + count * step };
+}
