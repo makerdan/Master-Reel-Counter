@@ -889,10 +889,26 @@ async function deletePhotoRequest(
   baseUrl: string,
   photoId: number,
   userId: string,
+  keepFile = false,
 ): Promise<{ status: number; body: any }> {
-  const response = await fetch(`${baseUrl}/api/photos/${photoId}`, {
+  const response = await fetch(`${baseUrl}/api/photos/${photoId}${keepFile ? "?keepFile=1" : ""}`, {
     method: "DELETE",
     headers: { "x-test-identity": userId },
+    signal: AbortSignal.timeout(15000),
+  });
+  return { status: response.status, body: await response.json() };
+}
+
+async function restorePhotoRequest(
+  baseUrl: string,
+  sessionId: number,
+  userId: string,
+  body: Record<string, unknown>,
+): Promise<{ status: number; body: any }> {
+  const response = await fetch(`${baseUrl}/api/sessions/${sessionId}/photos/restore`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", "x-test-identity": userId },
+    body: JSON.stringify(body),
     signal: AbortSignal.timeout(15000),
   });
   return { status: response.status, body: await response.json() };
@@ -933,6 +949,83 @@ test("mounted authenticated photo DELETE authorizes ownership and removes its ro
       await cleanupPhotoDeleteRouteFixture(fixture);
     }
     await context.cleanup();
+  }
+});
+
+test("Undo restores one or multiple linked detail photos, and Redo detaches them once", {
+  timeout: 60000,
+}, async (t) => {
+  const isolated = await createIsolatedTestSchema({ prefix: "photo_undo_restore" });
+  t.after(async () => { await isolated.dispose(); });
+  for (const detailCount of [1, 2]) {
+    const ownerId = `photo-delete-undo-owner-${detailCount}-${randomUUID()}`;
+    const context = await buildPhotoDeleteRouteContext([ownerId]);
+    const parentKey = `/uploads/${randomUUID()}-parent.jpg`;
+    let fixture: PhotoDeleteRouteFixture | undefined;
+    try {
+      fixture = await createPhotoDeleteRouteFixture(ownerId, parentKey);
+      const [parent] = await db.select().from(photos).where(eq(photos.id, fixture.photo.id));
+      const [children, unrelated] = await Promise.all([
+        db.insert(photos).values(Array.from({ length: detailCount }, (_, index) => ({
+          sessionId: fixture!.sessionId,
+          userId: ownerId,
+          objectStorageKey: `/uploads/${randomUUID()}-detail-${index}.jpg`,
+          isDetailShot: true,
+          parentPhotoId: fixture!.photo.id,
+        }))).returning(),
+        db.insert(photos).values({
+          sessionId: fixture.sessionId,
+          userId: ownerId,
+          objectStorageKey: `/uploads/${randomUUID()}-unrelated.jpg`,
+        }).returning(),
+      ]);
+
+      const deleted = await deletePhotoRequest(context.baseUrl, fixture.photo.id, ownerId, true);
+      assert.equal(deleted.status, 200);
+      assert.equal(await storage.getPhoto(fixture.photo.id), undefined);
+      for (const child of children) {
+        const detached = await storage.getPhoto(child.id);
+        assert.equal(detached?.parentPhotoId, null);
+        assert.equal(detached?.isDetailShot, false);
+      }
+
+      const undo = await restorePhotoRequest(context.baseUrl, fixture.sessionId, ownerId, {
+        objectStorageKey: parentKey,
+        oldPhotoId: parent.id,
+        originalFilename: parent.originalFilename,
+        mimeType: parent.mimeType,
+        width: parent.width,
+        height: parent.height,
+      });
+      assert.equal(undo.status, 200, JSON.stringify(undo.body));
+      const restoredParentId = undo.body.id as number;
+      assert.notEqual(restoredParentId, parent.id, "restoring creates a new parent photo row");
+      for (const child of children) {
+        const restoredChild = await storage.getPhoto(child.id);
+        assert.equal(restoredChild?.parentPhotoId, restoredParentId);
+        assert.equal(restoredChild?.isDetailShot, true);
+      }
+      assert.deepEqual(await storage.getPhoto(unrelated[0].id), unrelated[0],
+        "restoring linked photos leaves unrelated photos unchanged");
+
+      const redone = await deletePhotoRequest(context.baseUrl, restoredParentId, ownerId, true);
+      assert.equal(redone.status, 200);
+      for (const child of children) {
+        const detachedAgain = await storage.getPhoto(child.id);
+        assert.equal(detachedAgain?.parentPhotoId, null);
+        assert.equal(detachedAgain?.isDetailShot, false);
+      }
+      assert.equal(await storage.getPhoto(restoredParentId), undefined);
+      assert.equal(
+        (await storage.getSessionPhotos(fixture.sessionId)).length,
+        detailCount + 1,
+        "Redo removes only the parent; it does not duplicate or remove the detail and unrelated photos",
+      );
+      assert.deepEqual(await storage.getPhoto(unrelated[0].id), unrelated[0]);
+    } finally {
+      if (fixture) await cleanupPhotoDeleteRouteFixture(fixture);
+      await context.cleanup();
+    }
   }
 });
 

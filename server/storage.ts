@@ -54,6 +54,7 @@ import {
   type InsertReviewResponse,
   uploadIntents,
   type UploadIntent,
+  type PhotoUndoRestoreMetadata,
   storageCleanupRetries,
   type StorageCleanupRetry,
   sessionInventoryFiles,
@@ -98,7 +99,7 @@ export async function consumePhotoUploadIntent(
   objectPath: string,
   userId: string,
   sessionId?: number,
-): Promise<number | undefined> {
+): Promise<{ reservedBytes?: number; restoreMetadata?: PhotoUndoRestoreMetadata }> {
   const guestUpload = userId.startsWith("guest_");
   const [intent] = await tx.select({
     id: uploadIntents.id,
@@ -106,6 +107,7 @@ export async function consumePhotoUploadIntent(
     sessionId: guestUpload ? uploadIntents.sessionId : sql<number | null>`NULL`,
     expiresAt: guestUpload ? uploadIntents.expiresAt : sql<Date | null>`NULL`,
     reservedBytes: guestUpload ? uploadIntents.reservedBytes : sql<number | null>`NULL`,
+    restoreMetadata: uploadIntents.restoreMetadata,
   }).from(uploadIntents)
     .where(and(
       inArray(uploadIntents.objectPath, physicalObjectKeyAliases(objectPath)),
@@ -120,7 +122,10 @@ export async function consumePhotoUploadIntent(
         !intent.reservedBytes || intent.reservedBytes <= 0) throw new InvalidPhotoUploadIntentError();
   }
   await tx.delete(uploadIntents).where(eq(uploadIntents.id, intent.id));
-  return guestUpload ? intent.reservedBytes! : undefined;
+  return {
+    reservedBytes: guestUpload ? intent.reservedBytes! : undefined,
+    restoreMetadata: intent.restoreMetadata ?? undefined,
+  };
 }
 
 export type InviteJoinResult =
@@ -864,11 +869,14 @@ export class DatabaseStorage implements IStorage {
       // A photo row may only claim an upload that this user created. Locking
       // the matching intent prevents the same upload from being registered
       // concurrently in multiple sessions.
-      const validatedBytes = await consumePhotoUploadIntent(tx, photo.objectStorageKey, photo.userId, photo.sessionId);
+      const consumedIntent = await consumePhotoUploadIntent(tx, photo.objectStorageKey, photo.userId, photo.sessionId);
 
       const uniqueFilename = `S${inserted.sessionId}_P${String(inserted.id).padStart(4, "0")}${ext}`;
       const [updated] = await tx.update(photos)
-        .set({ originalFilename: uniqueFilename, ...(validatedBytes === undefined ? {} : { fileSize: validatedBytes }) })
+        .set({
+          originalFilename: uniqueFilename,
+          ...(consumedIntent.reservedBytes === undefined ? {} : { fileSize: consumedIntent.reservedBytes }),
+        })
         .where(eq(photos.id, inserted.id))
         .returning();
       return updated;
@@ -1031,6 +1039,11 @@ export class DatabaseStorage implements IStorage {
       if (!photo) return;
       // Undo retains the bytes, so retain server-issued ownership proof too.
       // The caller supplies the authenticated deleter, never a body field.
+      const detachedDetails = await tx.update(photos).set({
+        isDetailShot: false,
+        parentPhotoId: null,
+        intentionalUnassigned: false,
+      }).where(eq(photos.parentPhotoId, id)).returning({ id: photos.id });
       if (restoreUserId) {
         const guest = restoreUserId.startsWith("guest_")
           ? await findLiveGuest({ id: restoreUserId }, tx, true) : undefined;
@@ -1043,13 +1056,14 @@ export class DatabaseStorage implements IStorage {
           ...(guest ? { guestId: guest.id, sessionId: photo.sessionId,
             reservedBytes: photo.fileSize || IMAGE_UPLOAD_MAX_BYTES,
             expiresAt: new Date(Math.min(guest.expiresAt.getTime(), Date.now() + 15 * 60_000)) } : {}),
+          restoreMetadata: {
+            version: 1,
+            deletedPhotoId: photo.id,
+            sessionId: photo.sessionId,
+            detailPhotoIds: detachedDetails.map(({ id }) => id),
+          },
         }).onConflictDoNothing();
       }
-      await tx.update(photos).set({
-        isDetailShot: false,
-        parentPhotoId: null,
-        intentionalUnassigned: false,
-      }).where(eq(photos.parentPhotoId, id));
       const committedPinRows = await tx.select({ entryId: pins.entryId }).from(pins)
         .where(and(eq(pins.photoId, id), sql`${pins.entryId} IS NOT NULL`));
       const pinnedEntryIds = committedPinRows.map(r => r.entryId as number);

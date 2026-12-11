@@ -562,6 +562,13 @@ export const insertReviewResponseSchema = createInsertSchema(reviewResponses).om
 export type ReviewResponse = typeof reviewResponses.$inferSelect;
 export type InsertReviewResponse = z.infer<typeof insertReviewResponseSchema>;
 
+export type PhotoUndoRestoreMetadata = {
+  version: 1;
+  deletedPhotoId: number;
+  sessionId: number;
+  detailPhotoIds: number[];
+};
+
 // upload_intents: records each file written to object storage by
 // POST /api/uploads/direct. The row is deleted when the corresponding
 // POST /api/sessions/:id/photos creates the photo DB record (via
@@ -575,6 +582,7 @@ export const uploadIntents = pgTable("upload_intents", {
   sessionId: integer("session_id"),
   reservedBytes: integer("reserved_bytes"),
   expiresAt: timestamp("expires_at"),
+  restoreMetadata: jsonb("restore_metadata").$type<PhotoUndoRestoreMetadata | null>().default(null),
   createdAt: timestamp("created_at").defaultNow().notNull(),
 }, (table) => [
   index("upload_intents_created_at_idx").on(table.createdAt),

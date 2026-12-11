@@ -36,3 +36,15 @@ Requiring a publish first would make a pre-publication schema repair circular.
 **How to apply:** Use the supported production read-only query route, preserve
 the exact-pair runtime check, and report actual access failures without claiming
 that publication is needed to resolve them.
+
+When release-schema tests bootstrap from the latest Drizzle export, remove a
+new migration's column before capturing historical schema candidates, then
+apply that migration explicitly and assert its exact additive effect.
+
+**Why:** The latest-shape bootstrap otherwise folds a new column into older
+candidate fingerprints and makes unrelated historical transition checks fail.
+
+**How to apply:** Keep reviewed historical fingerprints unchanged; update the
+isolated migration contract to reconstruct the old shape and verify the new
+migration separately. Change production transition pins only after their
+normal review.

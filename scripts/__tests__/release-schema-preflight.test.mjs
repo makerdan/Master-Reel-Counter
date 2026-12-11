@@ -678,6 +678,9 @@ test("release-critical migration SQL executes against an isolated PostgreSQL tar
     try {
       await client.connect();
       await client.query(bootstrap.stdout);
+      // Reconstruct historical release candidates from before the new photo
+      // Undo metadata column; its own additive migration is tested at the end.
+      await client.query("ALTER TABLE upload_intents DROP COLUMN restore_metadata");
       // Reconstruct the reviewed 0043 candidate before testing the updater
       // migration; the complete Drizzle export already contains the latest shape.
       await client.query('ALTER TABLE "session_inventory_files" DROP COLUMN "updated_by_user_id"');
@@ -1203,6 +1206,28 @@ test("release-critical migration SQL executes against an isolated PostgreSQL tar
           expectedSchema: sessionInventoryUpdaterCandidate,
         })).mode, "reviewed-additive");
       }
+      await client.query(await readFile(resolve(root, "migrations/0045_photo_undo_relationships.sql"), "utf8"));
+      const photoUndoCandidate = await readReleaseSchema(client);
+      assert.equal(
+        photoUndoCandidate.schemaState.columns.length,
+        sessionInventoryUpdaterCandidate.schemaState.columns.length + 1,
+        "0045 adds only the server-owned photo Undo metadata column",
+      );
+      assert.deepEqual(
+        photoUndoCandidate.schemaState.columns.filter(column =>
+          column.table_name === "upload_intents" && column.column_name === "restore_metadata"),
+        [{
+          table_name: "upload_intents",
+          column_name: "restore_metadata",
+          data_type: "jsonb",
+          udt_name: "jsonb",
+          is_nullable: "YES",
+          column_default: null,
+        }],
+      );
+      assert.deepEqual(photoUndoCandidate.missingColumns, []);
+      assert.deepEqual(photoUndoCandidate.missingRoleValues, []);
+      assert.deepEqual(photoUndoCandidate.legacyObjects, []);
       const unreviewedUpdaterSchema = structuredClone(sessionInventoryUpdaterCandidate);
       unreviewedUpdaterSchema.schemaState.columns.find(column =>
         column.table_name === "session_inventory_files" && column.column_name === "updated_by_user_id").udt_name = "text";

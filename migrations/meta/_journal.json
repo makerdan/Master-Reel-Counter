@@ -334,6 +334,13 @@
       "when": 1796940000000,
       "tag": "0044_session_inventory_updater",
       "breakpoints": true
+    },
+    {
+      "idx": 45,
+      "version": "7",
+      "when": 1797000472666,
+      "tag": "0045_photo_undo_relationships",
+      "breakpoints": true
     }
   ]
 }

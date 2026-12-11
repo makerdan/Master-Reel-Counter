@@ -2,7 +2,7 @@ import { randomUUID } from "crypto";
 import fs from "fs/promises";
 import path from "path";
 import type { Express, RequestHandler } from "express";
-import { and, eq, sql } from "drizzle-orm";
+import { and, eq, inArray, isNull, sql } from "drizzle-orm";
 import { db } from "../db";
 import {
   authStorage,
@@ -138,10 +138,28 @@ export function createPhotoRestoreHandler(
           }
         }
         await acquireSharedEncodingLock(tx, lk1, lk2);
-        const validatedBytes = await consumePhotoUploadIntent(tx, body.objectStorageKey, userId, access.session.id);
-        if (validatedBytes !== undefined) safePhotoData.fileSize = validatedBytes;
+        const consumedIntent = await consumePhotoUploadIntent(tx, body.objectStorageKey, userId, access.session.id);
+        if (consumedIntent.reservedBytes !== undefined) safePhotoData.fileSize = consumedIntent.reservedBytes;
         const encKey = await getEncryptionKey(access.session.userId);
         const [insertedPhoto] = await tx.insert(photos).values(safePhotoData).returning();
+        const restoreMetadata = consumedIntent.restoreMetadata;
+        if (restoreMetadata?.version === 1 &&
+            restoreMetadata.sessionId === access.session.id &&
+            Array.isArray(restoreMetadata.detailPhotoIds) &&
+            restoreMetadata.detailPhotoIds.length > 0 &&
+            restoreMetadata.detailPhotoIds.every((id) => Number.isSafeInteger(id) && id > 0)) {
+          await tx.update(photos).set({
+            isDetailShot: true,
+            parentPhotoId: insertedPhoto.id,
+            intentionalUnassigned: false,
+          }).where(and(
+            inArray(photos.id, restoreMetadata.detailPhotoIds),
+            eq(photos.sessionId, access.session.id),
+            isNull(photos.parentPhotoId),
+            eq(photos.isDetailShot, false),
+            eq(photos.intentionalUnassigned, false),
+          ));
+        }
         const idMap = new Map<number, number>();
         if (body.entries && Array.isArray(body.entries)) {
           for (const entryData of body.entries) {
