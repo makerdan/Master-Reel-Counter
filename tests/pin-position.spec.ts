@@ -105,6 +105,11 @@ test.describe("pin label → entry position field @pin-position", () => {
       }),
     );
 
+    const welcomeDialog = page.getByTestId("dialog-help-onboarding");
+    await page.addLocatorHandler(welcomeDialog, async (dialog) => {
+      await dialog.getByRole("button", { name: "Not now", exact: true }).click();
+    });
+
     await page.goto(`/session/${sess.id}?tab=scanner`);
     await page.waitForLoadState("domcontentloaded");
 
@@ -135,22 +140,25 @@ test.describe("pin label → entry position field @pin-position", () => {
     const applyJob = await applyResponse.json() as { id: string };
     expect(applyJob.id).toBeTruthy();
 
-    await expect.poll(async () => {
-      const response = await request.get(
-        `/api/sessions/${sess.id}/scanner-apply-jobs/${applyJob.id}`,
-      );
-      expect(response.ok(), await response.text()).toBe(true);
-      return response.json();
-    }, { timeout: 15_000 }).toMatchObject({
-      status: "completed",
-      successCount: 1,
-      succeededPinIds: [pin.id],
-      failures: [],
-    });
-    await expect(
-      page.getByRole("status").getByText("Applied", { exact: true }),
-      "the scanner should report the completed apply job to the user",
-    ).toBeVisible();
+    const appliedToast = page.getByRole("status").getByText("Applied", { exact: true });
+    await Promise.all([
+      expect.poll(async () => {
+        const response = await request.get(
+          `/api/sessions/${sess.id}/scanner-apply-jobs/${applyJob.id}`,
+        );
+        expect(response.ok(), await response.text()).toBe(true);
+        return response.json();
+      }, { timeout: 15_000 }).toMatchObject({
+        status: "completed",
+        successCount: 1,
+        succeededPinIds: [pin.id],
+        failures: [],
+      }),
+      expect(
+        appliedToast,
+        "the scanner should report the completed apply job to the user",
+      ).toBeVisible({ timeout: 15_000 }),
+    ]);
 
     const entriesResponse = await request.get(
       `/api/sessions/${sess.id}/entries`,

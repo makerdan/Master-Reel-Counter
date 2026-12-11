@@ -195,6 +195,7 @@ const SingleEntryMode = forwardRef<SingleEntryModeHandle, SingleEntryModeProps>(
   const [activeSuggestionIndex, setActiveSuggestionIndex] = useState(-1);
   const suggestionItemRefs = useRef<(HTMLButtonElement | null)[]>([]);
   const suggestionScrollFromKeyboard = useRef(false);
+  const lastSuggestionPointerRef = useRef<{ x: number; y: number } | null>(null);
   const catalogBlurTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const [errors, setErrors] = useState<Record<string, string>>({});
   const [touched, setTouched] = useState<Record<string, boolean>>({});
@@ -785,7 +786,13 @@ const SingleEntryMode = forwardRef<SingleEntryModeHandle, SingleEntryModeProps>(
   return (
     <>
     <SharedWireCatalogStatus error={sharedError} retry={retryShared} />
-    <form onSubmit={handleSubmit} className="space-y-3">
+    <form
+      onSubmit={handleSubmit}
+      onMouseMove={(e) => {
+        lastSuggestionPointerRef.current = { x: e.clientX, y: e.clientY };
+      }}
+      className="space-y-3"
+    >
       {hasCorruption && (
         <div className="flex items-start gap-2 rounded-md border border-destructive/50 bg-destructive/10 px-3 py-2.5 text-sm" data-testid="banner-corrupted-fields">
           <AlertTriangle className="h-4 w-4 text-destructive shrink-0 mt-0.5" />
@@ -1060,7 +1067,10 @@ const SingleEntryMode = forwardRef<SingleEntryModeHandle, SingleEntryModeProps>(
                     e.preventDefault();
                     applyCatalogMatch(s);
                   }}
-                  onMouseMove={() => {
+                  onMouseMove={(e) => {
+                    const last = lastSuggestionPointerRef.current;
+                    if (last && last.x === e.clientX && last.y === e.clientY) return;
+                    lastSuggestionPointerRef.current = { x: e.clientX, y: e.clientY };
                     suggestionScrollFromKeyboard.current = false;
                     setActiveSuggestionIndex(idx);
                   }}

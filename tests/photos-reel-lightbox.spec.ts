@@ -65,16 +65,24 @@ async function createLightboxFixture(
 async function openLightbox(
   page: import("@playwright/test").Page,
   sessionId: number,
+  options?: { keepWelcomeOpen?: boolean },
 ) {
-  await page.goto(`/session/${sessionId}`);
   const welcomeDialog = page.getByTestId("dialog-help-onboarding");
-  if (await welcomeDialog.isVisible().catch(() => false)) {
-    await welcomeDialog.getByRole("button", { name: "Not now", exact: true }).click();
+  if (!options?.keepWelcomeOpen) {
+    await page.addLocatorHandler(welcomeDialog, async (dialog) => {
+      await dialog.getByRole("button", { name: "Not now", exact: true }).click();
+    });
   }
+  await page.goto(`/session/${sessionId}`);
   const mobileModeToggle = page.locator('[data-testid="button-toggle-mobile"]');
   if (await mobileModeToggle.isVisible().catch(() => false) &&
       (await mobileModeToggle.textContent())?.trim() === "Reel IDs") {
     await mobileModeToggle.click();
+  }
+  await expect(page.locator('[data-testid="tab-strip-mode"]')).toBeVisible();
+  if (!options?.keepWelcomeOpen && await welcomeDialog.isVisible().catch(() => false)) {
+    await welcomeDialog.getByRole("button", { name: "Not now", exact: true }).click();
+    await expect(welcomeDialog).toBeHidden();
   }
   await page.locator('[data-testid="tab-strip-mode"]').click();
   const thumbnail = page.locator('[data-testid^="img-strip-thumb-"]').first();
@@ -241,19 +249,19 @@ test.describe("Photos Reel lightbox zoom @photos-reel-lightbox", () => {
     const reset = page.locator('[data-testid="button-lightbox-zoom-reset"]');
     await expect(zoomIn).toBeVisible();
     await zoomIn.click();
-    expect(await zoom()).toBeGreaterThan(1);
+    await expect.poll(zoom).toBeGreaterThan(1);
 
     await image.hover();
     for (let i = 0; i < 30; i++) await page.mouse.wheel(0, -120);
-    expect(await zoom()).toBe(8);
+    await expect.poll(zoom).toBe(8);
     await expect(zoomIn).toBeDisabled();
     await image.hover();
     for (let i = 0; i < 30; i++) await page.mouse.wheel(0, 120);
-    expect(await zoom()).toBe(1);
+    await expect.poll(zoom).toBe(1);
     await expect(zoomOut).toBeDisabled();
 
     for (let i = 0; i < 10; i++) await zoomIn.click();
-    expect(await zoom()).toBeGreaterThan(1);
+    await expect.poll(zoom).toBeGreaterThan(1);
     await reset.click();
     await expectCentered(page);
 
@@ -405,5 +413,34 @@ test.describe("Photos Reel lightbox zoom @photos-reel-lightbox", () => {
       "src",
       nextPhoto.objectStorageKey,
     );
+  });
+
+  test("wheel zoom still changes scale from 1 when onboarding dialog is open", async ({
+    page,
+    request,
+  }) => {
+    const { session } = await createLightboxFixture(request);
+    await page.goto(`/session/${session.id}`);
+    await expect(page.locator('[data-testid="tab-strip-mode"]')).toBeVisible();
+    await page.evaluate(() => window.dispatchEvent(new Event("help-guide-reset")));
+    await expect(page.getByTestId("dialog-help-onboarding")).toBeVisible();
+
+    await page.locator('[data-testid="tab-strip-mode"]').click();
+    const thumbnail = page.locator('[data-testid^="img-strip-thumb-"]').first();
+    await expect(thumbnail).toBeVisible();
+    await thumbnail.click();
+    await expect(page.getByTestId("lightbox-overlay")).toBeVisible();
+    const image = page.getByTestId("img-lightbox-full");
+    await expect(image).toBeVisible();
+    await expect.poll(() => image.evaluate(
+      (element: HTMLImageElement) => element.complete && element.naturalWidth > 0,
+    )).toBe(true);
+
+    const group = page.getByTestId("lightbox-image-group");
+    const scale = async () => Number(await group.getAttribute("data-zoom-scale"));
+    const box = (await image.boundingBox())!;
+    await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2);
+    await page.mouse.wheel(0, -120);
+    await expect.poll(scale).toBeCloseTo(1.2, 8);
   });
 });

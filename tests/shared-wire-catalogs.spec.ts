@@ -463,6 +463,11 @@ test("Edit Entry catalog suggestions support arrow navigation, Enter apply witho
     // Place the pointer over the list, then close and reopen it without moving
     // the pointer. Scrolling under that stationary pointer must not reset the
     // keyboard's active option.
+    const stationaryBox = (await options.nth(3).boundingBox())!;
+    const stationaryPointer = {
+      x: stationaryBox.x + stationaryBox.width / 2,
+      y: stationaryBox.y + stationaryBox.height / 2,
+    };
     await options.nth(3).hover();
     await expect(options.nth(3)).toHaveAttribute("aria-selected", "true");
     await catalogInput.press("Escape");
@@ -475,6 +480,16 @@ test("Edit Entry catalog suggestions support arrow navigation, Enter apply witho
     for (let i = 0; i < 8; i++) {
       await catalogInput.press("ArrowDown");
     }
+    // Simulate Chromium's synthetic same-coordinate mousemove fired when a list
+    // scrolls beneath a stationary pointer; keyboard selection must survive it.
+    await suggestions.evaluate((list, pointer) => {
+      const target = document.elementFromPoint(pointer.x, pointer.y) ?? list.querySelector('[role="option"]');
+      target?.dispatchEvent(new MouseEvent("mousemove", {
+        bubbles: true,
+        clientX: pointer.x,
+        clientY: pointer.y,
+      }));
+    }, stationaryPointer);
     const eighthOption = options.nth(7);
     await expect(eighthOption).toHaveAttribute("aria-selected", "true");
     await expect(catalogInput).toHaveAttribute(
