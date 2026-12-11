@@ -191,6 +191,11 @@ import {
   registerExternalSessionLookupRoute,
   registerSessionRoutes,
 } from "./routes/sessions";
+import {
+  registerEntryPinRoutes,
+  registerPinIdDeleteRoute,
+  registerReviewRoutes,
+} from "./routes/entries-pins";
 
 export { createSessionHandler };
 import {
@@ -976,6 +981,9 @@ export async function registerRoutes(
     useLocalBrowserTestImageStorage,
   });
 
+  registerEntryPinRoutes(app);
+
+  if (false) {
   app.get("/api/sessions/:sessionId/pins", isAuthenticated, async (req: any, res) => {
     try {
       const userId = resolveUserId(req as AuthenticatedRequest);
@@ -1741,6 +1749,7 @@ export async function registerRoutes(
       res.status(500).json({ message: "Failed to save draft pins" });
     }
   });
+  }
 
   const labelResultsCache = new Map<number, { results: Array<{ pinId: number; pinLabel: string; rawText: string | null; readable: boolean }> }>();
 
@@ -2481,6 +2490,10 @@ export async function registerRoutes(
     }
   });
 
+  registerReviewRoutes(app);
+  registerPinIdDeleteRoute(app);
+
+  if (false) {
   // Called by ReviewTab on mount to anchor the review cohort from server-side
   // presence before any assignments are shown. Uses a conditional UPDATE so
   // concurrent mounts from multiple clients are safe — only one write wins.
@@ -2646,6 +2659,7 @@ export async function registerRoutes(
       res.status(500).json({ message: "Failed to delete pin" });
     }
   });
+  }
 
   // Collaborators
   app.get("/api/sessions/:id/collaborators", isAuthenticated, async (req: any, res) => {

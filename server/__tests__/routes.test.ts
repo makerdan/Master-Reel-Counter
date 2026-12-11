@@ -92,9 +92,9 @@ test("route cleanup timers stop when their HTTP server closes", () => {
 test("review mutation events follow committed writes and never rejected or failed writes", async () => {
   // Execute the actual route registrations, not a separately maintained handler.
   // Browser tests below exercise their real middleware, DB and WebSocket transport.
-  const source = readFileSync("server/routes.ts", "utf8");
-  const start = source.indexOf('  app.post("/api/sessions/:id/review-responses",');
-  const end = source.indexOf('  app.delete("/api/pins/:pinId"', start);
+  const source = readFileSync("server/routes/entries-pins.ts", "utf8");
+  const start = source.indexOf('  app.post("/api/sessions/:id/review-cohort",');
+  const end = source.indexOf('\n}\n\nexport function registerPinIdDeleteRoute', start);
   assert.ok(start > 0 && end > start);
   const code = ts.transpileModule(source.slice(start, end), {
     compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.None },
@@ -113,7 +113,7 @@ test("review mutation events follow committed writes and never rejected or faile
         timeline.push("committed");
         return { id: 1, verdict: action === "replace" ? "flagged" : "approved" };
       };
-      const app = Object.fromEntries(["post", "delete"].map(method => [method,
+      const app = Object.fromEntries(["get", "post", "delete"].map(method => [method,
         (path: string, ...callbacks: Function[]) => handlers.set(`${method} ${path}`, callbacks.at(-1)!),
       ]));
       new Function("app", "storage", "isAuthenticated", "verifySessionAccess", "getTesterOwner",
