@@ -8,6 +8,7 @@ import { Badge } from "@/components/ui/badge";
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { PullToRefresh } from "@/components/PullToRefresh";
 import { queryClient } from "@/lib/queryClient";
+import ZoomablePinPhotoViewer from "./ZoomablePinPhotoViewer";
 import { useToast } from "@/hooks/use-toast";
 import type { Entry, Photo, Pin, ReviewResponse } from "@shared/schema";
 import { toDisplayUnit, unitLabel } from "@/lib/unit-conversion";
@@ -882,14 +883,33 @@ export default function FinalResultsTab({
               </DialogDescription>
             </DialogHeader>
             <div className="space-y-3">
-              <img
-                src={locationPreview.photo.objectStorageKey.startsWith("/uploads/") ||
+              <ZoomablePinPhotoViewer
+                resetKey={`${locationPreview.photo.id}:${locationPreview.pin.id}`}
+                photoUrl={
+                  locationPreview.photo.objectStorageKey.startsWith("/uploads/") ||
                   locationPreview.photo.objectStorageKey.startsWith("/objects/")
-                  ? locationPreview.photo.objectStorageKey
-                  : `/uploads/${locationPreview.photo.objectStorageKey}`}
+                    ? locationPreview.photo.objectStorageKey
+                    : `/uploads/${locationPreview.photo.objectStorageKey}`
+                }
                 alt={`Photo showing pin ${locationPreview.pin.label || "location"}`}
-                className="mx-auto max-h-[60vh] max-w-full rounded-md border bg-black object-contain"
-                data-testid="img-tally-location-preview"
+                pin={{
+                  xPercent: locationPreview.pin.xPercent,
+                  yPercent: locationPreview.pin.yPercent,
+                }}
+                wrapperClassName="w-full"
+                viewportClassName="min-h-[180px] max-h-[60vh] border bg-black"
+                imageGroupClassName="max-h-[60vh]"
+                imageClassName="max-h-[60vh]"
+                testIds={{
+                  viewport: "tally-location-photo-viewport",
+                  transform: "tally-location-photo-transform",
+                  image: "img-tally-location-preview",
+                  pinHighlight: `pin-highlight-tally-${locationPreview.pin.id}`,
+                  zoomOut: "button-tally-photo-zoom-out",
+                  zoomLabel: "text-tally-photo-zoom",
+                  zoomIn: "button-tally-photo-zoom-in",
+                  zoomReset: "button-tally-photo-zoom-reset",
+                }}
               />
               <dl className="grid grid-cols-2 gap-x-4 gap-y-2 rounded-md border bg-muted/30 p-3 text-sm">
                 <dt className="text-muted-foreground">Pin</dt>
