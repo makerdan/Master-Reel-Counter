@@ -28,6 +28,12 @@ import { useVendorCodes } from "@/hooks/use-vendor-codes";
 import { useEffectiveWireCatalog } from "@/hooks/use-effective-wire-catalog";
 import { SharedWireCatalogStatus } from "@/components/SharedWireCatalogStatus";
 import type { Entry, Pin } from "@shared/schema";
+import {
+  getQuickEntryDefaultSection,
+  isAutoNumberedAisle,
+  shouldUpdateQuickEntrySection,
+  type AutoSectionRecord,
+} from "@/lib/autoSection";
 
 const ENCRYPTED_ENTRY_FIELDS = [
   "reelTag", "wireType", "gauge", "color", "manufacturer", "notes", "palletId", "position", "conductors",
@@ -70,12 +76,14 @@ interface SingleEntryModeProps {
   defaultAisle?: string;
   defaultSection?: string;
   getNextReceivingSection?: () => string;
+  getNextAutoSection?: (aisle: string, additionalRecords?: readonly AutoSectionRecord[]) => string;
+  onQuickEntrySaved?: (record: AutoSectionRecord) => void;
   onIsDirtyChange?: (isDirty: boolean) => void;
   onTriggerUndo?: () => void;
 }
 
 const SingleEntryMode = forwardRef<SingleEntryModeHandle, SingleEntryModeProps>(function SingleEntryMode({
-  sessionId, editingEntry, onDoneEditing, onSwitchToPhoto, onUndoableSave, canEdit = true, defaultAisle, defaultSection, getNextReceivingSection, onIsDirtyChange, onTriggerUndo,
+  sessionId, editingEntry, onDoneEditing, onSwitchToPhoto, onUndoableSave, canEdit = true, defaultAisle, defaultSection, getNextReceivingSection, getNextAutoSection, onQuickEntrySaved, onIsDirtyChange, onTriggerUndo,
 }, ref) {
   const { identityId, isGuest } = useAuth();
   const { toast } = useToast();
@@ -114,13 +122,27 @@ const SingleEntryMode = forwardRef<SingleEntryModeHandle, SingleEntryModeProps>(
   const pendingUploadResultsRef = useRef(new Map<string, UploadResponse>());
   const [capturedPhoto, setCapturedPhoto] = useState<{ url: string; objectPath: string; photoId: number } | null>(null);
   const [keepLocation, setKeepLocation] = useState(false);
-  const prevDefaultsRef = useRef({ aisle: defaultAisle || "", section: defaultSection || "" });
+  const getNextSectionForAisle = (
+    aisle: string,
+    additionalRecords: readonly AutoSectionRecord[] = [],
+  ): string | undefined => {
+    if (getNextAutoSection) return getNextAutoSection(aisle, additionalRecords);
+    return isReceivingAisle(aisle) ? getNextReceivingSection?.() : undefined;
+  };
+  const mobileAutoNumberedDefault = !editingEntry
+    && isAutoNumberedAisle(defaultAisle)
+    && Boolean(getNextSectionForAisle(defaultAisle!.trim()));
   const mobileReceivingDefault = !editingEntry
     && Boolean(getNextReceivingSection)
     && isReceivingAisle(defaultAisle);
-  const defaultReceivingSection = mobileReceivingDefault
-    ? (defaultSection?.trim() ? defaultSection : getNextReceivingSection!())
-    : (defaultSection || "");
+  const defaultQuickEntrySection = getQuickEntryDefaultSection(
+    defaultAisle,
+    defaultSection,
+    getNextSectionForAisle,
+  );
+  const prevDefaultsRef = useRef({ aisle: defaultAisle || "", section: defaultQuickEntrySection });
+  const manualSectionEditRef = useRef(false);
+  const sectionSuggestionLockedRef = useRef(false);
 
   const { supplementalCatalog: userParsedCatalog, catalog: effectiveCatalog, sharedError, retryShared } = useEffectiveWireCatalog();
 
@@ -142,7 +164,7 @@ const SingleEntryMode = forwardRef<SingleEntryModeHandle, SingleEntryModeProps>(
 
   const [form, setForm] = useState({
     aisle: editingEntry?.aisle || defaultAisle || "",
-    section: editingEntry?.section || defaultReceivingSection,
+    section: editingEntry?.section || defaultQuickEntrySection,
     position: editingEntry?.position || "",
     reelTag: editingEntry?.reelTag || "",
     wireType: editingEntry?.wireType || "",
@@ -318,24 +340,37 @@ const SingleEntryMode = forwardRef<SingleEntryModeHandle, SingleEntryModeProps>(
         return prev;
       });
     }
-    const effectiveDefaultSection = defaultSection?.trim()
-      ? defaultSection
-      : mobileReceivingDefault
-        ? getNextReceivingSection!()
-        : (defaultSection || "");
-    if (defaultSection !== undefined || mobileReceivingDefault) {
+    const effectiveDefaultSection = getQuickEntryDefaultSection(
+      defaultAisle,
+      defaultSection,
+      getNextSectionForAisle,
+    );
+    if (defaultSection !== undefined || mobileAutoNumberedDefault) {
+      const mayUpdateSection = shouldUpdateQuickEntrySection(
+        form.section,
+        prevDefaultsRef.current.section,
+        manualSectionEditRef.current || sectionSuggestionLockedRef.current,
+      );
       setForm(prev => {
-        if (!prev.section || prev.section === prevDefaultsRef.current.section) {
+        if (
+          shouldUpdateQuickEntrySection(
+            prev.section,
+            prevDefaultsRef.current.section,
+            manualSectionEditRef.current || sectionSuggestionLockedRef.current,
+          )
+          && prev.section !== effectiveDefaultSection
+        ) {
           return { ...prev, section: effectiveDefaultSection };
         }
         return prev;
       });
+      if (mayUpdateSection) prevDefaultsRef.current.section = effectiveDefaultSection;
     }
-    if (defaultAisle !== undefined && getNextReceivingSection) {
+    if (defaultAisle !== undefined && (getNextReceivingSection || getNextAutoSection)) {
       setReceivingChecked(mobileReceivingDefault);
     }
-    prevDefaultsRef.current = { aisle: defaultAisle || "", section: defaultSection || "" };
-  }, [defaultAisle, defaultSection, editingEntry]);
+    prevDefaultsRef.current.aisle = defaultAisle || "";
+  }, [defaultAisle, defaultSection, editingEntry, getNextReceivingSection, getNextAutoSection, form.section, keepLocation]);
 
   const getCatalogMatch = (reelTag: string): ParsedCatalogEntry | null => {
     if (!reelTag || reelTag.length < 2) return null;
@@ -674,12 +709,21 @@ const SingleEntryMode = forwardRef<SingleEntryModeHandle, SingleEntryModeProps>(
       } else {
         const savedAisle = form.aisle;
         const savedSection = form.section;
+        const savedRecord = result?.type === "create"
+          ? {
+              aisle: String(result.body.aisle ?? savedAisle),
+              section: String(result.body.section ?? savedSection),
+            }
+          : undefined;
+        if (savedRecord) onQuickEntrySaved?.(savedRecord);
         const resetAisle = keepLocation ? savedAisle : (defaultAisle || "");
         const resetSection = keepLocation
           ? savedSection
-          : (defaultSection?.trim()
-            ? defaultSection
-            : (mobileReceivingDefault ? getNextReceivingSection!() : (defaultSection || "")));
+          : getQuickEntryDefaultSection(
+              resetAisle,
+              defaultSection,
+              aisle => getNextSectionForAisle(aisle, savedRecord ? [savedRecord] : []),
+            );
         setForm({
           aisle: resetAisle,
           section: resetSection,
@@ -691,6 +735,9 @@ const SingleEntryMode = forwardRef<SingleEntryModeHandle, SingleEntryModeProps>(
           Boolean(getNextReceivingSection)
           && isReceivingAisle(resetAisle),
         );
+        prevDefaultsRef.current = { aisle: resetAisle, section: resetSection };
+        manualSectionEditRef.current = false;
+        sectionSuggestionLockedRef.current = keepLocation;
         setFootageOverride(false);
         lastMatchedCatalog.current = null;
         userClearedFields.current.clear();
@@ -843,7 +890,10 @@ const SingleEntryMode = forwardRef<SingleEntryModeHandle, SingleEntryModeProps>(
           <Input
             ref={sectionInputRef}
             value={form.section}
-            onChange={(e) => update("section", e.target.value)}
+            onChange={(e) => {
+              manualSectionEditRef.current = true;
+              update("section", e.target.value);
+            }}
             onBlur={() => markTouched("section")}
             enterKeyHint="next"
             className={touched.section && errors.section ? "border-destructive" : ""}
@@ -1113,7 +1163,10 @@ const SingleEntryMode = forwardRef<SingleEntryModeHandle, SingleEntryModeProps>(
           <label className="flex items-center gap-2 text-sm cursor-pointer">
             <Checkbox
               checked={keepLocation}
-              onCheckedChange={(c) => setKeepLocation(!!c)}
+              onCheckedChange={(c) => {
+                setKeepLocation(!!c);
+                if (!c) sectionSuggestionLockedRef.current = false;
+              }}
               data-testid="checkbox-keep-location"
             />
             Keep Location

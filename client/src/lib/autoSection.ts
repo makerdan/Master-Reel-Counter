@@ -5,6 +5,27 @@ export type AutoSectionRecord = {
 
 const AUTO_NUMBERED_AISLES = new Set(["receiving", "damages"]);
 
+export function getQuickEntryDefaultSection(
+  aisle: string | null | undefined,
+  defaultSection: string | undefined,
+  getNextSection?: (aisle: string) => string | undefined,
+): string {
+  const normalizedAisle = (aisle ?? "").trim().toLowerCase();
+  const nextSection = isAutoNumberedAisle(aisle) ? getNextSection?.(aisle!.trim()) : undefined;
+
+  if (normalizedAisle === "damages" && nextSection) return nextSection;
+  if (normalizedAisle === "receiving" && !defaultSection?.trim() && nextSection) return nextSection;
+  return defaultSection || "";
+}
+
+export function shouldUpdateQuickEntrySection(
+  currentSection: string,
+  previousDefaultSection: string,
+  manuallyEdited = false,
+): boolean {
+  return !manuallyEdited && (!currentSection || currentSection === previousDefaultSection);
+}
+
 export function isAutoNumberedAisle(aisle: string | null | undefined): boolean {
   return AUTO_NUMBERED_AISLES.has((aisle ?? "").trim().toLowerCase());
 }

@@ -1,6 +1,11 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
-import { getNextAutoSection, isAutoNumberedAisle } from "../autoSection";
+import {
+  getNextAutoSection,
+  getQuickEntryDefaultSection,
+  isAutoNumberedAisle,
+  shouldUpdateQuickEntrySection,
+} from "../autoSection";
 
 describe("auto section numbering", () => {
   it("recognizes Receiving and Damages without case or surrounding whitespace", () => {
@@ -25,6 +30,50 @@ describe("auto section numbering", () => {
       getNextAutoSection("Damages", [...existingPhotos, ...existingEntries, ...queuedUploads]),
       "012",
     );
+  });
+
+  it("suggests the next Damages section for Quick Entry regardless of case", () => {
+    const nextSection = (aisle: string) => getNextAutoSection(aisle, [
+      { aisle: "Damages", section: "004" },
+      { aisle: "damages", section: "008" },
+    ]);
+
+    assert.equal(getQuickEntryDefaultSection("dAmAgEs", "002", nextSection), "009");
+  });
+
+  it("keeps manually entered Quick Entry sections when defaults refresh", () => {
+    assert.equal(shouldUpdateQuickEntrySection("023", "009"), false);
+    assert.equal(shouldUpdateQuickEntrySection("009", "009", true), false);
+    assert.equal(shouldUpdateQuickEntrySection("009", "009"), true);
+    assert.equal(shouldUpdateQuickEntrySection("", "009"), true);
+  });
+
+  it("advances after each saved Quick Entry and preserves Receiving defaults", () => {
+    const existingRecords = [
+      { aisle: "Damages", section: "004" },
+      { aisle: "Damages", section: "007" },
+    ];
+    const nextDamagesSection = (aisle: string, additional: typeof existingRecords = []) =>
+      getNextAutoSection(aisle, [...existingRecords, ...additional]);
+    const firstSuggestion = getQuickEntryDefaultSection("Damages", "", nextDamagesSection);
+    const secondSuggestion = getQuickEntryDefaultSection(
+      "Damages",
+      "",
+      aisle => nextDamagesSection(aisle, [{ aisle: "Damages", section: firstSuggestion }]),
+    );
+
+    assert.equal(firstSuggestion, "008");
+    assert.equal(secondSuggestion, "009");
+    assert.equal(getQuickEntryDefaultSection(
+      "Receiving",
+      "015",
+      aisle => getNextAutoSection(aisle, [{ aisle: "Receiving", section: "003" }]),
+    ), "015");
+    assert.equal(getQuickEntryDefaultSection(
+      "Receiving",
+      "",
+      aisle => getNextAutoSection(aisle, [{ aisle: "Receiving", section: "003" }]),
+    ), "004");
   });
 
   it("does not include sections from another aisle", () => {

@@ -47,9 +47,10 @@ import {
 import { UploadWaitError, computeUploadWaitMs, isUploadWaitStatus } from "@/lib/uploadBackoff";
 import { MobileImageFormatError, prepareMobileImage } from "@/lib/prepareMobileImage";
 import { getNextAutoSection, isAutoNumberedAisle } from "@/lib/autoSection";
+import type { AutoSectionRecord } from "@/lib/autoSection";
 import SingleEntryMode from "./SingleEntryMode";
 import type { FlaggedPinDetailContext } from "./FlaggedReels";
-import type { Photo } from "@shared/schema";
+import type { Entry, Photo } from "@shared/schema";
 
 const MAX_AUTO_RETRIES = 3;
 
@@ -248,6 +249,10 @@ function MobileCaptureView({ sessionId, photos, initialAisle, initialSection, de
       photoQuality: data?.photoQuality ?? 95,
     }),
   });
+  const { data: sessionEntries } = useQuery<Entry[]>({
+    queryKey: ["/api/sessions", sessionId.toString(), "entries"],
+    enabled: sessionId > 0,
+  });
 
   const fileInputRef = useRef<HTMLInputElement>(null);
   const cameraInputRef = useRef<HTMLInputElement>(null);
@@ -279,6 +284,7 @@ function MobileCaptureView({ sessionId, photos, initialAisle, initialSection, de
   const [onFloorChecked, setOnFloorChecked] = useState(false);
   const [damagesAreaChecked, setDamagesAreaChecked] = useState(false);
   const [showQuickEntry, setShowQuickEntry] = useState(false);
+  const [quickEntrySections, setQuickEntrySections] = useState<AutoSectionRecord[]>([]);
   const [uploadQueue, setUploadQueue] = useState<UploadQueueItem[]>([]);
   const [showDiscardDialog, setShowDiscardDialog] = useState(false);
   const [discardSnapshot, setDiscardSnapshot] = useState<DiscardSnapshot | null>(null);
@@ -897,22 +903,32 @@ function MobileCaptureView({ sessionId, photos, initialAisle, initialSection, de
 
   const getNextAutoSectionForAisle = useCallback((
     targetAisle: string,
-    additionalQueuedPhotos: readonly { aisle: string; section: string }[] = [],
+    additionalQueuedPhotos: readonly AutoSectionRecord[] = [],
   ) => {
     const recentOnlyPhotos = recentPhotos.filter(p => !photos.some(pp => pp.id === p.id));
     const pendingPhotos = uploadQueue.filter(q => q.status !== "failed");
     const step = captureSettings?.sectionAdvanceStep ?? 1;
     return getNextAutoSection(
       targetAisle,
-      [...photos, ...recentOnlyPhotos, ...pendingPhotos, ...additionalQueuedPhotos],
+      [
+        ...photos,
+        ...recentOnlyPhotos,
+        ...pendingPhotos,
+        ...(sessionEntries || []),
+        ...quickEntrySections,
+        ...additionalQueuedPhotos,
+      ],
       step,
     );
-  }, [photos, recentPhotos, uploadQueue, captureSettings?.sectionAdvanceStep]);
+  }, [photos, recentPhotos, uploadQueue, sessionEntries, quickEntrySections, captureSettings?.sectionAdvanceStep]);
 
   const getNextReceivingSection = useCallback(
     () => getNextAutoSectionForAisle("Receiving"),
     [getNextAutoSectionForAisle],
   );
+  const handleQuickEntrySaved = useCallback((record: AutoSectionRecord) => {
+    setQuickEntrySections(previous => [...previous, record]);
+  }, []);
 
   const handleCapture = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const files = e.target.files;
@@ -1398,6 +1414,8 @@ function MobileCaptureView({ sessionId, photos, initialAisle, initialSection, de
                 defaultAisle={aisle || ""}
                 defaultSection={section || ""}
                 getNextReceivingSection={getNextReceivingSection}
+                getNextAutoSection={getNextAutoSectionForAisle}
+                onQuickEntrySaved={handleQuickEntrySaved}
               />
             </div>
           )}
