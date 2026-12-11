@@ -151,6 +151,16 @@ export const REVIEWED_SESSION_INVENTORY_UPDATER_PUBLICATION_TRANSITION = Object.
   candidateFingerprint: "884053709fe21f870d1361dd3f0c948433f6f9b6f1ff114fa92b93bb9b6156a8",
 });
 
+// Add the nullable photo Undo relationship metadata column to the exact prior
+// session inventory updater candidate. Both shapes are reconstructed and
+// verified in the owned PostgreSQL migration test; historical pairs stay
+// unchanged and compose only through exact reviewed edges.
+export const REVIEWED_PHOTO_UNDO_RELATIONSHIPS_PUBLICATION_TRANSITION = Object.freeze({
+  schemaName: "public",
+  legacyFingerprint: "884053709fe21f870d1361dd3f0c948433f6f9b6f1ff114fa92b93bb9b6156a8",
+  candidateFingerprint: "c89fc06476dff020ea5060c4b41d97f6fe5958172636ecf4d0f28311e0576d93",
+});
+
 export class ReleaseSchemaPreflightError extends Error {
   constructor(classification, message, options = {}) {
     super(`${message} [classification: ${classification}]`, options);
@@ -507,6 +517,7 @@ export async function assertPublicationSchema(
         REVIEWED_AI_MODEL_SETTINGS_PUBLICATION_TRANSITION,
         REVIEWED_SESSION_INVENTORY_FILES_PUBLICATION_TRANSITION,
         REVIEWED_SESSION_INVENTORY_UPDATER_PUBLICATION_TRANSITION,
+        REVIEWED_PHOTO_UNDO_RELATIONSHIPS_PUBLICATION_TRANSITION,
       ]
     : [transition];
   if (
@@ -562,6 +573,7 @@ export async function assertPublicationSchema(
           || pair === REVIEWED_AI_MODEL_SETTINGS_PUBLICATION_TRANSITION
           || pair === REVIEWED_SESSION_INVENTORY_FILES_PUBLICATION_TRANSITION
           || pair === REVIEWED_SESSION_INVENTORY_UPDATER_PUBLICATION_TRANSITION
+          || pair === REVIEWED_PHOTO_UNDO_RELATIONSHIPS_PUBLICATION_TRANSITION
           ? "reviewed-additive" : "reviewed-legacy",
         schema: actual,
       };

@@ -28,6 +28,7 @@ import {
   REVIEWED_AI_MODEL_SETTINGS_PUBLICATION_TRANSITION,
   REVIEWED_SESSION_INVENTORY_FILES_PUBLICATION_TRANSITION,
   REVIEWED_SESSION_INVENTORY_UPDATER_PUBLICATION_TRANSITION,
+  REVIEWED_PHOTO_UNDO_RELATIONSHIPS_PUBLICATION_TRANSITION,
 } from "../release-schema-preflight.mjs";
 import {
   validateMigrationSet,
@@ -1228,6 +1229,33 @@ test("release-critical migration SQL executes against an isolated PostgreSQL tar
       assert.deepEqual(photoUndoCandidate.missingColumns, []);
       assert.deepEqual(photoUndoCandidate.missingRoleValues, []);
       assert.deepEqual(photoUndoCandidate.legacyObjects, []);
+      assert.equal(
+        releaseSchemaFingerprint(photoUndoCandidate),
+        REVIEWED_PHOTO_UNDO_RELATIONSHIPS_PUBLICATION_TRANSITION.candidateFingerprint,
+      );
+      assert.equal(
+        releaseSchemaFingerprint(sessionInventoryUpdaterCandidate),
+        REVIEWED_PHOTO_UNDO_RELATIONSHIPS_PUBLICATION_TRANSITION.legacyFingerprint,
+      );
+      assert.equal((await assertPublicationSchema(
+        readOnlySchemaClient(sessionInventoryUpdaterCandidate),
+        { expectedSchema: photoUndoCandidate },
+      )).mode, "reviewed-additive");
+      await assert.rejects(assertPublicationSchema(
+        readOnlySchemaClient(sessionInventoryUpdaterCandidate),
+        {
+          expectedSchema: photoUndoCandidate,
+          transition: REVIEWED_SESSION_INVENTORY_UPDATER_PUBLICATION_TRANSITION,
+        },
+      ), error => error.classification === "target-drift",
+      "the prior inventory updater transition cannot authorize photo Undo metadata");
+      const driftedPhotoUndoCandidate = structuredClone(photoUndoCandidate);
+      driftedPhotoUndoCandidate.schemaState.columns.find(column =>
+        column.table_name === "upload_intents" && column.column_name === "restore_metadata").udt_name = "text";
+      await assert.rejects(assertPublicationSchema(
+        readOnlySchemaClient(sessionInventoryUpdaterCandidate),
+        { expectedSchema: driftedPhotoUndoCandidate },
+      ), error => error.classification === "target-drift");
       const unreviewedUpdaterSchema = structuredClone(sessionInventoryUpdaterCandidate);
       unreviewedUpdaterSchema.schemaState.columns.find(column =>
         column.table_name === "session_inventory_files" && column.column_name === "updated_by_user_id").udt_name = "text";
