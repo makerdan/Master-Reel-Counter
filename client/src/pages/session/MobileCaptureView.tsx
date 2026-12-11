@@ -46,6 +46,7 @@ import {
 } from "@/lib/offlineQueue";
 import { UploadWaitError, computeUploadWaitMs, isUploadWaitStatus } from "@/lib/uploadBackoff";
 import { MobileImageFormatError, prepareMobileImage } from "@/lib/prepareMobileImage";
+import { getNextAutoSection, isAutoNumberedAisle } from "@/lib/autoSection";
 import SingleEntryMode from "./SingleEntryMode";
 import type { FlaggedPinDetailContext } from "./FlaggedReels";
 import type { Photo } from "@shared/schema";
@@ -264,6 +265,7 @@ function MobileCaptureView({ sessionId, photos, initialAisle, initialSection, de
   const nextLocationEditVersion = () => ++locationEditVersionRef.current;
   const { aisle, section, prefixApplied } = location;
   const isReceiving = isReceivingAisle(aisle);
+  const isAutoNumbered = isAutoNumberedAisle(aisle);
   const [activeDetailParentId, setActiveDetailParentId] = useState<number | null>(detailParentPhotoId ?? null);
   const activeDetailRef = useRef(activeDetailParentId);
   activeDetailRef.current = activeDetailParentId;
@@ -893,23 +895,24 @@ function MobileCaptureView({ sessionId, photos, initialAisle, initialSection, de
     }
   }, [discardSnapshot, identityId, sessionId, toast]);
 
-  const getNextReceivingSection = useCallback(() => {
-    const allReceivingPhotos = [
-      ...photos.filter(p => (p.aisle || "").toLowerCase() === "receiving"),
-      ...recentPhotos.filter(p => p.aisle.toLowerCase() === "receiving" && !photos.some(pp => pp.id === p.id)),
-    ];
-    const pendingReceivingSections = uploadQueue
-      .filter(q => q.aisle.toLowerCase() === "receiving" && q.status !== "failed")
-      .map(q => parseInt(q.section, 10))
-      .filter(n => !isNaN(n));
-    const existingSections = allReceivingPhotos
-      .map(p => parseInt(p.section || "0", 10))
-      .filter(n => !isNaN(n));
-    const allSections = [...existingSections, ...pendingReceivingSections];
-    const maxSection = allSections.length > 0 ? Math.max(...allSections) : 0;
+  const getNextAutoSectionForAisle = useCallback((
+    targetAisle: string,
+    additionalQueuedPhotos: readonly { aisle: string; section: string }[] = [],
+  ) => {
+    const recentOnlyPhotos = recentPhotos.filter(p => !photos.some(pp => pp.id === p.id));
+    const pendingPhotos = uploadQueue.filter(q => q.status !== "failed");
     const step = captureSettings?.sectionAdvanceStep ?? 1;
-    return String(maxSection + step).padStart(3, "0");
+    return getNextAutoSection(
+      targetAisle,
+      [...photos, ...recentOnlyPhotos, ...pendingPhotos, ...additionalQueuedPhotos],
+      step,
+    );
   }, [photos, recentPhotos, uploadQueue, captureSettings?.sectionAdvanceStep]);
+
+  const getNextReceivingSection = useCallback(
+    () => getNextAutoSectionForAisle("Receiving"),
+    [getNextAutoSectionForAisle],
+  );
 
   const handleCapture = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const files = e.target.files;
@@ -924,7 +927,7 @@ function MobileCaptureView({ sessionId, photos, initialAisle, initialSection, de
       : notesAtStart.trim();
     const captureAisle = aisle;
     const captureSection = section;
-    const receiving = isReceiving;
+    const autoNumberedAisle = isAutoNumberedAisle(captureAisle);
     const captureOnFloor = onFloorChecked;
     const captureDamagesArea = damagesAreaChecked;
     const photoQuality = captureSettings?.photoQuality ?? 95;
@@ -940,16 +943,35 @@ function MobileCaptureView({ sessionId, photos, initialAisle, initialSection, de
       parentPhotoId,
       linkedPinLabel: detailFlagContext?.pinLabel,
     } : {};
+    let durableQueuedPhotos: Array<{ aisle: string; section: string }> = [];
+    if (autoNumberedAisle && !captureSection.trim() && identityId) {
+      try {
+        await initializeOfflineQueueIdentity(identityId, identityAliases);
+        durableQueuedPhotos = await getQueuedPhotos(sessionId, identityId);
+      } catch (error) {
+        console.error("Failed to read queued photos for section numbering:", error);
+        toast({
+          title: "Could not check pending photo sections",
+          description: "No photos were captured. Check your connection or device storage and try again.",
+          variant: "destructive",
+        });
+        if (fileInputRef.current) fileInputRef.current.value = "";
+        if (cameraInputRef.current) cameraInputRef.current.value = "";
+        return;
+      }
+    }
     writeCaptureNotes("");
     if (fileInputRef.current) fileInputRef.current.value = "";
     if (cameraInputRef.current) cameraInputRef.current.value = "";
     let queuedCount = 0;
-    let nextReceivingNum = receiving ? parseInt(getNextReceivingSection(), 10) : 0;
+    let nextAutoSectionNum = autoNumberedAisle && !captureSection.trim()
+      ? parseInt(getNextAutoSectionForAisle(captureAisle, durableQueuedPhotos), 10)
+      : 0;
     for (const [index, sourceFile] of selectedFiles.entries()) {
       let sectionValue = captureSection;
-      if (receiving && !captureSection.trim()) {
-        sectionValue = String(nextReceivingNum).padStart(3, "0");
-        nextReceivingNum++;
+      if (autoNumberedAisle && !captureSection.trim()) {
+        sectionValue = String(nextAutoSectionNum).padStart(3, "0");
+        nextAutoSectionNum++;
       }
       const queueId = `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
       try {
@@ -1310,7 +1332,7 @@ function MobileCaptureView({ sessionId, photos, initialAisle, initialSection, de
             </div>
 
             <div className="flex flex-col items-center gap-1 w-full">
-              <Label htmlFor="mobile-capture-section" className={`text-[22px] underline self-start${!isReceiving && !section.trim() ? " !text-[hsl(18,85%,40%)]" : ""}`}>Section:</Label>
+              <Label htmlFor="mobile-capture-section" className={`text-[22px] underline self-start${!isAutoNumbered && !section.trim() ? " !text-[hsl(18,85%,40%)]" : ""}`}>Section:</Label>
               <Input
                 id="mobile-capture-section"
                 ref={sectionInputRef}
@@ -1320,7 +1342,7 @@ function MobileCaptureView({ sessionId, photos, initialAisle, initialSection, de
                   value: e.target.value,
                   userEditVersion: nextLocationEditVersion(),
                 })}
-                className={`mobile-flow-large-input text-center text-[55px] font-bold w-full h-[4.5rem] !py-0 px-0${isReceiving ? "" : " border-red-500"}`}
+                className={`mobile-flow-large-input text-center text-[55px] font-bold w-full h-[4.5rem] !py-0 px-0${isAutoNumbered ? "" : " border-red-500"}`}
                 enterKeyHint="done"
                 data-testid="input-mobile-section"
                 onKeyDown={(e) => { if (e.key === "Enter") { sectionInputRef.current?.blur(); } }}

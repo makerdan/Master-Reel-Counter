@@ -1,4 +1,4 @@
-import { test, expect, createSessionViaApi, uploadTestPhoto } from "./fixtures";
+import { test, expect, createEntryViaApi, createSessionViaApi, uploadTestPhoto } from "./fixtures";
 import type { Page } from "@playwright/test";
 
 const photoFile = {
@@ -56,6 +56,22 @@ async function createPhotosAtLocations(
     photos.push(photo);
   }
   return photos;
+}
+
+async function queuedSectionValues(page: Page, sessionId: number): Promise<string[]> {
+  return page.evaluate((currentSessionId) => new Promise<string[]>((resolve, reject) => {
+    const request = indexedDB.open("reel-counter-offline", 3);
+    request.onsuccess = () => {
+      const transaction = request.result.transaction("photo-queue", "readonly");
+      const getAll = transaction.objectStore("photo-queue").getAll();
+      getAll.onsuccess = () => resolve(getAll.result
+        .filter(item => item.sessionId === currentSessionId)
+        .map(item => item.section)
+        .sort((left, right) => Number(left) - Number(right)));
+      getAll.onerror = () => reject(getAll.error);
+    };
+    request.onerror = () => reject(request.error);
+  }), sessionId);
 }
 
 for (const single of [false, true]) {
@@ -219,6 +235,51 @@ test("Reel IDs: Enter jumps to the first exact photo from either location field"
   expect(finalPhotos.find(photo => photo.id === firstMatch.id)?.aisle).toBe("C");
   expect(firstMatch.id).toBeLessThan(secondMatch.id);
   expect(firstAisleMatch.id).toBeLessThan(secondAisleMatch.id);
+});
+
+test("Reel IDs: Damages uploads number after existing photos and entries online and offline", async ({
+  page, context, request, cleanupIds,
+}) => {
+  await page.setViewportSize({ width: 1280, height: 900 });
+  const session = await createSessionViaApi(request, `Reel Damages numbering ${Date.now()}`);
+  cleanupIds.push(session.id);
+  const existingPhoto = await uploadTestPhoto(request, session.id);
+  const photoUpdate = await request.patch(`/api/photos/${existingPhoto.id}`, {
+    data: { aisle: "Damages", section: "007" },
+  });
+  expect(photoUpdate.ok(), await photoUpdate.text()).toBe(true);
+  await createEntryViaApi(request, session.id, { aisle: " dAmAgEs ", section: "010" });
+
+  const photosLoaded = page.waitForResponse(response =>
+    response.url().includes(`/api/sessions/${session.id}/photos`) && response.ok(),
+  );
+  const entriesLoaded = page.waitForResponse(response =>
+    response.url().includes(`/api/sessions/${session.id}/entries`) && response.ok(),
+  );
+  const input = await openUpload(page, session.id, false);
+  await Promise.all([photosLoaded, entriesLoaded]);
+  await expect(page.getByTestId("input-photo-aisle")).toHaveValue("Damages");
+
+  const registeredSections: string[] = [];
+  await context.route(`**/api/sessions/${session.id}/photos`, async route => {
+    if (route.request().method() === "POST") {
+      registeredSections.push(route.request().postDataJSON().section);
+    }
+    await route.continue();
+  });
+  await input.setInputFiles([
+    photoFile,
+    { ...photoFile, name: "damages-online-2.png" },
+  ]);
+  await expect.poll(() => registeredSections.length).toBe(2);
+  expect(registeredSections).toEqual(["011", "012"]);
+
+  await context.setOffline(true);
+  await input.setInputFiles([
+    { ...photoFile, name: "damages-offline-1.png" },
+    { ...photoFile, name: "damages-offline-2.png" },
+  ]);
+  await expect.poll(() => queuedSectionValues(page, session.id)).toEqual(["013", "014"]);
 });
 
 test("Reel IDs: Enter falls forward by location and wraps when no later location exists", async ({

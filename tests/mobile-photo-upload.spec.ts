@@ -133,6 +133,11 @@ async function queuedPhotoNotes(page: import("@playwright/test").Page): Promise<
   }));
 }
 
+async function queuedPhotoSections(page: import("@playwright/test").Page): Promise<string[]> {
+  const items = await queuedPhotoSnapshot(page);
+  return items.map(item => item.section).sort((left, right) => Number(left) - Number(right));
+}
+
 async function queuedUploadFilenames(page: import("@playwright/test").Page): Promise<string[]> {
   return page.evaluate(() => new Promise<string[]>((resolve, reject) => {
     const request = indexedDB.open("reel-counter-offline", 3);
@@ -459,6 +464,83 @@ test.describe("Mobile Flow photo queue @mobile-photo-upload", () => {
       "Only the first photo gets this note\nDamages Area",
       "Damages Area",
       "",
+    ]);
+  });
+
+  test("auto-numbers Damages captures across existing photos and queued batches", async ({
+    page,
+    request,
+    context,
+    cleanupIds,
+  }) => {
+    const session = await createSessionViaApi(request, `Damages mobile numbering ${Date.now()}`);
+    cleanupIds.push(session.id);
+    const existingPhoto = await uploadTestPhoto(request, session.id);
+    const savedExistingPhoto = await request.patch(`/api/photos/${existingPhoto.id}`, {
+      data: { aisle: "Damages", section: "004" },
+    });
+    expect(savedExistingPhoto.ok(), await savedExistingPhoto.text()).toBe(true);
+
+    const settingsResponse = await request.get("/api/settings");
+    expect(settingsResponse.ok(), await settingsResponse.text()).toBe(true);
+    const settings = await settingsResponse.json() as { sectionAdvanceStep?: number };
+    const sectionAdvanceStep = settings.sectionAdvanceStep ?? 1;
+    await page.goto(`/session/${session.id}`);
+    await enterMobileFlow(page);
+    const aisle = page.getByTestId("input-mobile-aisle");
+    const section = page.getByTestId("input-mobile-section");
+    await aisle.fill(" dAmAgEs ");
+    await expect(section).not.toHaveClass(/border-red-500/);
+    await expect(page.getByText("Section:", { exact: true })).not.toHaveClass(/text-\[hsl\(18,85%,40%\)\]/);
+
+    const image = await sharp({
+      create: { width: 23, height: 17, channels: 3, background: "#c8754b" },
+    }).png().toBuffer();
+    await context.setOffline(true);
+    await page.getByTestId("checkbox-damages-area").click();
+    await page.getByTestId("input-mobile-file").setInputFiles([
+      { name: "damages-1.png", mimeType: "image/png", buffer: image },
+      { name: "damages-2.png", mimeType: "image/png", buffer: image },
+    ]);
+    await expect.poll(() => queuedPhotoCount(page)).toBe(2);
+    const firstAutoSection = 4 + sectionAdvanceStep;
+    expect(await queuedPhotoSections(page)).toEqual([
+      String(firstAutoSection).padStart(3, "0"),
+      String(firstAutoSection + 1).padStart(3, "0"),
+    ]);
+    expect(await queuedPhotoNotes(page)).toEqual(["Damages Area", "Damages Area"]);
+
+    await section.fill("050");
+    await page.getByTestId("input-mobile-file").setInputFiles({
+      name: "damages-manual.png",
+      mimeType: "image/png",
+      buffer: image,
+    });
+    await expect.poll(() => queuedPhotoCount(page)).toBe(3);
+    expect(await queuedPhotoSections(page)).toEqual([
+      String(firstAutoSection).padStart(3, "0"),
+      String(firstAutoSection + 1).padStart(3, "0"),
+      "050",
+    ]);
+
+    await section.fill("");
+    await page.getByTestId("input-mobile-file").setInputFiles({
+      name: "damages-next.png",
+      mimeType: "image/png",
+      buffer: image,
+    });
+    await expect.poll(() => queuedPhotoCount(page)).toBe(4);
+    expect(await queuedPhotoSections(page)).toEqual([
+      String(firstAutoSection).padStart(3, "0"),
+      String(firstAutoSection + 1).padStart(3, "0"),
+      "050",
+      String(50 + sectionAdvanceStep).padStart(3, "0"),
+    ]);
+    expect(await queuedPhotoNotes(page)).toEqual([
+      "Damages Area",
+      "Damages Area",
+      "Damages Area",
+      "Damages Area",
     ]);
   });
 
@@ -1494,6 +1576,7 @@ test.describe("Mobile Flow photo queue @mobile-photo-upload", () => {
     const encodedQualities = await page.evaluate(() => (window as any).__mobileJpegQualities);
     const queuedBeforeReplacement = await queuedPhotoSnapshot(page);
     expect(queuedBeforeReplacement).toHaveLength(2);
+    expect(await queuedPhotoSections(page)).toEqual(["001", "002"]);
     expect(queuedBeforeReplacement.map(item => item.notes)).toEqual([
       "This reel is on the floor in front of aisle Receiving, section ##.",
       "This reel is on the floor in front of aisle Receiving, section ##.",

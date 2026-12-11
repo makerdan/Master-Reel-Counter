@@ -32,7 +32,14 @@ import { apiRequest, queryClient } from "@/lib/queryClient";
 import { buildDetachedDetailPhotoSummaries } from "./detachedDetailPhotos";
 import { committedPinFootagePatch } from "@shared/committed-pin-footage";
 import { createEntryOperationId, createEntryWithOfflineFallback } from "@/lib/offlineEntryCreate";
-import { saveToQueue } from "@/lib/offlineQueue";
+import {
+  getQueuedPhotos,
+  initializeOfflineQueueIdentity,
+  onQueueChange,
+  saveToQueue,
+  type QueuedPhoto,
+} from "@/lib/offlineQueue";
+import { getNextAutoSection, isAutoNumberedAisle } from "@/lib/autoSection";
 import { useUpload } from "@/hooks/use-upload";
 import type { UploadResponse } from "@/hooks/use-upload";
 import { useToast } from "@/hooks/use-toast";
@@ -84,7 +91,7 @@ type OnlineUser = { userId: string; username: string };
 export default function PhotoMode({ sessionId, photos, navigateToPhotoId, navigateAisle, navigateSection, navigateToPinId, onNavigated, canEdit = true, initialPhotoIndex = 0, onPushUndo, onClearUndoHistory, undoRedoSignal, onDraftPinsHint, pinRefreshSignal, onCurrentPhotoChange, isAdmin = false, onPinDataChanged, onlineUsers = [], initialScanPanelOpen = false, onJumpToStripPhoto, flushRef, onScanApplied, onPanStateChange, onTriggerUndo, refreshDisabled = false, reviewFlagContext = null, onDismissReviewFlagContext, onResolveReviewFlagAndReturn }: { sessionId: number; photos: Photo[]; navigateToPhotoId?: number | null; navigateAisle?: string; navigateSection?: string; navigateToPinId?: number | null; onNavigated?: () => void; canEdit?: boolean; initialPhotoIndex?: number; onPushUndo?: (action: any) => void; onClearUndoHistory?: () => void; undoRedoSignal?: number; onDraftPinsHint?: (aisle: string, section: string) => void; pinRefreshSignal?: number; onCurrentPhotoChange?: (photoId: number | null) => void; isAdmin?: boolean; onPinDataChanged?: () => void; onlineUsers?: OnlineUser[]; initialScanPanelOpen?: boolean; onJumpToStripPhoto?: (photoId: number) => void; flushRef?: React.MutableRefObject<(() => Promise<void>) | null>; onScanApplied?: (sectionKey: string) => void; onPanStateChange?: (active: boolean) => void; onTriggerUndo?: () => void; refreshDisabled?: boolean; reviewFlagContext?: ReviewFlagNavigationContext | null; onDismissReviewFlagContext?: () => void; onResolveReviewFlagAndReturn?: (ctx: ReviewFlagNavigationContext) => Promise<void> }) {
   const [resolvingReviewFlag, setResolvingReviewFlag] = useState(false);
   const tz = useTimezone();
-  const { identityId, isGuest } = useAuth();
+  const { identityId, identityAliases, isGuest } = useAuth();
   const { toast } = useToast();
   const onTriggerUndoRef = useRef(onTriggerUndo);
   useEffect(() => { onTriggerUndoRef.current = onTriggerUndo; }, [onTriggerUndo]);
@@ -109,6 +116,7 @@ export default function PhotoMode({ sessionId, photos, navigateToPhotoId, naviga
   const pendingUploadResultsRef = useRef(new Map<string, UploadResponse>());
   const [aisle, setAisle] = useState("");
   const [uploadedPhotos, setUploadedPhotos] = useState<Array<{ url: string; objectPath: string; section: string; aisle?: string; dbId?: number; filename?: string; timestamp?: string; notes?: string; isDetailShot?: boolean; parentPhotoId?: number; linkedPinLabel?: string; pinScale?: number; rotation?: number }>>([]);
+  const [queuedPhotos, setQueuedPhotos] = useState<QueuedPhoto[]>([]);
   const [currentPhotoIdx, setCurrentPhotoIdx] = useState(0);
   const initialRestoredRef = useRef(false);
   const saveEnabledRef = useRef(false);
@@ -143,6 +151,30 @@ export default function PhotoMode({ sessionId, photos, navigateToPhotoId, naviga
     queryKey: ["/api/sessions", sessionId.toString(), "entries"],
     enabled: sessionId > 0,
   });
+
+  useEffect(() => {
+    let cancelled = false;
+    if (!identityId) {
+      setQueuedPhotos([]);
+      return;
+    }
+    const refreshQueuedPhotos = async () => {
+      await initializeOfflineQueueIdentity(identityId, identityAliases);
+      const items = await getQueuedPhotos(sessionId, identityId);
+      if (!cancelled) setQueuedPhotos(items);
+    };
+    const refreshSafely = () => {
+      void refreshQueuedPhotos().catch(error => {
+        console.error("Failed to read queued photos for section numbering:", error);
+      });
+    };
+    refreshSafely();
+    const unsubscribe = onQueueChange(refreshSafely);
+    return () => {
+      cancelled = true;
+      unsubscribe();
+    };
+  }, [identityId, identityAliases, sessionId]);
 
   const incompletePinsMap = new Map<number, number>();
   if (incompletePinsData) {
@@ -1355,29 +1387,45 @@ export default function PhotoMode({ sessionId, photos, navigateToPhotoId, naviga
     });
   }, [savePhotoMeta]);
 
-  const getNextReceivingSection = useCallback(() => {
-    const allReceivingPhotos = [
-      ...photos.filter(p => (p.aisle || "").toLowerCase() === "receiving"),
-      ...uploadedPhotos.filter(p => (p.aisle || "").toLowerCase() === "receiving" && !photos.some(pp => pp.id === p.dbId)),
-    ];
-    const photoSections = allReceivingPhotos
-      .map(p => parseInt(p.section || "0", 10))
-      .filter(n => !isNaN(n));
-    const entrySections = (sessionEntries || [])
-      .filter(e => (e.aisle || "").toLowerCase() === "receiving")
-      .map(e => parseInt(e.section || "0", 10))
-      .filter(n => !isNaN(n));
-    const allSections = [...photoSections, ...entrySections];
-    const maxSection = allSections.length > 0 ? Math.max(...allSections) : 0;
-    return String(maxSection + 1).padStart(3, "0");
-  }, [photos, uploadedPhotos, sessionEntries]);
+  const getNextAutoSectionForAisle = useCallback((
+    targetAisle: string,
+    queuedPhotoRecords: readonly QueuedPhoto[] = queuedPhotos,
+  ) => getNextAutoSection(
+    targetAisle,
+    [...photos, ...uploadedPhotos, ...(sessionEntries || []), ...queuedPhotoRecords],
+  ), [photos, uploadedPhotos, sessionEntries, queuedPhotos]);
+
+  const getNextReceivingSection = useCallback(
+    () => getNextAutoSectionForAisle("Receiving"),
+    [getNextAutoSectionForAisle],
+  );
 
   const handleFileUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const files = Array.from(e.target.files || []);
     if (!files.length) return;
     uploadBatchCancelledRef.current = false;
     const isRec = aisle.trim().toLowerCase() === "receiving";
-    let nextRecNum = isRec ? parseInt(getNextReceivingSection(), 10) : 0;
+    const autoNumberedAisle = isAutoNumberedAisle(aisle);
+    let queuedPhotosForNumbering = queuedPhotos;
+    if (autoNumberedAisle && identityId) {
+      try {
+        await initializeOfflineQueueIdentity(identityId, identityAliases);
+        queuedPhotosForNumbering = await getQueuedPhotos(sessionId, identityId);
+        setQueuedPhotos(queuedPhotosForNumbering);
+      } catch (error) {
+        console.error("Failed to read queued photos for section numbering:", error);
+        toast({
+          title: "Could not check pending photo sections",
+          description: "No photos were uploaded. Check your connection or device storage and try again.",
+          variant: "destructive",
+        });
+        if (fileInputRef.current) fileInputRef.current.value = "";
+        return;
+      }
+    }
+    let nextAutoSectionNum = autoNumberedAisle
+      ? parseInt(getNextAutoSectionForAisle(aisle, queuedPhotosForNumbering), 10)
+      : 0;
 
     for (const file of files) {
       if (uploadBatchCancelledRef.current) break;
@@ -1396,7 +1444,7 @@ export default function PhotoMode({ sessionId, photos, navigateToPhotoId, naviga
               const blob = file.slice(0, file.size, file.type);
               const queueId = `photo-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
               let sectionVal = "";
-              if (isRec) { sectionVal = String(nextRecNum).padStart(3, "0"); nextRecNum++; }
+              if (autoNumberedAisle) { sectionVal = String(nextAutoSectionNum).padStart(3, "0"); nextAutoSectionNum++; }
               await saveToQueue({ id: queueId, registrationKey: queueId, sessionId, userId: identityId, blob, aisle, section: sectionVal, notes: "", isReceiving: isRec, isOnFloor: false, createdAt: Date.now() });
               toast({ title: "Photo queued", description: `${file.name} will upload when back online` });
             } else {
@@ -1408,9 +1456,9 @@ export default function PhotoMode({ sessionId, photos, navigateToPhotoId, naviga
           pendingUploadResultsRef.current.set(fileKey, result);
         }
         let sectionVal = "";
-        if (isRec) {
-          sectionVal = String(nextRecNum).padStart(3, "0");
-          nextRecNum++;
+        if (autoNumberedAisle) {
+          sectionVal = String(nextAutoSectionNum).padStart(3, "0");
+          nextAutoSectionNum++;
         }
         const res = await apiRequest("POST", `/api/sessions/${sessionId}/photos`, {
           registrationKey,
