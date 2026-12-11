@@ -77,24 +77,41 @@ describe("auto section numbering", () => {
     ), "004");
   });
 
-  it("numbers Photo Mode Damages Quick Entries from photos, entries, and queued photos", () => {
+  it("advances offline Photo Mode Damages Quick Entries before entries refresh and preserves manual sections", () => {
     const photos = [{ aisle: "DAMAGES", section: "006" }];
-    const entries = [{ aisle: "Damages", section: "011" }];
+    const sessionEntries = [{ aisle: "Damages", section: "011" }];
     const queuedPhotos = [{ aisle: " damages ", section: "009" }];
-    const savedQuickEntries: Array<{ aisle: string; section: string }> = [];
+    const sessionEntriesBeforeOfflineSaves = [...sessionEntries];
+    const queuedQuickEntries: Array<{ aisle: string; section: string }> = [];
     const nextSection = (aisle: string) => getNextAutoSection(aisle, [
       ...photos,
-      ...entries,
+      ...sessionEntries,
       ...queuedPhotos,
-      ...savedQuickEntries,
+      ...queuedQuickEntries,
     ]);
 
     const firstDefault = getQuickEntryDefaultSection("dAmAgEs", "003", nextSection);
     assert.equal(firstDefault, "012");
 
-    savedQuickEntries.push({ aisle: "Damages", section: firstDefault });
-    const secondDefault = getQuickEntryDefaultSection("Damages", firstDefault, nextSection);
+    // An offline save is in the local queued records, while the session query is still stale.
+    queuedQuickEntries.push({ aisle: "Damages", section: firstDefault });
+    const secondDefault = getQuickEntryDefaultSection("Damages", "", nextSection);
     assert.equal(secondDefault, "013");
+
+    queuedQuickEntries.push({ aisle: "Damages", section: secondDefault });
+    const refreshedDefault = getQuickEntryDefaultSection("Damages", "", nextSection);
+    assert.equal(refreshedDefault, "014");
+    assert.deepEqual(sessionEntries, sessionEntriesBeforeOfflineSaves);
+
+    const manualSection = "023";
+    const sectionAfterDefaultRefresh = shouldUpdateQuickEntrySection(
+      manualSection,
+      refreshedDefault,
+      true,
+    )
+      ? refreshedDefault
+      : manualSection;
+    assert.equal(sectionAfterDefaultRefresh, manualSection);
   });
 
   it("does not include sections from another aisle", () => {
