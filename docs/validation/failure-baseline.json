@@ -42,12 +42,12 @@
       "suite": "tests/flagged-photo-cache.spec.ts",
       "test": "falls back to the ordinary image request when cache writes run out of space",
       "signature": "TimeoutError: locator.click: Timeout 10000ms exceeded; <vite-error-overlay> intercepts pointer events",
-      "status": "intermittent",
+      "status": "resolved",
       "owner": "Application maintainers",
       "observedOn": "2026-12-10",
       "reviewBy": "2027-01-09",
-      "verifiedOn": "2026-12-10",
-      "note": "Non-ignored watch only. Exactly one failure in complete bound run d7713418-11d8-4134-8a9e-e271d913dbc3: all 18 non-browser steps passed, 332 browser cases passed, two were skipped, and only this case failed. Exact supported one-case retry eb18f7e8-bd4b-4bc0-a294-a4018b8a208e passed. The test, suite, and cache source it exercises were unchanged by Task 1435; its diff contains only Help changes. Classified under the Single intermittent failure rule, not as pre-existing provenance and not an ignored baseline."
+      "verifiedOn": "2026-12-11",
+      "note": "Resolved on 2026-12-11: guarded synchronous IndexedDB callback errors in client/src/lib/flaggedPhotoCache.ts so QuotaExceededError and store failures abort the transaction and reject cleanly without escaping as uncaught global errors or triggering Vite's runtime-error overlay. Verified with zero pageerror and zero vite-error-overlay assertions in tests/flagged-photo-cache.spec.ts."
     }
   ]
 }

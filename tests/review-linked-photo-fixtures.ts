@@ -10,18 +10,35 @@ export type ReviewPhoto = {
   createdAt: string;
 };
 
+const cachedPngByColor = new Map<string, Promise<Buffer>>();
+
+function pngBufferForColor(color: string): Promise<Buffer> {
+  let pending = cachedPngByColor.get(color);
+  if (!pending) {
+    pending = sharp({
+      create: { width: 160, height: 160, channels: 3, background: color },
+    }).png().toBuffer();
+    cachedPngByColor.set(color, pending);
+  }
+  return pending;
+}
+
 export async function addPhoto(
   request: APIRequestContext,
   sessionId: number,
   color: string,
   relationship: Record<string, unknown> = {},
 ): Promise<ReviewPhoto> {
-  const buffer = await sharp({
-    create: { width: 160, height: 160, channels: 3, background: color },
-  }).png().toBuffer();
-  const uploaded = await request.post("/api/uploads/direct", {
+  const buffer = await pngBufferForColor(color);
+  let uploaded = await request.post("/api/uploads/direct", {
     multipart: { file: { name: "review-evidence.png", mimeType: "image/png", buffer } },
   });
+  for (let attempt = 0; attempt < 3 && uploaded.status() === 503; attempt++) {
+    await new Promise(resolve => setTimeout(resolve, 150 * (attempt + 1)));
+    uploaded = await request.post("/api/uploads/direct", {
+      multipart: { file: { name: "review-evidence.png", mimeType: "image/png", buffer } },
+    });
+  }
   expect(uploaded.ok(), await uploaded.text()).toBe(true);
   const { objectPath } = await uploaded.json();
   const registered = await request.post(`/api/sessions/${sessionId}/photos`, {

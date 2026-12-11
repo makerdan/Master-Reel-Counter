@@ -267,11 +267,12 @@ function beginShutdown(exitCode: number, reason: string) {
     console.error("[server] PORT must be set to an integer from 1 to 65535.");
     process.exit(2);
   }
+  const isolatedBrowserTest = process.env.BROWSER_TEST_ISOLATED === "1";
   httpServer.listen(
     {
       port,
-      host: "0.0.0.0",
-      reusePort: process.env.BROWSER_TEST_ISOLATED !== "1",
+      host: isolatedBrowserTest ? "127.0.0.1" : "0.0.0.0",
+      reusePort: !isolatedBrowserTest,
     },
     () => {
       log(`serving on port ${port}`);

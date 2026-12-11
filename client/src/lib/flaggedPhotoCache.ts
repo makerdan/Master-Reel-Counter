@@ -139,11 +139,20 @@ function openFlaggedPhotoCache(): Promise<IDBDatabase> {
       FLAGGED_PHOTO_CACHE_DB_VERSION,
     );
     request.onupgradeneeded = () => {
-      const database = request.result;
-      if (!database.objectStoreNames.contains(FLAGGED_PHOTO_CACHE_STORE_NAME)) {
-        database.createObjectStore(FLAGGED_PHOTO_CACHE_STORE_NAME, {
-          keyPath: "cacheKey",
-        });
+      try {
+        const database = request.result;
+        if (!database.objectStoreNames.contains(FLAGGED_PHOTO_CACHE_STORE_NAME)) {
+          database.createObjectStore(FLAGGED_PHOTO_CACHE_STORE_NAME, {
+            keyPath: "cacheKey",
+          });
+        }
+      } catch (error) {
+        try {
+          request.transaction?.abort();
+        } catch {
+          // Transaction may already be inactive.
+        }
+        settle(() => reject(error));
       }
     };
     request.onsuccess = () => {
@@ -218,26 +227,35 @@ async function readCachedPhoto(
       const request = store.get(key);
       let result: CachedReadResult = null;
       request.onsuccess = () => {
-        const record = request.result as StoredFlaggedPhotoRecord | undefined;
-        if (record?.identityId === identityId && record.url === url) {
-          if (isArrayBufferRecord(record)) {
-            result = {
-              kind: "bytes",
-              bytes: record.bytes,
-              mimeType: record.mimeType,
-            };
-            store.put({ ...record, lastAccessedAt: Date.now() });
-          } else if (isLegacyBlobRecord(record)) {
-            result = {
-              kind: "legacy",
-              blob: record.blob,
-              byteLength: record.byteLength,
-            };
-          } else {
+        try {
+          const record = request.result as StoredFlaggedPhotoRecord | undefined;
+          if (record?.identityId === identityId && record.url === url) {
+            if (isArrayBufferRecord(record)) {
+              result = {
+                kind: "bytes",
+                bytes: record.bytes,
+                mimeType: record.mimeType,
+              };
+              store.put({ ...record, lastAccessedAt: Date.now() });
+            } else if (isLegacyBlobRecord(record)) {
+              result = {
+                kind: "legacy",
+                blob: record.blob,
+                byteLength: record.byteLength,
+              };
+            } else {
+              store.delete(key);
+            }
+          } else if (record) {
             store.delete(key);
           }
-        } else if (record) {
-          store.delete(key);
+        } catch (error) {
+          try {
+            transaction.abort();
+          } catch {
+            // Transaction may already be inactive.
+          }
+          reject(error);
         }
       };
       transaction.oncomplete = () => resolve(result);
@@ -298,28 +316,37 @@ async function writeCachedPhoto(
       const request = store.getAll();
       let stored = false;
       request.onsuccess = () => {
-        const records = (request.result as StoredFlaggedPhotoRecord[])
-          .filter(existing => existing.cacheKey !== record.cacheKey)
-          .sort((a, b) => a.lastAccessedAt - b.lastAccessedAt);
-        let retainedBytes = records.reduce(
-          (total, existing) => total + (Number.isFinite(existing.byteLength) ? existing.byteLength : 0),
-          0,
-        );
-        while (
-          records.length >= MAX_FLAGGED_PHOTO_CACHE_ENTRIES ||
-          retainedBytes + record.byteLength > MAX_FLAGGED_PHOTO_CACHE_BYTES
-        ) {
-          const oldest = records.shift();
-          if (!oldest) break;
-          retainedBytes -= Number.isFinite(oldest.byteLength) ? oldest.byteLength : 0;
-          store.delete(oldest.cacheKey);
-        }
-        if (
-          records.length < MAX_FLAGGED_PHOTO_CACHE_ENTRIES &&
-          retainedBytes + record.byteLength <= MAX_FLAGGED_PHOTO_CACHE_BYTES
-        ) {
-          store.put(record);
-          stored = true;
+        try {
+          const records = (request.result as StoredFlaggedPhotoRecord[])
+            .filter(existing => existing.cacheKey !== record.cacheKey)
+            .sort((a, b) => a.lastAccessedAt - b.lastAccessedAt);
+          let retainedBytes = records.reduce(
+            (total, existing) => total + (Number.isFinite(existing.byteLength) ? existing.byteLength : 0),
+            0,
+          );
+          while (
+            records.length >= MAX_FLAGGED_PHOTO_CACHE_ENTRIES ||
+            retainedBytes + record.byteLength > MAX_FLAGGED_PHOTO_CACHE_BYTES
+          ) {
+            const oldest = records.shift();
+            if (!oldest) break;
+            retainedBytes -= Number.isFinite(oldest.byteLength) ? oldest.byteLength : 0;
+            store.delete(oldest.cacheKey);
+          }
+          if (
+            records.length < MAX_FLAGGED_PHOTO_CACHE_ENTRIES &&
+            retainedBytes + record.byteLength <= MAX_FLAGGED_PHOTO_CACHE_BYTES
+          ) {
+            store.put(record);
+            stored = true;
+          }
+        } catch (error) {
+          try {
+            transaction.abort();
+          } catch {
+            // Transaction may already be inactive.
+          }
+          reject(error);
         }
       };
       transaction.oncomplete = () => resolve(stored);

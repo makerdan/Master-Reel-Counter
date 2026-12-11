@@ -211,6 +211,10 @@ test.describe("mobile Flagged parent-photo cache @mobile-image-orientation", () 
     request,
     cleanupIds,
   }) => {
+    const pageErrors: string[] = [];
+    page.on("pageerror", error => {
+      pageErrors.push(error.message);
+    });
     const fixture = await makeFlaggedParent(request, cleanupIds, `Flagged Cache Read Failure ${Date.now()}`);
     await page.addInitScript((databaseName) => {
       const originalTransaction = IDBDatabase.prototype.transaction;
@@ -228,6 +232,8 @@ test.describe("mobile Flagged parent-photo cache @mobile-image-orientation", () 
     await expect(parent.locator("img")).toHaveAttribute("src", fixture.photoUrl);
     await expect(parent.getByTestId(`flagged-parent-photo-${fixture.pinId}-pin-marker`)).toBeVisible();
     expect(requests.length).toBeGreaterThan(0);
+    expect(pageErrors, "cache read failure must not trigger uncaught page errors").toEqual([]);
+    await expect(page.locator("vite-error-overlay")).toHaveCount(0);
   });
 
   test("falls back to the ordinary image request when cache writes run out of space", async ({
@@ -235,6 +241,10 @@ test.describe("mobile Flagged parent-photo cache @mobile-image-orientation", () 
     request,
     cleanupIds,
   }) => {
+    const pageErrors: string[] = [];
+    page.on("pageerror", error => {
+      pageErrors.push(error.message);
+    });
     const fixture = await makeFlaggedParent(request, cleanupIds, `Flagged Cache Full ${Date.now()}`);
     await page.addInitScript((databaseName) => {
       const originalPut = IDBObjectStore.prototype.put;
@@ -252,6 +262,8 @@ test.describe("mobile Flagged parent-photo cache @mobile-image-orientation", () 
     await expect(parent.locator("img")).toHaveAttribute("src", fixture.photoUrl);
     await expect(parent.getByTestId(`flagged-parent-photo-${fixture.pinId}-pin-marker`)).toBeVisible();
     expect(requests.length).toBeGreaterThanOrEqual(2);
+    expect(pageErrors, "cache quota exhaustion must not trigger uncaught page errors").toEqual([]);
+    await expect(page.locator("vite-error-overlay")).toHaveCount(0);
   });
 
   test("evicts the least recently used image without exceeding the cache bound", async ({

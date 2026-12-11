@@ -567,6 +567,13 @@ test("runner keeps the startup error visible when disposable database cleanup al
   assert.ok(events.some((event) => event.includes("database cleanup failure")));
 });
 
+test("isolated browser servers bind loopback without reusePort to prevent host port-metadata drift", async () => {
+  const serverSource = await readFile(resolve(root, "server/index.ts"), "utf8");
+  assert.match(serverSource, /BROWSER_TEST_ISOLATED === "1"/);
+  assert.match(serverSource, /host:\s*isolatedBrowserTest\s*\?\s*"127\.0\.0\.1"\s*:\s*"0\.0\.0\.0"/);
+  assert.match(serverSource, /reusePort:\s*!isolatedBrowserTest/);
+});
+
 test("occupied targets fail before database creation or subprocess dispatch", async () => {
   const { server, port } = await listenOnFreePort();
   try {
