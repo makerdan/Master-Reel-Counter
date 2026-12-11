@@ -69,6 +69,7 @@
 - [Duplicate managed services](duplicate-managed-services.md) — a named stop can leave another instance alive; verify listeners before restarting.
 - [Bounded maintenance progress](bounded-maintenance-progress.md) — advance past failed attempts without losing retryability; batch success is not global completion.
 - [Bounded diagnostic reporters](bounded-diagnostic-reporters.md) — case summaries and output tails can omit assertion details; inspect failure artifacts before inferring a cause.
+- [Heavy-tier validation budget](heavy-tier-validation-budget.md) — compare observed browser-suite duration with the tier timeout; keep CI headroom and require owner approval for shared budget changes.
 - [Follow-up description budget](follow-up-description-budget.md) — count the complete rendered draft against the live callback limit before publication.
 - [Auth adapter test boundaries](auth-adapter-test-boundaries.md) — pair deterministic SDK-backed server guards with real-provider browser admission; neither substitutes for the other.
 - [Vite browser hook harnesses](vite-browser-hook-harness.md) — disposable documents need Vite module-ID routes and compatible dependency exports, not root-relative node_modules URLs.

@@ -73,7 +73,7 @@ export function HelpOnboarding() {
         <DialogHeader>
           <DialogTitle>Welcome to Master Reel Counter</DialogTitle>
           <DialogDescription>
-            Start on the Dashboard, create a new Session, then capture photos in Mobile Flow, followed by annotation and review in Full Mode.
+            Start on the Sessions Dashboard, create a Session, capture photos in Mobile Flow, then use Full Mode to place pins, enter reel details, review work, and check Final Results.
           </DialogDescription>
         </DialogHeader>
         <div className="grid gap-2 text-sm text-muted-foreground" aria-label="Getting started steps">
@@ -243,12 +243,12 @@ export function DashboardSections() {
           <FeatureRow
             icon={<HelpIcon icon={HelpCircle} />}
             label="Help"
-            description="Opens this help guide with information about all dashboard features."
+            description="Opens the Dashboard Help guide with common actions and workflows."
           />
           <FeatureRow
             icon={<HelpIcon icon={BarChart3} />}
             label="Summary Stats"
-            description="Opens the Summary Stats page showing key metrics across all your sessions — total reels, footage, sessions, entries, and photos. Includes role-based comparison charts (bar and pie graphs) showing reel counts, footage, and entry counts broken down by user role. Averages per session are also displayed."
+            description="Opens Summary Stats with session, reel, footage, entry, and photo totals; averages and records; activity and catalog breakdowns; and shared-session metrics. Role Comparison uses horizontal bars for entries, footage, reels, and photos by Owner, Editor, and Viewer."
           />
           <FeatureRow
             icon={<HelpIcon icon={Settings} />}
@@ -263,7 +263,7 @@ export function DashboardSections() {
         </AccordionContent>
       </AccordionItem>
 
-      <AccordionItem value="dash-creating-sessions">
+      <AccordionItem id="help-section-dash-creating-sessions" value="dash-creating-sessions" className="scroll-mt-20">
         <AccordionTrigger className="text-base font-semibold py-3">
           <span className="flex items-center gap-2"><Plus className="h-4 w-4 text-[hsl(18_70%_50%)]" /> Creating Sessions</span>
         </AccordionTrigger>
@@ -377,7 +377,7 @@ export function DashboardSections() {
         </AccordionContent>
       </AccordionItem>
 
-      <AccordionItem value="dash-trash">
+      <AccordionItem id="help-section-dash-trash" value="dash-trash" className="scroll-mt-20">
         <AccordionTrigger className="text-base font-semibold py-3">
           <span className="flex items-center gap-2"><Trash2 className="h-4 w-4 text-[hsl(18_70%_50%)]" /> Trash</span>
         </AccordionTrigger>
@@ -454,7 +454,7 @@ export function DashboardSections() {
         </AccordionContent>
       </AccordionItem>
 
-      <AccordionItem value="dash-bulk-actions">
+      <AccordionItem id="help-section-dash-bulk-actions" value="dash-bulk-actions" className="scroll-mt-20">
         <AccordionTrigger className="text-base font-semibold py-3">
           <span className="flex items-center gap-2"><SquareCheck className="h-4 w-4 text-[hsl(18_70%_50%)]" /> Bulk Actions</span>
         </AccordionTrigger>
@@ -488,7 +488,7 @@ export function DashboardSections() {
         </AccordionContent>
       </AccordionItem>
 
-      <AccordionItem value="dash-stats">
+      <AccordionItem id="help-section-dash-stats" value="dash-stats" className="scroll-mt-20">
         <AccordionTrigger className="text-base font-semibold py-3">
           <span className="flex items-center gap-2"><BarChart3 className="h-4 w-4 text-[hsl(18_70%_50%)]" /> Summary Stats Page</span>
         </AccordionTrigger>
@@ -550,7 +550,7 @@ export function DashboardSections() {
         </AccordionContent>
       </AccordionItem>
 
-      <AccordionItem value="dash-settings">
+      <AccordionItem id="help-section-dash-settings" value="dash-settings" className="scroll-mt-20">
         <AccordionTrigger className="text-base font-semibold py-3">
           <span className="flex items-center gap-2"><Settings className="h-4 w-4 text-[hsl(18_70%_50%)]" /> Settings</span>
         </AccordionTrigger>
@@ -624,7 +624,7 @@ export function DashboardSections() {
           <FeatureRow
             icon={<HelpIcon icon={Download} />}
             label="Default Export Format"
-            description="Choose your preferred export format (PDF or CSV) that will be pre-selected when exporting sessions."
+            description="Choose PDF or Excel as your preferred format. The selected format is pre-selected when exporting a session."
           />
           <FeatureRow
             icon={<HelpIcon icon={FileText} />}
@@ -684,7 +684,7 @@ export function DashboardSections() {
 export function SessionSections() {
   return (
     <>
-      <AccordionItem value="session-header">
+      <AccordionItem id="help-section-session-header" value="session-header" className="scroll-mt-20">
         <AccordionTrigger className="text-base font-semibold py-3">
           <span className="flex items-center gap-2"><MapPin className="h-4 w-4 text-[hsl(18_70%_50%)]" /> Session Header</span>
         </AccordionTrigger>
@@ -754,7 +754,7 @@ export function SessionSections() {
         </AccordionContent>
       </AccordionItem>
 
-      <AccordionItem value="session-photos-reel">
+      <AccordionItem id="help-section-session-photos-reel" value="session-photos-reel" className="scroll-mt-20">
         <AccordionTrigger className="text-base font-semibold py-3">
           <span className="flex items-center gap-2"><Eye className="h-4 w-4 text-[hsl(200_70%_45%)]" /> Photos Reel Tab</span>
         </AccordionTrigger>
@@ -803,7 +803,7 @@ export function SessionSections() {
         </AccordionContent>
       </AccordionItem>
 
-      <AccordionItem value="session-photo-mode">
+      <AccordionItem id="help-section-session-photo-mode" value="session-photo-mode" className="scroll-mt-20">
         <AccordionTrigger className="text-base font-semibold py-3">
           <span className="flex items-center gap-2"><Camera className="h-4 w-4 text-[hsl(18_70%_50%)]" /> Reel IDs Tab</span>
         </AccordionTrigger>
@@ -1240,7 +1240,7 @@ export function SessionSections() {
         </AccordionContent>
       </AccordionItem>
 
-      <AccordionItem value="session-final-results">
+      <AccordionItem id="help-section-session-final-results" value="session-final-results" className="scroll-mt-20">
         <AccordionTrigger className="text-base font-semibold py-3">
           <span className="flex items-center gap-2"><BarChart3 className="h-4 w-4 text-[hsl(18_70%_50%)]" /> Final Results Tab</span>
         </AccordionTrigger>
@@ -1298,7 +1298,7 @@ export function SessionSections() {
         </AccordionContent>
       </AccordionItem>
 
-      <AccordionItem value="session-collaboration">
+      <AccordionItem id="help-section-session-collaboration" value="session-collaboration" className="scroll-mt-20">
         <AccordionTrigger className="text-base font-semibold py-3">
           <span className="flex items-center gap-2"><Users className="h-4 w-4 text-[hsl(18_70%_50%)]" /> Collaboration</span>
         </AccordionTrigger>
@@ -1332,7 +1332,7 @@ export function SessionSections() {
         </AccordionContent>
       </AccordionItem>
 
-      <AccordionItem value="session-comments">
+      <AccordionItem id="help-section-session-comments" value="session-comments" className="scroll-mt-20">
         <AccordionTrigger className="text-base font-semibold py-3">
           <span className="flex items-center gap-2"><MessageCircle className="h-4 w-4 text-[hsl(18_70%_50%)]" /> Comments</span>
         </AccordionTrigger>
@@ -1366,7 +1366,7 @@ export function SessionSections() {
         </AccordionContent>
       </AccordionItem>
 
-      <AccordionItem value="session-export">
+      <AccordionItem id="help-section-session-export" value="session-export" className="scroll-mt-20">
         <AccordionTrigger className="text-base font-semibold py-3">
           <span className="flex items-center gap-2"><Download className="h-4 w-4 text-[hsl(18_70%_50%)]" /> Export & Sharing</span>
         </AccordionTrigger>
@@ -1416,7 +1416,7 @@ export function SessionSections() {
 export function MobileFlowSections() {
   return (
     <>
-      <AccordionItem value="mobile-capture">
+      <AccordionItem id="help-section-mobile-capture" value="mobile-capture" className="scroll-mt-20">
         <AccordionTrigger className="text-base font-semibold py-3">
           <span className="flex items-center gap-2"><Camera className="h-4 w-4 text-[hsl(18_70%_50%)]" /> Capturing Photos</span>
         </AccordionTrigger>
@@ -1772,10 +1772,14 @@ export function AskAIChat() {
         {visibleMessages.length === 0 && (
           <div className="flex flex-col items-center justify-center h-full text-center py-8">
             <Bot className="h-8 w-8 text-muted-foreground/40 mb-3" />
-            <p className="text-sm font-medium text-muted-foreground">Ask me anything about the app</p>
-            <p className="text-xs text-muted-foreground/60 mt-1">I know about all features, workflows, and tips</p>
+            <p className="text-sm font-medium text-muted-foreground" data-testid="text-help-chat-scope">
+              Ask about a Master Reel Counter workflow
+            </p>
+            <p className="text-xs text-muted-foreground/60 mt-1" data-testid="text-help-chat-grounding">
+              Answers use approved Help topics and may not cover every question. If a topic is not covered, open the Full Help Guide.
+            </p>
             <div className="flex flex-wrap gap-1.5 mt-4 justify-center max-w-[280px]">
-              {["How do I place pins?", "What is Mobile Flow?", "How to export data?"].map((q) => (
+              {["How do I place pins?", "Compare an inventory file", "How do I export a session?"].map((q) => (
                 <button
                   key={q}
                   className="text-[10px] px-2 py-1 rounded-full border border-border bg-muted/50 text-muted-foreground hover:bg-muted transition-colors"
@@ -1863,10 +1867,10 @@ export default function HelpMenu({ mode = "full" }: { mode?: "full" | "mobile" |
   const [, setLocation] = useLocation();
   const title = mode === "dashboard" ? "Dashboard Help" : mode === "mobile" ? "Mobile Flow Help" : "Session Help";
   const description = mode === "dashboard"
-    ? "Guide to all dashboard actions and features."
+    ? "Help for Dashboard actions and workflows."
     : mode === "mobile"
-    ? "Quick reference for the mobile capture workflow."
-    : "Comprehensive guide to session features and workflow.";
+    ? "Help for Mobile Flow capture, photo review, and offline use."
+    : "Help for Session tabs and workflows.";
 
   return (
     <Sheet open={open} onOpenChange={setOpen}>

@@ -122,9 +122,74 @@ test("installed public collector keeps the limiter and parameterized adapter aro
 
 test("support help is versioned and app-only", () => {
   assert.ok(HELP_CONTENT_VERSION > 0);
-  assert.ok(HELP_ARTICLES.length >= 3);
+  assert.ok(HELP_ARTICLES.length >= 12);
   assert.match(HELP_SOURCE_TEXT, /Dashboard/);
-  assert.ok(HELP_ARTICLES.every((article) => article.id && article.body && article.keywords.length > 0));
+  assert.ok(HELP_ARTICLES.every((article) =>
+    article.id && article.body && article.keywords.length > 0 && article.guideSectionId,
+  ));
+
+  const articleIds = HELP_ARTICLES.map((article) => article.id);
+  assert.equal(new Set(articleIds).size, articleIds.length, "help article IDs must be unique");
+  const requiredTopics = [
+    "dashboard-trash",
+    "dashboard-bulk-actions",
+    "summary-stats",
+    "comments",
+    "activity-log",
+    "label-scanning",
+    "inventory-comparison",
+    "exports",
+    "mobile-flow",
+  ];
+  for (const id of requiredTopics) {
+    assert.ok(HELP_ARTICLES.some((article) => article.id === id), `missing searchable article: ${id}`);
+  }
+  for (const topic of [
+    "trash", "bulk actions", "summary stats", "comments", "activity log",
+    "label scanning", "inventory comparison", "exports", "mobile flow", "offline",
+  ]) {
+    assert.ok(
+      HELP_ARTICLES.some((article) =>
+        [article.title, article.summary, article.body, ...article.keywords]
+          .join(" ").toLowerCase().includes(topic),
+      ),
+      `search and approved help source must cover ${topic}`,
+    );
+  }
+
+  const inventoryArticle = HELP_ARTICLES.find((article) => article.id === "inventory-comparison");
+  assert.ok(inventoryArticle);
+  assert.match(inventoryArticle.body, /\.xlsx, \.ods, \.csv, \.tsv, or \.txt/);
+  assert.match(inventoryArticle.body, /Catalog and Vendor/);
+  assert.match(inventoryArticle.body, /Stock or Footage/);
+  assert.match(inventoryArticle.body, /Reel Count is optional/);
+  assert.match(HELP_SOURCE_TEXT, /first sheet is parsed locally and is not saved/);
+  assert.match(HELP_SOURCE_TEXT, /PDF or Excel/);
+  assert.doesNotMatch(HELP_SOURCE_TEXT, /PDF or CSV|pie graphs?|pie charts?/i);
+
+  const guideSource = readFileSync(new URL("../../client/src/components/HelpMenu.tsx", import.meta.url), "utf8");
+  for (const article of HELP_ARTICLES) {
+    assert.ok(
+      guideSource.includes(`id="${article.guideSectionId}"`),
+      `${article.id} must link to a detailed Help section`,
+    );
+  }
+  assert.match(guideSource, /Role Comparison uses horizontal bars/);
+  assert.match(guideSource, /Choose PDF or Excel as your preferred format/);
+  assert.doesNotMatch(guideSource, /PDF or CSV|pie graphs?|pie charts?|I know about all features/i);
+
+  const routesSource = readFileSync(new URL("../routes.ts", import.meta.url), "utf8");
+  assert.match(
+    routesSource,
+    /Approved current help source \(use only this source for product facts\):\\n\$\{HELP_SOURCE_TEXT\}/,
+  );
+  assert.match(routesSource, /If the answer is not in the approved source, say that you do not know/);
+  const promptStart = routesSource.indexOf("const HELP_SYSTEM_PROMPT =");
+  const promptEnd = routesSource.indexOf("\n\n  app.post(", promptStart);
+  assert.ok(promptStart >= 0 && promptEnd > promptStart, "Help AI prompt should be present before its route");
+  const helpSystemPrompt = routesSource.slice(promptStart, promptEnd);
+  assert.match(helpSystemPrompt, /approved current help source appended/);
+  assert.doesNotMatch(helpSystemPrompt, /CSV|pie graphs?/i);
 });
 
 test("owner boundary denies missing and non-owner identities without disclosure", () => {

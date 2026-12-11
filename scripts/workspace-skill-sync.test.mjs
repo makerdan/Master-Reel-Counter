@@ -252,11 +252,12 @@ test("all unrelated scripts, validation order/budgets and private-state ignore b
   // deterministic uploadBackoff and invite-email unit tests, and registration
   // of standalone validation contract suites (test:validation-contracts in
   // standard/standard-plus/heavy and test:unified-gate-contract in heavy) with
-  // updated standard (8m) and standard-plus (10m) tier budgets.
+  // updated standard (8m) and standard-plus (10m) tier budgets. Also preserve
+  // inventory-comparison registration alongside uploadBackoff and invite-email.
   // Other scripts, workloads, budgets and ignore rules remain protected.
   // Future policy amendments must update these assertions.
   assert.equal(sha(JSON.stringify(JSON.parse(readFileSync("package.json")).scripts)),
-    "7804879e939e848dd5e5bb01421e1f5d1f76bec8e2a40128f044c66b1ec57938");
+    "31fc1bb824618fd90b6bfd3f9cb8aa80921ff1e8c4d7ddc7c0a6279734d8762d");
   const scripts = JSON.parse(readFileSync("package.json")).scripts;
   assert.equal(scripts["test:migration-contract"], "node --test scripts/__tests__/migration-contract.test.mjs");
   assert.equal(scripts["test:release-schema-contract"], "node --test scripts/__tests__/release-schema-preflight.test.mjs");
@@ -265,6 +266,12 @@ test("all unrelated scripts, validation order/budgets and private-state ignore b
     "node --test scripts/__tests__/follow-up-source-selection.test.mjs scripts/__tests__/legacy-gate-retirement.test.mjs scripts/__tests__/unified-gate-retry.test.mjs scripts/__tests__/unified-gate-summaries.test.mjs scripts/__tests__/validation-contracts-registration.test.mjs",
   );
   assert.equal(scripts["test:unified-gate-contract"], "node --test scripts/__tests__/unified-gate.test.mjs");
+  assert.match(scripts["test:unit"], /client\/src\/lib\/__tests__\/inventoryComparison\.test\.ts/,
+    "the inventory comparison test must remain registered in the unit workload");
+  assert.match(scripts["test:unit"], /client\/src\/lib\/__tests__\/uploadBackoff\.test\.ts/,
+    "the upload-backoff test must remain registered in the unit workload");
+  assert.match(scripts["test:unit"], /server\/__tests__\/invite-email\.test\.ts/,
+    "the invite-email test must remain registered in the unit workload");
   for (const [path, hash] of [
     ["docs/validation/manifest.json", "cf9ad0e841e7d31d8e73829ea79045814df4fbcab6d3a58725ac5ee5465d8922"],
     [".gitignore", "bf0957e64dddaab8c18caeac8b9da5e975059598f3b1c4159fee2050b9ff869f"],
@@ -273,11 +280,11 @@ test("all unrelated scripts, validation order/budgets and private-state ignore b
   const steps = JSON.parse(readFileSync("docs/validation/manifest.json")).tiers["test-heavy"];
   assert.equal(steps.priority, 3);
   assert.equal(steps.timeoutMs, 2700000);
-   const validationJob = readFileSync(".github/workflows/validation.yml", "utf8")
-     .split("  validate:")[1].split("  validation-result:")[0];
-   const jobMinutes = Number(validationJob.match(/^\s+timeout-minutes:\s+(\d+)\s*$/m)?.[1]);
-   assert.equal(jobMinutes, 60);
-   assert.ok(jobMinutes * 60_000 > steps.timeoutMs, "CI must allow setup/reporting beyond the heavy budget");
+  const validationJob = readFileSync(".github/workflows/validation.yml", "utf8")
+    .split("  validate:")[1].split("  validation-result:")[0];
+  const jobMinutes = Number(validationJob.match(/^\s+timeout-minutes:\s+(\d+)\s*$/m)?.[1]);
+  assert.equal(jobMinutes, 60);
+  assert.ok(jobMinutes * 60_000 > steps.timeoutMs, "CI must allow setup/reporting beyond the heavy budget");
   assert.deepEqual(steps.steps.filter(({ name }) =>
     name === "migration-contract" || name === "release-schema-contract"), [
     { name: "migration-contract", kind: "test", command: ["npm", "run", "test:migration-contract"] },

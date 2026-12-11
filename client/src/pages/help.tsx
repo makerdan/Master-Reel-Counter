@@ -51,7 +51,7 @@ export default function HelpPage() {
               id="help-search"
               value={search}
               onChange={(event) => setSearch(event.target.value)}
-              placeholder="Search sessions, photos, mobile flow..."
+              placeholder="Search Trash, inventory, exports, Mobile Flow..."
               className="pl-9"
               data-testid="input-help-search"
             />
@@ -59,11 +59,30 @@ export default function HelpPage() {
           {search && (
             <div className="space-y-2" aria-live="polite">
               {filteredArticles.length === 0 ? (
-                <p className="text-sm text-muted-foreground">No matching help topics. Try a different term or send feedback.</p>
+                <div className="rounded-md border p-3 space-y-2" data-testid="text-help-no-results">
+                  <p className="text-sm text-muted-foreground">No matching help topics. Try a different term, or clear your search to browse the full guide.</p>
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="sm"
+                    onClick={() => setSearch("")}
+                    data-testid="button-help-search-clear-browse"
+                  >
+                    Clear search and browse the guide
+                  </Button>
+                </div>
               ) : filteredArticles.map((article) => (
-                <div key={article.id} className="rounded-md border p-3">
+                <div key={article.id} className="rounded-md border p-3 space-y-2">
                   <h2 className="font-semibold">{article.title}</h2>
                   <p className="text-sm text-muted-foreground">{article.body}</p>
+                  <a
+                    href={`#${article.guideSectionId}`}
+                    className="inline-flex min-h-9 items-center text-sm font-medium text-primary underline underline-offset-4 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2"
+                    aria-label={`Open detailed guide: ${article.title}`}
+                    data-testid={`link-help-topic-${article.id}`}
+                  >
+                    Open detailed steps
+                  </a>
                 </div>
               ))}
             </div>
@@ -108,7 +127,9 @@ export default function HelpPage() {
           <Bot className="h-5 w-5 text-[hsl(18_70%_50%)]" />
           <h2 className="text-xl font-bold">Ask AI</h2>
         </div>
-        <p className="text-2xl text-muted-foreground mb-3">Ask any question about the app and get an instant answer.</p>
+        <p className="text-sm text-muted-foreground mb-3">
+          Ask about Master Reel Counter workflows. Answers use approved Help content; if it does not cover your question or a response is unavailable, search the guide above.
+        </p>
         <div className="border rounded-lg overflow-hidden" style={{ height: 520 }}>
           <AskAIChat />
         </div>
