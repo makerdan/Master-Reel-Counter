@@ -39,7 +39,7 @@ import {
   saveToQueue,
   type QueuedPhoto,
 } from "@/lib/offlineQueue";
-import { getNextAutoSection, isAutoNumberedAisle } from "@/lib/autoSection";
+import { getNextAutoSection, isAutoNumberedAisle, type AutoSectionRecord } from "@/lib/autoSection";
 import { useUpload } from "@/hooks/use-upload";
 import type { UploadResponse } from "@/hooks/use-upload";
 import { useToast } from "@/hooks/use-toast";
@@ -302,6 +302,7 @@ export default function PhotoMode({ sessionId, photos, navigateToPhotoId, naviga
   const dismissedDetailWarn = useRef<Set<string>>(new Set());
   const detectedPinIdsRef = useRef<Set<string>>(new Set());
   const [showQuickEntry, setShowQuickEntry] = useState(false);
+  const [quickEntrySections, setQuickEntrySections] = useState<AutoSectionRecord[]>([]);
   const [photoInputValue, setPhotoInputValue] = useState<string | null>(null);
   const [flagPopoverPinId, setFlagPopoverPinId] = useState<string | null>(null);
   const [flagReasonDraft, setFlagReasonDraft] = useState("");
@@ -1389,16 +1390,27 @@ export default function PhotoMode({ sessionId, photos, navigateToPhotoId, naviga
 
   const getNextAutoSectionForAisle = useCallback((
     targetAisle: string,
-    queuedPhotoRecords: readonly QueuedPhoto[] = queuedPhotos,
+    additionalRecords: readonly AutoSectionRecord[] = [],
+    queuedPhotoRecords: readonly AutoSectionRecord[] = queuedPhotos,
   ) => getNextAutoSection(
     targetAisle,
-    [...photos, ...uploadedPhotos, ...(sessionEntries || []), ...queuedPhotoRecords],
-  ), [photos, uploadedPhotos, sessionEntries, queuedPhotos]);
+    [
+      ...photos,
+      ...uploadedPhotos,
+      ...(sessionEntries || []),
+      ...queuedPhotoRecords,
+      ...quickEntrySections,
+      ...additionalRecords,
+    ],
+  ), [photos, uploadedPhotos, sessionEntries, queuedPhotos, quickEntrySections]);
 
   const getNextReceivingSection = useCallback(
     () => getNextAutoSectionForAisle("Receiving"),
     [getNextAutoSectionForAisle],
   );
+  const handleQuickEntrySaved = useCallback((record: AutoSectionRecord) => {
+    setQuickEntrySections(previous => [...previous, record]);
+  }, []);
 
   const handleFileUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const files = Array.from(e.target.files || []);
@@ -1424,7 +1436,7 @@ export default function PhotoMode({ sessionId, photos, navigateToPhotoId, naviga
       }
     }
     let nextAutoSectionNum = autoNumberedAisle
-      ? parseInt(getNextAutoSectionForAisle(aisle, queuedPhotosForNumbering), 10)
+      ? parseInt(getNextAutoSectionForAisle(aisle, [], queuedPhotosForNumbering), 10)
       : 0;
 
     for (const file of files) {
@@ -2737,6 +2749,8 @@ export default function PhotoMode({ sessionId, photos, navigateToPhotoId, naviga
             defaultAisle={currentPhoto?.aisle || aisle || ""}
             defaultSection={currentPhoto?.section || ""}
             getNextReceivingSection={getNextReceivingSection}
+            getNextAutoSection={getNextAutoSectionForAisle}
+            onQuickEntrySaved={handleQuickEntrySaved}
           />
         </div>
       )}

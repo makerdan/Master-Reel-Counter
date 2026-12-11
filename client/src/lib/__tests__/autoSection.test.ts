@@ -76,6 +76,26 @@ describe("auto section numbering", () => {
     ), "004");
   });
 
+  it("numbers Photo Mode Damages Quick Entries from photos, entries, and queued photos", () => {
+    const photos = [{ aisle: "DAMAGES", section: "006" }];
+    const entries = [{ aisle: "Damages", section: "011" }];
+    const queuedPhotos = [{ aisle: " damages ", section: "009" }];
+    const savedQuickEntries: Array<{ aisle: string; section: string }> = [];
+    const nextSection = (aisle: string) => getNextAutoSection(aisle, [
+      ...photos,
+      ...entries,
+      ...queuedPhotos,
+      ...savedQuickEntries,
+    ]);
+
+    const firstDefault = getQuickEntryDefaultSection("dAmAgEs", "003", nextSection);
+    assert.equal(firstDefault, "012");
+
+    savedQuickEntries.push({ aisle: "Damages", section: firstDefault });
+    const secondDefault = getQuickEntryDefaultSection("Damages", firstDefault, nextSection);
+    assert.equal(secondDefault, "013");
+  });
+
   it("does not include sections from another aisle", () => {
     assert.equal(
       getNextAutoSection("Damages", [
