@@ -6651,7 +6651,7 @@ describe("Admin AI health route contract", () => {
 
 describe("Admin AI model selection authorization, persistence, and dispatch", () => {
   test("R1 non-admin requests to GET/PATCH /api/admin/ai-models are denied and routes mount adminOnly", async () => {
-    const source = readFileSync("server/routes.ts", "utf8");
+    const source = readFileSync("server/routes/admin.ts", "utf8");
     assert.match(source, /app\.get\("\/api\/admin\/ai-models",\s*isAuthenticated,\s*adminOnly,/);
     assert.match(source, /app\.patch\("\/api\/admin\/ai-models",\s*isAuthenticated,\s*adminOnly,/);
 

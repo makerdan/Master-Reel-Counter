@@ -113,11 +113,17 @@ test("stalled, rejecting and synchronously failing sinks cannot block the respon
 });
 
 test("installed public collector keeps the limiter and parameterized adapter around the tested handler", () => {
-  const source = readFileSync(new URL("../routes.ts", import.meta.url), "utf8");
+  const source = readFileSync(new URL("../routes/admin.ts", import.meta.url), "utf8");
   assert.match(source, /app\.post\("\/api\/track\/pageview", pageviewRateLimiter, createPageViewHandler\(\{/);
   assert.match(source, /secret: \(\) => process\.env\.SESSION_SECRET/);
-  assert.match(source, /VALUES \(\$\{path\}, \$\{visitorHash\}, NOW\(\)\)/);
+  assert.match(source, /VALUES \(\$\{pagePath\}, \$\{visitorHash\}, NOW\(\)\)/);
   assert.doesNotMatch(source, /pv-salt|update\(ip \+ salt\)/);
+
+  const coordinator = readFileSync(new URL("../routes.ts", import.meta.url), "utf8");
+  assert.match(coordinator, /registerAdminRoutes\(app,/);
+  assert.match(coordinator, /registerAdminAiRoutes\(app\)/);
+  assert.match(coordinator, /registerHelpChatRoute\(app\)/);
+  assert.doesNotMatch(coordinator, /app\.(?:get|post|patch|delete)\(["']\/api\/(?:admin\/|help-chat|track\/pageview)/);
 });
 
 test("support help is versioned and app-only", () => {
@@ -178,14 +184,14 @@ test("support help is versioned and app-only", () => {
   assert.match(guideSource, /Choose PDF or Excel as your preferred format/);
   assert.doesNotMatch(guideSource, /PDF or CSV|pie graphs?|pie charts?|I know about all features/i);
 
-  const routesSource = readFileSync(new URL("../routes.ts", import.meta.url), "utf8");
+  const routesSource = readFileSync(new URL("../routes/help-chat.ts", import.meta.url), "utf8");
   assert.match(
     routesSource,
     /Approved current help source \(use only this source for product facts\):\\n\$\{HELP_SOURCE_TEXT\}/,
   );
   assert.match(routesSource, /If the answer is not in the approved source, say that you do not know/);
   const promptStart = routesSource.indexOf("const HELP_SYSTEM_PROMPT =");
-  const promptEnd = routesSource.indexOf("\n\n  app.post(", promptStart);
+  const promptEnd = routesSource.indexOf("\n\nexport function registerHelpChatRoute", promptStart);
   assert.ok(promptStart >= 0 && promptEnd > promptStart, "Help AI prompt should be present before its route");
   const helpSystemPrompt = routesSource.slice(promptStart, promptEnd);
   assert.match(helpSystemPrompt, /approved current help source appended/);
