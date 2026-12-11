@@ -17,25 +17,32 @@ import { canonicalPhysicalObjectKey } from "../replit_integrations/object_storag
 import { LabelScanResourceError, readBoundedScanImage } from "../lib/labelScanResources";
 
 export async function diagnosePhotoStorageTimeouts(t: TestContext) {
-  const source = readFileSync("server/routes.ts", "utf8");
-  const ast = ts.createSourceFile("routes.ts", source, ts.ScriptTarget.Latest, true);
+  const photoRoutesSource = readFileSync("server/routes/photos.ts", "utf8");
+  const photoRoutesAst = ts.createSourceFile("photos.ts", photoRoutesSource, ts.ScriptTarget.Latest, true);
+  const routesSource = readFileSync("server/routes.ts", "utf8");
+  const routesAst = ts.createSourceFile("routes.ts", routesSource, ts.ScriptTarget.Latest, true);
   let route: ts.Node | undefined;
   let loader: ts.Node | undefined;
-  function visit(node: ts.Node) {
-    if (ts.isCallExpression(node) && node.expression.getText(ast) === "app.get"
-      && node.arguments[0]?.getText(ast) === '"/uploads/:filename"') {
+  function visitPhotoRoutes(node: ts.Node) {
+    if (ts.isCallExpression(node) && node.expression.getText(photoRoutesAst) === "app.get"
+      && node.arguments[0]?.getText(photoRoutesAst) === '"/uploads/:filename"') {
       route = node.arguments.at(-1);
     }
-    if (ts.isFunctionDeclaration(node) && node.name?.text === "loadPhotoBuffer") loader = node;
-    ts.forEachChild(node, visit);
+    ts.forEachChild(node, visitPhotoRoutes);
   }
-  visit(ast);
+  function visitRoutes(node: ts.Node) {
+    if (ts.isFunctionDeclaration(node) && node.name?.text === "loadPhotoBuffer") loader = node;
+    ts.forEachChild(node, visitRoutes);
+  }
+  visitPhotoRoutes(photoRoutesAst);
+  visitRoutes(routesAst);
   assert.ok(route);
   assert.ok(loader);
   const compile = (node: ts.Node, dependencies: Record<string, unknown>, declaration = false) => {
+    const sourceFile = node.getSourceFile();
     const text = declaration
-      ? `${node.getText(ast)}\nreturn loadPhotoBuffer;`
-      : `return (${node.getText(ast)});`;
+      ? `${node.getText(sourceFile)}\nreturn loadPhotoBuffer;`
+      : `return (${node.getText(sourceFile)});`;
     const js = ts.transpileModule(text, {
       compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.ESNext },
     }).outputText;
@@ -81,6 +88,7 @@ export async function diagnosePhotoStorageTimeouts(t: TestContext) {
             const dependencies = {
               path, fs, createReadStream, UPLOADS_DIR: directory,
               BUCKET_NAME: "isolated-never-contacted",
+              useLocalBrowserTestImageStorage: false,
               toStorageObjectName: (key: string) => key,
               objectStorageClient: { bucket: () => ({ file: () => provider }) },
               storage: { getPhotoByStorageKey: async () => ({ sessionId: 1 }) },
@@ -172,5 +180,5 @@ export async function diagnosePhotoStorageTimeouts(t: TestContext) {
       }
     }
   }
-  t.diagnostic(JSON.stringify({ source: "unchanged server/routes.ts AST bodies", outcomes }));
+  t.diagnostic(JSON.stringify({ source: "server/routes/photos.ts and server/routes.ts AST bodies", outcomes }));
 }
