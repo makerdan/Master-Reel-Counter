@@ -590,6 +590,57 @@ test("PDF and Excel exports omit Inv. Reels column when spreadsheet has no reel-
   assert.deepEqual(thhn12Row, ["THHN12", "SW", 2, 305, 305, "Match"]);
 });
 
+for (const displayUnit of ["feet", "meters"] as const) {
+  test(`PDF and Excel exports compare meter-denominated inventory in ${displayUnit}`, { timeout: 30_000 }, async (t) => {
+    const fixture = await buildExportFixture(t, { unit: displayUnit });
+    const inventory = Buffer.from([
+      "Catalog,Vendor Code,Reel Count,Meters",
+      "THHN12,SW,2,304.8",
+    ].join("\n"));
+    await fixture.saveInventory("meter-stock.csv", inventory);
+
+    const displayedFootage = displayUnit === "feet" ? 1000 : 305;
+    const unitLabel = displayUnit === "feet" ? "ft" : "m";
+
+    const pdfRes = await fetch(`${fixture.baseUrl}/api/sessions/${fixture.sessionId}/export/pdf`, {
+      headers: E2E_HEADERS,
+    });
+    assert.equal(pdfRes.status, 200);
+    const pdf = extractPdfText(Buffer.from(await pdfRes.arrayBuffer()));
+    assert.ok(pdf.fullText.includes(`Session Footage (${unitLabel})`));
+    assert.ok(pdf.fullText.includes(`Inv. Footage (${unitLabel})`));
+    assert.ok(pdf.fullText.includes("1 Matched"));
+    assert.ok(pdf.fullText.includes("THHN12"));
+    assert.ok(pdf.fullText.includes(`${displayedFootage.toLocaleString()} ${unitLabel}`));
+    assert.ok(pdf.fullText.includes("Match"));
+
+    const xlRes = await fetch(`${fixture.baseUrl}/api/sessions/${fixture.sessionId}/export/excel`, {
+      headers: E2E_HEADERS,
+    });
+    assert.equal(xlRes.status, 200);
+    const wb = new ExcelJS.Workbook();
+    await wb.xlsx.load(await xlRes.arrayBuffer());
+    const icWs = wb.getWorksheet("Inventory Comparison");
+    assert.ok(icWs);
+    assert.deepEqual(
+      [1, 2, 3, 4, 5, 6, 7].map((column) => icWs.getRow(6).getCell(column).value),
+      [
+        "Catalog",
+        "Vendor Code",
+        "Session Reels",
+        `Session Footage (${unitLabel})`,
+        "Inv. Reels",
+        `Inv. Footage (${unitLabel})`,
+        "Status",
+      ],
+    );
+    assert.deepEqual(
+      [1, 2, 3, 4, 5, 6, 7].map((column) => icWs.getRow(7).getCell(column).value),
+      ["THHN12", "SW", 2, displayedFootage, 2, displayedFootage, "Match"],
+    );
+  });
+}
+
 test("PDF and Excel exports omit Inventory Comparison when no file is uploaded or when saved file is missing/unreadable", { timeout: 30_000 }, async (t) => {
   const fixture = await buildExportFixture(t);
 
