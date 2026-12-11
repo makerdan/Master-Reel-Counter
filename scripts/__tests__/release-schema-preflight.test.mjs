@@ -679,6 +679,7 @@ test("release-critical migration SQL executes against an isolated PostgreSQL tar
     try {
       await client.connect();
       await client.query(bootstrap.stdout);
+      const exportedLatestCandidate = await assertReleaseSchema(client);
       // Reconstruct historical release candidates from before the new photo
       // Undo metadata column; its own additive migration is tested at the end.
       await client.query("ALTER TABLE upload_intents DROP COLUMN restore_metadata");
@@ -1209,6 +1210,17 @@ test("release-critical migration SQL executes against an isolated PostgreSQL tar
       }
       await client.query(await readFile(resolve(root, "migrations/0045_photo_undo_relationships.sql"), "utf8"));
       const photoUndoCandidate = await readReleaseSchema(client);
+      assert.deepEqual(
+        compareReleaseSchema(exportedLatestCandidate, photoUndoCandidate),
+        [],
+        "Drizzle export and migration 0045 must produce the exact same candidate schema",
+      );
+      await client.query(await readFile(resolve(root, "migrations/0045_photo_undo_relationships.sql"), "utf8"));
+      assert.deepEqual(
+        compareReleaseSchema(photoUndoCandidate, await readReleaseSchema(client)),
+        [],
+        "the photo Undo metadata migration must be safe to reapply",
+      );
       assert.equal(
         photoUndoCandidate.schemaState.columns.length,
         sessionInventoryUpdaterCandidate.schemaState.columns.length + 1,

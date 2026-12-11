@@ -1,2 +1,2 @@
 ALTER TABLE "upload_intents"
-  ADD COLUMN "restore_metadata" jsonb;
+  ADD COLUMN IF NOT EXISTS "restore_metadata" jsonb;

@@ -158,7 +158,7 @@ export const REVIEWED_SESSION_INVENTORY_UPDATER_PUBLICATION_TRANSITION = Object.
 export const REVIEWED_PHOTO_UNDO_RELATIONSHIPS_PUBLICATION_TRANSITION = Object.freeze({
   schemaName: "public",
   legacyFingerprint: "884053709fe21f870d1361dd3f0c948433f6f9b6f1ff114fa92b93bb9b6156a8",
-  candidateFingerprint: "c89fc06476dff020ea5060c4b41d97f6fe5958172636ecf4d0f28311e0576d93",
+  candidateFingerprint: "b2c8d756bed07beb9c284f37b283013ea3ff4aabd1769d57111f23ea02ae4044",
 });
 
 export class ReleaseSchemaPreflightError extends Error {

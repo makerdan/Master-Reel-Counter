@@ -584,7 +584,7 @@ export const uploadIntents = pgTable("upload_intents", {
   sessionId: integer("session_id"),
   reservedBytes: integer("reserved_bytes"),
   expiresAt: timestamp("expires_at"),
-  restoreMetadata: jsonb("restore_metadata").$type<PhotoUndoRestoreMetadata | null>().default(null),
+  restoreMetadata: jsonb("restore_metadata").$type<PhotoUndoRestoreMetadata | null>(),
   createdAt: timestamp("created_at").defaultNow().notNull(),
 }, (table) => [
   index("upload_intents_created_at_idx").on(table.createdAt),
