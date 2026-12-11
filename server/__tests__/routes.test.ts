@@ -9,6 +9,8 @@ import assert from "node:assert/strict"
 ;
 import { EventEmitter } from "node:events";
 import fsPromises from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import sharp from "sharp";
 import PDFDocument from "pdfkit";
 import { deflateSync } from "node:zlib";
@@ -4040,6 +4042,131 @@ test("mounted uploaded-photo route enforces per-user image access", { timeout: 3
     assert.deepEqual(Buffer.from(await response.arrayBuffer()), fixtureBytes);
     assert.equal(cloudReads.mock.callCount(), 1);
   });
+});
+
+test("isolated browser image storage skips GCS without bypassing photo authorization", { timeout: 45_000 }, async (t) => {
+  const previousIsolated = process.env.BROWSER_TEST_ISOLATED;
+  const previousLocalImageStorage = process.env.BROWSER_TEST_LOCAL_IMAGE_STORAGE;
+  const previousLocalImageDir = process.env.BROWSER_TEST_LOCAL_IMAGE_DIR;
+  const localImageDir = await fsPromises.mkdtemp(join(tmpdir(), "route-browser-images-"));
+  process.env.BROWSER_TEST_ISOLATED = "1";
+  process.env.BROWSER_TEST_LOCAL_IMAGE_STORAGE = "1";
+  process.env.BROWSER_TEST_LOCAL_IMAGE_DIR = localImageDir;
+  let context: Awaited<ReturnType<typeof buildProductionPatchRouteContext>>;
+  try {
+    context = await buildProductionPatchRouteContext(false, false, (req) =>
+      typeof req.headers["x-test-identity"] === "string"
+        ? req.headers["x-test-identity"]
+        : null,
+    );
+  } catch (error) {
+    if (previousIsolated === undefined) delete process.env.BROWSER_TEST_ISOLATED;
+    else process.env.BROWSER_TEST_ISOLATED = previousIsolated;
+    if (previousLocalImageStorage === undefined) delete process.env.BROWSER_TEST_LOCAL_IMAGE_STORAGE;
+    else process.env.BROWSER_TEST_LOCAL_IMAGE_STORAGE = previousLocalImageStorage;
+    if (previousLocalImageDir === undefined) delete process.env.BROWSER_TEST_LOCAL_IMAGE_DIR;
+    else process.env.BROWSER_TEST_LOCAL_IMAGE_DIR = previousLocalImageDir;
+    await fsPromises.rm(localImageDir, { recursive: true, force: true });
+    throw error;
+  }
+
+  let uploadedFilePath: string | undefined;
+  t.after(async () => {
+    try {
+      t.mock.restoreAll();
+      if (uploadedFilePath) await fsPromises.unlink(uploadedFilePath).catch(() => {});
+      await context.cleanup();
+    } finally {
+      if (previousIsolated === undefined) delete process.env.BROWSER_TEST_ISOLATED;
+      else process.env.BROWSER_TEST_ISOLATED = previousIsolated;
+      if (previousLocalImageStorage === undefined) delete process.env.BROWSER_TEST_LOCAL_IMAGE_STORAGE;
+      else process.env.BROWSER_TEST_LOCAL_IMAGE_STORAGE = previousLocalImageStorage;
+      if (previousLocalImageDir === undefined) delete process.env.BROWSER_TEST_LOCAL_IMAGE_DIR;
+      else process.env.BROWSER_TEST_LOCAL_IMAGE_DIR = previousLocalImageDir;
+      await fsPromises.rm(localImageDir, { recursive: true, force: true });
+    }
+  });
+
+  let cloudCalls = 0;
+  t.mock.method(objectStorageClient, "bucket", () => {
+    cloudCalls++;
+    throw new Error("Cloud storage must not be used by isolated browser image storage");
+  });
+
+  const unrelatedUserId = `unrelated-local-photo-user-${randomUUID()}`;
+  await db.insert(authUsers).values({
+    id: unrelatedUserId,
+    clerkUserId: unrelatedUserId,
+    approved: true,
+    rejected: false,
+    role: "User",
+  });
+
+  const imageBytes = await sharp({
+    create: { width: 3, height: 2, channels: 3, background: "#7351a2" },
+  }).png().toBuffer();
+  const uploadResponse = await fetch(`${context.baseUrl}/api/uploads/direct`, {
+    method: "POST",
+    headers: {
+      "x-test-identity": context.userId,
+      "content-type": "multipart/form-data; boundary=upload-route-fixture",
+    },
+    body: uploadMultipart(imageBytes, "image/png", "browser-local.png"),
+  });
+  assert.equal(uploadResponse.status, 200, "isolated direct upload succeeds");
+  const upload = await uploadResponse.json() as { objectPath: string };
+  assert.match(upload.objectPath, /^\/uploads\/[A-Za-z0-9._-]+\.png$/);
+  const filename = upload.objectPath.slice("/uploads/".length);
+  uploadedFilePath = join(localImageDir, filename);
+  assert.deepEqual(await fsPromises.readFile(uploadedFilePath), imageBytes,
+    "isolated uploads persist the exact validated image bytes locally");
+
+  const existingPhoto = await storage.getPhoto(context.photoId);
+  assert.ok(existingPhoto);
+  const registerResponse = await fetch(
+    `${context.baseUrl}/api/sessions/${existingPhoto.sessionId}/photos`,
+    {
+      method: "POST",
+      headers: {
+        "x-test-identity": context.userId,
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({
+        objectStorageKey: upload.objectPath,
+        originalFilename: "browser-local.png",
+        mimeType: "image/png",
+        fileSize: imageBytes.length,
+        aisle: "A",
+        section: "1",
+        notes: "",
+        isDetailShot: false,
+      }),
+    },
+  );
+  assert.equal(registerResponse.status, 200, "uploaded image registers to its session");
+
+  const getImage = (identity?: string) => fetch(`${context.baseUrl}${upload.objectPath}`, {
+    ...(identity ? { headers: { "x-test-identity": identity } } : {}),
+    redirect: "manual",
+  });
+  const anonymous = await getImage();
+  const anonymousBytes = Buffer.from(await anonymous.arrayBuffer());
+  assert.equal(anonymous.status, 401);
+  assert.equal(anonymousBytes.includes(imageBytes), false,
+    "unauthenticated requests never receive local image bytes");
+
+  const unrelated = await getImage(unrelatedUserId);
+  const unrelatedBytes = Buffer.from(await unrelated.arrayBuffer());
+  assert.equal(unrelated.status, 403);
+  assert.equal(unrelatedBytes.includes(imageBytes), false,
+    "unrelated approved users never receive local image bytes");
+
+  const owner = await getImage(context.userId);
+  assert.equal(owner.status, 200);
+  assert.equal(owner.headers.get("content-type"), "image/png");
+  assert.deepEqual(Buffer.from(await owner.arrayBuffer()), imageBytes,
+    "authorized reads return the exact locally stored image bytes");
+  assert.equal(cloudCalls, 0, "isolated local uploads, reads, and denied reads never reach GCS");
 });
 
 test("authenticated session creation validates and inserts through the mounted route", async (t) => {

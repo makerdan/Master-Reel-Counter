@@ -1,7 +1,9 @@
 #!/usr/bin/env node
 
 import { randomUUID } from "node:crypto";
-import { resolve } from "node:path";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import {
   createTemporaryDatabase,
@@ -44,6 +46,7 @@ function databaseUrlWithName(urlString, databaseName) {
 
 let temporaryDatabase;
 let browserDatabaseUrl = env.RELEASE_SMOKE_DATABASE_URL;
+let browserTestImageDir;
 let mostRecentProcessGroup;
 let validationStatus = 0;
 let validationError;
@@ -130,11 +133,17 @@ try {
     validationStatus = setupResult.status;
     if (validationStatus === 0 && !cancellation.signal.aborted) {
       await assertPortFree(target.port);
+      if (!target.external) {
+        browserTestImageDir = await mkdtemp(join(tmpdir(), "replit-browser-test-images-"));
+      }
       const browserResult = await run(
         process.execPath,
         [resolve(import.meta.dirname, "../node_modules/@playwright/test/cli.js"), "test", ...args],
         {
           ...browserTestEnvironment(env, target),
+          ...(browserTestImageDir
+            ? { BROWSER_TEST_LOCAL_IMAGE_DIR: browserTestImageDir }
+            : {}),
           DATABASE_URL: browserDatabaseUrl,
           RELEASE_SMOKE_DATABASE_URL: browserDatabaseUrl,
           RELEASE_PUBLICATION_DATABASE_URL: sourceDatabaseUrl,
@@ -159,6 +168,19 @@ try {
         await dropDatabase(temporaryDatabase);
       } catch (error) {
         cleanupError = error;
+      }
+    }
+  }
+  if (browserTestImageDir) {
+    if (mostRecentProcessGroup && !mostRecentProcessGroup.groupGone) {
+      cleanupError ??= new Error(
+        `Refusing to remove browser-test image directory while process group ${mostRecentProcessGroup.processGroupId} may still use it`,
+      );
+    } else {
+      try {
+        await rm(browserTestImageDir, { recursive: true, force: true });
+      } catch (error) {
+        cleanupError ??= error;
       }
     }
   }

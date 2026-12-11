@@ -443,14 +443,20 @@ export function registerPdfPhotoTests(build: () => Promise<Context>) {
     assert.equal(destinations.size, 74, "every inventory-only and photo section has a destination");
     const firstPhoto = Math.min(...pdf.drawn.map(image => image.page));
     assert.ok(firstPhoto >= 4, "large contents continue before evidence pages");
-    const tocRuns = pdf.textRuns.filter(run => run.page < firstPhoto && run.text.startsWith("Aisle "));
+    const sectionPageIds = new Set(destinations.values());
+    const tocRuns = pdf.textRuns.filter(run => run.page < firstPhoto && run.text.startsWith("Aisle ")
+      && !sectionPageIds.has(pdf.pages[run.page - 1]?.[0]));
     assert.equal(tocRuns.length, 74);
     assert.ok(new Set(tocRuns.map(run => run.page)).size > 1);
+    const lastTocPage = Math.max(...tocRuns.map(run => run.page));
     for (const [index, row] of extra.entries()) {
       const name = `location-section-${encodeURIComponent(JSON.stringify([row.aisle, row.section]))}`;
       const page = pdf.pages.findIndex(([id]) => id === destinations.get(name)) + 1;
-      assert.ok(page > firstPhoto && pdf.textRuns.some(run => run.page === page && run.text === row.reelTag),
-        `contents destination ${index} lands on its matching inventory section`);
+      const sectionLabel = `Aisle ${row.aisle} / Section ${row.section}`;
+      assert.ok(page > lastTocPage
+        && pdf.textRuns.some(run => run.page === page && run.text === sectionLabel)
+        && pdf.textRuns.some(run => run.page === page && run.text === row.reelTag),
+        `contents destination ${index} lands on ${sectionLabel} with ${row.reelTag}`);
     }
     const tableStart = pdf.textRuns.find(run => run.text === "Found Reels")!.page;
     const summaryPage = pdf.textRuns.find(run => run.text === "Summary Totals")!.page;

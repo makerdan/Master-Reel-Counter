@@ -18,6 +18,7 @@ import { apiRequest, queryClient } from "@/lib/queryClient";
 import { useAuth } from "@/hooks/use-auth";
 import { useToast } from "@/hooks/use-toast";
 import { formatPinLabel, generateDetailPinLabel, isDSuffixLabel } from "./utils";
+import { compareAisleOrder } from "@shared/aisleOrdering";
 import type { Photo, Pin } from "@shared/schema";
 
 function photoUrl(key: string): string {
@@ -31,9 +32,8 @@ function photoSeqLabel(photo: Photo): string {
 
 function sortPhotos(photos: Photo[]): Photo[] {
   return [...photos].sort((a, b) => {
-    const aisleA = (a.aisle || "").toLowerCase();
-    const aisleB = (b.aisle || "").toLowerCase();
-    if (aisleA !== aisleB) return aisleA.localeCompare(aisleB);
+    const aisleOrder = compareAisleOrder(a.aisle || "", b.aisle || "");
+    if (aisleOrder !== 0) return aisleOrder;
     const secA = parseInt(a.section || "0", 10);
     const secB = parseInt(b.section || "0", 10);
     if (!isNaN(secA) && !isNaN(secB) && secA !== secB) return secA - secB;

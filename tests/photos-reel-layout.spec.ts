@@ -120,6 +120,62 @@ async function assertSeqTypographyAndNoOverflow(
 }
 
 test.describe("Photos Reel row layout and number size @photos-reel-layout", () => {
+  test("orders numeric aisle groups before distinct text groups and keeps blank aisles visible", async ({
+    page,
+    request,
+  }) => {
+    const session = await createSessionViaApi(request, `Photos Reel aisle groups ${Date.now()}`);
+    const aisleValues = [
+      "",
+      "2",
+      "10",
+      "90071992547409929",
+      "90071992547409930",
+      "4A",
+      "A",
+      "a",
+      "Receiving",
+      "zebra",
+    ];
+
+    for (const [index, aisle] of [...aisleValues].reverse().entries()) {
+      await uploadStripPhoto(request, session.id, {
+        filename: `AISLE-${index}.png`,
+        aisle,
+        section: "1",
+        color: { r: 40 + index * 10, g: 90, b: 180 },
+      });
+    }
+    await uploadStripPhoto(request, session.id, {
+      filename: "AISLE-A-SECTION-2.png",
+      aisle: "A",
+      section: "2",
+      color: { r: 80, g: 140, b: 190 },
+    });
+
+    await openPhotosReel(page, session.id);
+
+    const groupIds = await page.locator('[data-testid^="strip-aisle-group-"]').evaluateAll((groups) =>
+      groups.map((group) => group.getAttribute("data-testid")),
+    );
+    expect(groupIds).toEqual([
+      "strip-aisle-group-none",
+      "strip-aisle-group-2",
+      "strip-aisle-group-10",
+      "strip-aisle-group-90071992547409929",
+      "strip-aisle-group-90071992547409930",
+      "strip-aisle-group-4A",
+      "strip-aisle-group-A",
+      "strip-aisle-group-a",
+      "strip-aisle-group-Receiving",
+      "strip-aisle-group-zebra",
+    ]);
+    await expect(page.getByTestId("link-strip-aisle-none")).toHaveText("No Aisle Set");
+    await expect(page.locator('[data-testid^="strip-section-A-"]')).toHaveCount(2);
+    await expect(page.getByTestId("strip-section-A-1")).toBeVisible();
+    await expect(page.getByTestId("strip-section-A-2")).toBeVisible();
+  });
+
   test("groups parent and unaffiliated photos onto new rows, separates orphan details, renders 20px numbers, and preserves section lightbox navigation", async ({
     page,
     request,

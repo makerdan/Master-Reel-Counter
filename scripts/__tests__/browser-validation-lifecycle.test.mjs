@@ -1,8 +1,8 @@
 import assert from "node:assert/strict";
-import { writeFileSync } from "node:fs";
+import { existsSync, writeFileSync } from "node:fs";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { resolve } from "node:path";
+import { resolve, sep } from "node:path";
 import test from "node:test";
 import { EventEmitter } from "node:events";
 import { createServer as createHttpServer } from "node:http";
@@ -322,6 +322,10 @@ test("child environment isolates HMR and leaves the parent environment unchanged
   assert.equal(child.PORT, "41234");
   assert.equal(child.TEST_BASE_URL, "http://localhost:41234");
   assert.equal(child.REPLIT_DEV_DOMAIN, undefined);
+  assert.equal(child.BROWSER_TEST_LOCAL_IMAGE_STORAGE, undefined,
+    "the test-runner process does not enable local image storage outside its owned app server");
+  assert.equal(child.BROWSER_TEST_LOCAL_IMAGE_DIR, undefined,
+    "the test-runner process does not leak its isolated server image directory to ordinary child processes");
   assert.equal(parent.REPLIT_DEV_DOMAIN, "preview.invalid");
   assert.equal(parent.PORT, "5000");
   assert.equal(child.DATABASE_URL, parent.DATABASE_URL);
@@ -370,6 +374,12 @@ for (const previewRunning of [false, true]) {
       assert.equal(config.webServer.reuseExistingServer, false);
       assert.equal(config.webServer.command, "node --import tsx server/index.ts");
       assert.equal(config.webServer.env.BROWSER_TEST_ISOLATED, "1");
+      assert.equal(config.webServer.env.BROWSER_TEST_LOCAL_IMAGE_STORAGE, "1",
+        "only Playwright's owned isolated app server receives local image storage mode");
+      assert.ok(
+        config.webServer.env.BROWSER_TEST_LOCAL_IMAGE_DIR.startsWith(`${tmpdir()}${sep}`),
+        "the isolated app server uses a temporary image directory",
+      );
       const result = await runInertPlaywright(config);
       assert.equal(result.status, 0, result.output);
       await assertPortFree(port);
@@ -418,6 +428,7 @@ test("IPv6-only occupied targets are also rejected without closing the listener"
 
 async function runnerFixture({ setupStatus = 0, browserStatus = 0, groupGone = true, cleanupFails = false, occupiedPort } = {}) {
   const events = [];
+  const imageDirs = [];
   const env = {
     PORT: "5000", DATABASE_URL: "postgresql://localhost/workspace_fixture",
     REPLIT_DEV_DOMAIN: "preview.invalid",
@@ -433,15 +444,21 @@ async function runnerFixture({ setupStatus = 0, browserStatus = 0, groupGone = t
     runGroup: async (_command, args, options) => {
       const setup = args[0].endsWith("prepare-release-test-database.mjs");
       events.push({ kind: setup ? "setup" : "browser", env: options.env, args });
+      if (!setup && options.env.BROWSER_TEST_LOCAL_IMAGE_DIR) {
+        const imageDir = options.env.BROWSER_TEST_LOCAL_IMAGE_DIR;
+        assert.ok(imageDir.startsWith(tmpdir()), "browser images are outside the workspace");
+        assert.equal(existsSync(imageDir), true, "the owned image directory exists during browser tests");
+        imageDirs.push(imageDir);
+      }
       return { status: setup ? setupStatus : browserStatus, groupGone: setup || groupGone, processGroupId: 123 };
     },
     logger: { log() {}, error: (...args) => events.push({ kind: "error", message: args.map(String).join(" ") }) },
   });
-  return { status, events };
+  return { status, events, imageDirs };
 }
 
 test("runner sends the isolated DB and identical target through the real config then drops only after group exit", async () => {
-  const { status, events } = await runnerFixture();
+  const { status, events, imageDirs } = await runnerFixture();
   assert.equal(status, 0);
   assert.deepEqual(events.map((e) => e.kind), ["create", "setup", "browser", "drop"]);
   const browser = events.find((e) => e.kind === "browser");
@@ -452,21 +469,34 @@ test("runner sends the isolated DB and identical target through the real config 
   assert.match(browser.env.DATABASE_URL, /\/browser_test_/);
   assert.equal(browser.env.RELEASE_SMOKE_DATABASE_URL, browser.env.DATABASE_URL);
   assert.equal(browser.env.REPLIT_DEV_DOMAIN, undefined);
+  assert.equal(config.webServer.env.BROWSER_TEST_LOCAL_IMAGE_DIR, imageDirs[0]);
+  assert.equal(imageDirs.length, 1);
+  assert.equal(existsSync(imageDirs[0]), false, "the image directory is removed after confirmed process-group exit");
   assert.equal(browser.args.at(-1), "fixture.spec.ts");
 });
 
-test("runner preserves setup, browser and cleanup failures, and retains databases for surviving groups", async () => {
+test("runner preserves setup, browser and cleanup failures, and retains data for surviving groups", async (t) => {
+  const survivingImageDirs = [];
+  t.after(async () => {
+    for (const directory of survivingImageDirs) {
+      await rm(directory, { recursive: true, force: true });
+    }
+  });
   const setup = await runnerFixture({ setupStatus: 17 });
   assert.equal(setup.status, 17);
   assert.deepEqual(setup.events.map((e) => e.kind), ["create", "setup", "drop"]);
+  assert.deepEqual(setup.imageDirs, [], "image storage is allocated only after successful setup");
   for (const browserStatus of [0, 23]) {
     const cleanup = await runnerFixture({ browserStatus, cleanupFails: true });
     assert.equal(cleanup.status, browserStatus || 1);
     assert.equal(cleanup.events.at(-1).kind, "error");
+    assert.equal(existsSync(cleanup.imageDirs[0]), false, "a stopped browser group permits cleanup");
     const survivor = await runnerFixture({ browserStatus, groupGone: false });
     assert.equal(survivor.status, browserStatus || 1);
     assert.equal(survivor.events.some((e) => e.kind === "drop"), false);
     assert.match(survivor.events.at(-1).message, /Refusing to drop/);
+    assert.equal(existsSync(survivor.imageDirs[0]), true, "uncertain shutdown retains files the server may still use");
+    survivingImageDirs.push(...survivor.imageDirs);
   }
 });
 

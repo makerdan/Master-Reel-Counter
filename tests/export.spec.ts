@@ -54,22 +54,27 @@ function readPdfInternalLinks(buffer: Buffer) {
   const pageTextById = new Map<number, string>();
   for (const [pageId, page] of objects) {
     if (!/\/Type\s*\/Page\b/.test(page)) continue;
-    const contentId = Number(page.match(/\/Contents\s+(\d+)\s+0\s+R/)?.[1]);
-    const contentObject = objects.get(contentId) || "";
-    const streamStart = contentObject.match(/stream\r?\n/);
-    const streamLength = Number(contentObject.match(/\/Length\s+(\d+)/)?.[1]);
-    if (streamStart?.index !== undefined && Number.isInteger(streamLength) && streamLength >= 0) {
+    const contents = page.match(/\/Contents\s+(?:\[([\s\S]*?)\]|(\d+)\s+0\s+R)/);
+    const contentIds = contents?.[1]
+      ? [...contents[1].matchAll(/(\d+)\s+0\s+R/g)].map((match) => Number(match[1]))
+      : contents?.[2] ? [Number(contents[2])] : [];
+    const textRuns: string[] = [];
+    for (const contentId of contentIds) {
+      const contentObject = objects.get(contentId) || "";
+      const streamStart = contentObject.match(/stream\r?\n/);
+      const streamLength = Number(contentObject.match(/\/Length\s+(\d+)/)?.[1]);
+      if (streamStart?.index === undefined || !Number.isInteger(streamLength) || streamLength < 0) continue;
       const bytesStart = streamStart.index + streamStart[0].length;
       let content = Buffer.from(contentObject.slice(bytesStart, bytesStart + streamLength), "latin1");
       if (/\/Filter\s*\/FlateDecode\b/.test(contentObject.slice(0, streamStart.index))) {
         content = inflateSync(content);
       }
-      const textRuns = [...content.toString("latin1").matchAll(/\[([^\]]*)\]\s*TJ/g)]
+      textRuns.push(...[...content.toString("latin1").matchAll(/\[([^\]]*)\]\s*TJ/g)]
         .map(([, run]) => [...run.matchAll(/<([0-9a-f]+)>/gi)]
           .map(([, hex]) => Buffer.from(hex, "hex").toString("latin1"))
-          .join(""));
-      pageTextById.set(pageId, textRuns.join("\n"));
+          .join("")));
     }
+    pageTextById.set(pageId, textRuns.join("\n"));
     const annots = page.match(/\/Annots\s*\[([\s\S]*?)\]/)?.[1] || "";
     for (const annotMatch of annots.matchAll(/(\d+)\s+0\s+R/g)) {
       const annotation = objects.get(Number(annotMatch[1])) || "";
@@ -93,12 +98,17 @@ function readPdfInternalLinks(buffer: Buffer) {
   return { objects, destinations, linkTargetsByPage, linkAnnotationsByPage, pageTextById };
 }
 
-async function exportPdf(request: APIRequestContext, sessionId: number) {
-  const startResponse = await request.post(`/api/sessions/${sessionId}/export/pdf/start`);
+async function exportPdf(
+  request: APIRequestContext,
+  sessionId: number,
+  layout: "standard" | "exploded" = "standard",
+) {
+  const route = layout === "exploded" ? "/export/pdf/exploded" : "/export/pdf";
+  const startResponse = await request.post(`/api/sessions/${sessionId}${route}/start`);
   expect(startResponse.ok(), await startResponse.text()).toBe(true);
   const { jobId } = await startResponse.json() as { jobId: string };
   const generateResponse = await request.get(
-    `/api/sessions/${sessionId}/export/pdf?jobId=${encodeURIComponent(jobId)}&quality=standard`,
+    `/api/sessions/${sessionId}${route}?jobId=${encodeURIComponent(jobId)}&quality=standard`,
   );
   expect(generateResponse.ok(), await generateResponse.text()).toBe(true);
 
@@ -152,6 +162,84 @@ test("multi-reel workbook total agrees with persisted entries and Final Results 
 });
 
 test.describe("export checks @export", () => {
+  test("PDF and Excel keep numeric, text, and blank aisle sections distinct and ordered", async ({
+    request,
+    cleanupIds,
+  }) => {
+    test.setTimeout(240_000);
+    const session = await createSessionViaApi(request, `Aisle export ordering ${Date.now()}`);
+    cleanupIds.push(session.id);
+
+    const locations = [
+      { aisle: "", section: "1" },
+      { aisle: "2", section: "1" },
+      { aisle: "10", section: "1" },
+      { aisle: "90071992547409929", section: "1" },
+      { aisle: "90071992547409930", section: "1" },
+      { aisle: "4A", section: "1" },
+      { aisle: "A", section: "1" },
+      { aisle: "A", section: "2" },
+      { aisle: "a", section: "1" },
+      { aisle: "Receiving", section: "1" },
+      { aisle: "zebra", section: "1" },
+    ];
+    for (const [index, location] of [...locations].reverse().entries()) {
+      await createEntryViaApi(request, session.id, {
+        ...location,
+        reelTag: `AISLE-ORDER-${index}`,
+      });
+    }
+
+    const excelResponse = await request.get(`/api/sessions/${session.id}/export/excel`);
+    expect(excelResponse.ok(), await excelResponse.text()).toBe(true);
+    const { default: ExcelJS } = await import("exceljs");
+    const workbook = new ExcelJS.Workbook();
+    await workbook.xlsx.load(await excelResponse.body());
+    const worksheet = workbook.getWorksheet("Reel Count")!;
+    const excelBands: string[] = [];
+    worksheet.eachRow((row) => {
+      const value = row.getCell(1).value;
+      if (typeof value === "string" && value.startsWith("Aisle ") && value.includes("  /  Section ")) {
+        excelBands.push(value);
+      }
+    });
+    const exportedLocations = excelBands.map((band) => {
+      const match = band.match(/^Aisle (.*?)  \/  Section (.*?)  —/);
+      expect(match, `Excel section band should retain its aisle and section: ${band}`).not.toBeNull();
+      return [match![1] === "—" ? "" : match![1], match![2]];
+    });
+    expect(exportedLocations).toEqual(locations.map(({ aisle, section }) => [aisle, section]));
+
+    for (const layout of ["standard", "exploded"] as const) {
+      const pdf = await exportPdf(request, session.id, layout);
+      const sectionDestination = (aisle: string, section: string) =>
+        `location-section-${encodeURIComponent(JSON.stringify([aisle, section]))}`;
+      for (const { aisle, section } of locations) {
+        const destination = sectionDestination(aisle, section);
+        const destinationPage = pdf.destinations.get(destination);
+        expect(destinationPage, `${layout} PDF must preserve ${JSON.stringify([aisle, section])}`).toBeDefined();
+        const pageText = pdf.pageTextById.get(destinationPage!);
+        expect(pageText, `${layout} PDF section should have rendered text`).toBeDefined();
+        expect(pageText).toContain(`Section ${section}`);
+        if (aisle) expect(pageText).toContain(`Aisle ${aisle}`);
+      }
+
+      const tocText = [...pdf.pageTextById.values()].find((text) =>
+        text.includes("Table of Contents") &&
+        locations.filter(({ aisle }) => aisle).every(({ aisle, section }) =>
+          text.includes(`Aisle ${aisle} / Section ${section}`),
+        ),
+      );
+      expect(tocText, `${layout} PDF TOC should list all aisle groups`).toBeDefined();
+      let lastIndex = -1;
+      for (const { aisle, section } of locations.filter(({ aisle }) => aisle)) {
+        const index = tocText!.indexOf(`Aisle ${aisle} / Section ${section}`, lastIndex + 1);
+        expect(index, `${layout} PDF should order aisle ${aisle}, section ${section}`).toBeGreaterThan(lastIndex);
+        lastIndex = index;
+      }
+    }
+  });
+
   test("Excel export initiates a non-empty .xlsx download from the UI", async ({
     page,
     request,

@@ -118,7 +118,8 @@ import {
   PreAuthWebSocketBuffer,
 } from "./realtime-authorization";
 import { HELP_SOURCE_TEXT } from "@shared/help-content";
-import { validateGreenStickerGeometry } from "@shared/greenStickerGeometry";
+import { validateGreenStickerGeometry, type GreenStickerGeometry } from "@shared/greenStickerGeometry";
+import { compareAisleOrder } from "@shared/aisleOrdering";
 import {
   CLERK_PROXY_HEALTH_PATH,
   clerkProxyHealth,
@@ -875,7 +876,26 @@ export async function registerRoutes(
   registerAudioRoutes(app);
   registerImageRoutes(app);
 
-  const UPLOADS_DIR = path.join(process.cwd(), "uploads");
+  const useLocalBrowserTestImageStorage =
+    process.env.NODE_ENV !== "production" &&
+    process.env.BROWSER_TEST_ISOLATED === "1" &&
+    process.env.BROWSER_TEST_LOCAL_IMAGE_STORAGE === "1";
+  const browserTestImageDir = process.env.BROWSER_TEST_LOCAL_IMAGE_DIR;
+  let UPLOADS_DIR = path.join(process.cwd(), "uploads");
+  if (useLocalBrowserTestImageStorage) {
+    if (!browserTestImageDir || !path.isAbsolute(browserTestImageDir)) {
+      throw new Error("Isolated browser image storage requires an absolute temporary directory");
+    }
+    const resolvedImageDir = path.resolve(browserTestImageDir);
+    const relativeImageDir = path.relative(path.resolve(process.cwd()), resolvedImageDir);
+    const outsideWorkspace = relativeImageDir === ".."
+      || relativeImageDir.startsWith(`..${path.sep}`)
+      || path.isAbsolute(relativeImageDir);
+    if (!outsideWorkspace) {
+      throw new Error("Isolated browser image storage must stay outside the workspace");
+    }
+    UPLOADS_DIR = resolvedImageDir;
+  }
 
   const privateDir = process.env.PRIVATE_OBJECT_DIR ?? "";
   const BUCKET_NAME = privateDir.split("/").filter(Boolean)[0] ?? "";
@@ -895,7 +915,9 @@ export async function registerRoutes(
       return;
     }
     const filename = physicalKey.startsWith("/uploads/") ? physicalKey.slice("/uploads/".length) : physicalKey.replace(/^\/+/, "");
-    await objectStorageClient.bucket(BUCKET_NAME).file(toStorageObjectName(physicalKey)).delete({ ignoreNotFound: true });
+    if (!useLocalBrowserTestImageStorage) {
+      await objectStorageClient.bucket(BUCKET_NAME).file(toStorageObjectName(physicalKey)).delete({ ignoreNotFound: true });
+    }
     try {
       await fs.unlink(path.join(UPLOADS_DIR, filename));
     } catch (error) {
@@ -960,7 +982,9 @@ export async function registerRoutes(
     });
   const deleteProfileImageObject = async (key: string): Promise<void> => {
     const physicalKey = canonicalPhysicalObjectKey(key);
-    await objectStorageClient.bucket(BUCKET_NAME).file(toStorageObjectName(physicalKey)).delete({ ignoreNotFound: true });
+    if (!useLocalBrowserTestImageStorage) {
+      await objectStorageClient.bucket(BUCKET_NAME).file(toStorageObjectName(physicalKey)).delete({ ignoreNotFound: true });
+    }
     const localFile = resolveLocalUploadPath(UPLOADS_DIR, physicalKey);
     if (localFile) await fs.unlink(localFile.path).catch(() => {});
   };
@@ -973,6 +997,16 @@ export async function registerRoutes(
     localFallbackPath?: string,
     requestSignal?: AbortSignal,
   ): Promise<void> => {
+    if (useLocalBrowserTestImageStorage) {
+      if (!localFallbackPath) throw new Error("Browser-test image storage requires a local image path");
+      await fs.mkdir(path.dirname(localFallbackPath), { recursive: true });
+      await runBoundedImageUploadOperation(
+        (signal) => fs.writeFile(localFallbackPath, buffer, { signal }),
+        requestSignal,
+        IMAGE_STORAGE_WRITE_TIMEOUT_MS,
+      );
+      return;
+    }
     try {
       const { signed_url: signedUrl } = await runBoundedImageUploadOperation(async (signal) => {
         const signRes = await fetch(`${SIDECAR_ENDPOINT}/object-storage/signed-object-url`, {
@@ -1082,7 +1116,9 @@ export async function registerRoutes(
       } catch (intentErr: unknown) {
         if (req.guest) throw intentErr;
         console.error("createUploadIntent failed; rolling back object storage write:", (intentErr as Error)?.message);
-        objectStorageClient.bucket(BUCKET_NAME).file(objectName).delete({ ignoreNotFound: true }).catch(() => {});
+        if (!useLocalBrowserTestImageStorage) {
+          objectStorageClient.bucket(BUCKET_NAME).file(objectName).delete({ ignoreNotFound: true }).catch(() => {});
+        }
         fs.unlink(localFallback).catch(() => {});
         return res.status(500).json({ error: "Failed to record upload intent; upload rolled back" });
       }
@@ -1156,19 +1192,25 @@ export async function registerRoutes(
         "Cache-Control": "private, no-store, no-cache, must-revalidate",
       };
       let servedFromGcs = false;
-      try {
-        const gcsFile = objectStorageClient.bucket(BUCKET_NAME).file(toStorageObjectName(`/uploads/${filename}`));
-        const [existsInGcs] = await Promise.race([
-          gcsFile.exists(),
-          new Promise<[boolean]>(resolve => setTimeout(() => { console.warn("[GCS] exists() timed out for /uploads/%s — treating as not found", filename); resolve([false]); }, 5000)),
-        ]);
-        if (existsInGcs) {
-          res.set(headers);
-          gcsFile.createReadStream().on("error", (err) => { console.error("GCS stream error:", err); if (!res.headersSent) res.status(500).json({ error: "Stream failed" }); }).pipe(res);
-          servedFromGcs = true;
+      const skipGcsInIsolatedBrowserTest =
+        process.env.NODE_ENV !== "production" &&
+        process.env.BROWSER_TEST_ISOLATED === "1" &&
+        process.env.BROWSER_TEST_LOCAL_IMAGE_STORAGE === "1";
+      if (!skipGcsInIsolatedBrowserTest) {
+        try {
+          const gcsFile = objectStorageClient.bucket(BUCKET_NAME).file(toStorageObjectName(`/uploads/${filename}`));
+          const [existsInGcs] = await Promise.race([
+            gcsFile.exists(),
+            new Promise<[boolean]>(resolve => setTimeout(() => { console.warn("[GCS] exists() timed out for /uploads/%s — treating as not found", filename); resolve([false]); }, 5000)),
+          ]);
+          if (existsInGcs) {
+            res.set(headers);
+            gcsFile.createReadStream().on("error", (err) => { console.error("GCS stream error:", err); if (!res.headersSent) res.status(500).json({ error: "Stream failed" }); }).pipe(res);
+            servedFromGcs = true;
+          }
+        } catch {
+          // GCS unavailable in dev environment — fall through to local disk
         }
-      } catch {
-        // GCS unavailable in dev environment — fall through to local disk
       }
       if (servedFromGcs) return;
       const filePath = path.join(UPLOADS_DIR, filename);
@@ -2301,21 +2343,27 @@ export async function registerRoutes(
   async function loadPhotoBuffer(photoKey: string, maxBytes?: number): Promise<Buffer> {
     const physicalPhotoKey = canonicalPhysicalObjectKey(photoKey);
     const photoFilename = physicalPhotoKey.startsWith("/uploads/") ? physicalPhotoKey.slice("/uploads/".length) : physicalPhotoKey.replace(/^\/+/, "");
-    try {
-      const gcsFile = objectStorageClient.bucket(BUCKET_NAME).file(toStorageObjectName(photoKey));
-      const [existsInGcs] = await Promise.race([
-        gcsFile.exists(),
-        new Promise<[boolean]>(resolve => setTimeout(() => { console.warn("[GCS] exists() timed out for photo key %s — treating as not found", photoKey); resolve([false]); }, 5000)),
-      ]);
-      if (existsInGcs) {
-        if (maxBytes !== undefined) {
-          return await readBoundedScanImage(gcsFile.createReadStream(), maxBytes);
+    const skipGcsInIsolatedBrowserTest =
+      process.env.NODE_ENV !== "production" &&
+      process.env.BROWSER_TEST_ISOLATED === "1" &&
+      process.env.BROWSER_TEST_LOCAL_IMAGE_STORAGE === "1";
+    if (!skipGcsInIsolatedBrowserTest) {
+      try {
+        const gcsFile = objectStorageClient.bucket(BUCKET_NAME).file(toStorageObjectName(photoKey));
+        const [existsInGcs] = await Promise.race([
+          gcsFile.exists(),
+          new Promise<[boolean]>(resolve => setTimeout(() => { console.warn("[GCS] exists() timed out for photo key %s — treating as not found", photoKey); resolve([false]); }, 5000)),
+        ]);
+        if (existsInGcs) {
+          if (maxBytes !== undefined) {
+            return await readBoundedScanImage(gcsFile.createReadStream(), maxBytes);
+          }
+          const [downloaded] = await gcsFile.download();
+          return downloaded;
         }
-        const [downloaded] = await gcsFile.download();
-        return downloaded;
+      } catch (error) {
+        if (error instanceof LabelScanResourceError) throw error;
       }
-    } catch (error) {
-      if (error instanceof LabelScanResourceError) throw error;
     }
     if (maxBytes !== undefined) {
       return readBoundedScanImage(createReadStream(path.join(UPLOADS_DIR, photoFilename)), maxBytes);
@@ -3899,14 +3947,14 @@ export async function registerRoutes(
       const sectionGroups = new Map<string, { aisle: string; section: string; photos: typeof sessionPhotos; entries: typeof sessionEntries }>();
       for (const p of sessionPhotos) {
         await checkpoint();
-        const sKey = `${p.aisle || ""}|||${p.section || ""}`;
+        const sKey = JSON.stringify([p.aisle || "", p.section || ""]);
         if (!sectionGroups.has(sKey)) {
           sectionGroups.set(sKey, { aisle: p.aisle || "", section: p.section || "", photos: [], entries: [] });
         }
         sectionGroups.get(sKey)!.photos.push(p);
       }
       for (const e of sessionEntries as any[]) {
-        const sKey = `${e.aisle || ""}|||${e.section || ""}`;
+        const sKey = JSON.stringify([e.aisle || "", e.section || ""]);
         if (!sectionGroups.has(sKey)) {
           sectionGroups.set(sKey, { aisle: e.aisle || "", section: e.section || "", photos: [], entries: [] });
         }
@@ -3924,11 +3972,8 @@ export async function registerRoutes(
       const sortedSections = Array.from(sectionGroups.entries())
         .map(([, data]) => data)
         .sort((a, b) => {
-          const aN_aisle = parseInt(a.aisle) || 0;
-          const bN_aisle = parseInt(b.aisle) || 0;
-          if (aN_aisle !== bN_aisle) return aN_aisle - bN_aisle;
-          if (a.aisle < b.aisle) return -1;
-          if (a.aisle > b.aisle) return 1;
+          const aisleOrder = compareAisleOrder(a.aisle, b.aisle);
+          if (aisleOrder !== 0) return aisleOrder;
           const aN = parseInt(a.section) || 0;
           const bN = parseInt(b.section) || 0;
           return aN - bN;
@@ -4244,7 +4289,9 @@ export async function registerRoutes(
         return loadPdfPhoto(
           photo,
           exportQuality,
-          signal => pdfCloudPhotos.open(BUCKET_NAME, toStorageObjectName(photo.objectStorageKey), signal),
+          useLocalBrowserTestImageStorage
+            ? () => Promise.reject(new Error("Local browser-test image storage enabled"))
+            : signal => pdfCloudPhotos.open(BUCKET_NAME, toStorageObjectName(photo.objectStorageKey), signal),
           () => {
             const localPath = resolveLocalUploadPath(UPLOADS_DIR, photo.objectStorageKey);
             if (!localPath) throw new Error("No legitimate local photo path");
@@ -5058,7 +5105,7 @@ export async function registerRoutes(
         for (const ums of deferredUnmatchedSections) {
           const unmatchedReels = ums.entries.reduce((s: number, e: any) => s + (e.reelCount || 1), 0);
           const unmatchedFootage = ums.entries.reduce((s: number, e: any) => s + (e.footage || 0), 0);
-          const aisleDisplay = ums.aisle.toLowerCase() === "receiving" ? "Receiving Area" : `Aisle ${ums.aisle || "—"}`;
+          const aisleDisplay = `Aisle ${ums.aisle || "—"}`;
 
           if (currentY + 50 > maxY) {
             doc.addPage({ size: "LETTER", layout: "landscape", margin: 36 });
@@ -5128,7 +5175,7 @@ export async function registerRoutes(
           const infoW = pageWidth - photoW - 14;
           const a = item.photo?.aisle || "—";
           const s = item.photo?.section || "—";
-          const aisleDisplay = a.toLowerCase() === "receiving" ? "Receiving Area" : `Aisle ${a}`;
+          const aisleDisplay = `Aisle ${a}`;
           const pinLabel = item.pin.label ? formatPinLabel(String(item.pin.label)) : "P???";
           const reasonText = item.pin.flagReason ? `Reason: ${item.pin.flagReason}` : undefined;
           const infoLines: [string, string, boolean][] = [
@@ -5864,11 +5911,8 @@ export async function registerRoutes(
 
       const sortEntries = (entries: any[]) => {
         return [...entries].sort((a: any, b: any) => {
-          const aA = parseInt(a.aisle) || 0;
-          const bA = parseInt(b.aisle) || 0;
-          if (aA !== bA) return aA - bA;
-          if ((a.aisle || "") < (b.aisle || "")) return -1;
-          if ((a.aisle || "") > (b.aisle || "")) return 1;
+          const aisleOrder = compareAisleOrder(a.aisle || "", b.aisle || "");
+          if (aisleOrder !== 0) return aisleOrder;
           const aS = parseInt(a.section) || 0;
           const bS = parseInt(b.section) || 0;
           if (aS !== bS) return aS - bS;

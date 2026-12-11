@@ -248,16 +248,16 @@ test("all unrelated scripts, validation order/budgets and private-state ignore b
   // Exact authorized deltas: four retired aliases, the retained gate:migrate-storage
   // alias, approved test-heavy timeout increase, and merged migration-validation
   // aliases/steps, plus moving npm audit out of test-heavy into its dedicated
-  // workflow, the owner-approved 45-minute heavy budget, registration of the
-  // deterministic uploadBackoff and invite-email unit tests, and registration
-  // of standalone validation contract suites (test:validation-contracts in
-  // standard/standard-plus/heavy and test:unified-gate-contract in heavy) with
-  // updated standard (8m) and standard-plus (10m) tier budgets. Also preserve
-  // inventory-comparison registration alongside uploadBackoff and invite-email.
+  // workflow, registration of the deterministic uploadBackoff unit test, and
+  // the owner-approved 40-minute heavy budget, invite-email and inventory-
+  // comparison unit tests, and standalone validation contract suites
+  // (test:validation-contracts in standard/standard-plus/heavy and
+  // test:unified-gate-contract in heavy) with updated standard (8m) and
+  // standard-plus (10m) tier budgets, plus isolated browser upload storage.
   // Other scripts, workloads, budgets and ignore rules remain protected.
   // Future policy amendments must update these assertions.
   assert.equal(sha(JSON.stringify(JSON.parse(readFileSync("package.json")).scripts)),
-    "31fc1bb824618fd90b6bfd3f9cb8aa80921ff1e8c4d7ddc7c0a6279734d8762d");
+    "d793fb7b3ec11a61f72ed2522d3ebd4730e4d816a4c9f22e6b1e33ee91e4e8e7");
   const scripts = JSON.parse(readFileSync("package.json")).scripts;
   assert.equal(scripts["test:migration-contract"], "node --test scripts/__tests__/migration-contract.test.mjs");
   assert.equal(scripts["test:release-schema-contract"], "node --test scripts/__tests__/release-schema-preflight.test.mjs");
@@ -273,13 +273,30 @@ test("all unrelated scripts, validation order/budgets and private-state ignore b
   assert.match(scripts["test:unit"], /server\/__tests__\/invite-email\.test\.ts/,
     "the invite-email test must remain registered in the unit workload");
   for (const [path, hash] of [
-    ["docs/validation/manifest.json", "cf9ad0e841e7d31d8e73829ea79045814df4fbcab6d3a58725ac5ee5465d8922"],
+    ["docs/validation/manifest.json", "d6c8f44c1c7d277e4cedf7595bbee5794a41c654d1d7b6d7d3c82118797cacda"],
+    ["playwright.config.ts", "01e1e467d131d1898b93f1b1b34b98c0fdfeb5c2974eb83b79ce12289198c980"],
+    ["scripts/run-browser-tests.mjs", "ed8e967f05b2d8073c50d0faba8d1be19260d62bf4fe3d2cf37c65fcc5c87186"],
     [".gitignore", "bf0957e64dddaab8c18caeac8b9da5e975059598f3b1c4159fee2050b9ff869f"],
     [".replitignore", "201ae5654f40fb151fe08baf32dda4d323d8514cdc9e91d8f3fc82a6750b566d"],
   ]) assert.equal(sha(readFileSync(path)), hash, path);
   const steps = JSON.parse(readFileSync("docs/validation/manifest.json")).tiers["test-heavy"];
   assert.equal(steps.priority, 3);
-  assert.equal(steps.timeoutMs, 2700000);
+  assert.equal(steps.timeoutMs, 2400000);
+  assert.equal(steps.steps.length, 21);
+  assert.equal(steps.steps.at(-1).name, "browser-tests");
+  const browserConfig = readFileSync("playwright.config.ts", "utf8");
+  assert.match(browserConfig, /fullyParallel:\s*false/);
+  assert.match(browserConfig, /workers:\s*1/);
+  assert.match(browserConfig, /actionTimeout:\s*10_000/);
+  assert.match(browserConfig, /navigationTimeout:\s*20_000/);
+  assert.match(browserConfig, /name:\s*"chromium"/);
+  assert.match(browserConfig, /name:\s*"mobile-chromium"/);
+  assert.match(browserConfig, /grepInvert:\s*\/@mobile-image-orientation\//);
+  assert.match(browserConfig, /grep:\s*\/@mobile-image-orientation\//);
+  assert.match(browserConfig, /BROWSER_TEST_LOCAL_IMAGE_DIR/);
+  const browserRunner = readFileSync("scripts/run-browser-tests.mjs", "utf8");
+  assert.match(browserRunner, /BROWSER_TEST_LOCAL_IMAGE_DIR/);
+  assert.match(browserRunner, /await rm\(browserTestImageDir, \{ recursive: true, force: true \}\)/);
   const validationJob = readFileSync(".github/workflows/validation.yml", "utf8")
     .split("  validate:")[1].split("  validation-result:")[0];
   const jobMinutes = Number(validationJob.match(/^\s+timeout-minutes:\s+(\d+)\s*$/m)?.[1]);

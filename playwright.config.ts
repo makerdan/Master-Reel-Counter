@@ -1,4 +1,6 @@
 import { defineConfig, devices } from "@playwright/test";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { getBrowserProjectCoverage } from "./scripts/lib/browser-project-coverage.mjs";
 import { resolveBrowserTestTarget } from "./scripts/lib/browser-test-port.mjs";
 
@@ -80,7 +82,14 @@ export default defineConfig({
     // Validation owns this single server. Do not run development port reclamation.
     command: "node --import tsx server/index.ts",
     url: `${BASE_URL}/api/healthz`,
-    env: { PORT: String(target.port), REPLIT_DEV_DOMAIN: "", BROWSER_TEST_ISOLATED: "1" },
+    env: {
+      PORT: String(target.port),
+      REPLIT_DEV_DOMAIN: "",
+      BROWSER_TEST_ISOLATED: "1",
+      BROWSER_TEST_LOCAL_IMAGE_STORAGE: "1",
+      BROWSER_TEST_LOCAL_IMAGE_DIR: process.env.BROWSER_TEST_LOCAL_IMAGE_DIR
+        ?? join(tmpdir(), `replit-browser-images-${process.pid}`),
+    },
     // The wrapper's free-port check is not a reservation; also reject late listeners.
     reuseExistingServer: false,
     timeout: 120_000,
