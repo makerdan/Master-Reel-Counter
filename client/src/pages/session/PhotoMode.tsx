@@ -29,6 +29,7 @@ import {
   Sheet, SheetContent,
 } from "@/components/ui/sheet";
 import { apiRequest, queryClient } from "@/lib/queryClient";
+import { buildDetachedDetailPhotoSummaries } from "./detachedDetailPhotos";
 import { committedPinFootagePatch } from "@shared/committed-pin-footage";
 import { createEntryOperationId, createEntryWithOfflineFallback } from "@/lib/offlineEntryCreate";
 import { saveToQueue } from "@/lib/offlineQueue";
@@ -431,6 +432,13 @@ export default function PhotoMode({ sessionId, photos, navigateToPhotoId, naviga
   }, [scale, panX, panY, clampPan]);
 
   const currentPhoto = uploadedPhotos[currentPhotoIdx];
+  const detachedDetailPhotoSummaries = useMemo(
+    () => buildDetachedDetailPhotoSummaries(photos),
+    [photos],
+  );
+  const detachedDetailPhotoSummary = currentPhoto?.dbId
+    ? detachedDetailPhotoSummaries.get(currentPhoto.dbId) ?? null
+    : null;
   activePinPhotoIdRef.current = currentPhoto?.dbId;
   useEffect(() => {
     aisleInputValueRef.current = aisle;
@@ -3517,6 +3525,11 @@ export default function PhotoMode({ sessionId, photos, navigateToPhotoId, naviga
                     <AlertDialogHeader>
                       <AlertDialogTitle>Delete Photo?</AlertDialogTitle>
                       <AlertDialogDescription>This photo and all its pins will be removed. You can undo this action afterward.</AlertDialogDescription>
+                      {detachedDetailPhotoSummary && (
+                        <p className="text-sm text-destructive" data-testid="text-detached-detail-warning">
+                          {detachedDetailPhotoSummary.warning}
+                        </p>
+                      )}
                     </AlertDialogHeader>
                     <AlertDialogFooter>
                       <AlertDialogCancel>Cancel</AlertDialogCancel>
@@ -3524,6 +3537,7 @@ export default function PhotoMode({ sessionId, photos, navigateToPhotoId, naviga
                         onClick={async () => {
                           const photoDbId = currentPhoto?.dbId;
                           if (!photoDbId) return;
+                          const detailSummary = detachedDetailPhotoSummary;
                           try {
                             await flushSavePins();
                             const photoRecord = photos.find(p => p.id === photoDbId);
@@ -3560,7 +3574,10 @@ export default function PhotoMode({ sessionId, photos, navigateToPhotoId, naviga
                             } else {
                               onClearUndoHistory?.();
                             }
-                            toast({ title: "Photo deleted" });
+                            toast({
+                              title: "Photo deleted",
+                              ...(detailSummary ? { description: detailSummary.movedNotice } : {}),
+                            });
                           } catch {
                             toast({ title: "Failed to delete photo", variant: "destructive" });
                           }

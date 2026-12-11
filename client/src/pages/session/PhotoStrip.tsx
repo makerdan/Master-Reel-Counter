@@ -20,6 +20,7 @@ import { useToast } from "@/hooks/use-toast";
 import { formatPinLabel, generateDetailPinLabel, isDSuffixLabel } from "./utils";
 import { compareAisleOrder } from "@shared/aisleOrdering";
 import type { Photo, Pin } from "@shared/schema";
+import { buildDetachedDetailPhotoSummaries, type DetachedDetailPhotoSummary } from "./detachedDetailPhotos";
 
 function photoUrl(key: string): string {
   return key.startsWith("/uploads/") ? key : `/uploads/${key}`;
@@ -132,6 +133,7 @@ function PhotoCard({
   sessionId,
   canEdit,
   allPhotos,
+  detachedDetailPhotoSummary,
   pins,
   allPins,
   onJumpToPhoto,
@@ -145,6 +147,7 @@ function PhotoCard({
   sessionId: number;
   canEdit: boolean;
   allPhotos: Photo[];
+  detachedDetailPhotoSummary?: DetachedDetailPhotoSummary;
   pins: Pin[];
   allPins: Pin[];
   onJumpToPhoto: (id: number) => void;
@@ -195,6 +198,7 @@ function PhotoCard({
   const [customReasonOpen, setCustomReasonOpen] = useState(false);
   const [customReasonText, setCustomReasonText] = useState("");
   const [confirmDelete, setConfirmDelete] = useState(false);
+  const [pendingDeleteDialogAfterMenu, setPendingDeleteDialogAfterMenu] = useState(false);
   const [confirmDuplicate, setConfirmDuplicate] = useState(false);
   const [relabelLinkDialog, setRelabelLinkDialog] = useState<{ parentPinLabel: string; pinsToRelabel: Pin[]; linkParams: { parentId: number; reason: string; pinLabel: string } } | null>(null);
   const [relabelUnlinkDialog, setRelabelUnlinkDialog] = useState<{ pinsToRelabel: Pin[] } | null>(null);
@@ -460,9 +464,9 @@ function PhotoCard({
         (e: any) => pinnedEntryIds.includes(e.id) || e.photoId === photo.id
       );
       await apiRequest("DELETE", `/api/photos/${photo.id}?keepFile=1`);
-      return { photoData: rest, capturedPins, capturedEntries };
+      return { photoData: rest, capturedPins, capturedEntries, detachedDetailPhotoSummary };
     },
-    onSuccess: ({ photoData, capturedPins, capturedEntries }) => {
+    onSuccess: ({ photoData, capturedPins, capturedEntries, detachedDetailPhotoSummary }) => {
       invalidatePhotos();
       invalidateEntries();
       queryClient.invalidateQueries({ queryKey: ["/api/sessions", sessionId.toString(), "pins"] });
@@ -478,7 +482,10 @@ function PhotoCard({
       } else {
         onClearUndoHistory?.();
       }
-      toast({ title: "Photo deleted" });
+      toast({
+        title: "Photo deleted",
+        ...(detachedDetailPhotoSummary ? { description: detachedDetailPhotoSummary.movedNotice } : {}),
+      });
     },
     onError: () => toast({ title: "Failed to delete photo", variant: "destructive" }),
   });
@@ -796,7 +803,7 @@ function PhotoCard({
             )}
 
             {canEdit && (
-              confirmDelete ? (
+              confirmDelete && !detachedDetailPhotoSummary ? (
                 <button
                   className="text-[10px] font-medium text-destructive border border-destructive/50 rounded px-1 py-0 h-4 hover:bg-destructive/10 transition-colors disabled:opacity-50"
                   onPointerDown={(e) => { e.preventDefault(); deleteMutation.mutate(); }}
@@ -810,7 +817,7 @@ function PhotoCard({
                 >
                   {deleteMutation.isPending ? <Loader2 className="h-2.5 w-2.5 animate-spin inline" /> : "Delete?"}
                 </button>
-              ) : (
+              ) : !confirmDelete ? (
                 <button
                   className="text-muted-foreground hover:text-destructive transition-colors disabled:opacity-50"
                   onClick={() => setConfirmDelete(true)}
@@ -821,7 +828,7 @@ function PhotoCard({
                 >
                   <Trash2 className="h-3.5 w-3.5" />
                 </button>
-              )
+              ) : null
             )}
 
             <button
@@ -847,7 +854,16 @@ function PhotoCard({
                   <MoreVertical className="h-4 w-4 text-muted-foreground" />
                 </button>
               </DropdownMenuTrigger>
-              <DropdownMenuContent align="end" className="min-w-[160px]">
+              <DropdownMenuContent
+                align="end"
+                className="min-w-[160px]"
+                onCloseAutoFocus={(event) => {
+                  if (!pendingDeleteDialogAfterMenu) return;
+                  event.preventDefault();
+                  setPendingDeleteDialogAfterMenu(false);
+                  setConfirmDelete(true);
+                }}
+              >
                 {parentId === null && canEdit && (
                   <DropdownMenuItem
                     onClick={() => setLinkPickerOpen((o) => !o)}
@@ -894,7 +910,7 @@ function PhotoCard({
                   )
                 )}
                 {canEdit && (
-                  confirmDelete ? (
+                  confirmDelete && !detachedDetailPhotoSummary ? (
                     <DropdownMenuItem
                       className="text-destructive focus:text-destructive font-semibold"
                       onClick={(e) => { e.preventDefault(); deleteMutation.mutate(); }}
@@ -906,17 +922,24 @@ function PhotoCard({
                         : <Trash2 className="h-4 w-4 mr-2" />}
                       Confirm Delete?
                     </DropdownMenuItem>
-                  ) : (
+                  ) : !confirmDelete ? (
                     <DropdownMenuItem
                       className="text-destructive focus:text-destructive"
-                      onSelect={(e) => { e.preventDefault(); setConfirmDelete(true); }}
+                      onSelect={(e) => {
+                        if (detachedDetailPhotoSummary) {
+                          setPendingDeleteDialogAfterMenu(true);
+                        } else {
+                          e.preventDefault();
+                          setConfirmDelete(true);
+                        }
+                      }}
                       disabled={deleteMutation.isPending}
                       data-testid={`menu-strip-delete-${photo.id}`}
                     >
                       <Trash2 className="h-4 w-4 mr-2" />
                       Delete
                     </DropdownMenuItem>
-                  )
+                  ) : null
                 )}
               </DropdownMenuContent>
             </DropdownMenu>
@@ -1115,6 +1138,29 @@ function PhotoCard({
             </AlertDialogCancel>
             <AlertDialogAction onClick={() => confirmUnlinkRelabel(true)} data-testid={`button-relabel-unlink-confirm-${photo.id}`}>
               Relabel
+            </AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
+      <AlertDialog
+        open={confirmDelete && !!detachedDetailPhotoSummary}
+        onOpenChange={(open) => { if (!open) setConfirmDelete(false); }}
+      >
+        <AlertDialogContent data-testid={`dialog-detached-detail-delete-${photo.id}`}>
+          <AlertDialogHeader>
+            <AlertDialogTitle>Delete photo and detach linked details?</AlertDialogTitle>
+            <AlertDialogDescription>{detachedDetailPhotoSummary?.warning}</AlertDialogDescription>
+          </AlertDialogHeader>
+          <AlertDialogFooter>
+            <AlertDialogCancel data-testid={`button-detached-detail-delete-cancel-${photo.id}`}>Cancel</AlertDialogCancel>
+            <AlertDialogAction
+              onClick={() => {
+                setConfirmDelete(false);
+                deleteMutation.mutate();
+              }}
+              data-testid={`button-detached-detail-delete-confirm-${photo.id}`}
+            >
+              Delete photo
             </AlertDialogAction>
           </AlertDialogFooter>
         </AlertDialogContent>
@@ -1493,6 +1539,10 @@ export default function PhotoStrip({
     queryKey: ["/api/sessions", sessionId.toString(), "photos"],
     enabled: sessionId > 0,
   });
+  const detachedDetailPhotoSummaries = useMemo(
+    () => buildDetachedDetailPhotoSummaries(photos),
+    [photos],
+  );
 
   const { data: allPins = [] } = useQuery<Pin[]>({
     queryKey: ["/api/sessions", sessionId.toString(), "pins"],
@@ -1650,6 +1700,7 @@ export default function PhotoStrip({
                             sessionId={sessionId}
                             canEdit={canEdit}
                             allPhotos={photos}
+                            detachedDetailPhotoSummary={detachedDetailPhotoSummaries.get(photo.id)}
                             pins={pinsByPhoto.get(photo.id) ?? []}
                             allPins={allPins}
                             onJumpToPhoto={onJumpToPhoto}

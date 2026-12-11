@@ -32,6 +32,7 @@ import { useEffectiveWireCatalog } from "@/hooks/use-effective-wire-catalog";
 import { SharedWireCatalogStatus } from "@/components/SharedWireCatalogStatus";
 import type { UndoAction } from "@/hooks/use-undo";
 import { orderFlaggedDetailPhotos, flaggedDetailCaption } from "./flaggedDetailPhotos";
+import { buildDetachedDetailPhotoSummaries, type DetachedDetailPhotoSummary } from "./detachedDetailPhotos";
 import {
   buildReviewContextPhotos,
   type ReviewFlagNavigationContext,
@@ -235,15 +236,18 @@ function DupPinTile({
   sessionId,
   currentUnit,
   uLabel,
+  detachedDetailPhotoSummary,
 }: {
   pin: DuplicatePinInfo;
   siblingPinIds: number[];
   sessionId: number;
   currentUnit: UnitType;
   uLabel: string;
+  detachedDetailPhotoSummary?: DetachedDetailPhotoSummary;
 }) {
   const { toast } = useToast();
   const [tileLoaded, setTileLoaded] = useState(false);
+  const [confirmDeleteOpen, setConfirmDeleteOpen] = useState(false);
   useEffect(() => { setTileLoaded(false); }, [pin.photoObjectStorageKey]);
 
   const keepMutation = useMutation({
@@ -276,12 +280,26 @@ function DupPinTile({
       queryClient.invalidateQueries({ queryKey: ["/api/sessions", sessionId.toString(), "pins"] });
       queryClient.invalidateQueries({ queryKey: ["/api/sessions", sessionId.toString(), "entries"] });
       queryClient.invalidateQueries({ queryKey: ["/api/sessions", sessionId.toString(), "photos"] });
-      toast({ title: "Photo deleted", description: "Photo and its pins have been removed." });
+      toast({
+        title: "Photo deleted",
+        description: [
+          "Photo and its pins have been removed.",
+          detachedDetailPhotoSummary?.movedNotice,
+        ].filter(Boolean).join(" "),
+      });
     },
     onError: () => {
       toast({ title: "Failed", description: "Could not delete photo.", variant: "destructive" });
     },
   });
+
+  const requestPhotoDelete = () => {
+    if (detachedDetailPhotoSummary) {
+      setConfirmDeleteOpen(true);
+    } else {
+      deletePhotoMutation.mutate();
+    }
+  };
 
   return (
     <div
@@ -363,7 +381,7 @@ function DupPinTile({
             size="sm"
             variant="outline"
             className="flex-1 min-h-8 h-auto whitespace-normal text-center leading-tight text-[10px] px-1 py-1 text-red-600 !border-blue-600/50 hover:bg-red-50 dark:hover:bg-red-950/30"
-            onClick={() => deletePhotoMutation.mutate()}
+            onClick={requestPhotoDelete}
             disabled={keepMutation.isPending || deletePhotoMutation.isPending}
             data-testid={`button-delete-photo-${pin.pinId}`}
             title="Delete Photo Entirely"
@@ -396,7 +414,7 @@ function DupPinTile({
           size="sm"
           variant="outline"
           className="w-full min-h-8 h-auto whitespace-normal text-center leading-tight text-[10px] px-1 py-1 text-red-600 !border-blue-600/50 hover:bg-red-50 dark:hover:bg-red-950/30"
-          onClick={() => deletePhotoMutation.mutate()}
+          onClick={requestPhotoDelete}
           disabled={keepMutation.isPending || deletePhotoMutation.isPending}
           data-testid={`button-delete-photo-mobile-${pin.pinId}`}
           title="Delete Photo Entirely"
@@ -407,6 +425,26 @@ function DupPinTile({
           <span>Delete Photo Entirely</span>
         </Button>
       </div>
+      <AlertDialog open={confirmDeleteOpen} onOpenChange={setConfirmDeleteOpen}>
+        <AlertDialogContent data-testid={`dialog-flagged-detached-detail-delete-${pin.photoId}`}>
+          <AlertDialogHeader>
+            <AlertDialogTitle>Delete photo and detach linked details?</AlertDialogTitle>
+            <AlertDialogDescription>{detachedDetailPhotoSummary?.warning}</AlertDialogDescription>
+          </AlertDialogHeader>
+          <AlertDialogFooter>
+            <AlertDialogCancel data-testid={`button-flagged-delete-cancel-${pin.photoId}`}>Cancel</AlertDialogCancel>
+            <AlertDialogAction
+              onClick={() => {
+                setConfirmDeleteOpen(false);
+                deletePhotoMutation.mutate();
+              }}
+              data-testid={`button-flagged-delete-confirm-${pin.photoId}`}
+            >
+              Delete photo
+            </AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
     </div>
   );
 }
@@ -819,6 +857,10 @@ export default function FlaggedReels({ sessionId, onBack: _onBack, onReshoot, on
   const { data: sessionPhotos = [], isSuccess: photosLoaded } = useQuery<Photo[]>({
     queryKey: ["/api/sessions", sessionId.toString(), "photos"],
   });
+  const detachedDetailPhotoSummaries = useMemo(
+    () => buildDetachedDetailPhotoSummaries(sessionPhotos),
+    [sessionPhotos],
+  );
 
   const dupDataLoaded = pinsLoaded && photosLoaded;
 
@@ -1183,6 +1225,7 @@ export default function FlaggedReels({ sessionId, onBack: _onBack, onReshoot, on
                         sessionId={sessionId}
                         currentUnit={currentUnit}
                         uLabel={uLabel}
+                        detachedDetailPhotoSummary={detachedDetailPhotoSummaries.get(pin.photoId)}
                       />
                     ))}
                   </div>
