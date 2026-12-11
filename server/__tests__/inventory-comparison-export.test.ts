@@ -200,6 +200,46 @@ describe("loadSessionInventoryComparison unit behavior", () => {
     assert.deepEqual(noReels.summary, { matched: 1, discrepancies: 1, unmatched: 2 });
     assert.equal(noReels.rows[0].invReelCount, undefined);
   });
+
+  it("reconciles unambiguous 0/O and case-insensitive catalog mismatches in exported rows and summary counts", async () => {
+    const csv = Buffer.from(
+      [
+        "Catalog,Vendor,Stock",
+        "THHN3500R2500,COP,2500",
+        "se00w124bk1000,cop,1000",
+      ].join("\n"),
+    );
+    const comparison = await loadSessionInventoryComparison(
+      1,
+      [
+        { catalog: "THHN350OR2500", vendorCode: "COP", totalReels: 1, totalFootage: 2500 },
+        { catalog: "SEOOW124BK1000", vendorCode: "COP", totalReels: 1, totalFootage: 800 },
+      ],
+      {
+        getFile: async () => ({
+          sessionId: 1,
+          objectPath: "/inventory-comparison/zero-o-fallback",
+          originalFilename: "erp-stock.csv",
+          fileSize: csv.length,
+          updatedByUserId: "user-1",
+          createdAt: new Date(),
+          updatedAt: new Date(),
+        }),
+        readBytes: async () => csv,
+      },
+    );
+
+    assert.ok(comparison);
+    assert.equal(comparison.rows.length, 2);
+    assert.equal(comparison.rows[0].catalog, "THHN350OR2500");
+    assert.equal(comparison.rows[0].vendorCode, "COP");
+    assert.equal(comparison.rows[0].status, "match");
+    assert.equal(comparison.rows[0].invFootage, 2500);
+    assert.equal(comparison.rows[1].catalog, "SEOOW124BK1000");
+    assert.equal(comparison.rows[1].status, "discrepancy");
+    assert.equal(comparison.rows[1].invFootage, 1000);
+    assert.deepEqual(comparison.summary, { matched: 1, discrepancies: 1, unmatched: 0 });
+  });
 });
 
 async function buildExportFixture(t: TestContext, options?: { unit?: "feet" | "meters" }) {

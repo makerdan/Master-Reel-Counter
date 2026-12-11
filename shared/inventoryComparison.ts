@@ -354,6 +354,45 @@ function numbersEqual(a: number, b: number): boolean {
   return Math.abs(a - b) <= FLOAT_EPSILON;
 }
 
+function makeExactComparisonKey(catalog: string, vendorCode: string): string {
+  return `${catalog.trim()}|||${vendorCode.trim()}`;
+}
+
+function normalizeFallbackComparisonToken(value: string): string {
+  return value.trim().toUpperCase().replace(/0/g, "O");
+}
+
+function makeFallbackComparisonKey(catalog: string, vendorCode: string): string {
+  return `${normalizeFallbackComparisonToken(catalog)}|||${normalizeFallbackComparisonToken(vendorCode)}`;
+}
+
+function buildMatchedComparisonRow<T extends TallyRowLike>(
+  row: T,
+  inv: InventoryRow,
+  inventory: ParsedInventorySheet,
+): ComparedRow<T> {
+  // Compare reel count only when the uploaded sheet has a reel-count column
+  let reelMatch = true;
+  if (inventory.hasReelCountColumn) {
+    reelMatch = (inv.reelCount ?? 0) === row.totalReels;
+  }
+
+  // Compare footage when the uploaded sheet has a footage/stock column (or when no reel column exists)
+  let footageMatch = true;
+  if (inventory.hasFootageColumn || !inventory.hasReelCountColumn) {
+    const invFootageVal = inv.footage ?? 0;
+    footageMatch = numbersEqual(invFootageVal, row.totalFootage);
+  }
+
+  const status: MatchStatus = reelMatch && footageMatch ? "match" : "discrepancy";
+  return {
+    ...row,
+    status,
+    ...(inventory.hasReelCountColumn ? { invReelCount: inv.reelCount } : {}),
+    invFootage: inv.footage,
+  };
+}
+
 export function compareInventoryRows<T extends TallyRowLike>(
   tallyRows: T[],
   inventory: ParsedInventorySheet | null,
@@ -365,7 +404,7 @@ export function compareInventoryRows<T extends TallyRowLike>(
 
   const invMap = new Map<string, InventoryRow>();
   for (const inv of inventory.rows) {
-    const key = `${inv.catalog.trim()}|||${inv.vendorCode.trim()}`;
+    const key = makeExactComparisonKey(inv.catalog, inv.vendorCode);
     const existing = invMap.get(key);
     if (!existing) {
       invMap.set(key, { ...inv });
@@ -389,38 +428,59 @@ export function compareInventoryRows<T extends TallyRowLike>(
     });
   }
 
-  const sessionKeys = new Set<string>();
-  const result: ComparedRow<T>[] = tallyRows.map((row) => {
-    const key = `${row.catalog.trim()}|||${row.vendorCode.trim()}`;
-    sessionKeys.add(key);
-    const inv = invMap.get(key);
-    if (!inv) return { ...row, status: "unmatched" };
-
-    // Compare reel count only when the uploaded sheet has a reel-count column
-    let reelMatch = true;
-    if (inventory.hasReelCountColumn) {
-      reelMatch = (inv.reelCount ?? 0) === row.totalReels;
+  const consumedInvKeys = new Set<string>();
+  const unmatchedSessionIndices: number[] = [];
+  const result: ComparedRow<T>[] = tallyRows.map((row, index) => {
+    const exactKey = makeExactComparisonKey(row.catalog, row.vendorCode);
+    const inv = invMap.get(exactKey);
+    if (!inv) {
+      unmatchedSessionIndices.push(index);
+      return { ...row, status: "unmatched" };
     }
 
-    // Compare footage when the uploaded sheet has a footage/stock column (or when no reel column exists)
-    let footageMatch = true;
-    if (inventory.hasFootageColumn || !inventory.hasReelCountColumn) {
-      const invFootageVal = inv.footage ?? 0;
-      footageMatch = numbersEqual(invFootageVal, row.totalFootage);
-    }
-
-    const status: MatchStatus = reelMatch && footageMatch ? "match" : "discrepancy";
-    return {
-      ...row,
-      status,
-      ...(inventory.hasReelCountColumn ? { invReelCount: inv.reelCount } : {}),
-      invFootage: inv.footage,
-    };
+    consumedInvKeys.add(exactKey);
+    return buildMatchedComparisonRow(row, inv, inventory);
   });
 
-  for (const inv of invMap.values()) {
-    const key = `${inv.catalog.trim()}|||${inv.vendorCode.trim()}`;
-    if (!sessionKeys.has(key)) {
+  if (unmatchedSessionIndices.length > 0) {
+    const fallbackSessionGroups = new Map<string, number[]>();
+    for (const index of unmatchedSessionIndices) {
+      const row = tallyRows[index];
+      const fallbackKey = makeFallbackComparisonKey(row.catalog, row.vendorCode);
+      const group = fallbackSessionGroups.get(fallbackKey);
+      if (group) {
+        group.push(index);
+      } else {
+        fallbackSessionGroups.set(fallbackKey, [index]);
+      }
+    }
+
+    const fallbackInvGroups = new Map<string, Array<{ exactKey: string; inv: InventoryRow }>>();
+    for (const [exactKey, inv] of invMap.entries()) {
+      if (consumedInvKeys.has(exactKey)) continue;
+      const fallbackKey = makeFallbackComparisonKey(inv.catalog, inv.vendorCode);
+      const group = fallbackInvGroups.get(fallbackKey);
+      if (group) {
+        group.push({ exactKey, inv });
+      } else {
+        fallbackInvGroups.set(fallbackKey, [{ exactKey, inv }]);
+      }
+    }
+
+    for (const [fallbackKey, sessionIndices] of fallbackSessionGroups.entries()) {
+      if (sessionIndices.length !== 1) continue;
+      const invCandidates = fallbackInvGroups.get(fallbackKey);
+      if (!invCandidates || invCandidates.length !== 1) continue;
+
+      const sessionIndex = sessionIndices[0];
+      const { exactKey, inv } = invCandidates[0];
+      result[sessionIndex] = buildMatchedComparisonRow(tallyRows[sessionIndex], inv, inventory);
+      consumedInvKeys.add(exactKey);
+    }
+  }
+
+  for (const [exactKey, inv] of invMap.entries()) {
+    if (!consumedInvKeys.has(exactKey)) {
       result.push({
         ...makeUnmatchedRow(inv),
         status: "unmatched",

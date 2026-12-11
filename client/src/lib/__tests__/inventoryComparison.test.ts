@@ -363,6 +363,112 @@ describe("inventoryComparison column detection & comparison", () => {
     assert.equal(meterCellResults[1].status, "match");
     assert.equal(meterCellResults[1].invFootage, meterFootage);
   });
+
+  it("matches unambiguous 0/O and case-insensitive catalog and vendor pairs without emitting duplicate unmatched rows", () => {
+    const sheet = parseInventorySheet([
+      ["Catalog", "Vendor", "Stock"],
+      ["THHN3500R2500", "COP", "2,500"],
+      ["SE00W124BK1000", "cop", "900"],
+      ["thhn-12-blk", "sw", "1,500"],
+    ]);
+    const tally: TallyRowLike[] = [
+      { catalog: "THHN350OR2500", vendorCode: "COP", totalReels: 1, totalFootage: 2500 },
+      { catalog: "SEOOW124BK1000", vendorCode: "COP", totalReels: 1, totalFootage: 1000 },
+      { catalog: "THHN-12-BLK", vendorCode: "SW", totalReels: 3, totalFootage: 1500 },
+    ];
+
+    const compared = compareInventoryRows(tally, sheet, makeUnmatched);
+
+    assert.equal(compared.length, 3);
+    assert.equal(compared[0].catalog, "THHN350OR2500");
+    assert.equal(compared[0].vendorCode, "COP");
+    assert.equal(compared[0].status, "match");
+    assert.equal(compared[0].invFootage, 2500);
+
+    assert.equal(compared[1].catalog, "SEOOW124BK1000");
+    assert.equal(compared[1].vendorCode, "COP");
+    assert.equal(compared[1].status, "discrepancy");
+    assert.equal(compared[1].invFootage, 900);
+
+    assert.equal(compared[2].catalog, "THHN-12-BLK");
+    assert.equal(compared[2].vendorCode, "SW");
+    assert.equal(compared[2].status, "match");
+    assert.equal(compared[2].invFootage, 1500);
+    assert.deepEqual(summarizeInventoryComparison(compared), {
+      matched: 2,
+      discrepancies: 1,
+      unmatched: 0,
+    });
+  });
+
+  it("prioritizes exact catalog and vendor matches over 0/O and case-insensitive fallbacks", () => {
+    const sheet = parseInventorySheet([
+      ["Catalog", "Vendor", "Stock"],
+      ["THHN350OR2500", "COP", "1,000"],
+      ["THHN3500R2500", "COP", "2,500"],
+    ]);
+
+    const singleExact = compareInventoryRows(
+      [{ catalog: "THHN350OR2500", vendorCode: "COP", totalReels: 1, totalFootage: 1000 }],
+      sheet,
+      makeUnmatched,
+    );
+    assert.equal(singleExact.length, 2);
+    assert.equal(singleExact[0].catalog, "THHN350OR2500");
+    assert.equal(singleExact[0].status, "match");
+    assert.equal(singleExact[0].invFootage, 1000);
+    assert.equal(singleExact[1].catalog, "THHN3500R2500");
+    assert.equal(singleExact[1].status, "unmatched");
+    assert.equal(singleExact[1].invFootage, 2500);
+
+    const bothExact = compareInventoryRows(
+      [
+        { catalog: "THHN350OR2500", vendorCode: "COP", totalReels: 1, totalFootage: 1000 },
+        { catalog: "THHN3500R2500", vendorCode: "COP", totalReels: 1, totalFootage: 2500 },
+      ],
+      sheet,
+      makeUnmatched,
+    );
+    assert.equal(bothExact.length, 2);
+    assert.equal(bothExact[0].status, "match");
+    assert.equal(bothExact[0].invFootage, 1000);
+    assert.equal(bothExact[1].status, "match");
+    assert.equal(bothExact[1].invFootage, 2500);
+  });
+
+  it("refuses ambiguous 0/O fallback matches when multiple session or inventory rows share a normalized key", () => {
+    const multipleSessionRows = compareInventoryRows(
+      [
+        { catalog: "THHN350OR2500", vendorCode: "COP", totalReels: 1, totalFootage: 1000 },
+        { catalog: "THHN3500R2500", vendorCode: "COP", totalReels: 1, totalFootage: 2500 },
+      ],
+      parseInventorySheet([
+        ["Catalog", "Vendor", "Stock"],
+        ["thhn3500r2500", "cop", "2,500"],
+      ]),
+      makeUnmatched,
+    );
+    assert.equal(multipleSessionRows.length, 3);
+    assert.deepEqual(
+      multipleSessionRows.map((row) => row.status),
+      ["unmatched", "unmatched", "unmatched"],
+    );
+
+    const multipleInventoryRows = compareInventoryRows(
+      [{ catalog: "thhn350or2500", vendorCode: "cop", totalReels: 1, totalFootage: 2500 }],
+      parseInventorySheet([
+        ["Catalog", "Vendor", "Stock"],
+        ["THHN350OR2500", "COP", "1,000"],
+        ["THHN3500R2500", "COP", "2,500"],
+      ]),
+      makeUnmatched,
+    );
+    assert.equal(multipleInventoryRows.length, 3);
+    assert.deepEqual(
+      multipleInventoryRows.map((row) => row.status),
+      ["unmatched", "unmatched", "unmatched"],
+    );
+  });
 });
 
 describe("inventoryComparison CSV and TSV parsing", () => {
