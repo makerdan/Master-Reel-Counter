@@ -60,7 +60,7 @@ async function createPhotosAtLocations(
 
 async function queuedSectionValues(page: Page, sessionId: number): Promise<string[]> {
   return page.evaluate((currentSessionId) => new Promise<string[]>((resolve, reject) => {
-    const request = indexedDB.open("reel-counter-offline", 3);
+    const request = indexedDB.open("reel-counter-offline");
     request.onsuccess = () => {
       const transaction = request.result.transaction("photo-queue", "readonly");
       const getAll = transaction.objectStore("photo-queue").getAll();
@@ -198,7 +198,7 @@ for (const single of [false, true]) {
   });
 }
 
-test("Reel IDs: Enter jumps to the first exact photo from either location field", async ({
+test("Reel IDs: Jump controls never change the starting photo location", async ({
   page, request, cleanupIds,
 }) => {
   await page.setViewportSize({ width: 1280, height: 900 });
@@ -214,27 +214,165 @@ test("Reel IDs: Enter jumps to the first exact photo from either location field"
   ]);
 
   await openUpload(page, session.id, false);
-  const section = page.getByTestId("input-photo-section");
-  await expect(section).toBeVisible();
-  await section.fill("2");
-  await section.press("Enter");
+  const jumpSection = page.getByTestId("input-photo-jump-section");
+  await expect(jumpSection).toBeVisible();
+  await jumpSection.fill("2");
+  await jumpSection.press("Enter");
   await expect(page.getByTestId("input-photo-number-top")).toHaveValue("02");
 
   const savedPhotos = await request.get(`/api/sessions/${session.id}/photos`);
   expect(savedPhotos.ok()).toBe(true);
   const saved = await savedPhotos.json() as Array<{ id: number; section: string }>;
-  expect(saved.find(photo => photo.id === editedPhoto.id)?.section).toBe("2");
+  expect(saved.find(photo => photo.id === editedPhoto.id)?.section).toBe("1");
 
-  const aisle = page.getByTestId("input-photo-aisle");
-  await aisle.fill("C");
-  await aisle.press("Enter");
+  const jumpAisle = page.getByTestId("input-photo-jump-aisle");
+  await jumpAisle.fill("C");
+  await jumpAisle.press("Enter");
   await expect(page.getByTestId("input-photo-number-top")).toHaveValue("05");
   const savedAfterAisleJump = await request.get(`/api/sessions/${session.id}/photos`);
   expect(savedAfterAisleJump.ok()).toBe(true);
   const finalPhotos = await savedAfterAisleJump.json() as Array<{ id: number; aisle: string }>;
-  expect(finalPhotos.find(photo => photo.id === firstMatch.id)?.aisle).toBe("C");
+  expect(finalPhotos.find(photo => photo.id === editedPhoto.id)?.aisle).toBe("A");
+  expect(finalPhotos.find(photo => photo.id === firstMatch.id)?.aisle).toBe("A");
   expect(firstMatch.id).toBeLessThan(secondMatch.id);
   expect(firstAisleMatch.id).toBeLessThan(secondAisleMatch.id);
+
+  await page.getByTestId("input-photo-aisle").fill("D");
+  const editedSection = page.getByTestId("input-photo-section");
+  await editedSection.fill("5");
+  await editedSection.press("Enter");
+  await expect(page.getByTestId("input-photo-number-top")).toHaveValue("06");
+  await expect.poll(async () => {
+    const response = await request.get(`/api/sessions/${session.id}/photos`);
+    const photos = await response.json() as Array<{ id: number; aisle: string; section: string }>;
+    return photos.find(photo => photo.id === secondAisleMatch.id);
+  }).toMatchObject({ aisle: "D", section: "5" });
+});
+
+test("Quick Entry keeps a captured photo at its final location in Reel IDs and Photos Reel", async ({
+  page, request, cleanupIds,
+}) => {
+  await page.setViewportSize({ width: 1280, height: 900 });
+  const session = await createSessionViaApi(request, `Quick Entry photo location ${Date.now()}`);
+  cleanupIds.push(session.id);
+
+  const input = await openUpload(page, session.id, true);
+  await input.setInputFiles(photoFile);
+  await expect(page.getByTestId("img-captured-photo")).toBeVisible();
+
+  let capturedPhotoId = 0;
+  await expect.poll(async () => {
+    const response = await request.get(`/api/sessions/${session.id}/photos`);
+    const savedPhotos = await response.json() as Array<{ id: number }>;
+    capturedPhotoId = savedPhotos[0]?.id || 0;
+    return capturedPhotoId;
+  }).toBeGreaterThan(0);
+
+  await page.getByTestId("input-aisle").fill("B");
+  await page.getByTestId("input-section").fill("004");
+  await expect.poll(async () => {
+    const response = await request.get(`/api/sessions/${session.id}/photos`);
+    const savedPhotos = await response.json() as Array<{ id: number; aisle: string; section: string }>;
+    return savedPhotos.find(photo => photo.id === capturedPhotoId);
+  }).toMatchObject({ aisle: "B", section: "004" });
+
+  await page.getByTestId("button-save-entry").click();
+  await expect(page.getByText("Entry saved", { exact: true })).toBeVisible();
+  await page.getByTestId("button-quick-entry-close").click();
+  await expect(page.getByTestId("input-photo-aisle")).toHaveValue("B");
+  await expect(page.getByTestId("input-photo-section")).toHaveValue("004");
+
+  await page.getByTestId("tab-strip-mode").click();
+  const stripCard = page.getByTestId(`strip-card-${capturedPhotoId}`);
+  await expect(stripCard).toBeVisible();
+  await expect(stripCard.getByTestId(`input-strip-aisle-${capturedPhotoId}`)).toHaveValue("B");
+  await expect(stripCard.getByTestId(`input-strip-section-${capturedPhotoId}`)).toHaveValue("004");
+});
+
+test("Mobile Flow Quick Entry photos sync into Reel IDs without reloading", async ({
+  page, request, cleanupIds,
+}) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  const session = await createSessionViaApi(request, `Mobile Quick Entry photo ${Date.now()}`);
+  cleanupIds.push(session.id);
+
+  await page.addInitScript(() => {
+    if (typeof (URL as unknown as Record<string, unknown>).parse !== "function") {
+      (URL as unknown as Record<string, unknown>).parse = (url: string, base?: string) => {
+        try { return new URL(url, base); } catch { return null; }
+      };
+    }
+  });
+  await page.routeWebSocket(/\/ws(?:\?|$)/, ws => {
+    ws.onMessage(message => {
+      const frame = JSON.parse(String(message));
+      if (frame.type === "join") ws.send(JSON.stringify({ type: "joined", sessionId: session.id }));
+      else if (frame.type === "ping") ws.send(JSON.stringify({ type: "pong" }));
+    });
+  });
+  await page.goto(`/session/${session.id}`);
+  await expect(page.getByTestId("button-export")).toBeVisible();
+  const welcomeDialog = page.getByTestId("dialog-help-onboarding");
+  if (await welcomeDialog.isVisible().catch(() => false)) {
+    await welcomeDialog.getByRole("button", { name: "Not now", exact: true }).click();
+  }
+  await expect(welcomeDialog).toBeHidden();
+
+  const modeToggle = page.getByTestId("button-toggle-mobile");
+  const mobileFlowHeader = page.getByTestId("header-mobile-flow");
+  if (!(await mobileFlowHeader.isVisible().catch(() => false))) await modeToggle.click();
+  await expect(mobileFlowHeader).toBeVisible();
+  await page.getByRole("button", { name: "Toggle Quick Entry panel" }).click();
+  await expect(page.getByTestId("mobile-quick-entry-panel")).toBeVisible();
+  await page.getByTestId("input-single-file").setInputFiles(photoFile);
+  await expect(page.getByTestId("img-captured-photo")).toBeVisible();
+
+  await page.getByTestId("input-aisle").fill("D");
+  await page.getByTestId("input-section").fill("009");
+  let capturedPhotoId = 0;
+  await expect.poll(async () => {
+    const response = await request.get(`/api/sessions/${session.id}/photos`);
+    const savedPhotos = await response.json() as Array<{ id: number; aisle: string; section: string }>;
+    const photo = savedPhotos.find(item => item.aisle === "D" && item.section === "009");
+    capturedPhotoId = photo?.id || 0;
+    return capturedPhotoId;
+  }).toBeGreaterThan(0);
+
+  await page.getByTestId("button-mobile-quick-entry-close").click();
+  await modeToggle.click();
+  await expect(mobileFlowHeader).toBeHidden();
+  await page.getByTestId("tab-photo-mode").click();
+  await expect(page.getByTestId("input-photo-aisle")).toHaveValue("D");
+  await expect(page.getByTestId("input-photo-section-top")).toHaveValue("009");
+  expect(capturedPhotoId).toBeGreaterThan(0);
+});
+
+test("Reel IDs: deleting a nearby preview removes that photo by ID", async ({
+  page, request, cleanupIds,
+}) => {
+  await page.setViewportSize({ width: 1280, height: 900 });
+  const session = await createSessionViaApi(request, `Nearby photo deletion ${Date.now()}`);
+  cleanupIds.push(session.id);
+  const [activePhoto, nearbyPhoto, remainingPhoto] = await createPhotosAtLocations(request, session.id, [
+    { aisle: "A", section: "1" },
+    { aisle: "A", section: "2" },
+    { aisle: "A", section: "3" },
+  ]);
+
+  await openUpload(page, session.id, false);
+  await page.getByTestId("nearby-photo-1").click();
+  await expect(page.getByText(/Viewing nearby photo 2/)).toBeVisible();
+  await page.getByTestId("button-delete-photo").click();
+  await expect(page.getByText(/This deletes the nearby photo currently displayed/)).toBeVisible();
+  await page.getByTestId("button-confirm-delete-photo").click();
+
+  await expect.poll(async () => {
+    const response = await request.get(`/api/sessions/${session.id}/photos`);
+    const photos = await response.json() as Array<{ id: number }>;
+    return photos.map(photo => photo.id).sort((a, b) => a - b);
+  }).toEqual([activePhoto.id, remainingPhoto.id].sort((a, b) => a - b));
+  await expect(page.getByTestId("input-photo-number-top")).toHaveValue("01");
+  expect(nearbyPhoto.id).not.toBe(activePhoto.id);
 });
 
 test("Reel IDs: Damages uploads number after existing photos and entries online and offline", async ({
@@ -295,25 +433,24 @@ test("Reel IDs: Enter falls forward by location and wraps when no later location
   ]);
 
   await openUpload(page, session.id, false);
-  const section = page.getByTestId("input-photo-section-top");
-  await expect(section).toBeVisible();
-  await expect(section).toHaveAttribute("enterkeyhint", "done");
-  await section.fill("2");
-  await section.press("Enter");
+  const jumpSection = page.getByTestId("input-photo-jump-section");
+  await expect(jumpSection).toBeVisible();
+  await jumpSection.fill("2");
+  await jumpSection.press("Enter");
   await expect(page.getByTestId("input-photo-number")).toHaveValue("02");
 
   const savedPhotos = await request.get(`/api/sessions/${session.id}/photos`);
   expect(savedPhotos.ok()).toBe(true);
   const saved = await savedPhotos.json() as Array<{ id: number; section: string }>;
-  expect(saved.find(photo => photo.id === editedPhoto.id)?.section).toBe("2");
+  expect(saved.find(photo => photo.id === editedPhoto.id)?.section).toBe("1");
 
-  const aisle = page.getByTestId("input-photo-aisle");
-  await aisle.fill("Z");
-  await aisle.press("Enter");
+  const jumpAisle = page.getByTestId("input-photo-jump-aisle");
+  await jumpAisle.fill("Z");
+  await jumpAisle.press("Enter");
   await expect(page.getByTestId("input-photo-number")).toHaveValue("01");
 
   const savedAfterWrap = await request.get(`/api/sessions/${session.id}/photos`);
   expect(savedAfterWrap.ok()).toBe(true);
   const finalPhotos = await savedAfterWrap.json() as Array<{ id: number; aisle: string }>;
-  expect(finalPhotos.find(photo => photo.id === nextLocation.id)?.aisle).toBe("Z");
+  expect(finalPhotos.find(photo => photo.id === nextLocation.id)?.aisle).toBe("B");
 });

@@ -89,7 +89,7 @@ const BLUE_SHADES_CSS = [
 
 type OnlineUser = { userId: string; username: string };
 
-export default function PhotoMode({ sessionId, photos, navigateToPhotoId, navigateAisle, navigateSection, navigateToPinId, onNavigated, canEdit = true, initialPhotoIndex = 0, onPushUndo, onClearUndoHistory, undoRedoSignal, onDraftPinsHint, pinRefreshSignal, onCurrentPhotoChange, isAdmin = false, onPinDataChanged, onlineUsers = [], initialScanPanelOpen = false, onJumpToStripPhoto, flushRef, onScanApplied, onPanStateChange, onTriggerUndo, refreshDisabled = false, reviewFlagContext = null, onDismissReviewFlagContext, onResolveReviewFlagAndReturn }: { sessionId: number; photos: Photo[]; navigateToPhotoId?: number | null; navigateAisle?: string; navigateSection?: string; navigateToPinId?: number | null; onNavigated?: () => void; canEdit?: boolean; initialPhotoIndex?: number; onPushUndo?: (action: any) => void; onClearUndoHistory?: () => void; undoRedoSignal?: number; onDraftPinsHint?: (aisle: string, section: string) => void; pinRefreshSignal?: number; onCurrentPhotoChange?: (photoId: number | null) => void; isAdmin?: boolean; onPinDataChanged?: () => void; onlineUsers?: OnlineUser[]; initialScanPanelOpen?: boolean; onJumpToStripPhoto?: (photoId: number) => void; flushRef?: React.MutableRefObject<(() => Promise<void>) | null>; onScanApplied?: (sectionKey: string) => void; onPanStateChange?: (active: boolean) => void; onTriggerUndo?: () => void; refreshDisabled?: boolean; reviewFlagContext?: ReviewFlagNavigationContext | null; onDismissReviewFlagContext?: () => void; onResolveReviewFlagAndReturn?: (ctx: ReviewFlagNavigationContext) => Promise<void> }) {
+export default function PhotoMode({ sessionId, photos, navigateToPhotoId, navigateToPinId, onNavigated, canEdit = true, initialPhotoIndex = 0, onPushUndo, onClearUndoHistory, undoRedoSignal, onDraftPinsHint, pinRefreshSignal, onCurrentPhotoChange, isAdmin = false, onPinDataChanged, onlineUsers = [], initialScanPanelOpen = false, onJumpToStripPhoto, flushRef, onScanApplied, onPanStateChange, onTriggerUndo, refreshDisabled = false, reviewFlagContext = null, onDismissReviewFlagContext, onResolveReviewFlagAndReturn }: { sessionId: number; photos: Photo[]; navigateToPhotoId?: number | null; navigateAisle?: string; navigateSection?: string; navigateToPinId?: number | null; onNavigated?: () => void; canEdit?: boolean; initialPhotoIndex?: number; onPushUndo?: (action: any) => void; onClearUndoHistory?: () => void; undoRedoSignal?: number; onDraftPinsHint?: (aisle: string, section: string) => void; pinRefreshSignal?: number; onCurrentPhotoChange?: (photoId: number | null) => void; isAdmin?: boolean; onPinDataChanged?: () => void; onlineUsers?: OnlineUser[]; initialScanPanelOpen?: boolean; onJumpToStripPhoto?: (photoId: number) => void; flushRef?: React.MutableRefObject<(() => Promise<void>) | null>; onScanApplied?: (sectionKey: string) => void; onPanStateChange?: (active: boolean) => void; onTriggerUndo?: () => void; refreshDisabled?: boolean; reviewFlagContext?: ReviewFlagNavigationContext | null; onDismissReviewFlagContext?: () => void; onResolveReviewFlagAndReturn?: (ctx: ReviewFlagNavigationContext) => Promise<void> }) {
   const [resolvingReviewFlag, setResolvingReviewFlag] = useState(false);
   const tz = useTimezone();
   const { identityId, identityAliases, isGuest } = useAuth();
@@ -109,14 +109,17 @@ export default function PhotoMode({ sessionId, photos, navigateToPhotoId, naviga
   const uLabel = unitLabel(currentUnit);
   const [customCodeInput, setCustomCodeInput] = useState("");
   const [customCodePinId, setCustomCodePinId] = useState<string | null>(null);
-  const aisleInputValueRef = useRef("");
-  const sectionInputValueRef = useRef("");
   const fileInputRef = useRef<HTMLInputElement>(null);
   const cameraInputRef = useRef<HTMLInputElement>(null);
   const pendingRegistrationKeysRef = useRef(new Map<string, string>());
   const pendingUploadResultsRef = useRef(new Map<string, UploadResponse>());
   const [aisle, setAisle] = useState("");
+  const [jumpAisle, setJumpAisle] = useState("");
+  const [jumpSection, setJumpSection] = useState("");
   const [uploadedPhotos, setUploadedPhotos] = useState<Array<{ url: string; objectPath: string; section: string; aisle?: string; dbId?: number; filename?: string; timestamp?: string; notes?: string; isDetailShot?: boolean; parentPhotoId?: number; linkedPinLabel?: string; pinScale?: number; rotation?: number }>>([]);
+  const pendingPhotoLocationEditsRef = useRef(new Map<number, { aisle?: string; section?: string }>());
+  const deletedPhotoIdsRef = useRef(new Set<number>());
+  const photoLocationSaveQueuesRef = useRef(new Map<string, Promise<void>>());
   const [queuedPhotos, setQueuedPhotos] = useState<QueuedPhoto[]>([]);
   const [currentPhotoIdx, setCurrentPhotoIdx] = useState(0);
   const initialRestoredRef = useRef(false);
@@ -430,20 +433,36 @@ export default function PhotoMode({ sessionId, photos, navigateToPhotoId, naviga
   const photoImgRef = useRef<HTMLImageElement>(null);
   const [photoNotes, setPhotoNotes] = useState("");
   const noteSaveTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const sectionSaveTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const aisleSaveTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const locationSaveTimersRef = useRef(new Map<string, ReturnType<typeof setTimeout>>());
 
   const batchProgressTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   useEffect(() => {
     return () => {
       if (noteSaveTimer.current) clearTimeout(noteSaveTimer.current);
-      if (aisleSaveTimer.current) clearTimeout(aisleSaveTimer.current);
-      if (sectionSaveTimer.current) clearTimeout(sectionSaveTimer.current);
+      for (const timer of locationSaveTimersRef.current.values()) clearTimeout(timer);
+      locationSaveTimersRef.current.clear();
+      for (const [photoId, pending] of pendingPhotoLocationEditsRef.current) {
+        for (const field of ["aisle", "section"] as const) {
+          const value = pending[field];
+          if (value === undefined) continue;
+          const queueKey = `${photoId}:${field}`;
+          const save = (photoLocationSaveQueuesRef.current.get(queueKey) || Promise.resolve())
+            .catch(() => {})
+            .then(async () => {
+              await apiRequest("PATCH", `/api/photos/${photoId}`, { [field]: value });
+              await queryClient.invalidateQueries({ queryKey: ["/api/sessions", sessionId.toString(), "photos"] });
+            });
+          photoLocationSaveQueuesRef.current.set(queueKey, save);
+          void save.catch(error => {
+            console.error(`Failed to save photo ${field} while leaving Reel IDs:`, error);
+          });
+        }
+      }
       if (pinScaleSaveTimer.current) clearTimeout(pinScaleSaveTimer.current);
       if (batchProgressTimer.current) clearTimeout(batchProgressTimer.current);
     };
-  }, []);
+  }, [sessionId]);
 
   const clampPan = useCallback((px: number, py: number, s: number) => {
     const el = containerRef.current;
@@ -466,20 +485,44 @@ export default function PhotoMode({ sessionId, photos, navigateToPhotoId, naviga
   }, [scale, panX, panY, clampPan]);
 
   const currentPhoto = uploadedPhotos[currentPhotoIdx];
-  const detachedDetailPhotoSummaries = useMemo(
-    () => buildDetachedDetailPhotoSummaries(photos),
-    [photos],
-  );
-  const detachedDetailPhotoSummary = currentPhoto?.dbId
-    ? detachedDetailPhotoSummaries.get(currentPhoto.dbId) ?? null
-    : null;
+  const updatePhotoLocation = (photoId: number, field: "aisle" | "section", value: string) => {
+    const pending = pendingPhotoLocationEditsRef.current.get(photoId) || {};
+    pendingPhotoLocationEditsRef.current.set(photoId, { ...pending, [field]: value });
+    setUploadedPhotos(previous => previous.map(photo =>
+      photo.dbId === photoId ? { ...photo, [field]: value } : photo
+    ));
+
+    const timerKey = `${photoId}:${field}`;
+    const existingTimer = locationSaveTimersRef.current.get(timerKey);
+    if (existingTimer) clearTimeout(existingTimer);
+    let timer: ReturnType<typeof setTimeout>;
+    timer = setTimeout(() => {
+      if (locationSaveTimersRef.current.get(timerKey) === timer) {
+        locationSaveTimersRef.current.delete(timerKey);
+      }
+      const save = (photoLocationSaveQueuesRef.current.get(timerKey) || Promise.resolve())
+        .catch(() => {})
+        .then(async () => {
+          await apiRequest("PATCH", `/api/photos/${photoId}`, { [field]: value });
+          await queryClient.invalidateQueries({ queryKey: ["/api/sessions", sessionId.toString(), "photos"] });
+        });
+      photoLocationSaveQueuesRef.current.set(timerKey, save);
+      void save.catch(err => {
+        console.error(`Failed to save photo ${field}:`, err);
+        toast({ title: `Could not save ${field}`, variant: "destructive" });
+      }).finally(() => {
+        if (photoLocationSaveQueuesRef.current.get(timerKey) === save) {
+          photoLocationSaveQueuesRef.current.delete(timerKey);
+        }
+      });
+    }, 800);
+    locationSaveTimersRef.current.set(timerKey, timer);
+  };
   activePinPhotoIdRef.current = currentPhoto?.dbId;
   useEffect(() => {
-    aisleInputValueRef.current = aisle;
-  }, [aisle]);
-  useEffect(() => {
-    sectionInputValueRef.current = currentPhoto?.section || "";
-  }, [currentPhoto?.section, currentPhotoIdx]);
+    setJumpAisle(currentPhoto?.aisle || "");
+    setJumpSection(currentPhoto?.section || "");
+  }, [currentPhoto?.dbId]);
   const pinsLoaded = currentPhoto?.dbId != null && pinsLoadedPhotoId === currentPhoto.dbId;
   const savedStickerGeometry = pinsLoaded
     ? localPins.find((pin) => pin.stickerGeometry)?.stickerGeometry : undefined;
@@ -497,6 +540,13 @@ export default function PhotoMode({ sessionId, photos, navigateToPhotoId, naviga
   const nextReelCount = localPins.length + otherPhotosIncompleteCount;
   const displayedPhotoIdx = viewingNearbyIdx !== null ? viewingNearbyIdx : currentPhotoIdx;
   const displayedPhoto = uploadedPhotos[displayedPhotoIdx];
+  const detachedDetailPhotoSummaries = useMemo(
+    () => buildDetachedDetailPhotoSummaries(photos),
+    [photos],
+  );
+  const detachedDetailPhotoSummary = displayedPhoto?.dbId
+    ? detachedDetailPhotoSummaries.get(displayedPhoto.dbId) ?? null
+    : null;
   const photoSrc = displayedPhoto?.url || currentPhoto?.url || "";
 
   const linkedPinShadeMapForPhoto = useMemo(() => {
@@ -552,17 +602,32 @@ export default function PhotoMode({ sessionId, photos, navigateToPhotoId, naviga
   const imageError = photoErrorKey === photoSrc && !!photoSrc;
 
   useEffect(() => {
-    if (photos.length === 0) return;
-    const shouldFullSync = uploadedPhotos.length === 0;
-    const needsNavTarget = navigateToPhotoId && !uploadedPhotos.some(p => p.dbId === navigateToPhotoId) && photos.some(p => p.id === navigateToPhotoId);
-    if (!shouldFullSync && !needsNavTarget) return;
-    const mapped = photos.map((p) => {
+    for (const deletedId of deletedPhotoIdsRef.current) {
+      if (!photos.some(photo => photo.id === deletedId)) deletedPhotoIdsRef.current.delete(deletedId);
+    }
+    const currentPhotoId = uploadedPhotos[currentPhotoIdx]?.dbId;
+    const nearbyPhotoId = viewingNearbyIdx === null
+      ? null
+      : uploadedPhotos[viewingNearbyIdx]?.dbId;
+    const mapped = photos
+      .filter(photo => !deletedPhotoIdsRef.current.has(photo.id))
+      .map((p) => {
+      const pending = pendingPhotoLocationEditsRef.current.get(p.id);
+      if (pending?.aisle !== undefined && pending.aisle === (p.aisle || "")) {
+        delete pending.aisle;
+      }
+      if (pending?.section !== undefined && pending.section === (p.section || "")) {
+        delete pending.section;
+      }
+      if (pending && pending.aisle === undefined && pending.section === undefined) {
+        pendingPhotoLocationEditsRef.current.delete(p.id);
+      }
       const filename = p.originalFilename || `Photo_${p.id}`;
       return {
         url: p.objectStorageKey.startsWith("/uploads/") ? p.objectStorageKey : p.objectStorageKey.startsWith("/objects/") ? p.objectStorageKey : `/uploads/${p.objectStorageKey}`,
         objectPath: p.objectStorageKey,
-        section: p.section || "",
-        aisle: p.aisle || "",
+        section: pending?.section ?? p.section ?? "",
+        aisle: pending?.aisle ?? p.aisle ?? "",
         dbId: p.id,
         filename,
         timestamp: p.createdAt ? formatFullTimestamp(p.createdAt, tz) : undefined,
@@ -607,22 +672,37 @@ export default function PhotoMode({ sessionId, photos, navigateToPhotoId, naviga
         if (d.dbId == null || !placedDetailIds.has(d.dbId)) ordered.push(d);
       }
     }
-    setUploadedPhotos(ordered);
-    if (!navigateToPhotoId && !initialRestoredRef.current && initialPhotoIndex > 0 && initialPhotoIndex < mapped.length) {
-      setCurrentPhotoIdx(initialPhotoIndex);
-      const photo = mapped[initialPhotoIndex];
-      if (photo?.aisle) setAisle(photo.aisle);
+    const samePhotos = ordered.length === uploadedPhotos.length
+      && ordered.every((photo, index) =>
+        JSON.stringify(photo) === JSON.stringify(uploadedPhotos[index])
+      );
+    if (!samePhotos) setUploadedPhotos(ordered);
+
+    const currentIndexFromId = currentPhotoId == null
+      ? -1
+      : ordered.findIndex(photo => photo.dbId === currentPhotoId);
+    if (currentIndexFromId >= 0) {
+      if (currentIndexFromId !== currentPhotoIdx) setCurrentPhotoIdx(currentIndexFromId);
+    } else if (ordered.length > 0 && !initialRestoredRef.current && !navigateToPhotoId) {
+      const restoredIndex = Math.min(initialPhotoIndex, ordered.length - 1);
+      setCurrentPhotoIdx(restoredIndex);
       initialRestoredRef.current = true;
       setTimeout(() => { saveEnabledRef.current = true; }, 3000);
-    } else if (!navigateToPhotoId) {
-      const firstAisle = mapped.find(p => p.aisle)?.aisle;
-      if (firstAisle && !aisle) setAisle(firstAisle);
+    } else if (ordered.length > 0) {
+      const fallbackIndex = Math.min(currentPhotoIdx, ordered.length - 1);
+      if (fallbackIndex !== currentPhotoIdx) setCurrentPhotoIdx(fallbackIndex);
       if (!initialRestoredRef.current) {
         initialRestoredRef.current = true;
         setTimeout(() => { saveEnabledRef.current = true; }, 3000);
       }
+    } else if (currentPhotoIdx !== 0) {
+      setCurrentPhotoIdx(0);
     }
-  }, [photos, navigateToPhotoId]);
+    if (nearbyPhotoId != null) {
+      const nearbyIndex = ordered.findIndex(photo => photo.dbId === nearbyPhotoId);
+      setViewingNearbyIdx(nearbyIndex >= 0 ? nearbyIndex : null);
+    }
+  }, [photos, uploadedPhotos, currentPhotoIdx, viewingNearbyIdx, initialPhotoIndex, navigateToPhotoId, tz]);
 
   useEffect(() => {
     if (!navigateToPhotoId) return;
@@ -630,10 +710,6 @@ export default function PhotoMode({ sessionId, photos, navigateToPhotoId, naviga
     if (idx >= 0) {
       setCurrentPhotoIdx(idx);
       setViewingNearbyIdx(null);
-      setAisle(navigateAisle || "");
-      if (navigateSection) {
-        setUploadedPhotos(prev => prev.map((p, i) => i === idx ? { ...p, section: navigateSection } : p));
-      }
       if (navigateToPinId) {
         setTimeout(() => {
           setHighlightedCommittedPinDbId(navigateToPinId);
@@ -651,9 +727,7 @@ export default function PhotoMode({ sessionId, photos, navigateToPhotoId, naviga
 
   useEffect(() => {
     const photo = uploadedPhotos[currentPhotoIdx];
-    if (photo) {
-      setAisle(photo.aisle || "");
-    }
+    setAisle(photo?.aisle || "");
   }, [currentPhotoIdx, uploadedPhotos]);
 
   useEffect(() => {
@@ -1338,14 +1412,6 @@ export default function PhotoMode({ sessionId, photos, navigateToPhotoId, naviga
     if (noteSaveTimer.current) {
       clearTimeout(noteSaveTimer.current);
       noteSaveTimer.current = null;
-    }
-    if (sectionSaveTimer.current) {
-      clearTimeout(sectionSaveTimer.current);
-      sectionSaveTimer.current = null;
-    }
-    if (aisleSaveTimer.current) {
-      clearTimeout(aisleSaveTimer.current);
-      aisleSaveTimer.current = null;
     }
     if (currentPhoto) {
       setPhotoNotes(currentPhoto.notes || "");
@@ -2380,40 +2446,12 @@ export default function PhotoMode({ sessionId, photos, navigateToPhotoId, naviga
       ?? otherPhotos.find(({ photo }) => compareLocationToInput(photo) > 0)
       ?? otherPhotos[0];
 
-    const pendingLocationUpdate: { aisle?: string; section?: string } = {};
-    if (aisleSaveTimer.current) {
-      clearTimeout(aisleSaveTimer.current);
-      aisleSaveTimer.current = null;
-      pendingLocationUpdate.aisle = enteredAisle;
-    }
-    if (sectionSaveTimer.current) {
-      clearTimeout(sectionSaveTimer.current);
-      sectionSaveTimer.current = null;
-      pendingLocationUpdate.section = enteredSection;
-    }
-    if (currentPhoto?.dbId && Object.keys(pendingLocationUpdate).length > 0) {
-      try {
-        await apiRequest("PATCH", `/api/photos/${currentPhoto.dbId}`, pendingLocationUpdate);
-      } catch (err) {
-        console.error("Failed to save photo location:", err);
-        toast({ title: "Could not save photo location", variant: "destructive" });
-      }
-    }
-
     await flushSavePins();
     skipAutoSave.current = true;
     setLocalPins([]);
     setViewingNearbyIdx(null);
     setCurrentPhotoIdx(target.index);
     resetView();
-  };
-
-  const handleLocationInputKeyDown = (
-    event: React.KeyboardEvent<HTMLInputElement>,
-  ) => {
-    if (event.key !== "Enter" && event.key !== "Return") return;
-    event.preventDefault();
-    void jumpToEnteredLocation(aisleInputValueRef.current, sectionInputValueRef.current);
   };
 
   const navigateToNextIncomplete = async () => {
@@ -2599,32 +2637,61 @@ export default function PhotoMode({ sessionId, photos, navigateToPhotoId, naviga
           }} data-testid="button-cancel-photo-upload">Cancel upload</Button>
         </div>
       )}
+      <div className="flex items-end gap-2 flex-wrap" data-testid="photo-location-jump-controls">
+        <div>
+          <label className="block text-xs font-semibold mb-1">Jump to Aisle</label>
+          <Input
+            value={jumpAisle}
+            onChange={event => setJumpAisle(event.target.value)}
+            onKeyDown={event => {
+              if (event.key === "Enter" || event.key === "Return") {
+                event.preventDefault();
+                void jumpToEnteredLocation(jumpAisle, jumpSection);
+              }
+            }}
+            placeholder="Aisle..."
+            className="w-28"
+            data-testid="input-photo-jump-aisle"
+          />
+        </div>
+        <div>
+          <label className="block text-xs font-semibold mb-1">Jump to Section</label>
+          <Input
+            value={jumpSection}
+            onChange={event => setJumpSection(event.target.value)}
+            onKeyDown={event => {
+              if (event.key === "Enter" || event.key === "Return") {
+                event.preventDefault();
+                void jumpToEnteredLocation(jumpAisle, jumpSection);
+              }
+            }}
+            placeholder="Section..."
+            className="w-28"
+            data-testid="input-photo-jump-section"
+          />
+        </div>
+        <Button
+          type="button"
+          onClick={() => void jumpToEnteredLocation(jumpAisle, jumpSection)}
+          disabled={uploadedPhotos.length <= 1}
+          data-testid="button-jump-photo-location"
+        >
+          Jump
+        </Button>
+      </div>
       <div className="space-y-2 sm:space-y-0">
         <div className="flex items-end gap-2 flex-wrap justify-center sm:justify-start">
           <div>
-            <label className="block text-sm font-bold text-[hsl(18_80%_40%)] dark:text-[hsl(18_80%_60%)] mb-1">Aisle:</label>
+            <label className="block text-sm font-bold text-[hsl(18_80%_40%)] dark:text-[hsl(18_80%_60%)] mb-1">Photo Aisle:</label>
             <Input
               value={aisle}
               onChange={(e) => {
                 let val = e.target.value;
                 if (val.toLowerCase() === "rec") val = "Receiving";
-                aisleInputValueRef.current = val;
                 setAisle(val);
-                setUploadedPhotos(prev => prev.map((p, i) => i === currentPhotoIdx ? { ...p, aisle: val } : p));
                 const photoDbId = currentPhoto?.dbId;
-                if (aisleSaveTimer.current) clearTimeout(aisleSaveTimer.current);
-                if (photoDbId) {
-                  aisleSaveTimer.current = setTimeout(async () => {
-                    try {
-                      await apiRequest("PATCH", `/api/photos/${photoDbId}`, { aisle: val });
-                    } catch (err) {
-                      console.error("Failed to save photo aisle:", err);
-                      toast({ title: "Could not save aisle", variant: "destructive" });
-                    }
-                  }, 800);
-                }
+                if (photoDbId) updatePhotoLocation(photoDbId, "aisle", val);
               }}
-              onKeyDown={handleLocationInputKeyDown}
               placeholder="Aisle..."
               className={`w-24 border-2 !border-blue-600 dark:!border-blue-400 focus-visible:ring-blue-500 bg-white dark:bg-[hsl(215_10%_10%)] placeholder:text-blue-700 placeholder:font-semibold ${aisle.trim() ? "input-filled" : "input-pulse-empty"}`}
               enterKeyHint="next"
@@ -2633,29 +2700,14 @@ export default function PhotoMode({ sessionId, photos, navigateToPhotoId, naviga
             />
           </div>
           <div className="sm:hidden">
-            <label className="block text-sm font-bold text-[hsl(18_80%_40%)] dark:text-[hsl(18_80%_60%)] mb-1">Section:</label>
+              <label className="block text-sm font-bold text-[hsl(18_80%_40%)] dark:text-[hsl(18_80%_60%)] mb-1">Photo Section:</label>
             <Input
               value={currentPhoto?.section || ""}
               onChange={(e) => {
                 const val = e.target.value;
-                sectionInputValueRef.current = val;
                 const photoDbId = currentPhoto?.dbId;
-                setUploadedPhotos((prev) =>
-                  prev.map((p, i) => i === currentPhotoIdx ? { ...p, section: val } : p)
-                );
-                if (sectionSaveTimer.current) clearTimeout(sectionSaveTimer.current);
-                if (photoDbId) {
-                  sectionSaveTimer.current = setTimeout(async () => {
-                    try {
-                      await apiRequest("PATCH", `/api/photos/${photoDbId}`, { section: val });
-                    } catch (err) {
-                      console.error("Failed to save photo section:", err);
-                      toast({ title: "Could not save section", variant: "destructive" });
-                    }
-                  }, 800);
-                }
+                  if (photoDbId) updatePhotoLocation(photoDbId, "section", val);
               }}
-              onKeyDown={handleLocationInputKeyDown}
               placeholder="Sec..."
               className={`w-14 border-2 !border-blue-600 dark:!border-blue-400 focus-visible:ring-blue-500 bg-white dark:bg-[hsl(215_10%_10%)] placeholder:text-blue-700 placeholder:font-semibold ${(currentPhoto?.section || "").trim() ? "input-filled" : "input-pulse-empty"}`}
               enterKeyHint="done"
@@ -2843,29 +2895,14 @@ export default function PhotoMode({ sessionId, photos, navigateToPhotoId, naviga
               </div>
               <div className="flex-1 justify-end gap-2 flex">
                 <div>
-                  <label className="block text-sm font-bold text-[hsl(18_80%_40%)] dark:text-[hsl(18_80%_60%)] mb-1">Section:</label>
+                  <label className="block text-sm font-bold text-[hsl(18_80%_40%)] dark:text-[hsl(18_80%_60%)] mb-1">Photo Section:</label>
                   <Input
                     value={currentPhoto?.section || ""}
                     onChange={(e) => {
                       const val = e.target.value;
-                      sectionInputValueRef.current = val;
                       const photoDbId = currentPhoto?.dbId;
-                      setUploadedPhotos((prev) =>
-                        prev.map((p, i) => i === currentPhotoIdx ? { ...p, section: val } : p)
-                      );
-                      if (sectionSaveTimer.current) clearTimeout(sectionSaveTimer.current);
-                      if (photoDbId) {
-                        sectionSaveTimer.current = setTimeout(async () => {
-                          try {
-                            await apiRequest("PATCH", `/api/photos/${photoDbId}`, { section: val });
-                          } catch (err) {
-                            console.error("Failed to save photo section:", err);
-                            toast({ title: "Could not save section", variant: "destructive" });
-                          }
-                        }, 800);
-                      }
+                      if (photoDbId) updatePhotoLocation(photoDbId, "section", val);
                     }}
-                    onKeyDown={handleLocationInputKeyDown}
                     placeholder="Section..."
                     className={`w-24 border-2 !border-blue-600 dark:!border-blue-400 focus-visible:ring-blue-500 bg-white dark:bg-[hsl(215_10%_10%)] placeholder:text-blue-700 placeholder:font-semibold ${(currentPhoto?.section || "").trim() ? "input-filled" : "input-pulse-empty"}`}
                     enterKeyHint="done"
@@ -3610,7 +3647,11 @@ export default function PhotoMode({ sessionId, photos, navigateToPhotoId, naviga
                   <AlertDialogContent>
                     <AlertDialogHeader>
                       <AlertDialogTitle>Delete Photo?</AlertDialogTitle>
-                      <AlertDialogDescription>This photo and all its pins will be removed. You can undo this action afterward.</AlertDialogDescription>
+                    <AlertDialogDescription>
+                      {viewingNearbyIdx !== null && viewingNearbyIdx !== currentPhotoIdx
+                        ? "This deletes the nearby photo currently displayed, not the active photo. Its pins will be removed; you can undo this action afterward."
+                        : "This photo and all its pins will be removed. You can undo this action afterward."}
+                    </AlertDialogDescription>
                       {detachedDetailPhotoSummary && (
                         <p className="text-sm text-destructive" data-testid="text-detached-detail-warning">
                           {detachedDetailPhotoSummary.warning}
@@ -3621,27 +3662,38 @@ export default function PhotoMode({ sessionId, photos, navigateToPhotoId, naviga
                       <AlertDialogCancel>Cancel</AlertDialogCancel>
                       <AlertDialogAction
                         onClick={async () => {
-                          const photoDbId = currentPhoto?.dbId;
+                          const photoDbId = displayedPhoto?.dbId;
                           if (!photoDbId) return;
+                          const deletingActivePhoto = photoDbId === currentPhoto?.dbId;
+                          const deletedIndex = uploadedPhotos.findIndex(photo => photo.dbId === photoDbId);
                           const detailSummary = detachedDetailPhotoSummary;
                           try {
                             await flushSavePins();
                             const photoRecord = photos.find(p => p.id === photoDbId);
-                            const capturedPins = [...localPins];
+                            const capturedPins = deletingActivePhoto ? [...localPins] : [];
                             const pinnedEntryIds = capturedPins.filter((p: any) => p.entryId).map((p: any) => p.entryId!);
                             const cachedEntries: any[] = queryClient.getQueryData<any[]>(["/api/sessions", sessionId.toString(), "entries"]) ?? [];
                             const capturedEntries = cachedEntries.filter(
                               (e: any) => pinnedEntryIds.includes(e.id) || e.photoId === photoDbId
                             );
+                            for (const field of ["aisle", "section"] as const) {
+                              const timerKey = `${photoDbId}:${field}`;
+                              const timer = locationSaveTimersRef.current.get(timerKey);
+                              if (timer) clearTimeout(timer);
+                              locationSaveTimersRef.current.delete(timerKey);
+                              await photoLocationSaveQueuesRef.current.get(timerKey)?.catch(() => {});
+                              photoLocationSaveQueuesRef.current.delete(timerKey);
+                            }
                             await apiRequest("DELETE", `/api/photos/${photoDbId}?keepFile=1`);
-                            setUploadedPhotos(prev => {
-                              const filtered = prev.filter((_, i) => i !== currentPhotoIdx);
-                              const newIdx = Math.min(currentPhotoIdx, Math.max(0, filtered.length - 1));
-                              setCurrentPhotoIdx(newIdx);
-                              return filtered;
-                            });
-                            setLocalPins([]);
-                            localPinsRef.current = [];
+                            deletedPhotoIdsRef.current.add(photoDbId);
+                            pendingPhotoLocationEditsRef.current.delete(photoDbId);
+                            const remainingPhotos = uploadedPhotos.filter(photo => photo.dbId !== photoDbId);
+                            setUploadedPhotos(remainingPhotos);
+                            if (deletingActivePhoto) {
+                              setCurrentPhotoIdx(Math.min(deletedIndex, Math.max(0, remainingPhotos.length - 1)));
+                              setLocalPins([]);
+                              localPinsRef.current = [];
+                            }
                             setViewingNearbyIdx(null);
                             resetView();
                             queryClient.invalidateQueries({ queryKey: ["/api/sessions", sessionId.toString(), "photos"] });

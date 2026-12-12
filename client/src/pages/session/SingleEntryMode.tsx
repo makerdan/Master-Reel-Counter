@@ -121,6 +121,13 @@ const SingleEntryMode = forwardRef<SingleEntryModeHandle, SingleEntryModeProps>(
   const pendingRegistrationKeysRef = useRef(new Map<string, string>());
   const pendingUploadResultsRef = useRef(new Map<string, UploadResponse>());
   const [capturedPhoto, setCapturedPhoto] = useState<{ url: string; objectPath: string; photoId: number } | null>(null);
+  const capturedPhotoLocationSaveQueueRef = useRef<Promise<void>>(Promise.resolve());
+  const capturedPhotoLocationSaveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const latestCapturedPhotoLocationRef = useRef<{
+    photoId: number | null;
+    aisle: string;
+    section: string;
+  }>({ photoId: null, aisle: "", section: "" });
   const [keepLocation, setKeepLocation] = useState(false);
   const getNextSectionForAisle = (
     aisle: string,
@@ -606,6 +613,66 @@ const SingleEntryMode = forwardRef<SingleEntryModeHandle, SingleEntryModeProps>(
     }
   };
 
+  const persistCapturedPhotoLocation = (
+    photoId: number,
+    aisle: string,
+    section: string,
+  ): Promise<void> => {
+    const save = capturedPhotoLocationSaveQueueRef.current
+      .catch(() => {})
+      .then(async () => {
+        await apiRequest("PATCH", `/api/photos/${photoId}`, { aisle, section });
+        await queryClient.refetchQueries({
+          queryKey: ["/api/sessions", sessionId.toString(), "photos"],
+        });
+      });
+    capturedPhotoLocationSaveQueueRef.current = save;
+    return save;
+  };
+
+  useEffect(() => {
+    latestCapturedPhotoLocationRef.current = {
+      photoId: capturedPhoto?.photoId ?? null,
+      aisle: form.aisle,
+      section: form.section,
+    };
+  }, [capturedPhoto?.photoId, form.aisle, form.section]);
+
+  useEffect(() => () => {
+    if (capturedPhotoLocationSaveTimerRef.current) {
+      clearTimeout(capturedPhotoLocationSaveTimerRef.current);
+      capturedPhotoLocationSaveTimerRef.current = null;
+    }
+    const latest = latestCapturedPhotoLocationRef.current;
+    if (latest.photoId != null) {
+      void persistCapturedPhotoLocation(latest.photoId, latest.aisle, latest.section).catch(error => {
+        console.error("Failed to save captured photo location before leaving Quick Entry:", error);
+      });
+    }
+  }, [sessionId]);
+
+  useEffect(() => {
+    if (capturedPhotoLocationSaveTimerRef.current) {
+      clearTimeout(capturedPhotoLocationSaveTimerRef.current);
+      capturedPhotoLocationSaveTimerRef.current = null;
+    }
+    if (!capturedPhoto) return;
+    const { photoId } = capturedPhoto;
+    capturedPhotoLocationSaveTimerRef.current = setTimeout(() => {
+      capturedPhotoLocationSaveTimerRef.current = null;
+      void persistCapturedPhotoLocation(photoId, form.aisle, form.section).catch(error => {
+        console.error("Failed to keep captured photo location in sync:", error);
+        toast({ title: "Could not update captured photo location", variant: "destructive" });
+      });
+    }, 350);
+    return () => {
+      if (capturedPhotoLocationSaveTimerRef.current) {
+        clearTimeout(capturedPhotoLocationSaveTimerRef.current);
+        capturedPhotoLocationSaveTimerRef.current = null;
+      }
+    };
+  }, [capturedPhoto?.photoId, form.aisle, form.section, sessionId, toast]);
+
   const markTouched = (field: string) => {
     setTouched((t) => ({ ...t, [field]: true }));
   };
@@ -676,7 +743,10 @@ const SingleEntryMode = forwardRef<SingleEntryModeHandle, SingleEntryModeProps>(
         notes: form.notes || null,
         conductors: form.conductors || null,
       };
-      if (!editingEntry && capturedPhoto) body.photoId = capturedPhoto.photoId;
+      if (!editingEntry && capturedPhoto) {
+        await persistCapturedPhotoLocation(capturedPhoto.photoId, form.aisle, sectionValue);
+        body.photoId = capturedPhoto.photoId;
+      }
 
       let result;
       if (editingEntry) {
