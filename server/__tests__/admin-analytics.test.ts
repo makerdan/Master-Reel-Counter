@@ -133,9 +133,11 @@ test("admin analytics reports preserve fields, date windows, aggregates, and acc
 
   const isolatedDb = drizzle(fixturePool);
   let reportQueryCount = 0;
+  let reportQueryFailure: Error | null = null;
   const executeIsolated = isolatedDb.execute.bind(isolatedDb);
   t.mock.method(db, "execute", ((...args: any[]) => {
     reportQueryCount++;
+    if (reportQueryFailure) return Promise.reject(reportQueryFailure);
     return executeIsolated(...args);
   }) as typeof db.execute);
 
@@ -339,4 +341,33 @@ test("admin analytics reports preserve fields, date windows, aggregates, and acc
   });
   assert.equal(publicPageView.status, 200);
   assert.deepEqual(await publicPageView.json(), { ok: true });
+
+  const sqlText = "SELECT secret_column FROM private_analytics_credentials WHERE secret_value = 'do-not-return'";
+  const failedReports = [
+    {
+      path: "/api/admin/summary",
+      privateSentinel: "PRIVATE_SUMMARY_DB_SENTINEL",
+    },
+    {
+      path: "/api/admin/ai-usage",
+      privateSentinel: "PRIVATE_AI_USAGE_DB_SENTINEL",
+    },
+    {
+      path: "/api/admin/page-views",
+      privateSentinel: "PRIVATE_PAGE_VIEWS_DB_SENTINEL",
+    },
+  ];
+  try {
+    for (const { path, privateSentinel } of failedReports) {
+      reportQueryFailure = new Error(`${privateSentinel}: ${sqlText}`);
+      const failedReport = await getReport(path, "Admin");
+      const responseBody = JSON.stringify(failedReport.body);
+      assert.equal(failedReport.status, 500, `${path} returns HTTP 500 after a database failure`);
+      assert.deepEqual(failedReport.body, { message: "Internal error" }, `${path} keeps its generic response`);
+      assert.equal(responseBody.includes(privateSentinel), false, `${path} does not expose the private error`);
+      assert.equal(responseBody.includes(sqlText), false, `${path} does not expose SQL text`);
+    }
+  } finally {
+    reportQueryFailure = null;
+  }
 });
