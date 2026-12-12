@@ -5,6 +5,7 @@ import {
 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
+import { Checkbox } from "@/components/ui/checkbox";
 import { Input } from "@/components/ui/input";
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { PullToRefresh } from "@/components/PullToRefresh";
@@ -217,7 +218,7 @@ function StatusBadge({
   }
   return (
     <Badge
-      className="bg-red-500/20 text-red-700 dark:text-red-400 border border-red-500/30 text-[10px]"
+      className="bg-violet-100 dark:bg-violet-400/20 text-violet-800 dark:text-violet-200 border border-violet-300 dark:border-violet-400/40 text-[10px]"
       data-testid={`${prefix}badge-unmatched`}
       data-variance="unmatched"
     >
@@ -422,6 +423,7 @@ export default function FinalResultsTab({
   const [inventoryFilter, setInventoryFilter] = useState<InventoryFilter>("all");
   const [inventorySearch, setInventorySearch] = useState("");
   const [inventorySort, setInventorySort] = useState<InventorySort>("catalog");
+  const [hideUnmatched, setHideUnmatched] = useState(false);
 
   useEffect(() => {
     let active = true;
@@ -433,6 +435,7 @@ export default function FinalResultsTab({
     setInventoryFilter("all");
     setInventorySearch("");
     setInventorySort("catalog");
+    setHideUnmatched(false);
     setRestoringInventory(true);
     const baseUrl = `/api/sessions/${sessionId}/inventory-file`;
     void (async () => {
@@ -584,6 +587,7 @@ export default function FinalResultsTab({
       setInventoryFilter("all");
       setInventorySearch("");
       setInventorySort("catalog");
+      setHideUnmatched(false);
       toast({ title: "Inventory cleared" });
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
@@ -644,14 +648,16 @@ export default function FinalResultsTab({
       filter: inventoryFilter,
       search: inventorySearch,
       sort: inventorySort,
+      hideUnmatched,
     });
-  }, [inventory, visibleComparedRows, inventoryFilter, inventorySearch, inventorySort]);
+  }, [inventory, visibleComparedRows, inventoryFilter, inventorySearch, inventorySort, hideUnmatched]);
 
-  const hasActiveFilters = inventoryFilter !== "all" || inventorySearch.trim().length > 0;
+  const hasActiveFilters = inventoryFilter !== "all" || inventorySearch.trim().length > 0 || hideUnmatched;
 
   const resetInventoryFilters = useCallback(() => {
     setInventoryFilter("all");
     setInventorySearch("");
+    setHideUnmatched(false);
   }, []);
 
   const rowBg = (direction: VarianceDirection) => {
@@ -879,6 +885,21 @@ export default function FinalResultsTab({
                 {INVENTORY_FILTER_OPTIONS.map((option) => {
                   const count = filterCounts[option.value];
                   const active = inventoryFilter === option.value;
+                  const isUnmatchedPill = option.value === "unmatched";
+                  const buttonToneClass = isUnmatchedPill
+                    ? active
+                      ? "border-violet-500 bg-violet-600 text-white dark:border-violet-300 dark:bg-violet-400 dark:text-violet-950"
+                      : "border-violet-300 bg-violet-100/80 text-violet-800 hover:bg-violet-200/70 dark:border-violet-400/40 dark:bg-violet-400/15 dark:text-violet-200 dark:hover:bg-violet-400/25"
+                    : active
+                      ? "border-primary bg-primary text-primary-foreground"
+                      : "border-border bg-background text-foreground hover:bg-muted/60";
+                  const countToneClass = isUnmatchedPill
+                    ? active
+                      ? "bg-white/20 text-white dark:bg-violet-950/20 dark:text-violet-950"
+                      : "bg-violet-200/80 text-violet-900 dark:bg-violet-300/20 dark:text-violet-100"
+                    : active
+                      ? "bg-primary-foreground/20 text-primary-foreground"
+                      : "bg-muted text-muted-foreground";
                   return (
                     <button
                       key={option.value}
@@ -886,19 +907,11 @@ export default function FinalResultsTab({
                       aria-pressed={active}
                       onClick={() => setInventoryFilter(option.value)}
                       data-testid={`filter-inventory-${option.value}`}
-                      className={`inline-flex items-center gap-1.5 min-h-[36px] rounded-full border px-2.5 py-1 text-xs font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring ${
-                        active
-                          ? "border-primary bg-primary text-primary-foreground"
-                          : "border-border bg-background text-foreground hover:bg-muted/60"
-                      }`}
+                      className={`inline-flex items-center gap-1.5 min-h-[36px] rounded-full border px-2.5 py-1 text-xs font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring ${buttonToneClass}`}
                     >
                       <span>{option.label}</span>
                       <span
-                        className={`rounded-full px-1.5 py-0.5 text-[11px] leading-none tabular-nums ${
-                          active
-                            ? "bg-primary-foreground/20 text-primary-foreground"
-                            : "bg-muted text-muted-foreground"
-                        }`}
+                        className={`rounded-full px-1.5 py-0.5 text-[11px] leading-none tabular-nums ${countToneClass}`}
                       >
                         {count}
                       </span>
@@ -932,23 +945,39 @@ export default function FinalResultsTab({
                   )}
                 </div>
 
-                <div className="flex items-center gap-1.5 shrink-0">
-                  <ArrowUpDown className="h-3.5 w-3.5 text-muted-foreground shrink-0" />
-                  <label htmlFor="inventory-sort-select" className="text-xs text-muted-foreground whitespace-nowrap">
-                    Sort:
-                  </label>
-                  <select
-                    id="inventory-sort-select"
-                    value={inventorySort}
-                    onChange={(e) => setInventorySort(e.target.value as InventorySort)}
-                    aria-label="Sort comparison rows"
-                    data-testid="select-inventory-sort"
-                    className="min-h-[40px] sm:h-9 sm:min-h-0 flex-1 sm:flex-initial rounded-md border border-input bg-background px-2.5 text-base sm:text-xs font-medium text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                <div className="flex flex-wrap items-center justify-between gap-2 sm:flex-nowrap sm:justify-start shrink-0">
+                  <label
+                    htmlFor="inventory-hide-unmatched"
+                    data-testid="label-hide-unmatched"
+                    className="inline-flex items-center gap-2 min-h-[40px] sm:h-9 sm:min-h-0 rounded-md border border-input bg-background px-2.5 text-xs font-medium text-foreground hover:bg-muted/60 cursor-pointer select-none whitespace-nowrap"
                   >
-                    <option value="catalog">Catalog</option>
-                    <option value="issues">Issues first</option>
-                    <option value="location">Aisle / Section</option>
-                  </select>
+                    <Checkbox
+                      id="inventory-hide-unmatched"
+                      checked={hideUnmatched}
+                      onCheckedChange={(checked) => setHideUnmatched(checked === true)}
+                      data-testid="checkbox-hide-unmatched"
+                    />
+                    <span>Hide Unmatched</span>
+                  </label>
+
+                  <div className="flex items-center gap-1.5 shrink-0">
+                    <ArrowUpDown className="h-3.5 w-3.5 text-muted-foreground shrink-0" />
+                    <label htmlFor="inventory-sort-select" className="text-xs text-muted-foreground whitespace-nowrap">
+                      Sort:
+                    </label>
+                    <select
+                      id="inventory-sort-select"
+                      value={inventorySort}
+                      onChange={(e) => setInventorySort(e.target.value as InventorySort)}
+                      aria-label="Sort comparison rows"
+                      data-testid="select-inventory-sort"
+                      className="min-h-[40px] sm:h-9 sm:min-h-0 flex-1 sm:flex-initial rounded-md border border-input bg-background px-2.5 text-base sm:text-xs font-medium text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                    >
+                      <option value="catalog">Catalog</option>
+                      <option value="issues">Issues first</option>
+                      <option value="location">Aisle / Section</option>
+                    </select>
+                  </div>
                 </div>
               </div>
             </div>
@@ -1247,7 +1276,7 @@ export default function FinalResultsTab({
                   <AlertTriangle className="h-3 w-3" />
                   <span>{summaryStats.discrepancy} discrepancies</span>
                 </div>
-                <div className="flex items-center gap-1.5 text-xs bg-red-500/10 text-red-700 dark:text-red-400 border border-red-500/20 rounded px-2 py-1" data-testid="summary-unmatched">
+                <div className="flex items-center gap-1.5 text-xs bg-violet-100/80 dark:bg-violet-400/15 text-violet-800 dark:text-violet-200 border border-violet-300/80 dark:border-violet-400/30 rounded px-2 py-1" data-testid="summary-unmatched">
                   <XCircle className="h-3 w-3" />
                   <span>{summaryStats.unmatched} unmatched</span>
                 </div>

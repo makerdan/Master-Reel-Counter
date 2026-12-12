@@ -560,11 +560,77 @@ test("Final Results renders mobile comparison cards with zero overflow, filterin
 
   await page.getByTestId("filter-inventory-unmatched").click();
   expect(await getVisibleCatalogs()).toEqual(["SESSION-ONLY", "SHEET-ONLY"]);
+  // Active Unmatched filter pill uses distinct active lavender styling
+  await expect(page.getByTestId("filter-inventory-unmatched")).toHaveClass(/bg-violet-600/);
 
   await page.getByTestId("filter-inventory-matched").click();
   expect(await getVisibleCatalogs()).toEqual(["MATCH-WIRE"]);
 
   await page.getByTestId("filter-inventory-all").click();
+  expect(await getVisibleCatalogs()).toHaveLength(5);
+
+  // Verify Unmatched chips render with soft lavender styling instead of red
+  const unmatchedPill = page.getByTestId("filter-inventory-unmatched");
+  await expect(unmatchedPill).toHaveClass(/bg-violet-100/);
+  await expect(unmatchedPill).not.toHaveClass(/bg-red-/);
+
+  const summaryUnmatched = page.getByTestId("summary-unmatched");
+  await expect(summaryUnmatched).toHaveClass(/bg-violet-100/);
+  await expect(summaryUnmatched).toHaveClass(/text-violet-800/);
+  await expect(summaryUnmatched).not.toHaveClass(/bg-red-|text-red-/);
+
+  const unmatchedBadge = mobileList.getByTestId("mobile-badge-unmatched").first();
+  await expect(unmatchedBadge).toHaveClass(/bg-violet-100/);
+  await expect(unmatchedBadge).toHaveClass(/text-violet-800/);
+  await expect(unmatchedBadge).not.toHaveClass(/bg-red-|text-red-/);
+  const badgeRgb = await unmatchedBadge.evaluate((el) => {
+    const style = window.getComputedStyle(el);
+    return { color: style.color, backgroundColor: style.backgroundColor };
+  });
+  const parseRgb = (rgb: string) => (rgb.match(/\d+/g) ?? []).slice(0, 3).map(Number);
+  const [badgeTextR, badgeTextG, badgeTextB] = parseRgb(badgeRgb.color);
+  // Lavender/violet text has higher blue channel than red and green
+  expect(badgeTextB).toBeGreaterThan(badgeTextR);
+  expect(badgeTextB).toBeGreaterThan(badgeTextG);
+
+  // Hide Unmatched checkbox: unchecked by default, comfortable mobile tap target
+  const hideUnmatchedCheckbox = page.getByTestId("checkbox-hide-unmatched");
+  const hideUnmatchedLabel = page.getByTestId("label-hide-unmatched");
+  await expect(hideUnmatchedCheckbox).toHaveAttribute("aria-checked", "false");
+  const hideUnmatchedBox = await hideUnmatchedLabel.boundingBox();
+  expect(hideUnmatchedBox).not.toBeNull();
+  expect(hideUnmatchedBox!.height).toBeGreaterThanOrEqual(40);
+
+  // Check Hide Unmatched under All: removes SESSION-ONLY and SHEET-ONLY while keeping summary/pill counts intact
+  await hideUnmatchedLabel.click();
+  await expect(hideUnmatchedCheckbox).toHaveAttribute("aria-checked", "true");
+  expect(await getVisibleCatalogs()).toEqual(["MATCH-WIRE", "OVER-WIRE", "UNDER-WIRE"]);
+  await expect(summaryUnmatched).toContainText("2 unmatched");
+  await expect(unmatchedPill).toContainText("2");
+
+  // Combine Hide Unmatched with Issues pill
+  await page.getByTestId("filter-inventory-issues").click();
+  expect(await getVisibleCatalogs()).toEqual(["OVER-WIRE", "UNDER-WIRE"]);
+
+  // Combine Hide Unmatched with Unmatched pill -> empty-filtered state, Reset filters clears checkbox and pill
+  await unmatchedPill.click();
+  await expect(page.getByTestId("empty-filtered-tally")).toBeVisible();
+  await page.getByTestId("button-reset-inventory-filters").click();
+  await expect(hideUnmatchedCheckbox).toHaveAttribute("aria-checked", "false");
+  await expect(page.getByTestId("filter-inventory-all")).toHaveAttribute("aria-pressed", "true");
+  expect(await getVisibleCatalogs()).toEqual([
+    "MATCH-WIRE",
+    "OVER-WIRE",
+    "SESSION-ONLY",
+    "SHEET-ONLY",
+    "UNDER-WIRE",
+  ]);
+
+  // Check and uncheck Hide Unmatched cleanly restores unmatched rows
+  await hideUnmatchedLabel.click();
+  expect(await getVisibleCatalogs()).toEqual(["MATCH-WIRE", "OVER-WIRE", "UNDER-WIRE"]);
+  await hideUnmatchedLabel.click();
+  await expect(hideUnmatchedCheckbox).toHaveAttribute("aria-checked", "false");
   expect(await getVisibleCatalogs()).toHaveLength(5);
 
   // Search by vendor, aisle/section, and empty-filter reset

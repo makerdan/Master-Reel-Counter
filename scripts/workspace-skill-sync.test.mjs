@@ -253,11 +253,12 @@ test("all unrelated scripts, validation order/budgets and private-state ignore b
   // comparison unit tests, and standalone validation contract suites
   // (test:validation-contracts in standard/standard-plus/heavy and
   // test:unified-gate-contract in heavy) with updated standard (8m) and
-  // standard-plus (10m) tier budgets, plus isolated browser upload storage.
+  // standard-plus (10m) tier budgets, plus isolated browser upload storage and
+  // registration of offlineQueueAutoSection.test.ts in test:unit.
   // Other scripts, workloads, budgets and ignore rules remain protected.
   // Future policy amendments must update these assertions.
   assert.equal(sha(JSON.stringify(JSON.parse(readFileSync("package.json")).scripts)),
-    "d793fb7b3ec11a61f72ed2522d3ebd4730e4d816a4c9f22e6b1e33ee91e4e8e7");
+    "70e2adc8c7f3ca0ce1d0c8392cb4b798d5602d291de4b534494cd9034cdfe49b");
   const scripts = JSON.parse(readFileSync("package.json")).scripts;
   assert.equal(scripts["test:migration-contract"], "node --test scripts/__tests__/migration-contract.test.mjs");
   assert.equal(scripts["test:release-schema-contract"], "node --test scripts/__tests__/release-schema-preflight.test.mjs");

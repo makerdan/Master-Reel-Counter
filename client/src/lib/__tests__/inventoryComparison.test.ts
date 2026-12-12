@@ -1118,4 +1118,56 @@ describe("inventoryComparison variance deltas, filtering, search, and sorting", 
       ["UNDER-A", "OVER-B"],
     );
   });
+
+  it("excludes unmatched rows when hideUnmatched is enabled across all filters and search", () => {
+    // Default (omitted / false) preserves both session-only and sheet-only unmatched rows
+    assert.deepEqual(
+      filterAndSortInventoryRows(sampleRows, { filter: "all" }).map((r) => r.catalog),
+      ["MATCH-Z", "OVER-B", "UNDER-A", "UNDER-SMALL", "UNMATCHED-SESSION", "UNMATCHED-SHEET"],
+    );
+
+    // hideUnmatched with All removes both session-only and sheet-only unmatched rows
+    assert.deepEqual(
+      filterAndSortInventoryRows(sampleRows, { filter: "all", hideUnmatched: true }).map((r) => r.catalog),
+      ["MATCH-Z", "OVER-B", "UNDER-A", "UNDER-SMALL"],
+    );
+
+    // hideUnmatched with Issues keeps only over/under discrepancies
+    assert.deepEqual(
+      filterAndSortInventoryRows(sampleRows, { filter: "issues", hideUnmatched: true }).map((r) => r.catalog),
+      ["OVER-B", "UNDER-A", "UNDER-SMALL"],
+    );
+
+    // hideUnmatched with Over, Under, and Matched preserves matching non-unmatched rows
+    assert.deepEqual(
+      filterAndSortInventoryRows(sampleRows, { filter: "over", hideUnmatched: true }).map((r) => r.catalog),
+      ["OVER-B"],
+    );
+    assert.deepEqual(
+      filterAndSortInventoryRows(sampleRows, { filter: "under", hideUnmatched: true }).map((r) => r.catalog),
+      ["UNDER-A", "UNDER-SMALL"],
+    );
+    assert.deepEqual(
+      filterAndSortInventoryRows(sampleRows, { filter: "matched", hideUnmatched: true }).map((r) => r.catalog),
+      ["MATCH-Z"],
+    );
+
+    // hideUnmatched combined with Unmatched yields empty list
+    assert.deepEqual(
+      filterAndSortInventoryRows(sampleRows, { filter: "unmatched", hideUnmatched: true }),
+      [],
+    );
+
+    // hideUnmatched combined with search hides unmatched matches while keeping matched/discrepancy hits
+    assert.deepEqual(
+      filterAndSortInventoryRows(sampleRows, { filter: "all", search: "VEND", hideUnmatched: true }),
+      [],
+    );
+    assert.deepEqual(
+      filterAndSortInventoryRows(sampleRows, { filter: "all", search: "aisle 2", sort: "issues", hideUnmatched: true }).map(
+        (r) => r.catalog,
+      ),
+      ["UNDER-A", "OVER-B"],
+    );
+  });
 });

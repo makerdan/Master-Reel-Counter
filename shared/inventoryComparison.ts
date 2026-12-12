@@ -335,11 +335,15 @@ export function filterAndSortInventoryRows<T extends FilterableComparedRow>(
     filter?: InventoryFilter;
     search?: string;
     sort?: InventorySort;
+    hideUnmatched?: boolean;
   } = {},
 ): T[] {
-  const { filter = "all", search = "", sort = "catalog" } = options;
+  const { filter = "all", search = "", sort = "catalog", hideUnmatched = false } = options;
   const filtered = rows.filter(
-    (row) => matchesInventoryFilter(row, filter) && matchesInventorySearch(row, search),
+    (row) =>
+      (!hideUnmatched || row.status !== "unmatched") &&
+      matchesInventoryFilter(row, filter) &&
+      matchesInventorySearch(row, search),
   );
   return sortInventoryComparisonRows(filtered, sort);
 }
