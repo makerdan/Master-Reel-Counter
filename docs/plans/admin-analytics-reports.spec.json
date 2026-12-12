@@ -1,0 +1,36 @@
+{
+  "claim": "native-task-1553-admin-analytics-report-contracts",
+  "title": "Catch admin analytics reports drifting from their contracts",
+  "scope": "Add only focused server regression tests and register them in the existing unit suite. Mount the real /api/admin/summary, /api/admin/ai-usage, and /api/admin/page-views routes with controlled fixtures in a disposable PostgreSQL schema. Assert exact owner response contracts, date windows, and aggregate semantics, and assert non-Admin requests are forbidden before report queries execute. Keep public /api/track/pageview collector tests separate. Do not change analytics SQL, production schemas, authentication behavior, or report UI.",
+  "tier": "test-standard",
+  "why": "The registered unit-tests step runs the server route tests and will include the dedicated admin analytics cases; test-standard also runs type checking and the other required server validation checks.",
+  "coverage": "docs/validation/manifest.json tiers.test-standard unit-tests runs npm run test:unit; add server/__tests__/admin-analytics.test.ts to that exact package script. Run the complete bound workload through gate:run.",
+  "approval": {
+    "reference": "Assigned task 1553 and the test-design approval in the active conversation",
+    "direction": "Execute the assigned admin analytics regression coverage in full using isolated PostgreSQL fixtures.",
+    "applicability": "The approved test-only scope and test-standard tier; no analytics SQL, schema, auth, UI, or deployment changes."
+  },
+  "ignoredBaselines": [],
+  "ownedBaselines": [],
+  "assertions": [
+    {
+      "requirement": "R1 Admin summary contract and authorization",
+      "check": "With deterministic users, sessions, entries, and photos both inside and outside the date windows, assert the exact summary response fields and totalUsers, newUsersWeek, newUsersMonth, totalSessions, totalEntries, and totalPhotos. For a non-Admin identity assert 403 and no report query."
+    },
+    {
+      "requirement": "R2 AI usage filters and aggregates",
+      "check": "Seed controlled AI usage rows across the 30-day boundary and multiple features, users, providers, endpoints, routes, statuses, dates, token counts, latency values, and retries. Assert every response field and aggregate in totalRequests, token totals, byFeature, byUser, dailyTrend, and byProvider; assert a non-Admin gets 403 without report queries."
+    },
+    {
+      "requirement": "R3 Page-view report and public collector separation",
+      "check": "Seed recent and older page views with repeated and distinct visitor hashes; assert totalViews, uniqueVisitorsToday, byPath, and dailyTrend. Assert a non-Admin gets 403 without report queries, while the existing public collector contract remains independently tested."
+    }
+  ],
+  "regression": {
+    "form": "self",
+    "material": false,
+    "rationale": "The entire implementation is deterministic regression tests for unchanged report and authorization behavior; production analytics, schema, and public collector behavior remain unchanged.",
+    "testLocation": "server/__tests__/admin-analytics.test.ts — mounted admin analytics routes with isolated PostgreSQL fixtures",
+    "assertion": "Exact owner response objects and fixture-derived aggregate values detect changed field names, date filters, grouping or totals; non-Admin responses must be 403 before any report query, and public collector assertions remain independent."
+  }
+}

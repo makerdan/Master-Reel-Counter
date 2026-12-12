@@ -112,3 +112,4 @@
 - [Playwright pending-photo fixtures](playwright-pending-photo-fixtures.md) — keep seeded queue records actively claimed when the browser must remain online for unrelated API saves.
 - [Guest refetchQueries bypasses enabled false](guest-refetch-queries.md) — `refetchQueries` ignores `enabled: false`; gate account-only and review queries with `!isGuest` or 403 ends the guest session.
 - [Browser validation source stability](browser-validation-source-stability.md) — keep browser-generated local images outside the workspace and remove them only after the owned server process group stops.
+- [Aggregate report tie ordering](aggregate-report-tie-ordering.md) — when SQL orders grouped results only by a metric, tests must not assume a stable order among ties.
