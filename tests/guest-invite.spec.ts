@@ -104,7 +104,7 @@ for (const mobile of [false, true]) {
         await page.reload();
         await expect(page.getByTestId("text-session-name")).toHaveText(session.name);
         await expect.poll(() => page.evaluate(() => new Promise<number>((resolve, reject) => {
-          const open = indexedDB.open("reel-counter-offline", 3);
+          const open = indexedDB.open("reel-counter-offline", 4);
           open.onerror = () => reject(open.error);
           open.onsuccess = () => {
             const database = open.result;

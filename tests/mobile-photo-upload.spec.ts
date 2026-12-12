@@ -87,7 +87,7 @@ for (const fixtureCase of orientedJpegFixtureCases) {
 
 async function queuedPhotoCount(page: import("@playwright/test").Page): Promise<number> {
   return page.evaluate(() => new Promise<number>((resolve, reject) => {
-    const request = indexedDB.open("reel-counter-offline", 3);
+    const request = indexedDB.open("reel-counter-offline", 4);
     request.onsuccess = () => {
       const db = request.result;
       if (!db.objectStoreNames.contains("photo-queue")) {
@@ -120,7 +120,7 @@ async function queuedPhotoSnapshot(page: import("@playwright/test").Page) {
 
 async function queuedPhotoNotes(page: import("@playwright/test").Page): Promise<string[]> {
   return page.evaluate(() => new Promise<string[]>((resolve, reject) => {
-    const request = indexedDB.open("reel-counter-offline", 3);
+    const request = indexedDB.open("reel-counter-offline", 4);
     request.onsuccess = () => {
       const transaction = request.result.transaction("photo-queue", "readonly");
       const getAll = transaction.objectStore("photo-queue").getAll();
@@ -140,7 +140,7 @@ async function queuedPhotoSections(page: import("@playwright/test").Page): Promi
 
 async function queuedUploadFilenames(page: import("@playwright/test").Page): Promise<string[]> {
   return page.evaluate(() => new Promise<string[]>((resolve, reject) => {
-    const request = indexedDB.open("reel-counter-offline", 3);
+    const request = indexedDB.open("reel-counter-offline", 4);
     request.onsuccess = () => {
       const transaction = request.result.transaction("photo-queue", "readonly");
       const getAll = transaction.objectStore("photo-queue").getAll();
@@ -153,7 +153,7 @@ async function queuedUploadFilenames(page: import("@playwright/test").Page): Pro
 
 async function queuedRegistrationKeys(page: import("@playwright/test").Page): Promise<string[]> {
   return page.evaluate(() => new Promise<string[]>((resolve, reject) => {
-    const request = indexedDB.open("reel-counter-offline", 3);
+    const request = indexedDB.open("reel-counter-offline", 4);
     request.onsuccess = () => {
       const transaction = request.result.transaction("photo-queue", "readonly");
       const getAll = transaction.objectStore("photo-queue").getAll();
@@ -166,7 +166,7 @@ async function queuedRegistrationKeys(page: import("@playwright/test").Page): Pr
 
 async function queuedUploadedObjectPaths(page: import("@playwright/test").Page): Promise<string[]> {
   return page.evaluate(() => new Promise<string[]>((resolve, reject) => {
-    const request = indexedDB.open("reel-counter-offline", 3);
+    const request = indexedDB.open("reel-counter-offline", 4);
     request.onsuccess = () => {
       const transaction = request.result.transaction("photo-queue", "readonly");
       const getAll = transaction.objectStore("photo-queue").getAll();
@@ -184,7 +184,7 @@ async function ageQueuedPhotoClaims(
   ageMs: number,
 ): Promise<void> {
   await page.evaluate((claimAge) => new Promise<void>((resolve, reject) => {
-    const request = indexedDB.open("reel-counter-offline", 3);
+    const request = indexedDB.open("reel-counter-offline", 4);
     request.onsuccess = () => {
       const transaction = request.result.transaction("photo-queue", "readwrite");
       const store = transaction.objectStore("photo-queue");
@@ -220,7 +220,7 @@ async function seedQueuedPhoto(
   },
 ): Promise<void> {
   await page.evaluate((item) => new Promise<void>((resolve, reject) => {
-    const request = indexedDB.open("reel-counter-offline", 3);
+    const request = indexedDB.open("reel-counter-offline", 4);
     request.onsuccess = () => {
       const transaction = request.result.transaction("photo-queue", "readwrite");
       transaction.objectStore("photo-queue").put({
@@ -252,7 +252,7 @@ async function queuedPhotoOwners(
   page: import("@playwright/test").Page,
 ): Promise<Array<{ id: string; userId: string | null }>> {
   return page.evaluate(() => new Promise((resolve, reject) => {
-    const request = indexedDB.open("reel-counter-offline", 3);
+    const request = indexedDB.open("reel-counter-offline", 4);
     request.onsuccess = () => {
       const transaction = request.result.transaction("photo-queue", "readonly");
       const getAll = transaction.objectStore("photo-queue").getAll();
@@ -1182,10 +1182,10 @@ test.describe("Mobile Flow photo queue @mobile-photo-upload", () => {
       const foreign = "different-account";
       const moduleUrl = "/src/lib/offlineQueue.ts";
       const queue = await import(/* @vite-ignore */ moduleUrl);
-      // Use the production schema initializer before this fixture opens v3.
+      // Use the production schema initializer before this fixture opens v4.
       // This runs before seeding and cannot remove any fixture records.
       await queue.clearLegacyQueueItems();
-      const request = indexedDB.open("reel-counter-offline", 3);
+      const request = indexedDB.open("reel-counter-offline", 4);
       await new Promise<void>((resolve, reject) => {
         const seed = () => {
           const db = request.result;
