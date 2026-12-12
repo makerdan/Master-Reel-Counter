@@ -118,6 +118,10 @@ test.describe("Photos Reel lightbox zoom @photos-reel-lightbox", () => {
     const group = page.getByTestId("lightbox-image-group");
     const viewport = page.getByTestId("lightbox-image-viewport");
     const scale = async () => Number(await group.getAttribute("data-zoom-scale"));
+    // Unlike mouse.move, locator.hover waits for stable geometry and verifies
+    // that the image receives pointer input. Do this before sampling coordinates:
+    // a decoded image is not necessarily ready for compositor hit testing yet.
+    await image.hover();
     const scroll = await page.evaluate(() => ({ x: scrollX, y: scrollY }));
     const initial = (await image.boundingBox())!;
     // A real image-space point, deliberately well away from the transform origin.
@@ -149,7 +153,10 @@ test.describe("Photos Reel lightbox zoom @photos-reel-lightbox", () => {
       expect(Math.abs(pin.y + pin.height / 2 - (box.y + box.height * 0.64))).toBeLessThan(2);
     };
     const point = await pointAtCursor();
-    await page.mouse.move(cursor.x, cursor.y);
+    await image.hover({ position: { x: initial.width * 0.7, y: initial.height * 0.35 } });
+    await expect.poll(() => image.evaluate((element, cursor) => {
+      return document.elementFromPoint(cursor.x, cursor.y) === element;
+    }, cursor), { message: "off-center wheel input must target the lightbox image" }).toBe(true);
     for (const [delta, expected] of [[-120, 1.2], [-120, 1.44], [120, 1.2]]) {
       await page.mouse.wheel(0, delta);
       await expect.poll(scale).toBeCloseTo(expected, 8);
