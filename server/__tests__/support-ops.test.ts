@@ -126,6 +126,31 @@ test("installed public collector keeps the limiter and parameterized adapter aro
   assert.doesNotMatch(coordinator, /app\.(?:get|post|patch|delete)\(["']\/api\/(?:admin\/|help-chat|track\/pageview)/);
 });
 
+test("admin cleanup and diagnostic routes stay in the extracted, mounted route module", () => {
+  const adminRoutes = readFileSync(new URL("../routes/admin.ts", import.meta.url), "utf8");
+  const coordinator = readFileSync(new URL("../routes.ts", import.meta.url), "utf8");
+  for (const [method, path] of [
+    ["post", "/api/admin/purge-orphaned-uploads"],
+    ["post", "/api/admin/sweep-legacy-orphans"],
+    ["get", "/api/admin/orphaned-photo-rows"],
+    ["delete", "/api/admin/orphaned-photo-rows"],
+    ["get", "/api/admin/crashes"],
+    ["delete", "/api/admin/crashes"],
+    ["delete", "/api/admin/stalled-intents/:userId"],
+    ["get", "/api/admin/integrity-checks"],
+    ["post", "/api/admin/integrity-fix/:checkId"],
+    ["get", "/api/admin/pdf-jobs"],
+    ["delete", "/api/admin/pdf-jobs/:jobId"],
+  ]) {
+    assert.ok(
+      adminRoutes.includes(`app.${method}("${path}", isAuthenticated,`),
+      `${method.toUpperCase()} ${path} must remain registered in the extracted admin module`,
+    );
+  }
+  assert.match(coordinator, /registerAdminRoutes\(app,/);
+  assert.doesNotMatch(coordinator, /app\.(?:get|post|patch|delete)\(["']\/api\/admin\/(?:purge-orphaned-uploads|sweep-legacy-orphans|orphaned-photo-rows|crashes|stalled-intents|integrity-checks|integrity-fix|pdf-jobs)/);
+});
+
 test("support help is versioned and app-only", () => {
   assert.ok(HELP_CONTENT_VERSION > 0);
   assert.ok(HELP_ARTICLES.length >= 12);

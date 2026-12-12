@@ -1,0 +1,36 @@
+{
+  "claim": "native-task-1552-admin-owner-routes",
+  "title": "Prevent non-owners from running admin cleanup and diagnostics",
+  "scope": "Test-only coverage for the existing owner/Admin authorization on the extracted admin route module. Mount the actual registered admin HTTP routes and exercise non-owner and owner requests for orphan cleanup and scans, photo-row deletion, crash history and clearing, stalled-intent clearing, integrity checks and fixes, and PDF-job listing and cancellation. Assert that denied requests return the existing 403 response before cleanup, storage, database, crash-history, or PDF-job effects run; assert owner requests retain their expected status and JSON shape. Keep the tests in server/__tests__/routes.test.ts and add a source-registration contract in server/__tests__/support-ops.test.ts if needed to ensure the route module remains mounted. Do not change route behavior, authorization policy, data, migrations, or validation workloads unless the tests expose a missing guard; any such production change requires a supported plan amendment before editing.",
+  "tier": "test-standard",
+  "why": "The test-standard unit-tests step executes both server/__tests__/routes.test.ts and server/__tests__/support-ops.test.ts; test-fast does not include the server unit suite.",
+  "coverage": "docs/validation/manifest.json tiers.test-standard: the complete 9-step, 480000 ms workload includes typecheck, lint and contract checks, unit-tests (npm run test:unit), Clerk release contracts, Vite HMR tests, and manifest parity. package.json test:unit includes server/__tests__/routes.test.ts and server/__tests__/support-ops.test.ts. Use TASK_ID and TASK_PLAN_FILE with npm run gate:guard -- --tier test-standard before editing, then run the complete bound tier with npm run gate:run -- --tier test-standard. Tests must call the actual registerAdminRoutes registrations through a local HTTP server with isolated side-effect dependencies; no production database or object-storage effects are permitted.",
+  "approval": {
+    "reference": "Assigned project Task 1552, active task assignment and .local/tasks/task-1552.md.",
+    "direction": "Add mounted owner and non-owner HTTP coverage for admin cleanup, crash, stalled-intent, integrity-check/fix, and PDF-job routes, including forbidden-before-side-effect assertions and owner response contracts.",
+    "applicability": "The assignment covers test coverage of the existing admin authorization boundary. Preserve existing production behavior and responses; if evidence requires a production authorization change, pause and use the supported amendment route before proceeding."
+  },
+  "ignoredBaselines": [],
+  "ownedBaselines": [],
+  "assertions": [
+    {
+      "requirement": "R1: Every sensitive admin route denies non-owners before side effects",
+      "check": "server/__tests__/routes.test.ts — send non-owner HTTP requests through registered purge, legacy sweep, orphan scan/delete, crash read/clear, stalled-intent clear, integrity check/fix, and PDF-job list/delete routes; assert each returns the existing 403 JSON body and all cleanup, storage, database, crash-history, and PDF repository/controller spies remain untouched."
+    },
+    {
+      "requirement": "R2: Owners retain route status and response shapes",
+      "check": "server/__tests__/routes.test.ts — mount the same actual route registrations for an Admin identity and assert representative successful JSON and status contracts for purge, sweep, orphan scan/delete, crash read/clear, stalled-intent clear, integrity checks/fix, PDF-job listing, and PDF-job cancellation, with only isolated fake dependencies."
+    },
+    {
+      "requirement": "R3: Test admission uses actual mounted HTTP registrations",
+      "check": "server/__tests__/routes.test.ts and server/__tests__/support-ops.test.ts — exercise registerAdminRoutes over a local HTTP server and assert server/routes.ts continues to mount that module without duplicating the protected admin endpoints in the coordinator."
+    }
+  ],
+  "regression": {
+    "form": "self",
+    "material": false,
+    "rationale": "The entire implementation is regression-test coverage for existing authorization behavior; no production route behavior or security policy change is included.",
+    "testLocation": "server/__tests__/routes.test.ts — mounted owner/non-owner requests for cleanup, diagnostics, integrity, and PDF-job routes.",
+    "assertion": "For each protected route, the mounted HTTP request returns the established 403 response for a non-owner before any guarded dependency or destructive effect runs, while owner requests preserve successful status and response shape."
+  }
+}

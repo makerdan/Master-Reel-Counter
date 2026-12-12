@@ -33,6 +33,8 @@ import { pdfJobRepository } from "../lib/pdfJobRepository";
 import { registerRouteCleanupTimers } from "../lib/routeCleanupTimers";
 import { Writable } from "node:stream";
 import ts from "typescript";
+import { pdfJobs } from "../routes/pdf-jobs.js";
+import { registerAdminRoutes } from "../routes/admin.js";
 
 test("route cleanup timers stop when their HTTP server closes", () => {
   type FakeTimer = {
@@ -6906,6 +6908,209 @@ describe("Admin AI model selection authorization, persistence, and dispatch", ()
       await new Promise<void>((resolve, reject) => server.close((err) => err ? reject(err) : resolve()));
     }
   });
+});
+
+test("mounted admin cleanup and diagnostics routes deny non-owners before effects and preserve owner contracts", {
+  timeout: 30_000,
+}, async (t) => {
+  const effects = new Set<string>();
+  const crash = { timestamp: "2026-12-12T00:00:00.000Z", type: "uncaughtException", fatal: false, message: "fixture" };
+  const controller = new AbortController();
+  const pdfJobId = `admin-route-${randomUUID()}`;
+  const localPdfJob = {
+    id: pdfJobId, userId: "admin-fixture", sessionId: 1, createdAt: Date.now(),
+    done: 0, total: 0, complete: false, controller,
+  };
+  pdfJobs.set(pdfJobId, localPdfJob);
+  t.after(() => { pdfJobs.delete(pdfJobId); });
+
+  t.mock.method(storage, "getAllKnownStorageKeys", async () => {
+    effects.add("known-storage-keys");
+    return new Set<string>();
+  });
+  t.mock.method(storage, "getAllPhotosPaginated", async () => {
+    effects.add("photos-page");
+    return { photos: [], total: 0 };
+  });
+  t.mock.method(storage, "getPhoto", async () => {
+    effects.add("get-photo");
+    return { id: 1, objectStorageKey: "/uploads/admin-route-fixture.png" } as any;
+  });
+  t.mock.method(storage, "deletePhoto", async () => {
+    effects.add("delete-photo");
+  });
+  t.mock.method(storage, "clearStalledIntentsForUser", async () => {
+    effects.add("clear-stalled-intents");
+    return 2;
+  });
+  t.mock.method(authStorage, "getAllUsers", async () => {
+    effects.add("all-users");
+    return [];
+  });
+  t.mock.method(objectStorageClient, "bucket", () => ({
+    getFiles: async () => {
+      effects.add("list-storage-files");
+      return [[], {}];
+    },
+    file: () => ({
+      exists: async () => {
+        effects.add("check-storage-object");
+        return [false];
+      },
+    }),
+  }) as any);
+  t.mock.method(db, "execute", async () => {
+    effects.add("database-query");
+    return { rows: [{ count: 0 }], rowCount: 3 } as any;
+  });
+  t.mock.method(taskTracker, "crashHistory", () => {
+    effects.add("read-crashes");
+    return [crash];
+  });
+  t.mock.method(taskTracker, "clearCrashHistory", () => {
+    effects.add("clear-crashes");
+  });
+  t.mock.method(fsPromises, "writeFile", async () => {
+    effects.add("write-crash-log");
+  });
+  t.mock.method(pdfJobRepository, "metadataForAdmin", async () => {
+    effects.add("list-pdf-jobs");
+    return [{
+      id: "persisted-pdf-fixture", state: "queued",
+      created_at: new Date(Date.now() - 1_000), completed_at: null,
+    }] as any;
+  });
+  t.mock.method(pdfJobRepository, "cancel", async () => {
+    effects.add("cancel-pdf-job");
+    return true;
+  });
+
+  const app = express();
+  app.use(express.json());
+  app.use((_req: any, _res, next) => next());
+  registerAdminRoutes(app, {
+    purgeOrphanedUploads: async () => { effects.add("purge-orphaned-uploads"); },
+    privateDir: "/private",
+    bucketName: "fixture-bucket",
+    uploadsDir: "/tmp/admin-route-fixture",
+    toStorageObjectName: (key) => key.replace(/^\/+/, ""),
+  });
+
+  // The real Clerk middleware is intentionally replaced only for the test transport.
+  // Each real registered route and its owner check remains mounted and executes.
+  for (const layer of app.router.stack as any[]) {
+    if (!layer.route) continue;
+    const authLayer = layer.route.stack[0];
+    authLayer.handle = (req: any, _res: any, next: (error?: unknown) => void) => {
+      req.user = {
+        claims: { sub: "admin-route-fixture" },
+        role: currentRole,
+      };
+      next();
+    };
+  }
+
+  let currentRole = "User";
+  const server = app.listen(0, "127.0.0.1");
+  await new Promise<void>((resolve) => server.once("listening", resolve));
+  const base = `http://127.0.0.1:${(server.address() as import("node:net").AddressInfo).port}`;
+  const request = async (method: string, path: string, body?: unknown) => {
+    const response = await fetch(`${base}${path}`, {
+      method,
+      ...(body === undefined ? {} : {
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(body),
+      }),
+    });
+    return { status: response.status, body: await response.json() };
+  };
+  const deniedRoutes: Array<[string, string, unknown?, string?]> = [
+    ["POST", "/api/admin/purge-orphaned-uploads", undefined, "Admin only"],
+    ["POST", "/api/admin/sweep-legacy-orphans", {}, "Admin only"],
+    ["GET", "/api/admin/orphaned-photo-rows", undefined, "Admin only"],
+    ["DELETE", "/api/admin/orphaned-photo-rows", { photoIds: [1] }, "Admin only"],
+    ["GET", "/api/admin/crashes", undefined, "Admin only"],
+    ["DELETE", "/api/admin/crashes", undefined, "Admin only"],
+    ["DELETE", "/api/admin/stalled-intents/non-owner-target", undefined, "Forbidden"],
+    ["GET", "/api/admin/integrity-checks", undefined, "Forbidden"],
+    ["POST", "/api/admin/integrity-fix/stale_upload_intents", undefined, "Forbidden"],
+    ["GET", "/api/admin/pdf-jobs", undefined, "Forbidden"],
+    ["DELETE", `/api/admin/pdf-jobs/${pdfJobId}`, undefined, "Forbidden"],
+  ];
+
+  try {
+    for (const [method, path, body, message] of deniedRoutes) {
+      assert.deepEqual(
+        await request(method, path, body),
+        { status: 403, body: { message } },
+        `${method} ${path} must preserve its forbidden response`,
+      );
+    }
+    assert.equal(effects.size, 0, "non-owner requests must stop before every cleanup, read, and mutation");
+    assert.equal(pdfJobs.get(pdfJobId), localPdfJob, "non-owners cannot remove a local PDF job");
+    assert.equal(controller.signal.aborted, false, "non-owners cannot abort a PDF job");
+
+    currentRole = "Admin";
+    assert.deepEqual(await request("POST", "/api/admin/purge-orphaned-uploads"), {
+      status: 200, body: { message: "Orphan upload purge triggered" },
+    });
+    assert.deepEqual(await request("POST", "/api/admin/sweep-legacy-orphans", {}), {
+      status: 200,
+      body: { scanned: 0, deleted: 0, skipped: 0, errors: 0, nextPageToken: null, minAgeDays: 7 },
+    });
+    assert.deepEqual(await request("GET", "/api/admin/orphaned-photo-rows"), {
+      status: 200, body: { scanned: 0, orphans: [], storageCheckErrors: 0, total: 0, nextOffset: null },
+    });
+    assert.deepEqual(await request("DELETE", "/api/admin/orphaned-photo-rows", { photoIds: [1] }), {
+      status: 200, body: { deleted: 1, notFound: 0, errors: 0 },
+    });
+    const crashHistory = await request("GET", "/api/admin/crashes");
+    assert.equal(crashHistory.status, 200);
+    assert.equal(crashHistory.body.count, 1);
+    assert.deepEqual(crashHistory.body.crashes, [crash]);
+    assert.deepEqual(Object.keys(crashHistory.body.pinRetryStats).sort(), [
+      "buckets", "commitRetries", "draftRetries", "since", "total",
+    ]);
+    assert.deepEqual(await request("DELETE", "/api/admin/crashes"), {
+      status: 200, body: { cleared: true },
+    });
+    assert.deepEqual(await request("DELETE", "/api/admin/stalled-intents/target-user"), {
+      status: 200, body: { cleared: 2 },
+    });
+
+    const checks = await request("GET", "/api/admin/integrity-checks");
+    assert.equal(checks.status, 200);
+    assert.equal(checks.body.checks.length, 6);
+    assert.deepEqual(await request("POST", "/api/admin/integrity-fix/stale_upload_intents"), {
+      status: 200, body: { fixed: 3 },
+    });
+
+    const pdfListing = await request("GET", "/api/admin/pdf-jobs");
+    assert.equal(pdfListing.status, 200);
+    assert.deepEqual(pdfListing.body.jobs.map((job: any) => ({
+      id: job.id, complete: job.complete, completedAt: job.completedAt,
+    })), [{ id: "persisted-pdf-fixture", complete: false, completedAt: undefined }]);
+    assert.equal(pdfListing.body.activeCount, 1);
+    assert.equal(pdfListing.body.completedCount, 0);
+    assert.deepEqual(await request("DELETE", `/api/admin/pdf-jobs/${pdfJobId}`), {
+      status: 200, body: { ok: true, jobId: pdfJobId },
+    });
+    assert.equal(controller.signal.aborted, true, "an Admin cancellation still aborts its local job");
+
+    for (const effect of [
+      "purge-orphaned-uploads", "known-storage-keys", "all-users", "list-storage-files",
+      "photos-page", "get-photo", "check-storage-object", "delete-photo",
+      "read-crashes", "clear-crashes", "write-crash-log",
+      "clear-stalled-intents", "database-query", "list-pdf-jobs", "cancel-pdf-job",
+    ]) {
+      assert.ok(effects.has(effect), `owner route should perform ${effect}`);
+    }
+  } finally {
+    server.closeAllConnections();
+    await new Promise<void>((resolve, reject) =>
+      server.close((error) => error ? reject(error) : resolve()),
+    );
+  }
 });
 
 // ---------------------------------------------------------------------------
