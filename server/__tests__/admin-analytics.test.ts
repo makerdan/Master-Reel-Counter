@@ -40,6 +40,10 @@ test("admin analytics reports preserve fields, date windows, aggregates, and acc
 
   await setupPool.query(`CREATE SCHEMA "${schema}"`);
   schemaCreated = true;
+  const sessionTimeZone = await fixturePool.query(
+    "SELECT current_setting('TimeZone') AS timezone",
+  );
+  assert.equal(sessionTimeZone.rows[0].timezone, "UTC");
   await fixturePool.query(`
     CREATE TABLE users (
       id text PRIMARY KEY,
@@ -301,6 +305,26 @@ test("admin analytics reports preserve fields, date windows, aggregates, and acc
   assert.equal(pageViewsManyPaths.body.uniqueVisitorsToday, 18);
   assert.equal(pageViewsManyPaths.body.byPath.length, 15, "page-view report keeps its top-15 path limit");
   assert.deepEqual(pageViewsManyPaths.body.byPath[0], { path: "/stats", views: 3 });
+
+  await fixturePool.query("TRUNCATE TABLE page_views");
+  await fixturePool.query(`
+    INSERT INTO page_views (path, visitor_hash, created_at) VALUES
+      ('/midnight-boundary', 'visitor-midnight', CURRENT_DATE::timestamptz - INTERVAL '1 microsecond'),
+      ('/midnight-boundary', 'visitor-midnight', CURRENT_DATE::timestamptz),
+      ('/midnight-boundary', 'visitor-midnight', CURRENT_DATE::timestamptz + INTERVAL '1 hour')
+  `);
+  const pageViewsAtMidnight = await getReport("/api/admin/page-views", "Admin");
+  assert.equal(pageViewsAtMidnight.status, 200);
+  assert.deepEqual(pageViewsAtMidnight.body, {
+    totalViews: 3,
+    uniqueVisitorsToday: 1,
+    byPath: [{ path: "/midnight-boundary", views: 3 }],
+    dailyTrend: [
+      { date: dayLabels.yesterday, views: 1 },
+      { date: dayLabels.today, views: 2 },
+    ],
+  });
+
   queriesAfterAdmin = reportQueryCount;
   const deniedPageViews = await getReport("/api/admin/page-views", "User");
   assert.equal(deniedPageViews.status, 403);
