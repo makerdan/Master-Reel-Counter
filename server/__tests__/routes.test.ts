@@ -124,7 +124,8 @@ test("review mutation events follow committed writes and never rejected or faile
         app,
         {
           upsertReviewResponse: write, deleteReviewResponse: write, resolveReviewResponsesByEntry: write,
-          getEntry: async () => ({ sessionId: 42 }),
+          getEntry: async () => ({ id: 7, sessionId: 42 }),
+          getSessionPins: async () => [],
           getSession: async () => ({ reviewCohort: "anchored" }),
         },
         () => {},

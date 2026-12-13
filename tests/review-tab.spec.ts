@@ -216,6 +216,53 @@ test.describe("review tab persistence @review", () => {
 test.describe("Review linked evidence @review", () => {
   test.setTimeout(120_000);
 
+  test("pin-flagged reels reject approval until the pin is un-flagged", async ({ page, request }) => {
+    const fixture = await createReviewEvidence(request);
+    const pinFlag = await request.patch(`/api/pins/${fixture.pin.id}/flag`, {
+      data: { flagged: true, flagReason: "Inspect before approval" },
+    });
+    expect(pinFlag.ok(), await pinFlag.text()).toBe(true);
+
+    const endpoint = `/api/sessions/${fixture.session.id}/review-responses`;
+    const rejectedApproval = await request.post(endpoint, {
+      data: { entryId: fixture.entry.id, verdict: "approved" },
+    });
+    expect(rejectedApproval.status()).toBe(409);
+    expect(await rejectedApproval.json()).toMatchObject({
+      message: "Un-flag the linked pin before approving this reel",
+    });
+    const afterRejectedApproval = await request.get(endpoint);
+    expect(await afterRejectedApproval.json()).not.toEqual(expect.arrayContaining([
+      expect.objectContaining({ entryId: fixture.entry.id, verdict: "approved" }),
+    ]));
+
+    // Pin-level flags block approval only; reviewers can still submit their own
+    // review flag while the pin remains flagged.
+    const reviewFlag = await request.post(endpoint, {
+      data: { entryId: fixture.entry.id, verdict: "flagged", flagReason: "Check the catalog" },
+    });
+    expect(reviewFlag.ok(), await reviewFlag.text()).toBe(true);
+    const removeReviewFlag = await request.delete(`${endpoint}/${fixture.entry.id}`);
+    expect(removeReviewFlag.ok(), await removeReviewFlag.text()).toBe(true);
+
+    const unflag = await request.patch(`/api/pins/${fixture.pin.id}/flag`, {
+      data: { flagged: false },
+    });
+    expect(unflag.ok(), await unflag.text()).toBe(true);
+
+    await page.clock.install();
+    await openReview(page, fixture.session.id);
+    await page.clock.fastForward(61_000);
+    const approve = page.getByTestId("button-approve");
+    await expect(approve).toBeEnabled();
+    await approve.click();
+    await expect(page.getByTestId("text-existing-verdict")).toContainText("Approved");
+    const persistedApproval = await request.get(endpoint);
+    expect(await persistedApproval.json()).toEqual(expect.arrayContaining([
+      expect.objectContaining({ entryId: fixture.entry.id, verdict: "approved" }),
+    ]));
+  });
+
   test("review-flagged photos preview in place with bounded zoom and pan", async ({ page, request }) => {
     const fixture = await createReviewEvidence(request);
     await page.setViewportSize({ width: 402, height: 874 });

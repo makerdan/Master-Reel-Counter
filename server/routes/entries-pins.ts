@@ -844,6 +844,14 @@ export function registerReviewRoutes(app: Express): void {
       if (!entry || entry.sessionId !== sessionId) {
         return res.status(400).json({ message: "Entry does not belong to this session" });
       }
+      if (verdict === "approved") {
+        const hasFlaggedPin = (await storage.getSessionPins(sessionId)).some(
+          pin => pin.entryId === entry.id && pin.flagged,
+        );
+        if (hasFlaggedPin) {
+          return res.status(409).json({ message: "Un-flag the linked pin before approving this reel" });
+        }
+      }
       const userId = (req as AuthenticatedRequest).user.claims.sub;
       const username = (req as AuthenticatedRequest).user.claims.first_name || (req as AuthenticatedRequest).user.claims.username || userId;
       const response = await storage.upsertReviewResponse({

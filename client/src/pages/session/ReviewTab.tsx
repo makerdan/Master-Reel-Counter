@@ -2,7 +2,7 @@ import { useState, useEffect, useRef, useCallback, useMemo } from "react";
 import { ErrorBoundary } from "@/components/error-boundary";
 import { useQuery, useMutation } from "@tanstack/react-query";
 import {
-  Check, Flag, Loader2, AlertTriangle, ChevronLeft, ChevronRight,
+  Flag, Loader2, AlertTriangle, ChevronLeft, ChevronRight,
   ZoomIn, ZoomOut, RotateCw, RotateCcw, Move, CheckCircle2, Clock, X, Info, SkipForward,
 } from "lucide-react";
 import { Button } from "@/components/ui/button";
@@ -19,6 +19,7 @@ import type { Entry, Photo, Pin, ReviewResponse } from "@shared/schema";
 import { ReviewLinkedPhotos } from "./ReviewLinkedPhotos";
 import { ZoomablePhoto } from "./ReviewPhotoViewer";
 import type { ZoomablePhotoHandle } from "./ReviewPhotoViewer";
+import { ReviewApprovalButton, ReviewApprovalNotice } from "./ReviewApprovalControls";
 
 const REVEAL_DELAY_MS = 60_000;
 
@@ -745,6 +746,7 @@ export default function ReviewTab({
   // ── Derived values ─────────────────────────────────────────────────────────
   const currentEntry = displayEntries[currentIndex] ?? null;
   const currentPin = currentEntry ? pinByEntryId.get(currentEntry.id) : null;
+  const currentEntryHasFlaggedPin = Boolean(currentEntry && flaggedEntryIds.has(currentEntry.id));
   const currentPhoto = currentPin?.photoId
     ? photoMap.get(currentPin.photoId) ?? (currentEntry?.photoId ? photoMap.get(currentEntry.photoId) : null)
     : currentEntry?.photoId ? photoMap.get(currentEntry.photoId) : null;
@@ -1205,15 +1207,11 @@ export default function ReviewTab({
                           Remove Approval
                         </Button>
                       ) : (
-                        <Button
-                          variant="default" className="flex-1"
-                          onClick={() => submitReview.mutate({ entryId: currentEntry.id, verdict: "approved" })}
-                          disabled={submitReview.isPending}
-                          data-testid="button-approve"
-                        >
-                          {submitReview.isPending ? <Loader2 className="h-4 w-4 animate-spin mr-1" /> : <Check className="h-4 w-4 mr-1" />}
-                          Approve
-                        </Button>
+                        <ReviewApprovalButton
+                          pending={submitReview.isPending}
+                          blockedByFlaggedPin={currentEntryHasFlaggedPin}
+                          onApprove={() => submitReview.mutate({ entryId: currentEntry.id, verdict: "approved" })}
+                        />
                       )}
                       {existingResponse?.verdict === "flagged" ? (
                         <Button
@@ -1237,6 +1235,7 @@ export default function ReviewTab({
                         </Button>
                       )}
                     </div>
+                    <ReviewApprovalNotice blockedByFlaggedPin={currentEntryHasFlaggedPin} />
                     {!existingResponse && (
                       <Button
                         variant="ghost"
