@@ -6427,6 +6427,163 @@ describe("account capability route guard", () => {
     }
   });
 
+  test("mounted photo duplication preserves source details", { timeout: 60000 }, async (t) => {
+    const editorId = `photo-duplicate-details-editor-${randomUUID()}`;
+    const context = await buildProductionPatchRouteContext(
+      false,
+      false,
+      (req, ownerId) => typeof req.headers["x-test-identity"] === "string"
+        ? req.headers["x-test-identity"] as string
+        : ownerId,
+    );
+    const previousGetUserByClerkUserId = authStorage.getUserByClerkUserId;
+    const previousGetUser = authStorage.getUser;
+    const copiedObjects: Array<{ source: string; destination: string }> = [];
+
+    try {
+      const ownerAccount = await authStorage.getUser(context.userId);
+      assert.ok(ownerAccount, "the owner account fixture must be available");
+      const editorAccount = {
+        ...ownerAccount,
+        id: editorId,
+        capabilities: { ...ownerAccount.capabilities, photo_management: true },
+      };
+      authStorage.getUserByClerkUserId = async (userId: string) =>
+        userId === editorId ? editorAccount as any
+          : previousGetUserByClerkUserId.call(authStorage, userId);
+      authStorage.getUser = async (userId: string) =>
+        userId === editorId ? editorAccount as any
+          : previousGetUser.call(authStorage, userId);
+
+      const [parentPhoto] = await db.select()
+        .from(databaseSchema.photos)
+        .where(eq(databaseSchema.photos.id, context.photoId));
+      assert.ok(parentPhoto, "the linked parent photo fixture must exist");
+      await db.insert(databaseSchema.sessionCollaborators).values({
+        sessionId: parentPhoto.sessionId,
+        userId: editorId,
+        role: "editor",
+      });
+
+      const exifTimestamp = new Date("2021-04-05T06:07:08.000Z");
+      const createdAt = new Date("2022-08-09T10:11:12.000Z");
+      const [seededSource] = await db.insert(databaseSchema.photos).values({
+        sessionId: parentPhoto.sessionId,
+        userId: context.userId,
+        uploadedBy: "source-uploader@example.test",
+        objectStorageKey: `/uploads/${randomUUID()}-original-detail.jpg`,
+        originalFilename: "North-Aisle-Detail-Capture.jpg",
+        mimeType: "image/jpeg",
+        width: 4032,
+        height: 3024,
+        exifTimestamp,
+        exifGps: "47.620500,-122.349300",
+        rotation: 270,
+        aisle: "North-7",
+        section: "Section-Delta",
+        notes: "Original capture notes: verify blue label.",
+        isDetailShot: true,
+        parentPhotoId: parentPhoto.id,
+        intentionalUnassigned: true,
+        pinScale: 1.375,
+        fileSize: 2_345_678,
+        createdAt,
+      }).returning();
+      assert.ok(seededSource, "the source detail photo fixture must be inserted");
+      const sourcePhoto = seededSource;
+
+      t.mock.method(objectStorageClient, "bucket", (_bucketName: string) => ({
+        file: (objectName: string) => ({
+          name: objectName,
+          copy: async (destination: { name: string }) => {
+            copiedObjects.push({ source: objectName, destination: destination.name });
+          },
+        }),
+      }) as any);
+
+      const response = await fetch(`${context.baseUrl}/api/photos/${sourcePhoto.id}/duplicate`, {
+        method: "POST",
+        headers: { "x-test-identity": editorId },
+        signal: AbortSignal.timeout(15000),
+      });
+      const duplicate = await response.json() as NonNullable<typeof sourcePhoto>;
+      assert.equal(response.status, 200, JSON.stringify(duplicate));
+
+      const preservedMetadata = {
+        originalFilename: sourcePhoto.originalFilename,
+        mimeType: sourcePhoto.mimeType,
+        width: sourcePhoto.width,
+        height: sourcePhoto.height,
+        exifTimestamp: sourcePhoto.exifTimestamp,
+        exifGps: sourcePhoto.exifGps,
+        rotation: sourcePhoto.rotation,
+        aisle: sourcePhoto.aisle,
+        section: sourcePhoto.section,
+        notes: sourcePhoto.notes,
+        isDetailShot: sourcePhoto.isDetailShot,
+        parentPhotoId: sourcePhoto.parentPhotoId,
+        pinScale: sourcePhoto.pinScale,
+        fileSize: sourcePhoto.fileSize,
+        uploadedBy: sourcePhoto.uploadedBy,
+        createdAt: sourcePhoto.createdAt,
+      };
+      const metadataKeys = Object.keys(preservedMetadata) as Array<keyof typeof preservedMetadata>;
+      const responseMetadata = {
+        originalFilename: duplicate.originalFilename,
+        mimeType: duplicate.mimeType,
+        width: duplicate.width,
+        height: duplicate.height,
+        exifTimestamp: duplicate.exifTimestamp,
+        exifGps: duplicate.exifGps,
+        rotation: duplicate.rotation,
+        aisle: duplicate.aisle,
+        section: duplicate.section,
+        notes: duplicate.notes,
+        isDetailShot: duplicate.isDetailShot,
+        parentPhotoId: duplicate.parentPhotoId,
+        pinScale: duplicate.pinScale,
+        fileSize: duplicate.fileSize,
+        uploadedBy: duplicate.uploadedBy,
+        createdAt: duplicate.createdAt,
+      };
+      const expectedResponseMetadata = {
+        ...preservedMetadata,
+        exifTimestamp: sourcePhoto.exifTimestamp?.toISOString() ?? null,
+        createdAt: sourcePhoto.createdAt.toISOString(),
+      };
+      assert.deepEqual(responseMetadata, expectedResponseMetadata,
+        "the mounted route response must preserve every source detail");
+      assert.equal(duplicate.sessionId, sourcePhoto.sessionId);
+      assert.equal(duplicate.userId, editorId, "the authorized actor owns the duplicate");
+      assert.notEqual(duplicate.objectStorageKey, sourcePhoto.objectStorageKey,
+        "the duplicate must receive a distinct storage key");
+      assert.equal(duplicate.intentionalUnassigned, false,
+        "the duplicate retains the route's intentionalUnassigned=false behavior");
+      assert.equal(copiedObjects.length, 1, "the source object is copied exactly once");
+
+      const [storedDuplicate] = await db.select()
+        .from(databaseSchema.photos)
+        .where(eq(databaseSchema.photos.id, duplicate.id));
+      assert.ok(storedDuplicate, "the duplicate must be persisted");
+      assert.deepEqual(Object.fromEntries(
+        metadataKeys.map((key) => [key, storedDuplicate[key]]),
+      ), preservedMetadata, "the persisted duplicate must preserve every source detail");
+      assert.equal(storedDuplicate.userId, editorId);
+      assert.notEqual(storedDuplicate.objectStorageKey, sourcePhoto.objectStorageKey);
+      assert.equal(storedDuplicate.intentionalUnassigned, false);
+
+      const [unchangedSource] = await db.select()
+        .from(databaseSchema.photos)
+        .where(eq(databaseSchema.photos.id, sourcePhoto.id));
+      assert.deepEqual(unchangedSource, sourcePhoto, "duplicating must leave the source row unchanged");
+    } finally {
+      authStorage.getUserByClerkUserId = previousGetUserByClerkUserId;
+      authStorage.getUser = previousGetUser;
+      t.mock.restoreAll();
+      await context.cleanup();
+    }
+  });
+
   test("resetting a session requires the session deletion capability", async () => {
     const resetPaths = [
       "/api/sessions/34/reset-to-photos",

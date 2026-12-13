@@ -1,0 +1,28 @@
+{
+  "claim": "photo-duplicate-source-metadata-preservation",
+  "title": "Keep photo details when making duplicates",
+  "scope": "Test-only change in server/__tests__/routes.test.ts. Add a mounted positive regression for POST /api/photos/:id/duplicate using an authorized owner or editor. Seed a distinctive source photo with original filename, MIME type, dimensions, EXIF timestamp and GPS, rotation, aisle, section, notes, detail-shot state, parent photo, pin scale, file size, uploader, and creation time. Assert every listed metadata field is preserved on the duplicate, userId is the authorized actor, objectStorageKey is distinct, intentionalUnassigned is false, and the source row remains unchanged. Do not change production metadata, storage, route, or session-duplication behavior.",
+  "tier": "test-standard",
+  "why": "The mounted route regression requires the backend unit suite and compiler checks.",
+  "coverage": "docs/validation/manifest.json test-standard includes typecheck and unit-tests; package.json test:unit executes server/__tests__/routes.test.ts.",
+  "approval": {
+    "reference": "Assigned task 1579 in the active conversation",
+    "direction": "Add only the specified mounted-route regression test for single-photo duplication metadata preservation",
+    "applicability": "The test-only scope exactly matches the assigned task"
+  },
+  "ignoredBaselines": [],
+  "ownedBaselines": [],
+  "assertions": [
+    {
+      "requirement": "R1 mounted single-photo metadata preservation",
+      "check": "Through the mounted POST /api/photos/:id/duplicate route, assert all seeded descriptive, capture, relationship, size, uploader, and creation metadata is retained; the actor owns the duplicate; its key differs; intentionalUnassigned is false; and the source row is unchanged."
+    }
+  ],
+  "regression": {
+    "form": "self",
+    "material": false,
+    "rationale": "The entire implementation scope is the specified test/check itself; no production behavior changes.",
+    "testLocation": "server/__tests__/routes.test.ts — mounted photo duplication preserves source details",
+    "assertion": "The authorized mounted route response and persisted duplicate retain every seeded metadata value, use the actor and a distinct key, keep intentionalUnassigned false, and leave the source row unchanged."
+  }
+}
