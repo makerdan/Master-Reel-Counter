@@ -1,6 +1,6 @@
 import { useState, useCallback, useMemo, useEffect, useRef } from "react";
 import { useQuery, useMutation } from "@tanstack/react-query";
-import { Flag, Loader2, MapPin, Eye, X, Check, Share2, Camera, AlertTriangle, Pencil, ChevronDown, ChevronUp, ChevronLeft, ChevronRight, Save, Copy, Trash2, ScanSearch, ArrowUpDown, CheckCircle2, ImageIcon, ZoomIn, ZoomOut } from "lucide-react";
+import { Flag, Loader2, MapPin, Eye, X, Check, Share2, Camera, AlertTriangle, Pencil, ChevronDown, ChevronUp, ChevronLeft, ChevronRight, Save, Copy, Trash2, ScanSearch, ArrowUpDown, CheckCircle2, ImageIcon, ZoomIn, ZoomOut, Link2 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { PullToRefresh } from "@/components/PullToRefresh";
 import { Badge } from "@/components/ui/badge";
@@ -499,6 +499,8 @@ export default function FlaggedReels({
   } | null>(null);
   const [previewZoom, setPreviewZoom] = useState(1);
   const [previewPan, setPreviewPan] = useState({ x: 0, y: 0 });
+  const [linkingEntryId, setLinkingEntryId] = useState<number | null>(null);
+  const [selectedPhotoIds, setSelectedPhotoIds] = useState<Record<number, string>>({});
   const previewContainerRef = useRef<HTMLDivElement>(null);
   const previewImgRef = useRef<HTMLImageElement>(null);
   const isDragging = useRef(false);
@@ -859,7 +861,7 @@ export default function FlaggedReels({
     queryKey: ["/api/sessions", sessionId.toString(), "pins"],
   });
 
-  const { data: sessionPhotos = [], isSuccess: photosLoaded } = useQuery<Photo[]>({
+  const { data: sessionPhotos = [], isSuccess: photosLoaded, isError: photosLoadFailed } = useQuery<Photo[]>({
     queryKey: ["/api/sessions", sessionId.toString(), "photos"],
   });
   const detachedDetailPhotoSummaries = useMemo(
@@ -1061,7 +1063,26 @@ export default function FlaggedReels({
   }, [flaggedPins, sortBy]);
 
   const pinnedEntryIds = new Set(sessionPins.filter(p => p.entryId).map(p => p.entryId!));
-  const unpinnedEntries = sessionEntries.filter(e => !pinnedEntryIds.has(e.id));
+  const unpinnedEntries = sessionEntries.filter(e => !pinnedEntryIds.has(e.id) && !e.photoId);
+  const linkEntryPhotoMutation = useMutation({
+    mutationFn: async ({ entryId, photoId }: { entryId: number; photoId: number }) => {
+      await apiRequest("PATCH", `/api/entries/${entryId}`, { photoId });
+      return entryId;
+    },
+    onSuccess: (entryId) => {
+      queryClient.invalidateQueries({ queryKey: ["/api/sessions", sessionId.toString(), "entries"] });
+      setLinkingEntryId(null);
+      setSelectedPhotoIds(current => {
+        const next = { ...current };
+        delete next[entryId];
+        return next;
+      });
+      toast({ title: "Photo linked", description: "The entry is now linked to the selected session photo." });
+    },
+    onError: () => {
+      toast({ title: "Photo link failed", description: "Could not link this photo to the entry.", variant: "destructive" });
+    },
+  });
   const deleteUnpinnedEntry = useMutation({
     mutationFn: async (entry: Entry) => {
       await apiRequest("DELETE", `/api/entries/${entry.id}`);
@@ -1950,8 +1971,20 @@ export default function FlaggedReels({
                     type="button"
                     size="sm"
                     variant="outline"
+                    onClick={() => setLinkingEntryId(current => current === e.id ? null : e.id)}
+                    disabled={!canEdit || linkEntryPhotoMutation.isPending || deleteUnpinnedEntry.isPending}
+                    aria-label={`Link a photo to ${e.reelTag || e.wireType || "entry"}`}
+                    data-testid={`button-issue-link-photo-${e.id}`}
+                  >
+                    <Link2 className="mr-1.5 h-3.5 w-3.5" />
+                    Link Photo
+                  </Button>
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="outline"
                     onClick={() => onEditEntry?.(e)}
-                    disabled={!canEdit || deleteUnpinnedEntry.isPending}
+                    disabled={!canEdit || deleteUnpinnedEntry.isPending || linkEntryPhotoMutation.isPending}
                     aria-label={`Edit ${e.reelTag || e.wireType || "entry"}`}
                     data-testid={`button-issue-edit-entry-${e.id}`}
                   >
@@ -1964,7 +1997,7 @@ export default function FlaggedReels({
                         type="button"
                         size="sm"
                         variant="destructive-outline"
-                        disabled={!canEdit || deleteUnpinnedEntry.isPending}
+                        disabled={!canEdit || deleteUnpinnedEntry.isPending || linkEntryPhotoMutation.isPending}
                         aria-label={`Delete ${e.reelTag || e.wireType || "entry"}`}
                         data-testid={`button-issue-delete-entry-${e.id}`}
                       >
@@ -1992,6 +2025,54 @@ export default function FlaggedReels({
                     </AlertDialogContent>
                   </AlertDialog>
                 </div>
+                {linkingEntryId === e.id && (
+                  <div className="mt-3 flex flex-col sm:flex-row gap-2" data-testid={`panel-issue-link-photo-${e.id}`}>
+                    <label className="sr-only" htmlFor={`select-issue-photo-${e.id}`}>Select a session photo for this entry</label>
+                    <select
+                      id={`select-issue-photo-${e.id}`}
+                      className="h-9 min-w-0 flex-1 rounded-md border border-input bg-background px-3 py-1 text-sm"
+                      value={selectedPhotoIds[e.id] ?? ""}
+                      onChange={(event) => setSelectedPhotoIds(current => ({ ...current, [e.id]: event.target.value }))}
+                      disabled={!canEdit || linkEntryPhotoMutation.isPending || !photosLoaded}
+                      data-testid={`select-issue-photo-${e.id}`}
+                    >
+                      <option value="">
+                        {photosLoaded
+                          ? "Choose a session photo…"
+                          : photosLoadFailed
+                            ? "Could not load session photos"
+                            : "Loading session photos…"}
+                      </option>
+                      {sessionPhotos.map(photo => (
+                        <option key={photo.id} value={String(photo.id)}>
+                          {photo.originalFilename || `Photo ${photo.id}`}
+                          {photo.aisle || photo.section
+                            ? ` — ${[photo.aisle && `Aisle ${photo.aisle}`, photo.section && `Section ${photo.section}`].filter(Boolean).join(" / ")}`
+                            : ""}
+                        </option>
+                      ))}
+                    </select>
+                    <Button
+                      type="button"
+                      size="sm"
+                      disabled={
+                        !canEdit ||
+                        linkEntryPhotoMutation.isPending ||
+                        !selectedPhotoIds[e.id]
+                      }
+                      onClick={() => {
+                        const photoId = Number(selectedPhotoIds[e.id]);
+                        if (Number.isSafeInteger(photoId) && photoId > 0) {
+                          linkEntryPhotoMutation.mutate({ entryId: e.id, photoId });
+                        }
+                      }}
+                      data-testid={`button-issue-save-photo-${e.id}`}
+                    >
+                      {linkEntryPhotoMutation.isPending ? <Loader2 className="mr-1.5 h-3.5 w-3.5 animate-spin" /> : <Link2 className="mr-1.5 h-3.5 w-3.5" />}
+                      {linkEntryPhotoMutation.isPending ? "Linking…" : "Save Photo"}
+                    </Button>
+                  </div>
+                )}
               </div>
             ))}
           </div>
