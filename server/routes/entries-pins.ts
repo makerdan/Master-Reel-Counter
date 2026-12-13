@@ -378,15 +378,20 @@ export function registerEntryPinRoutes(app: Express): void {
       if (lockMsg) return res.status(403).json({ message: lockMsg });
 
       const { serverUpdatedAt: entryToken } = req.body || {};
-      if (entryToken) {
+      if (entryToken !== undefined) {
         const current = new Date(entry.updatedAt).toISOString();
-        const expected = new Date(entryToken).toISOString();
-        if (current !== expected) {
+        const expectedDate = new Date(entryToken);
+        if (!Number.isFinite(expectedDate.getTime()) || current !== expectedDate.toISOString()) {
           return res.status(409).json({ message: "This entry was modified by another user — undo skipped." });
         }
+        const deleted = await storage.deleteEntryIfUpdatedAt(entry.id, entry.sessionId, expectedDate);
+        if (!deleted) {
+          return res.status(409).json({ message: "This entry was modified by another user — undo skipped." });
+        }
+      } else {
+        await storage.deleteEntry(entry.id, entry.sessionId);
       }
 
-      await storage.deleteEntry(entry.id, entry.sessionId);
       const username = (req as AuthenticatedRequest).user.claims.first_name || (req as AuthenticatedRequest).user.claims.email || userId;
       logActivity(entry.sessionId, userId, username, "entry_deleted", "entry", entry.id);
       broadcastToSession(entry.sessionId, { type: "sync", entity: "entries", sessionId: entry.sessionId });
@@ -479,17 +484,24 @@ export function registerEntryPinRoutes(app: Express): void {
         return res.status(400).json({ message: "Invalid pin flag data", errors: parsedFlag.error.flatten().fieldErrors });
       }
       const { flagged, flagReason, serverUpdatedAt: flagToken } = parsedFlag.data;
-      if (flagToken && pin.updatedAt) {
+      let expectedPinUpdatedAt: Date | undefined;
+      if (flagToken !== undefined) {
+        expectedPinUpdatedAt = new Date(flagToken);
         const current = new Date(pin.updatedAt).toISOString();
-        const expected = new Date(flagToken).toISOString();
-        if (current !== expected) {
+        if (!Number.isFinite(expectedPinUpdatedAt.getTime()) || current !== expectedPinUpdatedAt.toISOString()) {
           return res.status(409).json({ message: "This pin was modified by another user — undo skipped." });
         }
       }
-      const updated = await storage.updatePin(pin.id, {
+      const flagUpdate = {
         flagged: !!flagged,
         flagReason: flagged ? (flagReason || null) : null,
-      });
+      };
+      const updated = expectedPinUpdatedAt
+        ? await storage.updatePinIfUpdatedAt(pin.id, expectedPinUpdatedAt, flagUpdate)
+        : await storage.updatePin(pin.id, flagUpdate);
+      if (expectedPinUpdatedAt && !updated) {
+        return res.status(409).json({ message: "This pin was modified by another user — undo skipped." });
+      }
       logActivity(photo.sessionId, (req as AuthenticatedRequest).user.claims.sub, (req as AuthenticatedRequest).user.claims.username, flagged ? "pin_flagged" : "pin_unflagged", "pin", pin.id, flagReason || undefined);
       broadcastToSessionOwners(photo.sessionId, { type: flagged ? "pin_flagged" : "pin_unflagged", pinId: pin.id, flagged: !!flagged, flagReason: flagged ? (flagReason || null) : null });
       res.json(updated);
@@ -614,10 +626,11 @@ export function registerEntryPinRoutes(app: Express): void {
       }
 
       const pinToken = parsedPin.data.serverUpdatedAt;
-      if (pinToken && pin.updatedAt) {
+      let expectedPinUpdatedAt: Date | undefined;
+      if (pinToken !== undefined) {
+        expectedPinUpdatedAt = new Date(pinToken);
         const current = new Date(pin.updatedAt).toISOString();
-        const expected = new Date(pinToken).toISOString();
-        if (current !== expected) {
+        if (!Number.isFinite(expectedPinUpdatedAt.getTime()) || current !== expectedPinUpdatedAt.toISOString()) {
           return res.status(409).json({ message: "This pin was modified by another user — undo skipped." });
         }
       }
@@ -626,7 +639,12 @@ export function registerEntryPinRoutes(app: Express): void {
       for (const key of allowedPinFields) {
         if (parsedPin.data[key] !== undefined) safeUpdate[key] = parsedPin.data[key];
       }
-      const updated = await storage.updatePin(pin.id, safeUpdate);
+      const updated = expectedPinUpdatedAt
+        ? await storage.updatePinIfUpdatedAt(pin.id, expectedPinUpdatedAt, safeUpdate)
+        : await storage.updatePin(pin.id, safeUpdate);
+      if (expectedPinUpdatedAt && !updated) {
+        return res.status(409).json({ message: "This pin was modified by another user — undo skipped." });
+      }
       res.json(updated);
     } catch (error) {
       res.status(500).json({ message: "Failed to update pin" });

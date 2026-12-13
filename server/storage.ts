@@ -297,6 +297,7 @@ export interface IStorage {
   getSessionEntriesPaginated(sessionId: number, limit: number, offset: number): Promise<{ entries: Entry[]; total: number }>;
   updateEntry(id: number, data: Partial<Entry>): Promise<Entry | undefined>;
   deleteEntry(id: number, sessionId: number): Promise<void>;
+  deleteEntryIfUpdatedAt(id: number, sessionId: number, updatedAt: Date): Promise<boolean>;
 
   createPin(pin: InsertPin): Promise<Pin>;
   /**
@@ -324,6 +325,7 @@ export interface IStorage {
   getSessionPins(sessionId: number): Promise<Pin[]>;
   getSessionPinsPaginated(sessionId: number, limit: number, offset: number): Promise<{ pins: Pin[]; total: number }>;
   updatePin(id: number, data: Partial<Pin>): Promise<Pin | undefined>;
+  updatePinIfUpdatedAt(id: number, updatedAt: Date, data: Partial<Pin>): Promise<Pin | undefined>;
   deletePin(id: number): Promise<void>;
   /**
    * Atomically keeps one pin and deletes all other pins in a duplicate group.
@@ -1155,6 +1157,17 @@ export class DatabaseStorage implements IStorage {
     await db.delete(entries).where(and(eq(entries.id, id), eq(entries.sessionId, sessionId)));
   }
 
+  async deleteEntryIfUpdatedAt(id: number, sessionId: number, updatedAt: Date): Promise<boolean> {
+    // The API exposes Date revisions at millisecond precision, while PostgreSQL
+    // can retain sub-millisecond values for rows created with DEFAULT now().
+    const deleted = await db.delete(entries).where(and(
+      eq(entries.id, id),
+      eq(entries.sessionId, sessionId),
+      sql`date_trunc('milliseconds', ${entries.updatedAt}) = ${updatedAt}`,
+    )).returning({ id: entries.id });
+    return deleted.length > 0;
+  }
+
   async createPin(pin: InsertPin): Promise<Pin> {
     const [result] = await db.insert(pins).values(pin).returning();
     return result;
@@ -1533,6 +1546,18 @@ export class DatabaseStorage implements IStorage {
     const [result] = await db.update(pins)
       .set({ ...data, updatedAt: new Date() })
       .where(eq(pins.id, id))
+      .returning();
+    return result;
+  }
+
+  async updatePinIfUpdatedAt(id: number, updatedAt: Date, data: Partial<Pin>): Promise<Pin | undefined> {
+    const nextUpdatedAt = new Date(Math.max(Date.now(), updatedAt.getTime() + 1));
+    const [result] = await db.update(pins)
+      .set({ ...data, updatedAt: nextUpdatedAt })
+      .where(and(
+        eq(pins.id, id),
+        sql`date_trunc('milliseconds', ${pins.updatedAt}) = ${updatedAt}`,
+      ))
       .returning();
     return result;
   }

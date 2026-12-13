@@ -22,6 +22,30 @@ export function registerEntryConflictTests(buildContext: () => Promise<Context>)
       return { status: response.status, body: await response.json() as any };
     }
 
+    async function deleteEntry(context: Context, body: object) {
+      const response = await fetch(`${context.baseUrl}/api/entries/${context.entryId}`, {
+        method: "DELETE", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(body), signal: AbortSignal.timeout(12000),
+      });
+      return { status: response.status, body: await response.json() as any };
+    }
+
+    async function patchPin(context: Context, body: object) {
+      const response = await fetch(`${context.baseUrl}/api/pins/${context.pinId}`, {
+        method: "PATCH", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(body), signal: AbortSignal.timeout(12000),
+      });
+      return { status: response.status, body: await response.json() as any };
+    }
+
+    async function patchPinFlag(context: Context, body: object) {
+      const response = await fetch(`${context.baseUrl}/api/pins/${context.pinId}/flag`, {
+        method: "PATCH", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(body), signal: AbortSignal.timeout(12000),
+      });
+      return { status: response.status, body: await response.json() as any };
+    }
+
     async function snapshot() {
       return {
         entries: await db.select().from(entries).orderBy(entries.id),
@@ -48,12 +72,42 @@ export function registerEntryConflictTests(buildContext: () => Promise<Context>)
       assert.fail(`Expected ${count} real entry requests waiting on PostgreSQL locks`);
     }
 
+    async function waitForPinWaiters(client: pg.PoolClient, count: number) {
+      const deadline = performance.now() + 5000;
+      while (performance.now() < deadline) {
+        const result = await client.query(`
+          SELECT count(DISTINCT waiting.pid)::int AS count
+          FROM pg_locks waiting
+          WHERE NOT waiting.granted AND waiting.pid IN (
+            SELECT pid FROM pg_locks WHERE relation = 'pins'::regclass
+          )
+        `);
+        if (result.rows[0].count >= count) return;
+        await new Promise(resolve => setTimeout(resolve, 10));
+      }
+      assert.fail(`Expected ${count} real pin requests waiting on PostgreSQL locks`);
+    }
+
     async function lockEntry(id: number) {
       const client = await pool.connect();
       try {
         await client.query("BEGIN");
         await client.query("SET LOCAL statement_timeout = '8s'");
         await client.query("SELECT id FROM entries WHERE id=$1 FOR UPDATE", [id]);
+        return client;
+      } catch (error) {
+        await client.query("ROLLBACK");
+        client.release();
+        throw error;
+      }
+    }
+
+    async function lockPin(id: number) {
+      const client = await pool.connect();
+      try {
+        await client.query("BEGIN");
+        await client.query("SET LOCAL statement_timeout = '8s'");
+        await client.query("SELECT id FROM pins WHERE id=$1 FOR UPDATE", [id]);
         return client;
       } catch (error) {
         await client.query("ROLLBACK");
@@ -252,6 +306,99 @@ export function registerEntryConflictTests(buildContext: () => Promise<Context>)
       } finally {
         clockMock.mock.restore();
       }
+    });
+
+    test("stale undo deletion conflicts when a newer entry PATCH commits first", { timeout: 30000 }, async (t) => {
+      const context = await buildContext();
+      t.after(() => context.cleanup());
+      const original = (await storage.getEntry(context.entryId))!;
+      const blocker = await lockEntry(original.id);
+      const edit = patch(context, {
+        notes: "newer committed entry",
+        serverUpdatedAt: original.updatedAt.toISOString(),
+      });
+      let deletion: ReturnType<typeof deleteEntry> | undefined;
+      try {
+        await waitForEntryWaiters(blocker, 1);
+        deletion = deleteEntry(context, { serverUpdatedAt: original.updatedAt.toISOString() });
+        await waitForEntryWaiters(blocker, 2);
+        await blocker.query("COMMIT");
+        const [editReply, deleteReply] = await Promise.all([edit, deletion]);
+        assert.equal(editReply.status, 200);
+        assert.equal(deleteReply.status, 409);
+        assert.deepEqual(deleteReply.body, {
+          message: "This entry was modified by another user — undo skipped.",
+        });
+        const persisted = await storage.getEntry(original.id);
+        assert.equal(persisted?.notes, "newer committed entry");
+        assert.ok(persisted, "stale undo must not delete the newer entry");
+      } finally {
+        await blocker.query("ROLLBACK");
+        blocker.release();
+        await Promise.allSettled([edit, ...(deletion ? [deletion] : [])]);
+      }
+    });
+
+    test("pin and flag revision checks admit one same-revision writer and preserve optional tokens", { timeout: 30000 }, async (t) => {
+      const context = await buildContext();
+      t.after(() => context.cleanup());
+      const revision = new Date(Date.now() - 60_000);
+
+      for (const mode of ["pin", "flag"] as const) {
+        await db.update(pins).set({
+          xPercent: 10, yPercent: 20, wireDetails: "baseline",
+          flagged: false, flagReason: null, updatedAt: revision,
+        }).where(eq(pins.id, context.pinId));
+        const original = (await storage.getPin(context.pinId))!;
+        const blocker = await lockPin(original.id);
+        const changes = mode === "pin"
+          ? [{ xPercent: 31 }, { wireDetails: "winning partial update" }]
+          : [
+              { flagged: true, flagReason: "winning flag" },
+              { flagged: false, flagReason: "must be normalized away" },
+            ];
+        const write = mode === "pin" ? patchPin : patchPinFlag;
+        const pending: Array<ReturnType<typeof patchPin>> = [];
+        try {
+          pending.push(write(context, { ...changes[0], serverUpdatedAt: original.updatedAt.toISOString() }));
+          await waitForPinWaiters(blocker, 1);
+          pending.push(write(context, { ...changes[1], serverUpdatedAt: original.updatedAt.toISOString() }));
+          await waitForPinWaiters(blocker, 2);
+          await blocker.query("COMMIT");
+          const replies = await Promise.all(pending);
+          assert.deepEqual(replies.map(reply => reply.status).sort(), [200, 409], `${mode} writer statuses`);
+          const winnerIndex = replies.findIndex(reply => reply.status === 200);
+          const winner = await storage.getPin(context.pinId);
+          assert.ok(winner);
+          if (mode === "pin") {
+            const savedChange = changes[winnerIndex] as { xPercent?: number; wireDetails?: string };
+            assert.equal(winner.xPercent, savedChange.xPercent ?? 10);
+            assert.equal(winner.wireDetails, savedChange.wireDetails ?? "baseline");
+            assert.equal(replies[winnerIndex].body.updatedAt, winner.updatedAt.toISOString());
+          } else {
+            const savedChange = changes[winnerIndex] as { flagged: boolean; flagReason: string };
+            assert.equal(winner.flagged, savedChange.flagged);
+            assert.equal(winner.flagReason, savedChange.flagged ? savedChange.flagReason : null);
+            assert.equal(replies[winnerIndex].body.flagReason, winner.flagReason);
+          }
+          assert.equal(replies[1 - winnerIndex].status, 409, `${mode} stale writer must conflict`);
+        } finally {
+          await blocker.query("ROLLBACK");
+          blocker.release();
+          await Promise.allSettled(pending);
+        }
+      }
+
+      // Older clients may omit revision tokens. Partial pin edits still leave
+      // unrelated fields untouched, and unflagging still clears its reason.
+      const partial = await patchPin(context, { xPercent: 44 });
+      assert.equal(partial.status, 200);
+      assert.equal(partial.body.xPercent, 44);
+      assert.equal(partial.body.wireDetails, "baseline");
+      const unflagged = await patchPinFlag(context, { flagged: false, flagReason: "ignored" });
+      assert.equal(unflagged.status, 200);
+      assert.equal(unflagged.body.flagged, false);
+      assert.equal(unflagged.body.flagReason, null);
     });
   });
 }
