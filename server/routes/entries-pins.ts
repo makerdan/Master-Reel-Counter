@@ -285,6 +285,13 @@ export function registerEntryPinRoutes(app: Express): void {
             current.updatedAt.toISOString() !== new Date(serverUpdatedAt).toISOString()) {
           return { kind: "conflict" } as const;
         }
+        if (safeBody.photoId !== undefined && safeBody.photoId !== null) {
+          const [entryPhoto] = await tx.select({ id: photos.id }).from(photos).where(and(
+            eq(photos.id, safeBody.photoId),
+            eq(photos.sessionId, current.sessionId),
+          )).limit(1);
+          if (!entryPhoto) return { kind: "photo-not-found" } as const;
+        }
         const key = await getEncryptionKey(access.session.userId);
         let updateData: any = safeBody;
         if (key) updateData = encryptEntry(updateData, key) as any;
@@ -313,6 +320,9 @@ export function registerEntryPinRoutes(app: Express): void {
       }
       if (outcome.kind === "conflict") {
         return res.status(409).json({ message: "This entry was modified by another user — undo skipped." });
+      }
+      if (outcome.kind === "photo-not-found") {
+        return res.status(404).json({ message: "Photo not found" });
       }
       const { updated, encKey, syncedPins } = outcome;
       const result = encKey && updated ? decryptEntry(updated, encKey) : updated;

@@ -5754,6 +5754,27 @@ describe("Detail-shot references — production session isolation", () => {
     });
   }
 
+  test("entry PATCH rejects foreign photos without writing and accepts own-session photos", async () => {
+    const created = await createEntry();
+    assert.equal(created.status, 200);
+
+    const rejected = await httpReq(context.baseUrl, "PATCH", `/api/entries/${created.body.id}`, {
+      body: { photoId: victimParent.id },
+    });
+    assert.equal(rejected.status, 404);
+    assert.deepEqual(rejected.body, { message: "Photo not found" });
+    const unchanged = await storage.getEntry(created.body.id);
+    assert.equal(unchanged?.photoId, null);
+    assert.equal(unchanged?.updatedAt.toISOString(), created.body.updatedAt);
+
+    const accepted = await httpReq(context.baseUrl, "PATCH", `/api/entries/${created.body.id}`, {
+      body: { photoId: localDetail.id },
+    });
+    assert.equal(accepted.status, 200);
+    assert.equal(accepted.body.photoId, localDetail.id);
+    assert.equal((await storage.getEntry(created.body.id))?.photoId, localDetail.id);
+  });
+
   test("entry POST rejects foreign and missing photos before any writes", async () => {
     const entriesBefore = await db.select().from(databaseSchema.entries);
     const pinsBefore = await db.select().from(databaseSchema.pins);

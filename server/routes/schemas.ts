@@ -60,7 +60,7 @@ export const patchEntrySchema = z.object({
   manufacturer: z.string().nullable().optional(),
   notes: z.string().nullable().optional(),
   conductors: z.string().nullable().optional(),
-  photoId: z.number().nullable().optional(),
+  photoId: z.number().int().positive().nullable().optional(),
   serverUpdatedAt: z.union([z.string(), z.number()]).optional(),
 });
 
