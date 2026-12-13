@@ -1310,6 +1310,12 @@ function SessionWorkspace({
                   sessionId={sessionId}
                   onBack={() => setMode("photo")}
                   pushUndo={pushUndo}
+                  onTriggerUndo={() => undoWithSignalRef.current()}
+                  onEditEntry={(entry) => {
+                    editingEntryDirtyRef.current = false;
+                    setEditingEntry(entry);
+                  }}
+                  canEdit={canEditSession}
                   refreshDisabled={parentBlockingRefresh}
                   onReshoot={(aisleVal, sectionVal, parentPhotoId, pinContext) => {
                     setMobileFlowInitialAisle(aisleVal);

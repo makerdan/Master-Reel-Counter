@@ -5,6 +5,7 @@
  * the deleted item when clicked.
  */
 import { test, expect, createSessionViaApi, createEntryViaApi, uploadTestPhoto } from "./fixtures";
+import { dismissWelcome } from "./footage-helpers";
 
 async function createDuplicateReviewFixture(
   request: Parameters<typeof createSessionViaApi>[0],
@@ -63,6 +64,76 @@ function sortedIds(items: { id: number }[]) {
 }
 
 test.describe("undo/redo parity @undo", () => {
+  test("editing, deleting, and undoing an unpinned entry from Flagged works", async ({
+    page,
+    request,
+    cleanupIds,
+  }) => {
+    const session = await createSessionViaApi(request, `Flagged Unpinned Entry ${Date.now()}`);
+    cleanupIds.push(session.id);
+    const entry = await createEntryViaApi(request, session.id, {
+      aisle: "A",
+      section: "1",
+      reelTag: "UNPINNED-ORIGINAL",
+      footage: 500,
+    });
+
+    await page.setViewportSize({ width: 1280, height: 900 });
+    await page.goto(`/session/${session.id}?tab=flagged`);
+    await dismissWelcome(page);
+    const card = page.getByTestId(`issue-entry-card-${entry.id}`);
+    await expect(card).toBeVisible({ timeout: 15_000 });
+    const editButton = page.getByTestId(`button-issue-edit-entry-${entry.id}`);
+    const deleteButton = page.getByTestId(`button-issue-delete-entry-${entry.id}`);
+    await expect(editButton).toBeVisible();
+    await expect(editButton).toBeEnabled();
+    await expect(deleteButton).toBeVisible();
+    await expect(deleteButton).toBeEnabled();
+
+    await page.setViewportSize({ width: 390, height: 844 });
+    await expect(editButton).toBeVisible();
+    await expect(deleteButton).toBeVisible();
+    await editButton.click();
+    const editDialog = page.getByRole("dialog", { name: `Edit Entry #${entry.id}`, exact: true });
+    await expect(editDialog).toBeVisible();
+    await expect(editDialog.getByTestId("input-reel-tag")).toHaveValue("UNPINNED-ORIGINAL");
+    await editDialog.getByTestId("input-reel-tag").fill("UNPINNED-EDITED");
+    await editDialog.getByTestId("button-save-entry").click();
+    await expect(editDialog).not.toBeVisible();
+    await expect(page.getByTestId(`text-issue-label-${entry.id}`)).toHaveText("UNPINNED-EDITED");
+
+    const entryUrl = `**/api/entries/${entry.id}`;
+    await page.route(entryUrl, (route) => route.fulfill({
+      status: 500,
+      contentType: "application/json",
+      body: JSON.stringify({ message: "Delete failed for test" }),
+    }));
+    await page.getByTestId(`button-issue-delete-entry-${entry.id}`).click();
+    let confirmDialog = page.getByRole("alertdialog");
+    await confirmDialog.getByTestId(`button-issue-delete-confirm-${entry.id}`).click();
+    await expect(page.getByText("Failed to delete entry", { exact: true })).toBeVisible({ timeout: 8_000 });
+    await expect(card).toBeVisible();
+    await page.unroute(entryUrl);
+
+    await page.getByTestId(`button-issue-delete-entry-${entry.id}`).click();
+    confirmDialog = page.getByRole("alertdialog");
+    await expect(confirmDialog).toBeVisible();
+    await confirmDialog.getByTestId(`button-issue-delete-confirm-${entry.id}`).click();
+    await expect(page.getByTestId("section-issues")).toHaveCount(0, { timeout: 10_000 });
+    const undoButton = page.getByRole("button", { name: /^Undo$/i });
+    await expect(undoButton).toBeVisible({ timeout: 8_000 });
+    await undoButton.click();
+
+    await expect.poll(async () => {
+      const response = await request.get(`/api/sessions/${session.id}/entries`);
+      expect(response.ok()).toBe(true);
+      const restoredEntries = await response.json() as { reelTag: string }[];
+      return restoredEntries.some((restored) => restored.reelTag === "UNPINNED-EDITED");
+    }).toBe(true);
+    await expect(page.getByTestId("section-issues")).toBeVisible({ timeout: 8_000 });
+    await expect(page.getByText("UNPINNED-EDITED", { exact: true }).last()).toBeVisible();
+  });
+
   test("deleting an entry shows undo toast and restoring it works", async ({
     page,
     request,

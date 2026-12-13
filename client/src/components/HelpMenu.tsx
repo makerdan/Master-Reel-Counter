@@ -1167,7 +1167,7 @@ export function SessionSections() {
           <FeatureRow
             icon={<AlertTriangle className="h-3.5 w-3.5 shrink-0 text-amber-500" />}
             label="Entries Without Photos"
-            description="An amber-highlighted Issues section appears below the flagged pins list whenever entries exist with no linked photo. Each card shows the reel tag, aisle/section, reel count, and footage. These entries are not yet associated with a pin on any photo — edit or delete them from Table View."
+            description="An amber-highlighted Issues section appears below the flagged pins list whenever entries exist with no linked photo. Each card shows the reel tag, aisle/section, reel count, and footage. These entries are not yet associated with a pin on any photo — use Edit or Delete on the card to manage them directly."
           />
         </AccordionContent>
       </AccordionItem>

@@ -15,10 +15,12 @@ import {
   AlertDialogFooter,
   AlertDialogHeader,
   AlertDialogTitle,
+  AlertDialogTrigger,
 } from "@/components/ui/alert-dialog";
 import { queryClient, apiRequest } from "@/lib/queryClient";
 import { createEntryWithOfflineFallback } from "@/lib/offlineEntryCreate";
 import { useToast } from "@/hooks/use-toast";
+import { ToastAction } from "@/components/ui/toast";
 import { useAuth } from "@/hooks/use-auth";
 import type { Entry, Pin, Photo, ReviewResponse } from "@shared/schema";
 import { detectDuplicatePins, detectSameReelDuplicates, loadScannerResults, type DuplicateGroup, type DuplicatePinInfo } from "@/lib/duplicateDetector";
@@ -84,6 +86,9 @@ interface FlaggedReelsProps {
   onReshoot?: (aisle: string, section: string, parentPhotoId: number, pinContext: FlaggedPinDetailContext) => void;
   onViewInPhoto?: (photoId: number, pinId?: number, reviewFlagContext?: ReviewFlagNavigationContext) => void;
   pushUndo?: (action: UndoAction) => void;
+  onTriggerUndo?: () => void;
+  onEditEntry?: (entry: Entry) => void;
+  canEdit?: boolean;
   refreshDisabled?: boolean;
 }
 
@@ -439,7 +444,17 @@ function DupPinTile({
   );
 }
 
-export default function FlaggedReels({ sessionId, onBack: _onBack, onReshoot, onViewInPhoto, pushUndo, refreshDisabled = false }: FlaggedReelsProps) {
+export default function FlaggedReels({
+  sessionId,
+  onBack: _onBack,
+  onReshoot,
+  onViewInPhoto,
+  pushUndo,
+  onTriggerUndo,
+  onEditEntry,
+  canEdit = false,
+  refreshDisabled = false,
+}: FlaggedReelsProps) {
   const { identityId, isGuest } = useAuth();
   const { toast } = useToast();
   const { allCodes: vendorCodes } = useVendorCodes();
@@ -1047,6 +1062,44 @@ export default function FlaggedReels({ sessionId, onBack: _onBack, onReshoot, on
 
   const pinnedEntryIds = new Set(sessionPins.filter(p => p.entryId).map(p => p.entryId!));
   const unpinnedEntries = sessionEntries.filter(e => !pinnedEntryIds.has(e.id));
+  const deleteUnpinnedEntry = useMutation({
+    mutationFn: async (entry: Entry) => {
+      await apiRequest("DELETE", `/api/entries/${entry.id}`);
+      return entry;
+    },
+    onSuccess: (entry) => {
+      queryClient.invalidateQueries({ queryKey: ["/api/sessions", sessionId.toString(), "entries"] });
+      queryClient.invalidateQueries({ queryKey: ["/api/sessions", sessionId.toString(), "pins"] });
+      queryClient.invalidateQueries({ queryKey: ["/api/sessions", sessionId.toString(), "incomplete-pins"] });
+      if (!isGuest) {
+        queryClient.invalidateQueries({ queryKey: ["/api/sessions", sessionId.toString(), "review-responses"] });
+      }
+      const { id, ...data } = entry;
+      pushUndo?.({
+        type: "delete-entry",
+        sessionId,
+        entityId: id,
+        data,
+        previousData: data,
+        serverUpdatedAt: new Date(entry.updatedAt as unknown as string).toISOString(),
+      });
+      let consumed = false;
+      toast({
+        title: "Entry deleted",
+        action: onTriggerUndo
+          ? <ToastAction altText="Undo" onClick={(event) => {
+              if (consumed) return;
+              consumed = true;
+              (event.currentTarget as HTMLButtonElement).disabled = true;
+              onTriggerUndo();
+            }}>Undo</ToastAction>
+          : undefined,
+      });
+    },
+    onError: () => {
+      toast({ title: "Failed to delete entry", variant: "destructive" });
+    },
+  });
   const refreshFlagged = async () => {
     const sessionRefreshKeys = new Set(
       isGuest
@@ -1870,7 +1923,7 @@ export default function FlaggedReels({ sessionId, onBack: _onBack, onReshoot, on
               Entries Without Photos ({unpinnedEntries.length})
             </h3>
           </div>
-          <p className="text-xs text-muted-foreground">These entries have no linked photo. They can be edited or deleted from Table View.</p>
+          <p className="text-xs text-muted-foreground">These entries have no linked photo. Edit or delete them here.</p>
           <div className="grid gap-2">
             {unpinnedEntries.map((e) => (
               <div
@@ -1891,6 +1944,53 @@ export default function FlaggedReels({ sessionId, onBack: _onBack, onReshoot, on
                     {e.reelCount && e.reelCount > 0 && <div>{e.reelCount} reel{e.reelCount !== 1 ? "s" : ""}</div>}
                     {e.footage && <div>{Number(e.footage).toLocaleString()} ft</div>}
                   </div>
+                </div>
+                <div className="mt-3 flex flex-wrap gap-2">
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="outline"
+                    onClick={() => onEditEntry?.(e)}
+                    disabled={!canEdit || deleteUnpinnedEntry.isPending}
+                    aria-label={`Edit ${e.reelTag || e.wireType || "entry"}`}
+                    data-testid={`button-issue-edit-entry-${e.id}`}
+                  >
+                    <Pencil className="mr-1.5 h-3.5 w-3.5" />
+                    Edit
+                  </Button>
+                  <AlertDialog>
+                    <AlertDialogTrigger asChild>
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant="destructive-outline"
+                        disabled={!canEdit || deleteUnpinnedEntry.isPending}
+                        aria-label={`Delete ${e.reelTag || e.wireType || "entry"}`}
+                        data-testid={`button-issue-delete-entry-${e.id}`}
+                      >
+                        <Trash2 className="mr-1.5 h-3.5 w-3.5" />
+                        Delete
+                      </Button>
+                    </AlertDialogTrigger>
+                    <AlertDialogContent>
+                      <AlertDialogHeader>
+                        <AlertDialogTitle>Delete entry?</AlertDialogTitle>
+                        <AlertDialogDescription>
+                          This will remove {e.reelTag || e.wireType || "this entry"} from the session.
+                        </AlertDialogDescription>
+                      </AlertDialogHeader>
+                      <AlertDialogFooter>
+                        <AlertDialogCancel>Cancel</AlertDialogCancel>
+                        <AlertDialogAction
+                          disabled={deleteUnpinnedEntry.isPending}
+                          onClick={() => deleteUnpinnedEntry.mutate(e)}
+                          data-testid={`button-issue-delete-confirm-${e.id}`}
+                        >
+                          {deleteUnpinnedEntry.isPending ? "Deleting…" : "Delete"}
+                        </AlertDialogAction>
+                      </AlertDialogFooter>
+                    </AlertDialogContent>
+                  </AlertDialog>
                 </div>
               </div>
             ))}
