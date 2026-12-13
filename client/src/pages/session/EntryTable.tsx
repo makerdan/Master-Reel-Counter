@@ -42,8 +42,9 @@ import { useToast } from "@/hooks/use-toast";
 import { toDisplayUnit } from "@/lib/unit-conversion";
 import type { UnitType } from "@/lib/unit-conversion";
 import type { Entry, Photo, Pin, ReviewResponse } from "@shared/schema";
+import { classifyEntryPhotoStatus } from "@shared/entryPhotoClassification";
 
-type FilterChip = "flagged" | "incomplete" | "no-photo" | string;
+type FilterChip = "flagged" | "incomplete" | "no-pin" | "no-photo" | string;
 
 function HighlightText({ text, query }: { text: string; query: string }) {
   if (!query.trim() || !text) return <>{text}</>;
@@ -165,10 +166,14 @@ function EntryTable({
   useEffect(() => { onTriggerUndoRef.current = onTriggerUndo; }, [onTriggerUndo]);
   const photoMap = new Map(photos.map(p => [p.id, p]));
 
-  const { data: sessionPins = [], isFetching: pinsFetching } = useQuery<Pin[]>({
+  const { data: sessionPins = [], isFetching: pinsFetching, isSuccess: pinsLoaded } = useQuery<Pin[]>({
     queryKey: ["/api/sessions", sessionId.toString(), "pins"],
   });
   const pinByEntryId = new Map(sessionPins.filter(p => p.entryId).map(p => [p.entryId!, p]));
+  const { isSuccess: photosLoaded } = useQuery<Photo[]>({
+    queryKey: ["/api/sessions", sessionId.toString(), "photos"],
+  });
+  const sessionPhotoIds = useMemo(() => new Set(photos.map(photo => photo.id)), [photos]);
 
   const { data: reviewResponses = [] } = useQuery<ReviewResponse[]>({
     queryKey: ["/api/sessions", sessionId.toString(), "review-responses"],
@@ -240,6 +245,7 @@ function EntryTable({
     }
     return ids;
   }, [sessionPins, reviewResponses]);
+  const pinnedEntryIds = useMemo(() => new Set(pinByEntryId.keys()), [sessionPins]);
 
   const filteredEntries = useMemo(() => {
     let result = entries;
@@ -251,7 +257,7 @@ function EntryTable({
     const statusFilters: string[] = [];
     const wireTypeFilters: string[] = [];
     for (const filter of Array.from(activeFilters)) {
-      if (filter === "flagged" || filter === "incomplete" || filter === "no-photo" || filter === "unreadable") {
+      if (filter === "flagged" || filter === "incomplete" || filter === "no-pin" || filter === "no-photo" || filter === "unreadable") {
         statusFilters.push(filter);
       } else {
         wireTypeFilters.push(filter);
@@ -263,8 +269,10 @@ function EntryTable({
         result = result.filter(e => flaggedEntryIds.has(e.id));
       } else if (filter === "incomplete") {
         result = result.filter(e => !e.reelTag || !e.footage);
+      } else if (filter === "no-pin") {
+        result = result.filter(e => classifyEntryPhotoStatus(e, pinnedEntryIds, sessionPhotoIds) === "no-pin");
       } else if (filter === "no-photo") {
-        result = result.filter(e => !pinByEntryId.has(e.id));
+        result = result.filter(e => classifyEntryPhotoStatus(e, pinnedEntryIds, sessionPhotoIds) === "no-photo");
       } else if (filter === "unreadable") {
         result = result.filter(e => hasUnreadableField(e));
       }
@@ -276,7 +284,7 @@ function EntryTable({
     }
 
     return result;
-  }, [entries, serverMatchedIds, activeFilters, flaggedEntryIds, pinByEntryId]);
+  }, [entries, serverMatchedIds, activeFilters, flaggedEntryIds, pinnedEntryIds, sessionPhotoIds]);
 
   const hasActiveFilters = searchQuery.trim() !== "" || activeFilters.size > 0;
   const isFiltered = hasActiveFilters;
@@ -313,7 +321,15 @@ function EntryTable({
     setDismissedAt(incompleteCount);
     sessionStorage.setItem(bannerDismissKey, String(incompleteCount));
   };
-  const noPhotoCount = useMemo(() => entries.filter(e => !pinByEntryId.has(e.id)).length, [entries, pinByEntryId]);
+  const hasPhotoStatusData = pinsLoaded && photosLoaded;
+  const noPinCount = useMemo(
+    () => hasPhotoStatusData ? entries.filter(e => classifyEntryPhotoStatus(e, pinnedEntryIds, sessionPhotoIds) === "no-pin").length : 0,
+    [entries, hasPhotoStatusData, pinnedEntryIds, sessionPhotoIds],
+  );
+  const noPhotoCount = useMemo(
+    () => hasPhotoStatusData ? entries.filter(e => classifyEntryPhotoStatus(e, pinnedEntryIds, sessionPhotoIds) === "no-photo").length : 0,
+    [entries, hasPhotoStatusData, pinnedEntryIds, sessionPhotoIds],
+  );
   const flaggedCount = useMemo(() => entries.filter(e => flaggedEntryIds.has(e.id)).length, [entries, flaggedEntryIds]);
   const unreadableCount = useMemo(() => entries.filter(e => hasUnreadableField(e)).length, [entries]);
 
@@ -556,6 +572,15 @@ function EntryTable({
               onClick={() => toggleFilter("incomplete")}
               testId="chip-incomplete"
               warning
+            />
+          )}
+          {noPinCount > 0 && (
+            <FilterChipButton
+              label="No Pin"
+              active={activeFilters.has("no-pin")}
+              count={noPinCount}
+              onClick={() => toggleFilter("no-pin")}
+              testId="chip-no-pin"
             />
           )}
           {noPhotoCount > 0 && (

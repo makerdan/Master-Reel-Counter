@@ -78,6 +78,7 @@ import {
 } from "./realtime-authorization";
 import { validateGreenStickerGeometry } from "@shared/greenStickerGeometry";
 import { compareAisleOrder } from "@shared/aisleOrdering";
+import { classifyEntryPhotoStatus } from "@shared/entryPhotoClassification";
 import {
   accountCapabilityMiddleware,
   acquireSharedEncodingLock,
@@ -1804,6 +1805,12 @@ export async function registerRoutes(
           .filter((pin: any) => pin.entryId && pin.label)
           .map((pin: any) => pin.entryId as number),
       );
+      const entryPinMarkerIds = new Set(
+        Array.from(allPinsMap.values())
+          .flat()
+          .filter((pin: any) => pin.entryId != null)
+          .map((pin: any) => pin.entryId as number),
+      );
       const renderedSectionDestinations = new Set<string>();
       const entryPdfDestinations = new Map<number, string>();
       const addEntryPdfDestination = (entryId: number, y: number) => {
@@ -2301,7 +2308,16 @@ export async function registerRoutes(
         ];
         return pinMap ? [{ text: pinMap.get(e.id) || "", corrupted: false }, ...cells] : cells;
       };
-      const drawEntriesTable = (entries: any[], tblX: number, tblW: number, startY: number, fontSize: number, rH: number, pinMap?: Map<number, string>) => {
+      const drawEntriesTable = (
+        entries: any[],
+        tblX: number,
+        tblW: number,
+        startY: number,
+        fontSize: number,
+        rH: number,
+        pinMap?: Map<number, string>,
+        continuationTitle?: string,
+      ) => {
         const pinColW = pinMap ? 30 : 0;
         const dataW = tblW - pinColW;
         const secScaled = scaleSecCols(dataW);
@@ -2317,7 +2333,12 @@ export async function registerRoutes(
           doc.font('Helvetica-Bold').fontSize(fontSize);
           const measuredNotesH = notesText ? doc.heightOfString(notesText, { width: notesColWidth - 4 }) : 0;
           const actualRowH = Math.max(rH, measuredNotesH + 6);
-          if (tblY + actualRowH > maxY) break;
+          if (tblY + actualRowH > maxY) {
+            if (!continuationTitle) break;
+            doc.addPage({ size: "LETTER", layout: "landscape", margin: 36 });
+            doc.fontSize(14).fillColor(accentHex).text(continuationTitle, 36, 36);
+            tblY = drawSecEntryHeader(58, tblX, tblW, allCols);
+          }
           addEntryPdfDestination(e.id, tblY);
           if (i % 2 === 1) doc.rect(tblX, tblY, tblW, actualRowH).fill("#fafaf8");
           doc.font('Helvetica-Bold').fontSize(fontSize).fillColor("#333333");
@@ -2357,7 +2378,24 @@ export async function registerRoutes(
         return tblY;
       };
 
-      const deferredUnmatchedSections: { aisle: string; section: string; entries: any[] }[] = [];
+      const deferredUnmatchedSections: {
+        aisle: string;
+        section: string;
+        noPinEntries: any[];
+        noPhotoEntries: any[];
+      }[] = [];
+      const sessionPhotoIds = new Set(sessionPhotos.map((photo: any) => photo.id));
+      const deferUnpinnedEntries = (aisle: string, section: string, entries: any[]) => {
+        const noPinEntries = entries.filter((entry: any) =>
+          classifyEntryPhotoStatus(entry, entryPinMarkerIds, sessionPhotoIds) === "no-pin",
+        );
+        const noPhotoEntries = entries.filter((entry: any) =>
+          classifyEntryPhotoStatus(entry, entryPinMarkerIds, sessionPhotoIds) === "no-photo",
+        );
+        if (noPinEntries.length > 0 || noPhotoEntries.length > 0) {
+          deferredUnmatchedSections.push({ aisle, section, noPinEntries, noPhotoEntries });
+        }
+      };
 
       // Photos are loaded in bounded batches (per-section) inside the rendering
       // loop below rather than all at once, keeping peak memory proportional to
@@ -2468,9 +2506,7 @@ export async function registerRoutes(
 
         const unmatchedEntries = sec.entries.filter((e: any) => !metaMatchedEntryIds.has(e.id));
 
-        if (unmatchedEntries.length > 0) {
-          deferredUnmatchedSections.push({ aisle: sec.aisle, section: sec.section, entries: unmatchedEntries });
-        }
+        deferUnpinnedEntries(sec.aisle, sec.section, unmatchedEntries);
 
         const hasPhotoContent = allPhotos.length > 0;
         if (!hasPhotoContent && unmatchedEntries.length === sec.entries.length) {
@@ -2551,7 +2587,7 @@ export async function registerRoutes(
         const deferFailedEntries = (entries: any[]) => {
           const fresh = entries.filter((e: any) => !deferredEntryIdsForSection.has(e.id));
           if (fresh.length > 0) {
-            deferredUnmatchedSections.push({ aisle: sec.aisle, section: sec.section, entries: fresh });
+            deferUnpinnedEntries(sec.aisle, sec.section, fresh);
             fresh.forEach((e: any) => deferredEntryIdsForSection.add(e.id));
           }
         };
@@ -2903,38 +2939,64 @@ export async function registerRoutes(
         if (job) job.done = ++pdfSecsDone;
       }
 
-      // --- Entries Without Photos (deferred, before Summary) ---
-      if (deferredUnmatchedSections.length > 0) {
+      // --- Entries without a pin marker or linked photo (deferred, before Summary) ---
+      const deferredEntryBuckets = [
+        {
+          title: "Entries Without Pin Markers",
+          continuationTitle: "Entries Without Pin Markers (cont.)",
+          entriesForSection: (section: (typeof deferredUnmatchedSections)[number]) => section.noPinEntries,
+        },
+        {
+          title: "Entries Without Photos",
+          continuationTitle: "Entries Without Photos (cont.)",
+          entriesForSection: (section: (typeof deferredUnmatchedSections)[number]) => section.noPhotoEntries,
+        },
+      ];
+      for (const bucket of deferredEntryBuckets) {
+        const sections = deferredUnmatchedSections
+          .map(section => ({ ...section, entries: bucket.entriesForSection(section) }))
+          .filter(section => section.entries.length > 0);
+        if (sections.length === 0) continue;
+
         doc.addPage({ size: "LETTER", layout: "landscape", margin: 36 });
         currentY = 36;
-        doc.fontSize(16).fillColor(accentHex).text("Entries Without Photos", 36, currentY);
+        doc.fontSize(16).fillColor(accentHex).text(bucket.title, 36, currentY);
         currentY += 24;
 
-        for (const ums of deferredUnmatchedSections) {
-          const unmatchedReels = ums.entries.reduce((s: number, e: any) => s + (e.reelCount || 1), 0);
-          const unmatchedFootage = ums.entries.reduce((s: number, e: any) => s + (e.footage || 0), 0);
-          const aisleDisplay = `Aisle ${ums.aisle || "—"}`;
+        for (const section of sections) {
+          const entryReels = section.entries.reduce((sum: number, entry: any) => sum + (entry.reelCount || 1), 0);
+          const entryFootage = section.entries.reduce((sum: number, entry: any) => sum + (entry.footage || 0), 0);
+          const aisleDisplay = `Aisle ${section.aisle || "—"}`;
 
           if (currentY + 50 > maxY) {
             doc.addPage({ size: "LETTER", layout: "landscape", margin: 36 });
             currentY = 36;
-            doc.fontSize(14).fillColor(accentHex).text("Entries Without Photos (cont.)", 36, currentY);
+            doc.fontSize(14).fillColor(accentHex).text(bucket.continuationTitle, 36, currentY);
             currentY += 22;
           }
 
-          addSectionPdfDestination(ums.aisle, ums.section, currentY);
+          addSectionPdfDestination(section.aisle, section.section, currentY);
           doc.rect(tableLeft, currentY, pageWidth, 22).fill("#e8e0d8");
           doc.fontSize(11).fillColor(accentHex).text(
-            `${aisleDisplay} / Section ${ums.section || "—"}`,
+            `${aisleDisplay} / Section ${section.section || "—"}`,
             tableLeft + 6, currentY + 4, { width: pageWidth - 100, lineBreak: false }
           );
           doc.fontSize(7).fillColor("#666666").text(
-            `${ums.entries.length} entries  |  ${unmatchedReels} reels  |  ${fmtFootage(unmatchedFootage)} ${pdfULabel}`,
+            `${section.entries.length} entries  |  ${entryReels} reels  |  ${fmtFootage(entryFootage)} ${pdfULabel}`,
             tableLeft + pageWidth - 220, currentY + 6, { width: 210, align: "right", lineBreak: false }
           );
           doc.rect(tableLeft, currentY, pageWidth, 22).stroke(borderColor);
           currentY += 26;
-          const afterTable = drawEntriesTable(ums.entries, tableLeft, pageWidth, currentY, 6.5, rowHeight);
+          const afterTable = drawEntriesTable(
+            section.entries,
+            tableLeft,
+            pageWidth,
+            currentY,
+            6.5,
+            rowHeight,
+            undefined,
+            bucket.continuationTitle,
+          );
           currentY = afterTable + 12;
         }
       }

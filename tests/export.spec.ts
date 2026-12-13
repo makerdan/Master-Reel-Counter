@@ -123,6 +123,76 @@ async function exportPdf(
   return readPdfInternalLinks(await pdfResponse.body());
 }
 
+for (const scenario of [
+  { name: "No Pin only", noPin: true, noPhoto: false },
+  { name: "No Photo only", noPin: false, noPhoto: true },
+  { name: "mixed No Pin and No Photo", noPin: true, noPhoto: true },
+]) {
+  test(`Standard PDF separates ${scenario.name} entries`, async ({ request }) => {
+    test.setTimeout(180_000);
+    const session = await createSessionViaApi(request, `PDF missing photo status ${scenario.name} ${Date.now()}`);
+    let photoId: number | undefined;
+    if (scenario.noPin) {
+      photoId = (await uploadTestPhoto(request, session.id)).id;
+    }
+    const expectedEntryTags: string[] = [];
+    if (scenario.noPin) {
+      for (let section = 1; section <= 12; section++) {
+        const reelTag = `PDF-NO-PIN-${String(section).padStart(2, "0")}`;
+        const entry = await createEntryViaApi(request, session.id, {
+          aisle: "A",
+          section: String(section),
+          reelTag,
+        });
+        const linkResponse = await request.patch(`/api/entries/${entry.id}`, { data: { photoId } });
+        expect(linkResponse.ok(), await linkResponse.text()).toBe(true);
+        expectedEntryTags.push(reelTag);
+      }
+      if (scenario.name === "No Pin only") {
+        for (let index = 1; index <= 30; index++) {
+          const reelTag = `PDF-NO-PIN-LONG-${String(index).padStart(2, "0")}`;
+          const entry = await createEntryViaApi(request, session.id, {
+            aisle: "B",
+            section: "99",
+            reelTag,
+          });
+          const linkResponse = await request.patch(`/api/entries/${entry.id}`, { data: { photoId } });
+          expect(linkResponse.ok(), await linkResponse.text()).toBe(true);
+          expectedEntryTags.push(reelTag);
+        }
+      }
+    }
+    if (scenario.noPhoto) {
+      const reelTag = "PDF-NO-PHOTO";
+      await createEntryViaApi(request, session.id, { aisle: "Z", section: "1", reelTag });
+      expectedEntryTags.push(reelTag);
+    }
+
+    const pdf = await exportPdf(request, session.id);
+    const reportText = [...pdf.pageTextById.values()].join("\n");
+    if (scenario.noPin) {
+      expect(reportText).toContain("Entries Without Pin Markers");
+      for (const reelTag of expectedEntryTags.filter(tag => tag.startsWith("PDF-NO-PIN-"))) {
+        expect(reportText).toContain(reelTag);
+      }
+      if (scenario.name === "No Pin only") {
+        expect(reportText).toContain("PDF-NO-PIN-LONG-30");
+      }
+    } else {
+      expect(reportText).not.toContain("Entries Without Pin Markers");
+    }
+    if (scenario.noPhoto) {
+      expect(reportText).toContain("Entries Without Photos");
+      expect(reportText).toContain("PDF-NO-PHOTO");
+    } else {
+      expect(reportText).not.toContain("Entries Without Photos");
+    }
+    if (scenario.noPin && !scenario.noPhoto) {
+      expect(reportText).toContain("Entries Without Pin Markers (cont.)");
+    }
+  });
+}
+
 test("multi-reel workbook total agrees with persisted entries and Final Results after partial edits", async ({ page, request }) => {
   test.setTimeout(90_000);
   const settings = await (await request.get("/api/settings")).json();

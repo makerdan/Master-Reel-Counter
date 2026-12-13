@@ -1013,6 +1013,11 @@ export function SessionSections() {
                   description="Tap the eye icon on any entry to view its linked photo. The photo opens with an orange pulsing ring highlighting the exact pin location, auto-scrolled to center."
                 />
                 <FeatureRow
+                  icon={<HelpIcon icon={AlertCircle} />}
+                  label="No Pin and No Photo Filters"
+                  description='The "No Pin" filter shows entries linked to an existing session photo but missing a pin marker. The "No Photo" filter shows entries with no linked session photo.'
+                />
+                <FeatureRow
                   icon={<HelpIcon icon={Pencil} />}
                   label="Edit Entry"
                   description="Tap the pencil icon to open the entry in an edit dialog with the linked photo and pin highlight visible above the form."
@@ -1166,8 +1171,13 @@ export function SessionSections() {
           />
           <FeatureRow
             icon={<AlertTriangle className="h-3.5 w-3.5 shrink-0 text-amber-500" />}
+            label="Entries Without Pin Markers"
+            description="An amber section appears when an entry has a linked session photo but no pin marker. Each card says “Photo linked — missing pin marker” and can be edited or deleted here; add its pin in Reel IDs."
+          />
+          <FeatureRow
+            icon={<AlertTriangle className="h-3.5 w-3.5 shrink-0 text-amber-500" />}
             label="Entries Without Photos"
-            description="An amber-highlighted Issues section appears below the flagged pins list whenever entries exist with no linked photo. Each card shows the reel tag, aisle/section, reel count, and footage. These entries are not yet associated with a pin on any photo — use Edit or Delete on the card to manage them directly."
+            description="A separate amber section appears when an entry has no linked session photo. Each card says “No photo linked” and can be edited or deleted here; give it a photo and pin in Reel IDs."
           />
         </AccordionContent>
       </AccordionItem>

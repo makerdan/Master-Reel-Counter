@@ -39,6 +39,7 @@ import { apiRequest, queryClient, parseApiErrorPayload } from "@/lib/queryClient
 import { useToast } from "@/hooks/use-toast";
 import { ToastAction } from "@/components/ui/toast";
 import { getPdfExportFailure } from "@shared/pdf-export-errors";
+import { classifyEntryPhotoStatus } from "@shared/entryPhotoClassification";
 import type { Session, Entry, Photo, Pin } from "@shared/schema";
 import PhotoMode from "./session/PhotoMode";
 import { ErrorBoundary } from "@/components/error-boundary";
@@ -92,12 +93,12 @@ export default function SessionPage() {
     enabled: sessionId > 0,
   });
 
-  const { data: entries = [] } = useQuery<Entry[]>({
+  const { data: entries = [], isSuccess: entriesLoaded } = useQuery<Entry[]>({
     queryKey: ["/api/sessions", sessionId.toString(), "entries"],
     enabled: sessionId > 0,
   });
 
-  const { data: photos = [], isFetching: photosFetching } = useQuery<Photo[]>({
+  const { data: photos = [], isFetching: photosFetching, isSuccess: photosLoaded } = useQuery<Photo[]>({
     queryKey: ["/api/sessions", sessionId.toString(), "photos"],
     enabled: sessionId > 0,
   });
@@ -186,7 +187,9 @@ export default function SessionPage() {
     <SessionWorkspace
       session={session}
       entries={entries}
+      entriesLoaded={entriesLoaded}
       photos={photos}
+      photosLoaded={photosLoaded}
       sessionId={sessionId}
       userSettings={userSettings}
     />
@@ -194,11 +197,13 @@ export default function SessionPage() {
 }
 
 function SessionWorkspace({
-  session, entries, photos, sessionId, userSettings,
+  session, entries, entriesLoaded, photos, photosLoaded, sessionId, userSettings,
 }: {
   session: Session & { role?: "owner" | "editor" | "viewer"; collaboratorCount?: number; firstPhotoAt?: string | null; lastPhotoAt?: string | null };
   entries: Entry[];
+  entriesLoaded: boolean;
   photos: Photo[];
+  photosLoaded: boolean;
   sessionId: number;
   userSettings?: { defaultExportFormat: string; companyName: string | null; exportFooterText: string | null; defaultUnit: string };
 }) {
@@ -366,11 +371,14 @@ function SessionWorkspace({
   const undoWithSignalRef = useRef(undoWithSignal);
   useEffect(() => { undoWithSignalRef.current = undoWithSignal; }, [undoWithSignal]);
 
-  const { data: sessionPins = [] } = useQuery<Pin[]>({
+  const { data: sessionPins = [], isSuccess: pinsLoaded } = useQuery<Pin[]>({
     queryKey: ["/api/sessions", sessionId.toString(), "pins"],
     enabled: sessionId > 0,
   });
   const pinByEntryId = new Map(sessionPins.filter(p => p.entryId).map(p => [p.entryId!, p]));
+  const photoStatusReady = entriesLoaded && photosLoaded && pinsLoaded;
+  const pinnedEntryIds = new Set(pinByEntryId.keys());
+  const sessionPhotoIds = new Set(photos.map(photo => photo.id));
 
   const { data: serverActiveTasks } = useQuery<{ pdf: boolean; excel: boolean; scan: boolean }>({
     queryKey: ["/api/sessions", sessionId.toString(), "active-tasks"],
@@ -592,7 +600,18 @@ function SessionWorkspace({
   const stdJobRef  = useRef<string | null>(null);
   const pdfPollAbortRef = useRef<AbortController | null>(null);
   const pdfLifecycle = usePdfExportLifecycle(identityId, String(sessionId));
-  const unpinnedEntries = entries.filter(e => !pinByEntryId.has(e.id));
+  const noPinEntries = photoStatusReady
+    ? entries.filter(entry => classifyEntryPhotoStatus(entry, pinnedEntryIds, sessionPhotoIds) === "no-pin")
+    : [];
+  const noPhotoEntries = photoStatusReady
+    ? entries.filter(entry => classifyEntryPhotoStatus(entry, pinnedEntryIds, sessionPhotoIds) === "no-photo")
+    : [];
+  const missingPinOrPhotoEntries = [...noPinEntries, ...noPhotoEntries];
+  const pdfWarningTitle = noPinEntries.length > 0 && noPhotoEntries.length > 0
+    ? "Entries With No Pin or No Photo (PDF Export)"
+    : noPinEntries.length > 0
+      ? "Entries Without Pin Markers (PDF Export)"
+      : "Entries Without Photos (PDF Export)";
 
   const flushBeforeExport = async (): Promise<boolean> => {
     if (editingEntry) {
@@ -917,7 +936,7 @@ function SessionWorkspace({
   };
 
   const exportPdf = (layout: PdfExportLayout = "standard") => {
-    if (layout === "standard" && unpinnedEntries.length > 0) {
+    if (layout === "standard" && missingPinOrPhotoEntries.length > 0) {
       setExportWarningOpen(true);
       return;
     }
@@ -1541,21 +1560,30 @@ function SessionWorkspace({
       <AlertDialog open={exportWarningOpen} onOpenChange={setExportWarningOpen}>
         <AlertDialogContent>
           <AlertDialogHeader>
-            <AlertDialogTitle>Entries Without Photos (PDF Export)</AlertDialogTitle>
+            <AlertDialogTitle>{pdfWarningTitle}</AlertDialogTitle>
             <AlertDialogDescription asChild>
               <div>
-                <p className="mb-3">
-                  {unpinnedEntries.length} {unpinnedEntries.length === 1 ? "entry has" : "entries have"} no linked photo and will appear in the &quot;Entries Without Photos&quot; section of the PDF.
-                </p>
+                {noPinEntries.length > 0 && (
+                  <p className="mb-3" data-testid="pdf-warning-no-pin">
+                    {noPinEntries.length} {noPinEntries.length === 1 ? "entry has" : "entries have"} a linked photo but no pin marker and will appear in the &quot;Entries Without Pin Markers&quot; section of the PDF.
+                  </p>
+                )}
+                {noPhotoEntries.length > 0 && (
+                  <p className="mb-3" data-testid="pdf-warning-no-photo">
+                    {noPhotoEntries.length} {noPhotoEntries.length === 1 ? "entry has" : "entries have"} no linked photo and will appear in the &quot;Entries Without Photos&quot; section of the PDF.
+                  </p>
+                )}
                 <div className="space-y-1 max-h-48 overflow-y-auto text-sm">
-                  {unpinnedEntries.slice(0, 10).map((e) => (
+                  {missingPinOrPhotoEntries.slice(0, 10).map((e) => (
                     <div key={e.id} className="flex items-center justify-between gap-2 py-0.5">
                       <span className="font-mono text-foreground">{e.reelTag || e.wireType || "Entry"}</span>
-                      <span className="text-muted-foreground text-xs">Aisle {e.aisle} / Section {e.section}</span>
+                      <span className="text-muted-foreground text-xs">
+                        {noPinEntries.includes(e) ? "No Pin" : "No Photo"} · Aisle {e.aisle} / Section {e.section}
+                      </span>
                     </div>
                   ))}
-                  {unpinnedEntries.length > 10 && (
-                    <p className="text-muted-foreground text-xs pt-1">…and {unpinnedEntries.length - 10} more.</p>
+                  {missingPinOrPhotoEntries.length > 10 && (
+                    <p className="text-muted-foreground text-xs pt-1">…and {missingPinOrPhotoEntries.length - 10} more.</p>
                   )}
                 </div>
               </div>

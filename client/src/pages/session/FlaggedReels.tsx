@@ -23,6 +23,7 @@ import { useToast } from "@/hooks/use-toast";
 import { ToastAction } from "@/components/ui/toast";
 import { useAuth } from "@/hooks/use-auth";
 import type { Entry, Pin, Photo, ReviewResponse } from "@shared/schema";
+import { classifyEntryPhotoStatus } from "@shared/entryPhotoClassification";
 import { detectDuplicatePins, detectSameReelDuplicates, loadScannerResults, type DuplicateGroup, type DuplicatePinInfo } from "@/lib/duplicateDetector";
 import { disregardedDupsKey } from "@/lib/storageKeys";
 import { evictFlaggedParentPhoto, loadFlaggedParentPhoto } from "@/lib/flaggedPhotoCache";
@@ -1062,8 +1063,25 @@ export default function FlaggedReels({
     return groups;
   }, [flaggedPins, sortBy]);
 
-  const pinnedEntryIds = new Set(sessionPins.filter(p => p.entryId).map(p => p.entryId!));
-  const unpinnedEntries = sessionEntries.filter(e => !pinnedEntryIds.has(e.id) && !e.photoId);
+  const pinnedEntryIds = useMemo(
+    () => new Set(sessionPins.filter(p => p.entryId).map(p => p.entryId!)),
+    [sessionPins],
+  );
+  const sessionPhotoIds = useMemo(
+    () => new Set(sessionPhotos.map(photo => photo.id)),
+    [sessionPhotos],
+  );
+  const { noPinEntries, noPhotoEntries } = useMemo(() => {
+    if (!pinsLoaded || !photosLoaded) return { noPinEntries: [], noPhotoEntries: [] };
+    const noPinEntries: Entry[] = [];
+    const noPhotoEntries: Entry[] = [];
+    for (const entry of sessionEntries) {
+      const status = classifyEntryPhotoStatus(entry, pinnedEntryIds, sessionPhotoIds);
+      if (status === "no-pin") noPinEntries.push(entry);
+      if (status === "no-photo") noPhotoEntries.push(entry);
+    }
+    return { noPinEntries, noPhotoEntries };
+  }, [sessionEntries, pinnedEntryIds, sessionPhotoIds, pinsLoaded, photosLoaded]);
   const linkEntryPhotoMutation = useMutation({
     mutationFn: async ({ entryId, photoId }: { entryId: number; photoId: number }) => {
       await apiRequest("PATCH", `/api/entries/${entryId}`, { photoId });
@@ -1147,6 +1165,22 @@ export default function FlaggedReels({
     reviewPhotoPreview !== null ||
     confirmUnflagReview !== null ||
     pendingDismissalCount > 0;
+  const missingPhotoSections = [
+    {
+      key: "no-pin",
+      entries: noPinEntries,
+      title: "Entries Without Pin Markers",
+      helper: "These entries have a linked photo but no pin marker. Edit or delete them here, or add their pin in Reel IDs.",
+      status: "Photo linked — missing pin marker",
+    },
+    {
+      key: "no-photo",
+      entries: noPhotoEntries,
+      title: "Entries Without Photos",
+      helper: "These entries have no linked photo. Edit or delete them here, or give them a photo and pin in Reel IDs.",
+      status: "No photo linked",
+    },
+  ] as const;
 
   return (
     <PullToRefresh
@@ -1936,146 +1970,155 @@ export default function FlaggedReels({
         </div>
       )}
 
-      {unpinnedEntries.length > 0 && (
-        <div className="space-y-2" data-testid="section-issues">
-          <div className="flex items-center gap-2 pt-2 border-t border-blue-600/50">
-            <AlertTriangle className="h-4 w-4 text-amber-500 shrink-0" />
-            <h3 className="text-sm font-semibold text-amber-600 dark:text-amber-400">
-              Entries Without Photos ({unpinnedEntries.length})
-            </h3>
-          </div>
-          <p className="text-xs text-muted-foreground">These entries have no linked photo. Edit or delete them here.</p>
-          <div className="grid gap-2">
-            {unpinnedEntries.map((e) => (
-              <div
-                key={e.id}
-                className="border border-blue-600/50 rounded-lg p-3 bg-amber-50/50 dark:bg-amber-950/20"
-                data-testid={`issue-entry-card-${e.id}`}
-              >
-                <div className="flex items-start justify-between gap-2">
-                  <div className="min-w-0">
-                    <p className="font-mono text-sm font-medium truncate" data-testid={`text-issue-label-${e.id}`}>
-                      {e.reelTag || e.wireType || "Entry"}
-                    </p>
-                    <p className="text-xs text-muted-foreground" data-testid={`text-issue-location-${e.id}`}>
-                      Aisle {e.aisle} / Section {e.section}
-                    </p>
-                  </div>
-                  <div className="text-xs font-mono text-muted-foreground text-right shrink-0">
-                    {e.reelCount && e.reelCount > 0 && <div>{e.reelCount} reel{e.reelCount !== 1 ? "s" : ""}</div>}
-                    {e.footage && <div>{Number(e.footage).toLocaleString()} ft</div>}
-                  </div>
-                </div>
-                <div className="mt-3 flex flex-wrap gap-2">
-                  <Button
-                    type="button"
-                    size="sm"
-                    variant="outline"
-                    onClick={() => setLinkingEntryId(current => current === e.id ? null : e.id)}
-                    disabled={!canEdit || linkEntryPhotoMutation.isPending || deleteUnpinnedEntry.isPending}
-                    aria-label={`Link a photo to ${e.reelTag || e.wireType || "entry"}`}
-                    data-testid={`button-issue-link-photo-${e.id}`}
+      {(noPinEntries.length > 0 || noPhotoEntries.length > 0) && (
+        <div className="space-y-4" data-testid="section-issues">
+          {missingPhotoSections.map((section) => section.entries.length > 0 && (
+            <section
+              key={section.key}
+              className="space-y-2"
+              data-testid={`section-${section.key}`}
+            >
+              <div className="flex items-center gap-2 pt-2 border-t border-blue-600/50">
+                <AlertTriangle className="h-4 w-4 text-amber-500 shrink-0" />
+                <h3 className="text-sm font-semibold text-amber-600 dark:text-amber-400">
+                  {section.title} ({section.entries.length})
+                </h3>
+              </div>
+              <p className="text-xs text-muted-foreground">{section.helper}</p>
+              <div className="grid gap-2">
+                {section.entries.map((e) => (
+                  <div
+                    key={e.id}
+                    className="border border-blue-600/50 rounded-lg p-3 bg-amber-50/50 dark:bg-amber-950/20"
+                    data-testid={`issue-entry-card-${e.id}`}
                   >
-                    <Link2 className="mr-1.5 h-3.5 w-3.5" />
-                    Link Photo
-                  </Button>
-                  <Button
-                    type="button"
-                    size="sm"
-                    variant="outline"
-                    onClick={() => onEditEntry?.(e)}
-                    disabled={!canEdit || deleteUnpinnedEntry.isPending || linkEntryPhotoMutation.isPending}
-                    aria-label={`Edit ${e.reelTag || e.wireType || "entry"}`}
-                    data-testid={`button-issue-edit-entry-${e.id}`}
-                  >
-                    <Pencil className="mr-1.5 h-3.5 w-3.5" />
-                    Edit
-                  </Button>
-                  <AlertDialog>
-                    <AlertDialogTrigger asChild>
+                    <div className="flex items-start justify-between gap-2">
+                      <div className="min-w-0">
+                        <p className="font-mono text-sm font-medium truncate" data-testid={`text-issue-label-${e.id}`}>
+                          {e.reelTag || e.wireType || "Entry"}
+                        </p>
+                        <p className="text-xs text-muted-foreground" data-testid={`text-issue-location-${e.id}`}>
+                          Aisle {e.aisle} / Section {e.section}
+                        </p>
+                        <p className="text-xs font-medium text-amber-700 dark:text-amber-300 mt-1" data-testid={`text-issue-photo-status-${e.id}`}>
+                          {section.status}
+                        </p>
+                      </div>
+                      <div className="text-xs font-mono text-muted-foreground text-right shrink-0">
+                        {e.reelCount && e.reelCount > 0 && <div>{e.reelCount} reel{e.reelCount !== 1 ? "s" : ""}</div>}
+                        {e.footage && <div>{Number(e.footage).toLocaleString()} ft</div>}
+                      </div>
+                    </div>
+                    <div className="mt-3 flex flex-wrap gap-2">
+                      {section.key === "no-photo" && (
+                        <Button
+                          type="button"
+                          size="sm"
+                          variant="outline"
+                          onClick={() => setLinkingEntryId(current => current === e.id ? null : e.id)}
+                          disabled={!canEdit || linkEntryPhotoMutation.isPending || deleteUnpinnedEntry.isPending}
+                          aria-label={`Link a photo to ${e.reelTag || e.wireType || "entry"}`}
+                          data-testid={`button-issue-link-photo-${e.id}`}
+                        >
+                          <Link2 className="mr-1.5 h-3.5 w-3.5" />
+                          Link Photo
+                        </Button>
+                      )}
                       <Button
                         type="button"
                         size="sm"
-                        variant="destructive-outline"
+                        variant="outline"
+                        onClick={() => onEditEntry?.(e)}
                         disabled={!canEdit || deleteUnpinnedEntry.isPending || linkEntryPhotoMutation.isPending}
-                        aria-label={`Delete ${e.reelTag || e.wireType || "entry"}`}
-                        data-testid={`button-issue-delete-entry-${e.id}`}
+                        aria-label={`Edit ${e.reelTag || e.wireType || "entry"}`}
+                        data-testid={`button-issue-edit-entry-${e.id}`}
                       >
-                        <Trash2 className="mr-1.5 h-3.5 w-3.5" />
-                        Delete
+                        <Pencil className="mr-1.5 h-3.5 w-3.5" />
+                        Edit
                       </Button>
-                    </AlertDialogTrigger>
-                    <AlertDialogContent>
-                      <AlertDialogHeader>
-                        <AlertDialogTitle>Delete entry?</AlertDialogTitle>
-                        <AlertDialogDescription>
-                          This will remove {e.reelTag || e.wireType || "this entry"} from the session.
-                        </AlertDialogDescription>
-                      </AlertDialogHeader>
-                      <AlertDialogFooter>
-                        <AlertDialogCancel>Cancel</AlertDialogCancel>
-                        <AlertDialogAction
-                          disabled={deleteUnpinnedEntry.isPending}
-                          onClick={() => deleteUnpinnedEntry.mutate(e)}
-                          data-testid={`button-issue-delete-confirm-${e.id}`}
+                      <AlertDialog>
+                        <AlertDialogTrigger asChild>
+                          <Button
+                            type="button"
+                            size="sm"
+                            variant="destructive-outline"
+                            disabled={!canEdit || deleteUnpinnedEntry.isPending || linkEntryPhotoMutation.isPending}
+                            aria-label={`Delete ${e.reelTag || e.wireType || "entry"}`}
+                            data-testid={`button-issue-delete-entry-${e.id}`}
+                          >
+                            <Trash2 className="mr-1.5 h-3.5 w-3.5" />
+                            Delete
+                          </Button>
+                        </AlertDialogTrigger>
+                        <AlertDialogContent>
+                          <AlertDialogHeader>
+                            <AlertDialogTitle>Delete entry?</AlertDialogTitle>
+                            <AlertDialogDescription>
+                              This will remove {e.reelTag || e.wireType || "this entry"} from the session.
+                            </AlertDialogDescription>
+                          </AlertDialogHeader>
+                          <AlertDialogFooter>
+                            <AlertDialogCancel>Cancel</AlertDialogCancel>
+                            <AlertDialogAction
+                              disabled={deleteUnpinnedEntry.isPending}
+                              onClick={() => deleteUnpinnedEntry.mutate(e)}
+                              data-testid={`button-issue-delete-confirm-${e.id}`}
+                            >
+                              {deleteUnpinnedEntry.isPending ? "Deleting…" : "Delete"}
+                            </AlertDialogAction>
+                          </AlertDialogFooter>
+                        </AlertDialogContent>
+                      </AlertDialog>
+                    </div>
+                    {section.key === "no-photo" && linkingEntryId === e.id && (
+                      <div className="mt-3 flex flex-col sm:flex-row gap-2" data-testid={`panel-issue-link-photo-${e.id}`}>
+                        <label className="sr-only" htmlFor={`select-issue-photo-${e.id}`}>Select a session photo for this entry</label>
+                        <select
+                          id={`select-issue-photo-${e.id}`}
+                          className="h-9 min-w-0 flex-1 rounded-md border border-input bg-background px-3 py-1 text-sm"
+                          value={selectedPhotoIds[e.id] ?? ""}
+                          onChange={(event) => setSelectedPhotoIds(current => ({ ...current, [e.id]: event.target.value }))}
+                          disabled={!canEdit || linkEntryPhotoMutation.isPending || !photosLoaded}
+                          data-testid={`select-issue-photo-${e.id}`}
                         >
-                          {deleteUnpinnedEntry.isPending ? "Deleting…" : "Delete"}
-                        </AlertDialogAction>
-                      </AlertDialogFooter>
-                    </AlertDialogContent>
-                  </AlertDialog>
-                </div>
-                {linkingEntryId === e.id && (
-                  <div className="mt-3 flex flex-col sm:flex-row gap-2" data-testid={`panel-issue-link-photo-${e.id}`}>
-                    <label className="sr-only" htmlFor={`select-issue-photo-${e.id}`}>Select a session photo for this entry</label>
-                    <select
-                      id={`select-issue-photo-${e.id}`}
-                      className="h-9 min-w-0 flex-1 rounded-md border border-input bg-background px-3 py-1 text-sm"
-                      value={selectedPhotoIds[e.id] ?? ""}
-                      onChange={(event) => setSelectedPhotoIds(current => ({ ...current, [e.id]: event.target.value }))}
-                      disabled={!canEdit || linkEntryPhotoMutation.isPending || !photosLoaded}
-                      data-testid={`select-issue-photo-${e.id}`}
-                    >
-                      <option value="">
-                        {photosLoaded
-                          ? "Choose a session photo…"
-                          : photosLoadFailed
-                            ? "Could not load session photos"
-                            : "Loading session photos…"}
-                      </option>
-                      {sessionPhotos.map(photo => (
-                        <option key={photo.id} value={String(photo.id)}>
-                          {photo.originalFilename || `Photo ${photo.id}`}
-                          {photo.aisle || photo.section
-                            ? ` — ${[photo.aisle && `Aisle ${photo.aisle}`, photo.section && `Section ${photo.section}`].filter(Boolean).join(" / ")}`
-                            : ""}
-                        </option>
-                      ))}
-                    </select>
-                    <Button
-                      type="button"
-                      size="sm"
-                      disabled={
-                        !canEdit ||
-                        linkEntryPhotoMutation.isPending ||
-                        !selectedPhotoIds[e.id]
-                      }
-                      onClick={() => {
-                        const photoId = Number(selectedPhotoIds[e.id]);
-                        if (Number.isSafeInteger(photoId) && photoId > 0) {
-                          linkEntryPhotoMutation.mutate({ entryId: e.id, photoId });
-                        }
-                      }}
-                      data-testid={`button-issue-save-photo-${e.id}`}
-                    >
-                      {linkEntryPhotoMutation.isPending ? <Loader2 className="mr-1.5 h-3.5 w-3.5 animate-spin" /> : <Link2 className="mr-1.5 h-3.5 w-3.5" />}
-                      {linkEntryPhotoMutation.isPending ? "Linking…" : "Save Photo"}
-                    </Button>
+                          <option value="">
+                            {photosLoaded
+                              ? "Choose a session photo…"
+                              : photosLoadFailed
+                                ? "Could not load session photos"
+                                : "Loading session photos…"}
+                          </option>
+                          {sessionPhotos.map(photo => (
+                            <option key={photo.id} value={String(photo.id)}>
+                              {photo.originalFilename || `Photo ${photo.id}`}
+                              {photo.aisle || photo.section
+                                ? ` — ${[photo.aisle && `Aisle ${photo.aisle}`, photo.section && `Section ${photo.section}`].filter(Boolean).join(" / ")}`
+                                : ""}
+                            </option>
+                          ))}
+                        </select>
+                        <Button
+                          type="button"
+                          size="sm"
+                          disabled={!canEdit || linkEntryPhotoMutation.isPending || !selectedPhotoIds[e.id]}
+                          onClick={() => {
+                            const photoId = Number(selectedPhotoIds[e.id]);
+                            if (Number.isSafeInteger(photoId) && photoId > 0) {
+                              linkEntryPhotoMutation.mutate({ entryId: e.id, photoId });
+                            }
+                          }}
+                          data-testid={`button-issue-save-photo-${e.id}`}
+                        >
+                          {linkEntryPhotoMutation.isPending ? <Loader2 className="mr-1.5 h-3.5 w-3.5 animate-spin" /> : <Link2 className="mr-1.5 h-3.5 w-3.5" />}
+                          {linkEntryPhotoMutation.isPending ? "Linking…" : "Save Photo"}
+                        </Button>
+                      </div>
+                    )}
                   </div>
-                )}
+                ))}
               </div>
-            ))}
-          </div>
+            </section>
+          ))}
         </div>
       )}
 
