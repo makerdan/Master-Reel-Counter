@@ -1,6 +1,7 @@
 import { test, expect, createEntryViaApi, createSessionViaApi, uploadTestPhoto } from "./fixtures";
 import type { Page } from "@playwright/test";
 import { initializeOfflineQueueSchema } from "./helpers/offline-queue-database";
+import { createGreenStickerGeometry } from "../shared/greenStickerGeometry";
 
 const photoFile = {
   name: "desktop-busy.png",
@@ -376,8 +377,9 @@ test("Mobile Flow Quick Entry photos sync into Reel IDs without reloading", asyn
   await modeToggle.click();
   await expect(mobileFlowHeader).toBeHidden();
   await page.getByTestId("tab-photo-mode").click();
-  await expect(page.getByTestId("input-photo-aisle")).toHaveValue("D");
-  await expect(page.getByTestId("input-photo-section-top")).toHaveValue("009");
+  await expect(page.getByTestId("text-photo-location-mobile")).toContainText("D · 009");
+  await expect(page.getByTestId("input-photo-aisle")).toHaveCount(0);
+  await expect(page.getByTestId("input-photo-section-top")).toHaveCount(0);
   expect(capturedPhotoId).toBeGreaterThan(0);
 });
 
@@ -472,6 +474,9 @@ test("Reel IDs: Enter falls forward by location and wraps when no later location
   await jumpSection.fill("2");
   await jumpSection.press("Enter");
   await expect(page.getByTestId("input-photo-number")).toHaveValue("02");
+  await expect(page.getByTestId("text-photo-location-mobile")).toContainText("B · 3");
+  await expect(page.getByTestId("input-photo-aisle")).toHaveCount(0);
+  await expect(page.getByTestId("input-photo-section-top")).toHaveCount(0);
 
   const savedPhotos = await request.get(`/api/sessions/${session.id}/photos`);
   expect(savedPhotos.ok()).toBe(true);
@@ -482,9 +487,292 @@ test("Reel IDs: Enter falls forward by location and wraps when no later location
   await jumpAisle.fill("Z");
   await jumpAisle.press("Enter");
   await expect(page.getByTestId("input-photo-number")).toHaveValue("01");
+  await expect(page.getByTestId("text-photo-location-mobile")).toContainText("A · 1");
 
   const savedAfterWrap = await request.get(`/api/sessions/${session.id}/photos`);
   expect(savedAfterWrap.ok()).toBe(true);
   const finalPhotos = await savedAfterWrap.json() as Array<{ id: number; aisle: string }>;
   expect(finalPhotos.find(photo => photo.id === nextLocation.id)?.aisle).toBe("B");
+});
+
+test("Reel IDs below 768px keeps table work while blocking pin overlay edits", async ({
+  page, request, cleanupIds,
+}) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  const session = await createSessionViaApi(request, `Narrow Reel IDs access ${Date.now()}`);
+  cleanupIds.push(session.id);
+  const parentPhoto = await uploadTestPhoto(request, session.id);
+  const nextPhoto = await uploadTestPhoto(request, session.id);
+  const detailPhoto = await uploadTestPhoto(request, session.id);
+  for (const [photo, location] of [
+    [parentPhoto, { aisle: "A", section: "1" }],
+    [nextPhoto, { aisle: "B", section: "2" }],
+  ] as const) {
+    const response = await request.patch(`/api/photos/${photo.id}`, { data: location });
+    expect(response.ok(), await response.text()).toBe(true);
+  }
+  const linkedDetail = await request.patch(`/api/photos/${detailPhoto.id}`, {
+    data: { parentPhotoId: parentPhoto.id, isDetailShot: true, linkedPinLabel: "005" },
+  });
+  expect(linkedDetail.ok(), await linkedDetail.text()).toBe(true);
+
+  const seedDraft = async (photoId: number, clientId: string, label: string) => {
+    const response = await request.put(`/api/photos/${photoId}/draft-pins`, {
+      data: { pins: [{ draftClientId: clientId, label, xPercent: 30, yPercent: 45, reelCount: 1 }] },
+    });
+    expect(response.ok(), await response.text()).toBe(true);
+  };
+  await seedDraft(parentPhoto.id, "narrow-parent-draft", "005");
+  await seedDraft(nextPhoto.id, "narrow-next-draft", "006");
+  await openUpload(page, session.id, false);
+  const notice = page.getByTestId("text-narrow-reel-access-notice");
+  await expect(notice).toContainText("tablet or desktop screen (768px+)");
+  await expect(page.getByTestId("text-photo-location-mobile")).toContainText("A · 1");
+  await expect(page.getByTestId("input-photo-aisle")).toHaveCount(0);
+  await expect(page.getByTestId("input-photo-section-top")).toHaveCount(0);
+  await expect(page.getByTestId("input-photo-section")).toHaveCount(0);
+  for (const testId of [
+    "button-scan-panel-toggle", "button-scan-panel-toggle-mobile",
+    "green-sticker-scan-controls", "button-rotate-cw", "button-rotate-ccw",
+    "button-color-pick-mode", "button-pin-size-up", "button-pin-size-down",
+    "button-detect-received", "nearby-photo-1", "reel-crop-preview",
+  ]) {
+    await expect(page.getByTestId(testId), `${testId} must be restricted on narrow screens`).toHaveCount(0);
+  }
+  await expect(page.getByTestId("button-upload-photos-mobile")).toBeVisible();
+  await expect(page.getByTestId("button-take-photo-mobile")).toBeVisible();
+  await expect(page.getByTestId("button-quick-entry-toggle-mobile")).toBeVisible();
+  let busyUploadAttempts = 0;
+  await page.route("**/api/uploads/direct", route => {
+    busyUploadAttempts++;
+    return route.fulfill({
+      status: 503,
+      headers: { "Retry-After": "10" },
+      contentType: "application/json",
+      body: '{"error":"Upload busy"}',
+    });
+  });
+  const uploadChooser = page.waitForEvent("filechooser");
+  await page.getByTestId("button-upload-photos-mobile").click();
+  await (await uploadChooser).setFiles(photoFile);
+  await expect(page.getByRole("status").filter({ hasText: "Upload busy. Waiting to retry" })).toBeVisible();
+  await page.getByTestId("button-cancel-photo-upload").click();
+  expect(busyUploadAttempts).toBe(1);
+  await expect(page.getByTestId("button-cancel-photo-upload")).toHaveCount(0);
+  await page.unroute("**/api/uploads/direct");
+
+  await page.getByTestId("button-quick-entry-toggle-mobile").click();
+  await expect(page.getByTestId("quick-entry-panel")).toBeVisible();
+  await page.getByTestId("button-quick-entry-close").click();
+
+  const marker = page.getByTestId("pin-narrow-parent-draft");
+  await expect(marker).toBeVisible();
+  await expect(page.getByTestId("pin-entry-row-0")).toBeVisible();
+  await page.getByTestId("pin-label-link-narrow-parent-draft").click();
+  await expect(marker).toHaveClass(/selected/);
+  await expect(marker.getByTestId("button-delete-pin-narrow-parent-draft")).toHaveCount(0);
+  await expect(marker.getByTestId("button-minus-pin-narrow-parent-draft")).toHaveCount(0);
+  await expect(marker.getByTestId("button-plus-pin-narrow-parent-draft")).toHaveCount(0);
+
+  const originalPinPosition = await marker.evaluate(element => ({
+    left: (element as HTMLElement).style.left,
+    top: (element as HTMLElement).style.top,
+  }));
+  const viewer = page.getByTestId("photo-viewer");
+  const viewerBounds = await viewer.boundingBox();
+  if (!viewerBounds) throw new Error("Reel IDs photo viewer has no visible bounds");
+  await viewer.click({ position: { x: viewerBounds.width * 0.72, y: viewerBounds.height * 0.3 } });
+  const markerBounds = await marker.boundingBox();
+  if (!markerBounds) throw new Error("Draft pin marker has no visible bounds");
+  await page.mouse.move(markerBounds.x + markerBounds.width / 2, markerBounds.y + markerBounds.height - 3);
+  await page.mouse.down();
+  await page.mouse.move(markerBounds.x + markerBounds.width / 2 + 90, markerBounds.y + markerBounds.height + 57);
+  await page.mouse.up();
+  await expect(page.getByTestId("pin-entry-row-1")).toHaveCount(0);
+  await expect.poll(() => marker.evaluate(element => ({
+    left: (element as HTMLElement).style.left,
+    top: (element as HTMLElement).style.top,
+  }))).toEqual(originalPinPosition);
+
+  await page.getByTestId("button-overlay-hide-pins").click();
+  await expect(marker).toHaveCount(0);
+  await page.getByTestId("button-overlay-hide-pins").click();
+  await expect(marker).toBeVisible();
+  await page.getByTestId("button-zoom-in").click();
+  await page.getByTestId("button-zoom-out").click();
+  await page.getByTestId("button-pan-mode").click();
+  await page.getByTestId("button-pan-mode").click();
+  await page.getByTestId("button-next-photo-bottom").click();
+  await expect(page.getByTestId("input-photo-number")).toHaveValue("02");
+  await page.getByTestId("button-prev-photo-bottom").click();
+  await expect(page.getByTestId("input-photo-number")).toHaveValue("01");
+
+  const catalogInput = page.getByTestId("input-wire-details-0");
+  await catalogInput.focus();
+  await catalogInput.evaluate(element => new Promise<void>(resolve => {
+    let previousTop = element.getBoundingClientRect().top;
+    let previousScrollY = window.scrollY;
+    let stableFrames = 0;
+    const settle = () => {
+      const top = element.getBoundingClientRect().top;
+      const scrollY = window.scrollY;
+      stableFrames = top === previousTop && scrollY === previousScrollY ? stableFrames + 1 : 0;
+      previousTop = top;
+      previousScrollY = scrollY;
+      if (stableFrames >= 8) resolve();
+      else requestAnimationFrame(settle);
+    };
+    requestAnimationFrame(settle);
+  }));
+  await catalogInput.fill("THHN20YL");
+  const catalogSuggestions = page.getByTestId("suggestions-0");
+  await expect(catalogSuggestions).toBeVisible();
+  await catalogSuggestions.getByRole("button").first().click();
+  await expect(catalogInput).toHaveValue("THHN20YL500");
+  await page.getByTestId("select-vendor-code-0").selectOption("__custom__");
+  const customVendor = page.getByTestId("input-custom-vendor-0");
+  await customVendor.fill("XYZ");
+  await page.getByTestId("button-save-custom-vendor-0").click();
+  await page.getByTestId("input-footage-0").fill("120");
+  await page.getByTestId("input-reels-0").fill("2");
+  await page.getByTestId("button-clear-row-0").click();
+  await expect(catalogInput).toHaveValue("");
+  await page.getByTestId("button-flag-0").click();
+  await page.getByTestId("button-flag-confirm-0").click();
+  await expect(page.getByTestId("button-flag-0")).toHaveAttribute("title", "Remove re-shoot flag");
+  await page.getByTestId("button-flag-0").click();
+  await expect(page.getByTestId("button-flag-0")).toHaveAttribute("title", "Flag for re-shoot");
+
+  await page.getByTestId("input-wire-details-0").fill("12-2 MC");
+  await page.getByTestId("input-footage-0").fill("120");
+  await page.getByTestId("input-reels-0").fill("2");
+  await page.getByTestId("button-next-incomplete").click();
+  await expect(page.getByTestId("input-photo-number")).toHaveValue("03");
+  await page.getByTestId("button-prev-photo-bottom").click();
+  await expect(page.getByTestId("input-photo-number")).toHaveValue("02");
+  await page.getByTestId("button-prev-photo-bottom").click();
+  await expect(page.getByTestId("input-photo-number")).toHaveValue("01");
+
+  await page.getByTestId("button-create-entries-from-pins").click();
+  await expect(page.getByRole("alertdialog")).toContainText("Detail photo available");
+  const commitResponse = page.waitForResponse(response =>
+    response.request().method() === "POST" &&
+    response.url().includes(`/api/sessions/${session.id}/entries`),
+  );
+  await page.getByTestId("button-detail-warn-commit-anyway").click();
+  const committed = await commitResponse;
+  expect(committed.ok(), await committed.text()).toBe(true);
+
+  const cameraChooser = page.waitForEvent("filechooser");
+  await page.getByTestId("button-take-photo-mobile").click();
+  await (await cameraChooser).setFiles(photoFile);
+  await expect.poll(async () => {
+    const response = await request.get(`/api/sessions/${session.id}/photos`);
+    return (await response.json() as Array<{ id: number }>).length;
+  }).toBe(4);
+});
+
+test("Reel IDs gives full access at 768px and exits restricted modes when narrowed", async ({
+  page, request, cleanupIds,
+}) => {
+  await page.setViewportSize({ width: 768, height: 900 });
+  const session = await createSessionViaApi(request, `Reel IDs breakpoint ${Date.now()}`);
+  cleanupIds.push(session.id);
+  const firstPhoto = await uploadTestPhoto(request, session.id);
+  const secondPhoto = await uploadTestPhoto(request, session.id);
+  await request.patch(`/api/photos/${firstPhoto.id}`, { data: { aisle: "A", section: "1" } });
+  await request.patch(`/api/photos/${secondPhoto.id}`, { data: { aisle: "A", section: "2" } });
+  const committedEntry = await createEntryViaApi(request, session.id, {
+    photoId: firstPhoto.id,
+    aisle: "A",
+    section: "1",
+    category: "THHN20YL",
+  });
+  const committedPinResponse = await request.post(`/api/photos/${firstPhoto.id}/pins`, {
+    data: {
+      entryId: committedEntry.id,
+      label: "C01",
+      xPercent: 70,
+      yPercent: 45,
+      reelCount: 1,
+    },
+  });
+  expect(committedPinResponse.ok(), await committedPinResponse.text()).toBe(true);
+  const committedPin = await committedPinResponse.json() as { id: number };
+  const stickerGeometry = createGreenStickerGeometry(
+    { left: 300, top: 250, width: 100, height: 60 }, 800, 600, "narrow-mode-region", "narrow-mode-revision",
+  );
+  const seededDrafts = await request.put(`/api/photos/${firstPhoto.id}/draft-pins`, {
+    data: { pins: [
+      { draftClientId: "breakpoint-pin", label: "007", xPercent: 30, yPercent: 45, reelCount: 1 },
+      {
+        draftClientId: "breakpoint-sticker", label: "008",
+        xPercent: 43.75, yPercent: 46.6666667, reelCount: 1, stickerGeometry,
+      },
+    ] },
+  });
+  expect(seededDrafts.ok(), await seededDrafts.text()).toBe(true);
+
+  await openUpload(page, session.id, false);
+  await expect(page.getByTestId("input-photo-aisle")).toBeVisible();
+  await expect(page.getByTestId("button-scan-panel-toggle")).toBeVisible();
+  await expect(page.getByTestId("button-rotate-cw")).toBeVisible();
+  await expect(page.getByTestId("text-narrow-reel-access-notice")).toHaveCount(0);
+
+  await page.getByTestId("button-color-pick-mode").click();
+  await page.getByTestId("button-edit-green-sticker-boxes").click();
+  await page.getByTestId("button-add-missed-green-sticker").click();
+  await page.setViewportSize({ width: 767, height: 900 });
+  await expect(page.getByTestId("text-narrow-reel-access-notice")).toBeVisible();
+  await expect(page.getByTestId("green-sticker-scan-controls")).toHaveCount(0);
+  await page.setViewportSize({ width: 768, height: 900 });
+  await expect(page.getByTestId("button-edit-green-sticker-boxes")).toHaveText("Edit Sticker Boxes");
+  await expect(page.getByTestId("button-add-missed-green-sticker")).toHaveText("Add Missed Sticker");
+
+  await page.getByTestId("button-color-pick-mode").click();
+  await page.getByTestId("button-edit-green-sticker-boxes").click();
+  await page.getByTestId("nearby-photo-1").click();
+  await expect(page.getByTestId("nearby-viewing-banner")).toBeVisible();
+  await page.getByTestId("nearby-photo-1").click();
+  await expect(page.getByTestId("nearby-viewing-banner")).toHaveCount(0);
+  await page.getByTestId("pin-label-link-breakpoint-pin").click();
+  await expect(page.getByTestId("reel-crop-preview")).toBeVisible();
+  await page.getByTestId("label-pin-breakpoint-pin").dispatchEvent("click");
+  await expect(page.getByRole("dialog", { name: "Rename Pin" })).toBeVisible();
+
+  await page.setViewportSize({ width: 767, height: 900 });
+  await expect(page.getByTestId("text-narrow-reel-access-notice")).toBeVisible();
+  await expect(page.getByTestId("input-photo-aisle")).toHaveCount(0);
+  await expect(page.getByTestId("scan-panel-desktop")).toHaveCount(0);
+  await expect(page.getByRole("dialog", { name: "Rename Pin" })).toHaveCount(0);
+  await expect(page.getByTestId("reel-crop-preview")).toHaveCount(0);
+  await expect(page.getByTestId("nearby-viewing-banner")).toHaveCount(0);
+
+  await page.setViewportSize({ width: 768, height: 900 });
+  await expect(page.getByTestId("input-photo-aisle")).toBeVisible();
+  await expect(page.getByTestId("button-scan-panel-toggle")).toHaveAttribute("title", "Open Scan Panel");
+  await expect(page.getByTestId("button-color-pick-mode")).not.toHaveClass(/photo-overlay-btn-active/);
+  await expect(page.getByTestId("button-edit-green-sticker-boxes")).toHaveText("Edit Sticker Boxes");
+  await expect(page.getByTestId("button-add-missed-green-sticker")).toHaveText("Add Missed Sticker");
+
+  const committedEditButton = page.getByTestId(`button-relabel-committed-committed-${committedPin.id}`);
+  await expect(committedEditButton).toBeVisible();
+  await committedEditButton.click();
+  await expect(page.getByTestId("committed-pin-edit-sheet")).toBeVisible();
+  await page.setViewportSize({ width: 767, height: 900 });
+  await expect(page.getByTestId("committed-pin-edit-sheet")).toHaveCount(0);
+  await page.setViewportSize({ width: 768, height: 900 });
+
+  await page.getByTestId("button-scan-panel-toggle").click();
+  await expect(page.getByTestId("scan-panel-desktop")).toBeVisible();
+  await page.setViewportSize({ width: 767, height: 900 });
+  await expect(page.getByTestId("scan-panel-desktop")).toHaveCount(0);
+  await expect(page.getByTestId("button-scan-panel-toggle-mobile")).toHaveCount(0);
+  await page.setViewportSize({ width: 768, height: 900 });
+  await expect(page.getByTestId("button-scan-panel-toggle")).toHaveAttribute("title", "Open Scan Panel");
+
+  await page.getByTestId("button-scan-green-stickers-all-photos").click();
+  await expect(page.getByTestId("green-sticker-all-photos-confirm")).toBeVisible();
+  await page.setViewportSize({ width: 767, height: 900 });
+  await expect(page.getByTestId("green-sticker-all-photos-confirm")).toHaveCount(0);
 });

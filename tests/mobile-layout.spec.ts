@@ -1557,8 +1557,9 @@ test.describe("mobile layout parity @mobile", () => {
       await guestPage.getByTestId("tab-photo-mode").click();
       await expect(guestPage.getByTestId("button-refresh-photo")).toBeVisible();
       await expect(guestPage.getByTestId("photo-viewer")).toBeVisible();
-      const aisleInput = guestPage.getByTestId("input-photo-aisle");
-      await aisleInput.fill("G9");
+      const photoLocation = guestPage.getByTestId("text-photo-location-mobile");
+      await expect(photoLocation).toContainText("A · 1");
+      await expect(guestPage.getByTestId("input-photo-aisle")).toHaveCount(0);
 
       const beforePhotoIncomplete = counts.incompletePins;
       const beforePhotoEntries = counts.entries;
@@ -1568,7 +1569,7 @@ test.describe("mobile layout parity @mobile", () => {
       await expect.poll(() => counts.entries).toBeGreaterThan(beforePhotoEntries);
       await expect(guestPage.getByTestId("button-refresh-photo")).toBeEnabled();
       await expect(guestPage.getByTestId("text-refresh-error")).toHaveCount(0);
-      await expect(aisleInput).toHaveValue("G9");
+      await expect(photoLocation).toContainText("A · 1");
       await expect(guestPage.getByText("Guest: Guest Riley", { exact: true })).toBeVisible();
       await expect(guestPage.getByTestId("tab-photo-mode")).toHaveAttribute("aria-selected", "true");
 

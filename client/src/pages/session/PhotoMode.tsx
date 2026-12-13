@@ -317,6 +317,49 @@ export default function PhotoMode({ sessionId, photos, navigateToPhotoId, naviga
   const suggestionsRef = useRef<HTMLDivElement | null>(null);
   const suggestionBlurTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const committedSuggestionBlurTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const [isNarrowViewport, setIsNarrowViewport] = useState(
+    () => typeof window !== "undefined" && window.innerWidth < 768,
+  );
+  const hasFullReelAccess = !isNarrowViewport;
+
+  useEffect(() => {
+    const mediaQuery = window.matchMedia("(max-width: 767px)");
+    const syncViewport = () => setIsNarrowViewport(window.innerWidth < 768);
+    mediaQuery.addEventListener("change", syncViewport);
+    window.addEventListener("resize", syncViewport);
+    window.addEventListener("orientationchange", syncViewport);
+    syncViewport();
+    return () => {
+      mediaQuery.removeEventListener("change", syncViewport);
+      window.removeEventListener("resize", syncViewport);
+      window.removeEventListener("orientationchange", syncViewport);
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!isNarrowViewport) return;
+    setScanPanelOpen(false);
+    try { localStorage.setItem(scanPanelOpenKey(sessionId), "false"); } catch {}
+    setViewingNearbyIdx(null);
+    setStickerEditMode(false);
+    setManualStickerDraw(false);
+    setColorPickMode(false);
+    setRelabelPinId(null);
+    setRelabelValue("");
+    setRelabelIsCommitted(false);
+    setEditingCommittedPinId(null);
+    setStickerConfirmOpen(false);
+    setStickerConfirmPhotos(null);
+    setConflictDialog(null);
+    setSelectedPinId(null);
+    setPreviewHeight(0);
+    if (stickerScanRunRef.current) {
+      stickerScanRunRef.current.cancelled = true;
+      stickerScanRunRef.current = null;
+      setStickerScanActive(false);
+      setStickerQueueLoading(false);
+    }
+  }, [isNarrowViewport, sessionId]);
 
   const clearSuggestionBlurTimer = useCallback(() => {
     if (suggestionBlurTimerRef.current) {
@@ -390,12 +433,13 @@ export default function PhotoMode({ sessionId, photos, navigateToPhotoId, naviga
   }, []);
 
   const toggleScanPanel = useCallback(() => {
+    if (!hasFullReelAccess) return;
     setScanPanelOpen((prev) => {
       const next = !prev;
       try { localStorage.setItem(scanPanelOpenKey(sessionId), String(next)); } catch {}
       return next;
     });
-  }, [sessionId]);
+  }, [sessionId, hasFullReelAccess]);
 
   const [scale, setScale] = useState(1);
   const [panX, setPanX] = useState(0);
@@ -509,6 +553,7 @@ export default function PhotoMode({ sessionId, photos, navigateToPhotoId, naviga
 
   const currentPhoto = uploadedPhotos[currentPhotoIdx];
   const updatePhotoLocation = (photoId: number, field: "aisle" | "section", value: string) => {
+    if (!hasFullReelAccess) return;
     const pending = pendingPhotoLocationEditsRef.current.get(photoId) || {};
     pendingPhotoLocationEditsRef.current.set(photoId, { ...pending, [field]: value });
     setUploadedPhotos(previous => previous.map(photo =>
@@ -813,6 +858,7 @@ export default function PhotoMode({ sessionId, photos, navigateToPhotoId, naviga
   }, [flushRef, flushSavePins]);
 
   const detectReceivedLabels = useCallback(async () => {
+    if (!hasFullReelAccess) return;
     const photoId = currentPhoto?.dbId;
     if (!photoId || !pinsLoaded || isDetectingReceived) return;
     setIsDetectingReceived(true);
@@ -895,7 +941,7 @@ export default function PhotoMode({ sessionId, photos, navigateToPhotoId, naviga
     } finally {
       setIsDetectingReceived(false);
     }
-  }, [currentPhoto?.dbId, isDetectingReceived, pinsLoaded, setLocalPins, toast]);
+  }, [currentPhoto?.dbId, isDetectingReceived, pinsLoaded, setLocalPins, toast, hasFullReelAccess]);
 
   const savePendingPinsBeforeStickerScan = async (photoId: number) => {
     if (activePinPhotoIdRef.current !== photoId || pinsLoadedPhotoId !== photoId) return;
@@ -979,7 +1025,7 @@ export default function PhotoMode({ sessionId, photos, navigateToPhotoId, naviga
     scope: "photo" | "all",
     targetPhotos: Array<Pick<Photo, "id" | "rotation" | "originalFilename">>,
   ) => {
-    if (!effectiveCanEdit || stickerScanRunRef.current || targetPhotos.length === 0) return;
+    if (!hasFullReelAccess || !effectiveCanEdit || stickerScanRunRef.current || targetPhotos.length === 0) return;
     const run: StickerScanRun = {
       id: crypto.randomUUID(),
       sessionId,
@@ -1063,6 +1109,7 @@ export default function PhotoMode({ sessionId, photos, navigateToPhotoId, naviga
   };
 
   const scanThisPhotoForGreenStickers = () => {
+    if (!hasFullReelAccess) return;
     if (!currentPhoto?.dbId) {
       toast({ title: "No photo selected", description: "Select a saved photo to scan." });
       return;
@@ -1075,7 +1122,7 @@ export default function PhotoMode({ sessionId, photos, navigateToPhotoId, naviga
   };
 
   const prepareAllPhotosStickerScan = async () => {
-    if (!effectiveCanEdit || stickerScanActive || stickerQueueLoading || stickerScanRunRef.current) return;
+    if (!hasFullReelAccess || !effectiveCanEdit || stickerScanActive || stickerQueueLoading || stickerScanRunRef.current) return;
     setStickerQueueLoading(true);
     const run: StickerScanRun = {
       id: crypto.randomUUID(),
@@ -1125,6 +1172,7 @@ export default function PhotoMode({ sessionId, photos, navigateToPhotoId, naviga
   };
 
   const updateStickerGeometry = (pinId: string, edited: GreenStickerGeometry) => {
+    if (!hasFullReelAccess) return;
     try {
       const geometry = createGreenStickerGeometry(
         edited.sticker,
@@ -1151,6 +1199,7 @@ export default function PhotoMode({ sessionId, photos, navigateToPhotoId, naviga
   };
 
   const addManuallyDrawnSticker = (sticker: StickerRect) => {
+    if (!hasFullReelAccess) return;
     const photoId = currentPhoto?.dbId;
     const dimensions = stickerSourceDimensions?.photoId === photoId
       ? stickerSourceDimensions
@@ -1632,6 +1681,7 @@ export default function PhotoMode({ sessionId, photos, navigateToPhotoId, naviga
 
   const lastTouchPanRef = useRef(false);
   const handleContainerClick = (e: React.MouseEvent) => {
+    if (!hasFullReelAccess) return;
     if (stickerEditMode || manualStickerDraw) {
       e.preventDefault();
       e.stopPropagation();
@@ -1931,6 +1981,7 @@ export default function PhotoMode({ sessionId, photos, navigateToPhotoId, naviga
   }, [scale, panX, panY, rotation]);
 
   const startPinDrag = useCallback((e: React.MouseEvent | React.TouchEvent, pinId: string) => {
+    if (!hasFullReelAccess) return;
     e.preventDefault();
     e.stopPropagation();
     if (localPinsRef.current.find(pin => pin.id === pinId)?.stickerGeometry) {
@@ -1985,9 +2036,10 @@ export default function PhotoMode({ sessionId, photos, navigateToPhotoId, naviga
     document.addEventListener("mouseup", endHandler);
     document.addEventListener("touchmove", moveHandler, { passive: false });
     document.addEventListener("touchend", endHandler);
-  }, [screenToImagePercent, toast]);
+  }, [screenToImagePercent, toast, hasFullReelAccess]);
 
   const openRelabel = useCallback((pinId: string) => {
+    if (!hasFullReelAccess) return;
     const localPin = localPins.find((p) => p.id === pinId);
     if (localPin) {
       setRelabelPinId(pinId);
@@ -2014,7 +2066,7 @@ export default function PhotoMode({ sessionId, photos, navigateToPhotoId, naviga
       setCommittedCatalogSuggestions([]);
       setShowCommittedCatalogSuggestions(false);
     }
-  }, [localPins, committedPins, sessionEntries, currentUnit]);
+  }, [localPins, committedPins, sessionEntries, currentUnit, hasFullReelAccess]);
 
   useEffect(() => {
     if (!editingCommittedPinId) return;
@@ -2148,6 +2200,7 @@ export default function PhotoMode({ sessionId, photos, navigateToPhotoId, naviga
 
 
   const deleteCommittedPin = useCallback(async (pin: { id: string; dbId?: number; x?: number; y?: number; label?: string; reelCount?: number; entryId?: number; flagged?: boolean; updatedAt?: string | Date }) => {
+    if (!hasFullReelAccess) return;
     if (pin.dbId) {
       try {
         await apiRequest("DELETE", `/api/pins/${pin.dbId}`);
@@ -2185,7 +2238,7 @@ export default function PhotoMode({ sessionId, photos, navigateToPhotoId, naviga
     }
     setCommittedPins(prev => prev.filter(p => p.id !== pin.id));
     queryClient.invalidateQueries({ queryKey: ["/api/sessions", sessionId.toString(), "entries"] });
-  }, [toast, sessionId, onPushUndo, currentPhoto?.dbId]);
+  }, [toast, sessionId, onPushUndo, currentPhoto?.dbId, hasFullReelAccess]);
 
   const applyAutoFill = useCallback((pinId: string) => {
     const pin = localPinsRef.current.find(p => p.id === pinId);
@@ -2427,11 +2480,19 @@ export default function PhotoMode({ sessionId, photos, navigateToPhotoId, naviga
       .filter(cp => pinsToCommit.some(p => p.label === cp.label))
       .map(cp => ({ label: cp.label, entryId: cp.entryId, dbPinId: cp.dbId }));
     if (conflicts.length > 0) {
+      if (!hasFullReelAccess) {
+        toast({
+          title: "Pin labels conflict",
+          description: "Resolve pin-label conflicts on a tablet or desktop screen (768px+).",
+          variant: "destructive",
+        });
+        return;
+      }
       setConflictDialog({ conflicts, pinsToCommit });
     } else {
       createEntries.mutate({});
     }
-  }, [committedPins, createEntries, currentPhoto?.isDetailShot, linkedPinShadeMapForPhoto, pinsLoaded]);
+  }, [committedPins, createEntries, currentPhoto?.isDetailShot, linkedPinShadeMapForPhoto, pinsLoaded, hasFullReelAccess, toast]);
 
   const resetView = () => {
     setScale(1);
@@ -2651,6 +2712,11 @@ export default function PhotoMode({ sessionId, photos, navigateToPhotoId, naviga
         data-testid="input-photo-camera"
       />
       <h2 className="sm:hidden text-lg font-semibold underline text-center mb-2">Reel IDs</h2>
+      {isNarrowViewport && (
+        <p className="rounded-md bg-blue-500/5 px-3 py-2 text-center text-xs text-muted-foreground" data-testid="text-narrow-reel-access-notice">
+          Pin placement, scanning, and advanced pin editing require a tablet or desktop screen (768px+).
+        </p>
+      )}
       {isUploading && (
         <div className="flex items-center gap-2">
           <span role="status">{retryAt ? "Upload busy. Waiting to retry…" : "Uploading photo…"}</span>
@@ -2704,40 +2770,49 @@ export default function PhotoMode({ sessionId, photos, navigateToPhotoId, naviga
       </div>
       <div className="space-y-2 sm:space-y-0">
         <div className="flex items-end gap-2 flex-wrap justify-center sm:justify-start">
-          <div>
-            <label className="block text-sm font-bold text-[hsl(18_80%_40%)] dark:text-[hsl(18_80%_60%)] mb-1">Photo Aisle:</label>
-            <Input
-              value={aisle}
-              onChange={(e) => {
-                let val = e.target.value;
-                if (val.toLowerCase() === "rec") val = "Receiving";
-                setAisle(val);
-                const photoDbId = currentPhoto?.dbId;
-                if (photoDbId) updatePhotoLocation(photoDbId, "aisle", val);
-              }}
-              placeholder="Aisle..."
-              className={`w-24 border-2 !border-blue-600 dark:!border-blue-400 focus-visible:ring-blue-500 bg-white dark:bg-[hsl(215_10%_10%)] placeholder:text-blue-700 placeholder:font-semibold ${aisle.trim() ? "input-filled" : "input-pulse-empty"}`}
-              enterKeyHint="next"
-              onFocus={(e) => scrollInputIntoView(e.currentTarget)}
-              data-testid="input-photo-aisle"
-            />
-          </div>
-          <div className="sm:hidden">
+          {hasFullReelAccess ? (
+            <div>
+              <label className="block text-sm font-bold text-[hsl(18_80%_40%)] dark:text-[hsl(18_80%_60%)] mb-1">Photo Aisle:</label>
+              <Input
+                value={aisle}
+                onChange={(e) => {
+                  let val = e.target.value;
+                  if (val.toLowerCase() === "rec") val = "Receiving";
+                  setAisle(val);
+                  const photoDbId = currentPhoto?.dbId;
+                  if (photoDbId) updatePhotoLocation(photoDbId, "aisle", val);
+                }}
+                placeholder="Aisle..."
+                className={`w-24 border-2 !border-blue-600 dark:!border-blue-400 focus-visible:ring-blue-500 bg-white dark:bg-[hsl(215_10%_10%)] placeholder:text-blue-700 placeholder:font-semibold ${aisle.trim() ? "input-filled" : "input-pulse-empty"}`}
+                enterKeyHint="next"
+                onFocus={(e) => scrollInputIntoView(e.currentTarget)}
+                data-testid="input-photo-aisle"
+              />
+            </div>
+          ) : (
+            <div className="text-sm" data-testid="text-photo-location-mobile">
+              <span className="font-semibold text-[hsl(18_80%_60%)]">Photo location:</span>{" "}
+              <span className="font-mono">{aisle.trim() || "—"} · {(currentPhoto?.section || "").trim() || "—"}</span>
+            </div>
+          )}
+          {hasFullReelAccess && (
+            <div className="sm:hidden">
               <label className="block text-sm font-bold text-[hsl(18_80%_40%)] dark:text-[hsl(18_80%_60%)] mb-1">Photo Section:</label>
-            <Input
-              value={currentPhoto?.section || ""}
-              onChange={(e) => {
-                const val = e.target.value;
-                const photoDbId = currentPhoto?.dbId;
+              <Input
+                value={currentPhoto?.section || ""}
+                onChange={(e) => {
+                  const val = e.target.value;
+                  const photoDbId = currentPhoto?.dbId;
                   if (photoDbId) updatePhotoLocation(photoDbId, "section", val);
-              }}
-              placeholder="Sec..."
-              className={`w-14 border-2 !border-blue-600 dark:!border-blue-400 focus-visible:ring-blue-500 bg-white dark:bg-[hsl(215_10%_10%)] placeholder:text-blue-700 placeholder:font-semibold ${(currentPhoto?.section || "").trim() ? "input-filled" : "input-pulse-empty"}`}
-              enterKeyHint="done"
-              onFocus={(e) => scrollInputIntoView(e.currentTarget)}
-              data-testid="input-photo-section-top"
-            />
-          </div>
+                }}
+                placeholder="Sec..."
+                className={`w-14 border-2 !border-blue-600 dark:!border-blue-400 focus-visible:ring-blue-500 bg-white dark:bg-[hsl(215_10%_10%)] placeholder:text-blue-700 placeholder:font-semibold ${(currentPhoto?.section || "").trim() ? "input-filled" : "input-pulse-empty"}`}
+                enterKeyHint="done"
+                onFocus={(e) => scrollInputIntoView(e.currentTarget)}
+                data-testid="input-photo-section-top"
+              />
+            </div>
+          )}
           <div className="hidden sm:flex items-center gap-2">
             <Button
               className={`bg-blue-700 text-white border-blue-800 transition-opacity ${showQuickEntry ? "opacity-30 pointer-events-none" : ""}`}
@@ -2769,7 +2844,7 @@ export default function PhotoMode({ sessionId, photos, navigateToPhotoId, naviga
               <span className="font-bold">Quick Entry</span>
               {showQuickEntry ? <ChevronUp className="h-3.5 w-3.5 ml-1" /> : <ChevronDown className="h-3.5 w-3.5 ml-1" />}
             </Button>
-            {!isGuest && <Button
+            {hasFullReelAccess && !isGuest && <Button
               variant={scanPanelOpen ? "default" : "outline"}
               className={scanPanelOpen ? "bg-[hsl(280_60%_35%)] text-white border-[hsl(280_60%_25%)]" : "border-[hsl(280_50%_40%/0.5)] text-[hsl(280_60%_50%)] dark:text-[hsl(280_60%_70%)] dark:border-[hsl(280_50%_40%/0.4)]"}
               onClick={toggleScanPanel}
@@ -2810,7 +2885,7 @@ export default function PhotoMode({ sessionId, photos, navigateToPhotoId, naviga
           >
             <ListPlus className="h-4 w-4" />
           </Button>
-          {!isGuest && <Button
+          {hasFullReelAccess && !isGuest && <Button
             variant={scanPanelOpen ? "default" : "outline"}
             className={scanPanelOpen ? "bg-[hsl(280_60%_35%)] text-white border-[hsl(280_60%_25%)]" : "border-[hsl(280_50%_40%/0.5)] text-[hsl(280_60%_50%)] dark:text-[hsl(280_60%_70%)] dark:border-[hsl(280_50%_40%/0.4)]"}
             onClick={toggleScanPanel}
@@ -2919,7 +2994,7 @@ export default function PhotoMode({ sessionId, photos, navigateToPhotoId, naviga
               <div className="flex-1 justify-end gap-2 flex">
                 <div>
                   <label className="block text-sm font-bold text-[hsl(18_80%_40%)] dark:text-[hsl(18_80%_60%)] mb-1">Photo Section:</label>
-                  <Input
+                  {hasFullReelAccess && <Input
                     value={currentPhoto?.section || ""}
                     onChange={(e) => {
                       const val = e.target.value;
@@ -2930,7 +3005,7 @@ export default function PhotoMode({ sessionId, photos, navigateToPhotoId, naviga
                     className={`w-24 border-2 !border-blue-600 dark:!border-blue-400 focus-visible:ring-blue-500 bg-white dark:bg-[hsl(215_10%_10%)] placeholder:text-blue-700 placeholder:font-semibold ${(currentPhoto?.section || "").trim() ? "input-filled" : "input-pulse-empty"}`}
                     enterKeyHint="done"
                     data-testid="input-photo-section"
-                  />
+                  />}
                 </div>
               </div>
             </div>
@@ -2946,7 +3021,7 @@ export default function PhotoMode({ sessionId, photos, navigateToPhotoId, naviga
                   return (
                     <span className="inline-flex items-center gap-1 text-[hsl(200_70%_55%)]">
                       <Focus className="h-3 w-3" aria-label="Detail Shot" />
-                      {parentFilename && onJumpToStripPhoto && parentPhoto?.dbId ? (
+                      {hasFullReelAccess && parentFilename && onJumpToStripPhoto && parentPhoto?.dbId ? (
                         <button
                           className="text-[hsl(200_70%_55%)] hover:text-[hsl(200_70%_65%)] underline transition-colors cursor-pointer"
                           onClick={() => onJumpToStripPhoto(parentPhoto.dbId!)}
@@ -2970,7 +3045,7 @@ export default function PhotoMode({ sessionId, photos, navigateToPhotoId, naviga
           </div>
 
 
-          {viewingNearbyIdx !== null && viewingNearbyIdx !== currentPhotoIdx && (
+          {hasFullReelAccess && viewingNearbyIdx !== null && viewingNearbyIdx !== currentPhotoIdx && (
             <div className="hidden sm:flex items-center gap-2 px-3 py-1.5 bg-blue-600/15 border border-blue-600/30 rounded-md text-xs text-[hsl(30_40%_85%)]" data-testid="nearby-viewing-banner">
               <Eye className="h-3 w-3 flex-shrink-0" />
               <span>Viewing nearby photo {viewingNearbyIdx + 1} — pin table still shows photo {currentPhotoIdx + 1}</span>
@@ -2986,7 +3061,7 @@ export default function PhotoMode({ sessionId, photos, navigateToPhotoId, naviga
             </div>
           )}
 
-          <section
+          {hasFullReelAccess && <section
             className="rounded-md border border-emerald-500/25 bg-emerald-950/10 p-3 space-y-2"
             aria-label="Green sticker scanning"
             data-testid="green-sticker-scan-controls"
@@ -3097,7 +3172,7 @@ export default function PhotoMode({ sessionId, photos, navigateToPhotoId, naviga
                 ))}
               </div>
             )}
-          </section>
+          </section>}
 
           {currentPhoto && (
             <div className="relative flex items-stretch">
@@ -3114,7 +3189,9 @@ export default function PhotoMode({ sessionId, photos, navigateToPhotoId, naviga
             <div
               ref={containerRef}
               className="photo-viewer-container w-full min-w-0"
-              style={{ cursor: panMode ? "grab" : (viewingNearbyIdx !== null && viewingNearbyIdx !== currentPhotoIdx) ? "default" : colorPickMode ? "cell" : effectiveCanEdit ? "crosshair" : "not-allowed" }}
+              style={{ cursor: hasFullReelAccess
+                ? (panMode ? "grab" : (viewingNearbyIdx !== null && viewingNearbyIdx !== currentPhotoIdx) ? "default" : colorPickMode ? "cell" : effectiveCanEdit ? "crosshair" : "not-allowed")
+                : (panMode || scale > 1 ? "grab" : "default") }}
               onMouseDown={handleMouseDown}
               onClick={handleContainerClick}
               data-pull-to-refresh-ignore
@@ -3167,7 +3244,7 @@ export default function PhotoMode({ sessionId, photos, navigateToPhotoId, naviga
                   <GreenStickerOverlay
                     key={`sticker-geometry-${pin.id}`}
                     geometry={pin.stickerGeometry!}
-                    editing={stickerEditMode && effectiveCanEdit && !stickerScanActive}
+                    editing={hasFullReelAccess && stickerEditMode && effectiveCanEdit && !stickerScanActive}
                     onChange={(geometry) => updateStickerGeometry(pin.id, geometry)}
                     onRemove={() => {
                       skipAutoSave.current = false;
@@ -3175,7 +3252,7 @@ export default function PhotoMode({ sessionId, photos, navigateToPhotoId, naviga
                     }}
                   />
                 ))}
-              {photoLoaded && manualStickerDraw && !stickerScanActive && stickerSourceDimensions?.photoId === currentPhoto?.dbId && (
+              {hasFullReelAccess && photoLoaded && manualStickerDraw && !stickerScanActive && stickerSourceDimensions?.photoId === currentPhoto?.dbId && (
                 <GreenStickerDrawLayer
                   sourceWidth={stickerSourceDimensions!.width}
                   sourceHeight={stickerSourceDimensions!.height}
@@ -3243,9 +3320,9 @@ export default function PhotoMode({ sessionId, photos, navigateToPhotoId, naviga
                       className={`pin-marker ${selectedPinId === pin.id ? "selected" : ""} ${pin.flagged ? "flagged" : ""}`}
                       style={{ left: `${pin.x}%`, top: `${pin.y}%`, cursor: pin.stickerGeometry ? "default" : undefined }}
                       data-pin-id={pin.id}
-                      title={pin.stickerGeometry ? "Move this calibrated pin using Edit Sticker Boxes" : undefined}
+                      title={hasFullReelAccess && pin.stickerGeometry ? "Move this calibrated pin using Edit Sticker Boxes" : undefined}
                       onPointerDown={(e) => {
-                        if (!pin.stickerGeometry ||
+                        if (!hasFullReelAccess || !pin.stickerGeometry ||
                             (e.target as HTMLElement).closest(".pin-label, .pin-delete-btn, .pin-count-btn")) return;
                         // Keep the release/click on this marker: a rejected drag
                         // must not turn into a new pin on the underlying photo.
@@ -3263,7 +3340,7 @@ export default function PhotoMode({ sessionId, photos, navigateToPhotoId, naviga
                       data-testid={`pin-${pin.id}`}
                     >
                       <div className="pin-top-row">
-                        <button
+                        {hasFullReelAccess && <button
                           className="pin-delete-btn"
                           onClick={(e) => {
                             e.stopPropagation();
@@ -3303,18 +3380,18 @@ export default function PhotoMode({ sessionId, photos, navigateToPhotoId, naviga
                           data-testid={`button-delete-pin-${pin.id}`}
                         >
                           &times;
-                        </button>
+                        </button>}
                         <div
                           className="pin-label"
                           onClick={(e) => { e.stopPropagation(); openRelabel(pin.id); }}
-                          title="Click to rename"
+                          title={hasFullReelAccess ? "Click to rename" : undefined}
                           data-testid={`label-pin-${pin.id}`}
                         >
                           {formatPinLabel(pin.label)}
                         </div>
                       </div>
                       <div className="pin-bottom-row">
-                        <button
+                        {hasFullReelAccess && <button
                           className="pin-count-btn minus"
                           onClick={(e) => {
                             e.stopPropagation();
@@ -3327,9 +3404,9 @@ export default function PhotoMode({ sessionId, photos, navigateToPhotoId, naviga
                           data-testid={`button-minus-pin-${pin.id}`}
                         >
                           &minus;
-                        </button>
+                        </button>}
                         <span className="pin-reel-count" data-testid={`count-pin-${pin.id}`}>{pin.reelCount}</span>
-                        <button
+                        {hasFullReelAccess && <button
                           className="pin-count-btn plus"
                           onClick={(e) => {
                             e.stopPropagation();
@@ -3342,7 +3419,7 @@ export default function PhotoMode({ sessionId, photos, navigateToPhotoId, naviga
                           data-testid={`button-plus-pin-${pin.id}`}
                         >
                           +
-                        </button>
+                        </button>}
                       </div>
                     </div>
                   ))}
@@ -3357,7 +3434,7 @@ export default function PhotoMode({ sessionId, photos, navigateToPhotoId, naviga
                       data-testid={`pin-committed-${pin.id}`}
                     >
                       <div className="pin-committed-topbar">
-                        <button
+                        {hasFullReelAccess && <button
                           className="pin-delete-btn"
                           onClick={(e) => {
                             e.stopPropagation();
@@ -3367,8 +3444,8 @@ export default function PhotoMode({ sessionId, photos, navigateToPhotoId, naviga
                           data-testid={`button-delete-committed-${pin.id}`}
                         >
                           &times;
-                        </button>
-                        <button
+                        </button>}
+                        {hasFullReelAccess && <button
                           className="pin-delete-btn hidden sm:inline-flex"
                           onClick={(e) => {
                             e.stopPropagation();
@@ -3378,7 +3455,7 @@ export default function PhotoMode({ sessionId, photos, navigateToPhotoId, naviga
                           data-testid={`button-relabel-committed-${pin.id}`}
                         >
                           <Pencil className="w-2.5 h-2.5" />
-                        </button>
+                        </button>}
                         <div className="pin-label">{formatPinLabel(pin.label)}</div>
                         {pin.reelCount >= 2 && (
                           <div className="pin-reel-badge" data-testid={`badge-reel-count-${pin.id}`}>
@@ -3441,12 +3518,14 @@ export default function PhotoMode({ sessionId, photos, navigateToPhotoId, naviga
                 <button
                   className={`photo-overlay-btn ${panMode ? "photo-overlay-btn-active" : ""}`}
                   onClick={(e) => { e.stopPropagation(); setPanMode((m) => !m); }}
-                  title={panMode ? "Exit pan mode (tap to place pins)" : "Enter pan mode (drag to move)"}
+                  title={panMode
+                    ? (hasFullReelAccess ? "Exit pan mode (tap to place pins)" : "Exit pan mode")
+                    : (hasFullReelAccess ? "Enter pan mode (drag to move)" : "Enter pan mode (drag to inspect)")}
                   data-testid="button-pan-mode"
                 >
                   <Move className="h-4 w-4" />
                 </button>
-                <button
+                {hasFullReelAccess && <button
                   className="photo-overlay-btn"
                   onClick={(e) => {
                     e.stopPropagation();
@@ -3466,8 +3545,8 @@ export default function PhotoMode({ sessionId, photos, navigateToPhotoId, naviga
                   data-testid="button-rotate-cw"
                 >
                   <RotateCw className="h-4 w-4" />
-                </button>
-                <button
+                </button>}
+                {hasFullReelAccess && <button
                   className="photo-overlay-btn"
                   onClick={(e) => {
                     e.stopPropagation();
@@ -3487,9 +3566,9 @@ export default function PhotoMode({ sessionId, photos, navigateToPhotoId, naviga
                   data-testid="button-rotate-ccw"
                 >
                   <RotateCcw className="h-4 w-4" />
-                </button>
-                <div className="photo-overlay-divider" />
-                {effectiveCanEdit && (
+                </button>}
+                {hasFullReelAccess && <div className="photo-overlay-divider" />}
+                {hasFullReelAccess && effectiveCanEdit && (
                   <button
                     className="photo-overlay-btn"
                     onClick={(e) => { e.stopPropagation(); detectReceivedLabels(); }}
@@ -3502,31 +3581,31 @@ export default function PhotoMode({ sessionId, photos, navigateToPhotoId, naviga
                       : <span className="inline-block w-3 h-3 rounded-sm" style={{ backgroundColor: "#46D700" }} />}
                   </button>
                 )}
-                <button
+                {hasFullReelAccess && <button
                   className={`photo-overlay-btn ${colorPickMode ? "photo-overlay-btn-active" : ""}`}
                   onClick={(e) => { e.stopPropagation(); setColorPickMode(m => !m); }}
                   title={colorPickMode ? "Exit color picker (click to exit)" : "Color picker: click any spot to read its RGB"}
                   data-testid="button-color-pick-mode"
                 >
                   <Pipette className="h-4 w-4" />
-                </button>
-                <div className="photo-overlay-divider" />
-                <button
+                </button>}
+                {hasFullReelAccess && <div className="photo-overlay-divider" />}
+                {hasFullReelAccess && <button
                   className="photo-overlay-btn"
                   onClick={(e) => { e.stopPropagation(); savePinScale(Math.min(7, +(pinScale + 0.25).toFixed(2))); }}
                   title="Increase pin size"
                   data-testid="button-pin-size-up"
                 >
                   <span className="inline-block w-4 h-4 border-2 border-current rounded-sm" />
-                </button>
-                <button
+                </button>}
+                {hasFullReelAccess && <button
                   className="photo-overlay-btn"
                   onClick={(e) => { e.stopPropagation(); savePinScale(Math.max(0.5, +(pinScale - 0.25).toFixed(2))); }}
                   title="Decrease pin size"
                   data-testid="button-pin-size-down"
                 >
                   <span className="inline-block w-2.5 h-2.5 border-2 border-current rounded-sm" />
-                </button>
+                </button>}
               </div>
             </div>
               {uploadedPhotos.length > 1 && (
@@ -3539,7 +3618,7 @@ export default function PhotoMode({ sessionId, photos, navigateToPhotoId, naviga
                   <ChevronRight className="h-5 w-5" />
                 </button>
               )}
-              {scanPanelOpen && (
+              {hasFullReelAccess && scanPanelOpen && (
                 <div className={`hidden sm:flex flex-col gap-0 absolute top-0 right-0 ${scanBatchMode ? "w-full" : "w-1/2"} h-full z-[25] overflow-y-auto overflow-x-hidden bg-[hsl(25_8%_13%)] border-l border-[hsl(280_50%_30%/0.4)] p-4`} data-testid="scan-panel-desktop">
                   {!scanBatchMode && (
                     <div className="flex items-center justify-between gap-2 mb-3 min-w-0">
@@ -3772,7 +3851,7 @@ export default function PhotoMode({ sessionId, photos, navigateToPhotoId, naviga
             </div>
           )}
 
-          {uploadedPhotos.length > 1 && (() => {
+          {hasFullReelAccess && uploadedPhotos.length > 1 && (() => {
             const isMobileView = window.innerWidth < 640;
             if (isMobileView) return null;
             const sortedByLocation = uploadedPhotos
@@ -3847,7 +3926,7 @@ export default function PhotoMode({ sessionId, photos, navigateToPhotoId, naviga
           })()}
 
           <div className="space-y-3">
-              {pinsLoaded && selectedPinId && localPins.length > 0 && currentPhoto && (() => {
+              {hasFullReelAccess && pinsLoaded && selectedPinId && localPins.length > 0 && currentPhoto && (() => {
                 const selectedPin = localPins.find(p => p.id === selectedPinId);
                 if (!selectedPin) return null;
                 return (
@@ -4330,7 +4409,7 @@ export default function PhotoMode({ sessionId, photos, navigateToPhotoId, naviga
         </>
       )}
 
-      <Dialog open={!!relabelPinId} onOpenChange={(open) => { if (!open) { setRelabelPinId(null); setRelabelValue(""); setRelabelIsCommitted(false); } }}>
+      <Dialog open={hasFullReelAccess && !!relabelPinId} onOpenChange={(open) => { if (!open) { setRelabelPinId(null); setRelabelValue(""); setRelabelIsCommitted(false); } }}>
         <DialogContent className="max-w-xs">
           <DialogHeader>
             <DialogTitle>Rename Pin</DialogTitle>
@@ -4408,7 +4487,7 @@ export default function PhotoMode({ sessionId, photos, navigateToPhotoId, naviga
       </AlertDialog>
 
       <AlertDialog
-        open={stickerConfirmOpen}
+        open={hasFullReelAccess && stickerConfirmOpen}
         onOpenChange={(open) => {
           setStickerConfirmOpen(open);
           if (!open) setStickerConfirmPhotos(null);
@@ -4443,7 +4522,7 @@ export default function PhotoMode({ sessionId, photos, navigateToPhotoId, naviga
         </AlertDialogContent>
       </AlertDialog>
 
-      <AlertDialog open={!!conflictDialog} onOpenChange={(open) => { if (!open) setConflictDialog(null); }}>
+      <AlertDialog open={hasFullReelAccess && !!conflictDialog} onOpenChange={(open) => { if (!open) setConflictDialog(null); }}>
         <AlertDialogContent>
           <AlertDialogHeader>
             <AlertDialogTitle>Pin label conflict detected</AlertDialogTitle>
@@ -4481,7 +4560,7 @@ export default function PhotoMode({ sessionId, photos, navigateToPhotoId, naviga
 
       </div>
 
-      {isMobile && (
+      {hasFullReelAccess && isMobile && (
         <Sheet open={scanPanelOpen} onOpenChange={(open) => {
           if (!open) {
             setScanPanelOpen(false);
@@ -4513,7 +4592,7 @@ export default function PhotoMode({ sessionId, photos, navigateToPhotoId, naviga
           </SheetContent>
         </Sheet>
       )}
-      <Sheet open={!!editingCommittedPinId} onOpenChange={(open) => {
+      <Sheet open={hasFullReelAccess && !!editingCommittedPinId} onOpenChange={(open) => {
         if (!open) setEditingCommittedPinId(null);
       }}>
         <SheetContent
