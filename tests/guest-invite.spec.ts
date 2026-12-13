@@ -3,6 +3,7 @@ import sharp from "sharp";
 import { randomBytes } from "node:crypto";
 import pg from "pg";
 import { mkdir, writeFile } from "node:fs/promises";
+import { initializeOfflineQueueSchema } from "./helpers/offline-queue-database";
 
 test("malformed successful identity replies never mount an unverified guest", async ({ browser, baseURL }) => {
   const context = await browser.newContext({ baseURL, storageState: { cookies: [], origins: [] } });
@@ -103,8 +104,9 @@ for (const mobile of [false, true]) {
         expect(lostReply).toBe(true);
         await page.reload();
         await expect(page.getByTestId("text-session-name")).toHaveText(session.name);
+        await initializeOfflineQueueSchema(page);
         await expect.poll(() => page.evaluate(() => new Promise<number>((resolve, reject) => {
-          const open = indexedDB.open("reel-counter-offline", 4);
+          const open = indexedDB.open("reel-counter-offline");
           open.onerror = () => reject(open.error);
           open.onsuccess = () => {
             const database = open.result;

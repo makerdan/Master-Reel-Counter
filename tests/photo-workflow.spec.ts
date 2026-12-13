@@ -1,5 +1,6 @@
 import { test, expect, createEntryViaApi, createSessionViaApi, uploadTestPhoto } from "./fixtures";
 import type { Page } from "@playwright/test";
+import { initializeOfflineQueueSchema } from "./helpers/offline-queue-database";
 
 const photoFile = {
   name: "desktop-busy.png",
@@ -59,6 +60,7 @@ async function createPhotosAtLocations(
 }
 
 async function queuedSectionValues(page: Page, sessionId: number): Promise<string[]> {
+  await initializeOfflineQueueSchema(page);
   return page.evaluate((currentSessionId) => new Promise<string[]>((resolve, reject) => {
     const request = indexedDB.open("reel-counter-offline");
     request.onsuccess = () => {

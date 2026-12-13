@@ -10,6 +10,7 @@ import { BASE_URL, test, expect, createSessionViaApi, uploadTestPhoto } from "./
 import type { Page } from "@playwright/test";
 import sharp from "sharp";
 import { mountIdentityQueue } from "./helpers/queue-identity-harness";
+import { initializeOfflineQueueSchema } from "./helpers/offline-queue-database";
 
 async function unloadIsBlocked(page: Page) {
   return page.evaluate(() => !window.dispatchEvent(new Event("beforeunload", { cancelable: true })));
@@ -612,13 +613,9 @@ async function installServiceWorker(page: import("@playwright/test").Page) {
 }
 
 async function seedOfflineQueueRecord(page: import("@playwright/test").Page) {
+  await initializeOfflineQueueSchema(page);
   await page.evaluate(() => new Promise<void>((resolve, reject) => {
-    const request = indexedDB.open("reel-counter-offline", 4);
-    request.onupgradeneeded = () => {
-      if (!request.result.objectStoreNames.contains("entry-queue")) {
-        request.result.createObjectStore("entry-queue", { keyPath: "id" });
-      }
-    };
+    const request = indexedDB.open("reel-counter-offline");
     request.onsuccess = () => {
       const transaction = request.result.transaction("entry-queue", "readwrite");
       transaction.objectStore("entry-queue").put({
@@ -717,9 +714,10 @@ async function putLegacyProtectedCache(
 }
 
 async function clearOfflineQueue(page: import("@playwright/test").Page) {
+  await initializeOfflineQueueSchema(page);
   await page.evaluate(() => {
     return new Promise<void>((resolve, reject) => {
-      const req = indexedDB.open("reel-counter-offline", 4);
+      const req = indexedDB.open("reel-counter-offline");
       req.onsuccess = () => {
         const db = req.result;
         if (!db.objectStoreNames.contains("entry-queue")) { resolve(); return; }
@@ -812,8 +810,9 @@ test.describe("offline queue warning @offline-queue", () => {
       expect(rejected.htmlCached).toBe(false);
       expect(rejected.authCached).toBe(false);
 
+      await initializeOfflineQueueSchema(page);
       expect(await page.evaluate(() => new Promise<boolean>((resolve, reject) => {
-        const request = indexedDB.open("reel-counter-offline", 4);
+        const request = indexedDB.open("reel-counter-offline");
         request.onsuccess = () => {
           const transaction = request.result.transaction("entry-queue", "readonly");
           const getRequest = transaction.objectStore("entry-queue").get("worker-upgrade-preservation");
@@ -1033,9 +1032,10 @@ test.describe("offline queue warning @offline-queue", () => {
     });
 
     // Plant a queued entry in IndexedDB (works on any page; IndexedDB is browser-wide)
+    await initializeOfflineQueueSchema(page);
     await page.evaluate(({ sid, currentUserId }) => {
       return new Promise<void>((resolve, reject) => {
-        const req = indexedDB.open("reel-counter-offline", 4);
+        const req = indexedDB.open("reel-counter-offline");
         req.onsuccess = () => {
           const db = req.result;
           const tx = db.transaction("entry-queue", "readwrite");

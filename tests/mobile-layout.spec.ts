@@ -7,6 +7,7 @@
  */
 import { test, expect, createSessionViaApi, uploadTestPhoto } from "./fixtures";
 import type { Page } from "@playwright/test";
+import { initializeOfflineQueueSchema } from "./helpers/offline-queue-database";
 import {
   mobileInputMetrics, assertMobileInputFit, mobileInputVisibleInk, assertCompleteMobileGlyphs,
 } from "./helpers/mobile-input-visibility";
@@ -710,9 +711,10 @@ test.describe("mobile layout parity @mobile", () => {
       if (!response.ok) throw new Error(`Could not resolve current user (${response.status})`);
       return (await response.json()).id as string;
     });
+    await initializeOfflineQueueSchema(page);
     await page.evaluate(({ sid, currentUserId }) => {
       return new Promise<void>((resolve, reject) => {
-        const req = indexedDB.open("reel-counter-offline", 4);
+        const req = indexedDB.open("reel-counter-offline");
         req.onsuccess = () => {
           const db = req.result;
           const tx = db.transaction("entry-queue", "readwrite");
@@ -749,9 +751,10 @@ test.describe("mobile layout parity @mobile", () => {
     ).toBeGreaterThan(0);
 
     await page.context().setOffline(false);
+    await initializeOfflineQueueSchema(page);
     await page.evaluate(() => {
       return new Promise<void>((resolve, reject) => {
-        const req = indexedDB.open("reel-counter-offline", 4);
+        const req = indexedDB.open("reel-counter-offline");
         req.onsuccess = () => {
           const db = req.result;
           const tx = db.transaction("entry-queue", "readwrite");
