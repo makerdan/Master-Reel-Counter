@@ -1,8 +1,9 @@
-import type { Express } from "express";
+import type { Express, RequestHandler } from "express";
 import { randomUUID } from "crypto";
 import fs from "fs/promises";
 import path from "path";
 import sharp from "sharp";
+import { z } from "zod";
 import { eq, sql } from "drizzle-orm";
 import { db } from "../db";
 import { storage } from "../storage";
@@ -66,6 +67,127 @@ export interface AccountSettingsRouteContext {
   deleteProfileImageObject: (key: string) => Promise<void>;
   putToObjectStorage: PutToObjectStorage;
   upload: ReturnType<typeof createImageUpload>;
+}
+
+const MAX_HELP_GUIDE_VERSION = 2_147_483_647;
+const isoDatetimeSchema = z.iso.datetime({ offset: true });
+
+export interface HelpGuideStatePayload {
+  helpGuideVersion: number;
+  helpGuideCompletedAt: Date | null;
+}
+
+export type HelpGuideStateUpdateResult =
+  | { ok: true; updates: { helpGuideVersion?: number; helpGuideCompletedAt?: Date | null } }
+  | { ok: false; message: string };
+
+export function parseHelpGuideStateUpdate(
+  body: unknown,
+  now: () => Date = () => new Date(),
+): HelpGuideStateUpdateResult {
+  const record = body && typeof body === "object" && !Array.isArray(body)
+    ? (body as Record<string, unknown>)
+    : {};
+  const updates: { helpGuideVersion?: number; helpGuideCompletedAt?: Date | null } = {};
+
+  if (record.helpGuideVersion !== undefined) {
+    const rawVersion = record.helpGuideVersion;
+    if (
+      typeof rawVersion !== "number"
+      || !Number.isInteger(rawVersion)
+      || rawVersion < 0
+      || rawVersion > MAX_HELP_GUIDE_VERSION
+    ) {
+      return { ok: false, message: "helpGuideVersion must be a non-negative integer" };
+    }
+    updates.helpGuideVersion = rawVersion;
+  }
+
+  if (record.helpGuideCompletedAt !== undefined) {
+    const rawCompletedAt = record.helpGuideCompletedAt;
+    if (rawCompletedAt === null) {
+      updates.helpGuideCompletedAt = null;
+    } else if (typeof rawCompletedAt === "string" && isoDatetimeSchema.safeParse(rawCompletedAt).success) {
+      const parsed = new Date(rawCompletedAt);
+      if (Number.isNaN(parsed.getTime())) {
+        return { ok: false, message: "helpGuideCompletedAt must be a valid ISO timestamp or null" };
+      }
+      updates.helpGuideCompletedAt = parsed;
+    } else {
+      return { ok: false, message: "helpGuideCompletedAt must be a valid ISO timestamp or null" };
+    }
+  } else if (updates.helpGuideVersion !== undefined) {
+    updates.helpGuideCompletedAt = updates.helpGuideVersion > 0 ? now() : null;
+  }
+
+  return { ok: true, updates };
+}
+
+export interface HelpGuideStateDeps {
+  getUserSettings: typeof storage.getUserSettings;
+  upsertUserSettings: typeof storage.upsertUserSettings;
+  now?: () => Date;
+}
+
+export function createHelpGuideStateGetHandler(
+  deps: HelpGuideStateDeps = {
+    getUserSettings: (userId) => storage.getUserSettings(userId),
+    upsertUserSettings: (userId, data) => storage.upsertUserSettings(userId, data),
+  },
+): RequestHandler {
+  return async (req: any, res) => {
+    try {
+      if (req.guest) {
+        return res.status(403).json({
+          code: "guest_scope_denied",
+          message: "Guest access is limited to the invited session.",
+        });
+      }
+      const userId = resolveUserId(req as AuthenticatedRequest);
+      const settings = await deps.getUserSettings(userId);
+      res.json({
+        helpGuideVersion: settings?.helpGuideVersion ?? 0,
+        helpGuideCompletedAt: settings?.helpGuideCompletedAt ?? null,
+      });
+    } catch (error) {
+      console.error("Error fetching help guide state:", error);
+      res.status(500).json({ message: "Failed to fetch help guide state" });
+    }
+  };
+}
+
+export function createHelpGuideStatePatchHandler(
+  deps: HelpGuideStateDeps = {
+    getUserSettings: (userId) => storage.getUserSettings(userId),
+    upsertUserSettings: (userId, data) => storage.upsertUserSettings(userId, data),
+  },
+): RequestHandler {
+  return async (req: any, res) => {
+    try {
+      if (req.guest) {
+        return res.status(403).json({
+          code: "guest_scope_denied",
+          message: "Guest access is limited to the invited session.",
+        });
+      }
+      const userId = resolveUserId(req as AuthenticatedRequest);
+      const parsed = parseHelpGuideStateUpdate(req.body, deps.now);
+      if (!parsed.ok) {
+        return res.status(400).json({ message: parsed.message });
+      }
+      if (Object.keys(parsed.updates).length === 0) {
+        return res.status(400).json({ message: "No valid fields to update" });
+      }
+      const result = await deps.upsertUserSettings(userId, parsed.updates);
+      res.json({
+        helpGuideVersion: result.helpGuideVersion,
+        helpGuideCompletedAt: result.helpGuideCompletedAt,
+      });
+    } catch (error) {
+      console.error("Error updating help guide state:", error);
+      res.status(500).json({ message: "Failed to update help guide state" });
+    }
+  };
 }
 
 export function registerProfileStorageSettingsRoutes(app: Express, context: AccountSettingsRouteContext): void {
@@ -390,6 +512,11 @@ export function registerProfileStorageSettingsRoutes(app: Express, context: Acco
     }
   });
 
+  // Per-account Welcome / Help Guide state (available to all approved accounts
+  // without requiring the account_settings capability).
+  app.get("/api/help-guide-state", isAuthenticated, createHelpGuideStateGetHandler());
+  app.patch("/api/help-guide-state", isAuthenticated, createHelpGuideStatePatchHandler());
+
   // User Settings
   app.get("/api/settings", isAuthenticated, async (req: any, res) => {
     try {
@@ -436,7 +563,6 @@ export function registerProfileStorageSettingsRoutes(app: Express, context: Acco
         "defaultAislePrefix", "sectionAdvanceStep", "defaultUnit",
         "defaultTheme", "thumbnailSize", "largerTouchTargets", "textSize", "timezone",
         "customVendorCodes",
-        "helpGuideVersion", "helpGuideCompletedAt",
       ];
       const updates: Record<string, any> = {};
       const settingsBody = (req.body ?? {}) as any;
@@ -444,6 +570,13 @@ export function registerProfileStorageSettingsRoutes(app: Express, context: Acco
         if (settingsBody[field] !== undefined) {
           updates[field] = settingsBody[field];
         }
+      }
+      if (settingsBody.helpGuideVersion !== undefined || settingsBody.helpGuideCompletedAt !== undefined) {
+        const parsedHelpGuide = parseHelpGuideStateUpdate(settingsBody);
+        if (!parsedHelpGuide.ok) {
+          return res.status(400).json({ message: parsedHelpGuide.message });
+        }
+        Object.assign(updates, parsedHelpGuide.updates);
       }
       if (updates.customVendorCodes) {
         if (!Array.isArray(updates.customVendorCodes)) {

@@ -1,7 +1,29 @@
 import { expect, test, createSessionViaApi } from "./fixtures";
-import { clerk as clerkTesting } from "@clerk/testing/playwright";
+import { clerk as clerkTesting, setupClerkTestingToken } from "@clerk/testing/playwright";
+import { parsePublishableKey } from "@clerk/shared/keys";
 
 test.describe("support help", () => {
+  test.beforeEach(async ({ page, request }) => {
+    const resetRes = await request.patch("/api/help-guide-state", {
+      data: { helpGuideVersion: 0, helpGuideCompletedAt: null },
+    });
+    expect(resetRes.ok()).toBeTruthy();
+    await page.evaluate(() => {
+      for (const key of Object.keys(localStorage)) {
+        if (key.startsWith("help-guide-state-")) {
+          localStorage.removeItem(key);
+        }
+      }
+    });
+  });
+
+  test.afterEach(async ({ request }) => {
+    const resetRes = await request.patch("/api/help-guide-state", {
+      data: { helpGuideVersion: 0, helpGuideCompletedAt: null },
+    });
+    expect(resetRes.ok()).toBeTruthy();
+  });
+
   test("welcome onboarding describes the requested workflow in order", async ({ page }) => {
     await page.goto("/");
 
@@ -68,15 +90,116 @@ test.describe("support help", () => {
     await expect(page.getByTestId("text-help-no-results")).not.toBeVisible();
   });
 
-  test("returning users keep onboarding dismissed for their identity", async ({ page }) => {
+  test("returning users keep onboarding dismissed across navigation and a fresh browser login", async ({
+    page,
+    browser,
+  }) => {
+    const emailAddress = process.env.E2E_CLERK_EMAIL;
+    const frontendApiUrl = parsePublishableKey(
+      process.env.VITE_CLERK_PUBLISHABLE_KEY,
+    )?.frontendApi;
+    expect(emailAddress).toBeTruthy();
+    expect(frontendApiUrl).toBeTruthy();
+
     await page.goto("/");
     const dialog = page.getByTestId("dialog-help-onboarding");
     await expect(dialog).toBeVisible();
+
+    const dismissPersistPromise = page.waitForResponse(
+      (res) => res.url().endsWith("/api/help-guide-state") && res.request().method() === "PATCH",
+    );
     await dialog.getByTestId("button-dismiss-help-onboarding").click();
     await expect(dialog).not.toBeVisible();
+    const dismissRes = await dismissPersistPromise;
+    expect(dismissRes.status()).toBe(200);
 
     await page.goto("/help");
     await page.goto("/");
+    await expect(dialog).not.toBeVisible();
+
+    // Open a completely fresh browser context with empty storage to verify
+    // persisted server dismissal prevents showing or flashing the popup.
+    const freshContext = await browser.newContext({
+      storageState: { cookies: [], origins: [] },
+    });
+    try {
+      await setupClerkTestingToken({
+        context: freshContext,
+        options: { frontendApiUrl: frontendApiUrl! },
+      });
+      const freshPage = await freshContext.newPage();
+      await freshPage.addInitScript(() => {
+        (globalThis as unknown as { __helpDialogEverMounted?: boolean }).__helpDialogEverMounted = false;
+        const observer = new MutationObserver(() => {
+          if (document.querySelector('[data-testid="dialog-help-onboarding"]')) {
+            (globalThis as unknown as { __helpDialogEverMounted?: boolean }).__helpDialogEverMounted = true;
+          }
+        });
+        observer.observe(document.documentElement, { childList: true, subtree: true });
+      });
+
+      await freshPage.goto("/sign-in");
+      await clerkTesting.signIn({ page: freshPage, emailAddress: emailAddress! });
+      const stateLoadPromise = freshPage.waitForResponse(
+        (res) => res.url().endsWith("/api/help-guide-state") && res.request().method() === "GET",
+      );
+      await freshPage.goto("/");
+      const stateRes = await stateLoadPromise;
+      expect(stateRes.status()).toBe(200);
+      await expect(freshPage.getByTestId("button-help-menu")).toBeVisible();
+      await expect(freshPage.getByTestId("dialog-help-onboarding")).not.toBeVisible();
+
+      const everMounted = await freshPage.evaluate(
+        () => (globalThis as unknown as { __helpDialogEverMounted?: boolean }).__helpDialogEverMounted,
+      );
+      expect(everMounted).toBe(false);
+
+      const backfilled = await freshPage.evaluate(() =>
+        Object.entries(localStorage).some(
+          ([key, value]) => key.startsWith("help-guide-state-") && value === "dismissed:1",
+        ),
+      );
+      expect(backfilled).toBe(true);
+    } finally {
+      await freshContext.close();
+    }
+  });
+
+  test("Replay guide in Settings resets persisted dismissal until dismissed again", async ({
+    page,
+  }) => {
+    await page.goto("/");
+    const dialog = page.getByTestId("dialog-help-onboarding");
+    await expect(dialog).toBeVisible();
+
+    const dismissPersist = page.waitForResponse(
+      (res) => res.url().endsWith("/api/help-guide-state") && res.request().method() === "PATCH",
+    );
+    await dialog.getByTestId("button-dismiss-help-onboarding").click();
+    await expect(dialog).not.toBeVisible();
+    expect((await dismissPersist).status()).toBe(200);
+
+    await page.goto("/settings");
+    const replayPersist = page.waitForResponse(
+      (res) => res.url().endsWith("/api/help-guide-state") && res.request().method() === "PATCH",
+    );
+    await page.getByTestId("button-replay-help-guide").click();
+    expect((await replayPersist).status()).toBe(200);
+    await expect(dialog).toBeVisible();
+
+    // Reloading without dismissing keeps the Welcome popup repeatable from server state.
+    await page.reload();
+    await expect(dialog).toBeVisible();
+
+    const secondDismiss = page.waitForResponse(
+      (res) => res.url().endsWith("/api/help-guide-state") && res.request().method() === "PATCH",
+    );
+    await dialog.getByTestId("button-dismiss-help-onboarding").click();
+    await expect(dialog).not.toBeVisible();
+    expect((await secondDismiss).status()).toBe(200);
+
+    await page.reload();
+    await expect(page.getByTestId("button-replay-help-guide")).toBeVisible();
     await expect(dialog).not.toBeVisible();
   });
 
@@ -90,8 +213,12 @@ test.describe("support help", () => {
     await page.goto("/");
     const dialog = page.getByTestId("dialog-help-onboarding");
     await expect(dialog).toBeVisible();
+    const firstDismiss = page.waitForResponse(
+      (res) => res.url().endsWith("/api/help-guide-state") && res.request().method() === "PATCH",
+    );
     await dialog.getByTestId("button-dismiss-help-onboarding").click();
     await expect(dialog).not.toBeVisible();
+    expect((await firstDismiss).status()).toBe(200);
 
     await clerkTesting.signOut({ page });
     await page.goto("/sign-in");
@@ -102,9 +229,15 @@ test.describe("support help", () => {
     await page.goto("/");
 
     await expect(dialog).toBeVisible();
+    const secondDismiss = page.waitForResponse(
+      (res) => res.url().endsWith("/api/help-guide-state") && res.request().method() === "PATCH",
+    );
     await dialog.getByTestId("button-dismiss-help-onboarding").click();
     await expect(dialog).not.toBeVisible();
+    expect((await secondDismiss).status()).toBe(200);
 
+    // Clear localStorage before switching back to prove server state keeps both dismissed.
+    await page.evaluate(() => localStorage.clear());
     await clerkTesting.signOut({ page });
     await page.goto("/sign-in");
     await clerkTesting.signIn({
@@ -112,8 +245,10 @@ test.describe("support help", () => {
       emailAddress: firstApprovedEmail!,
     });
     await page.goto("/");
+    await expect(page.getByTestId("button-help-menu")).toBeVisible();
     await expect(dialog).not.toBeVisible();
 
+    await page.evaluate(() => localStorage.clear());
     await clerkTesting.signOut({ page });
     await page.goto("/sign-in");
     await clerkTesting.signIn({
@@ -121,6 +256,7 @@ test.describe("support help", () => {
       emailAddress: secondApprovedIdentity.email,
     });
     await page.goto("/");
+    await expect(page.getByTestId("button-help-menu")).toBeVisible();
     await expect(dialog).not.toBeVisible();
   });
 

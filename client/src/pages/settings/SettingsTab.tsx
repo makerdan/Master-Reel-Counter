@@ -19,6 +19,11 @@ import {
   AlertDialogDescription, AlertDialogFooter, AlertDialogHeader, AlertDialogTitle,
 } from "@/components/ui/alert-dialog";
 import { clearKey, helpGuideStateKey } from "@/lib/storageKeys";
+import {
+  HELP_GUIDE_STATE_ENDPOINT,
+  helpGuideStateQueryKey,
+  type HelpGuideStateResponse,
+} from "@/components/HelpMenu";
 import { CATALOG, parseCatalogEntry } from "@/lib/wireReference";
 import { toDisplayUnit, toBaseFeet, unitLabel, unitLabelFull } from "@/lib/unit-conversion";
 
@@ -497,6 +502,34 @@ export default function SettingsTab(props: SettingsTabProps) {
     },
     onError: () => {
       toast({ title: "Failed to send feedback", variant: "destructive" });
+    },
+  });
+
+  const replayHelpGuide = useMutation({
+    mutationFn: async (_targetIdentityId: string) => {
+      const res = await apiRequest("PATCH", HELP_GUIDE_STATE_ENDPOINT, {
+        helpGuideVersion: 0,
+        helpGuideCompletedAt: null,
+      });
+      return res.json() as Promise<HelpGuideStateResponse>;
+    },
+    onSuccess: (data, targetIdentityId) => {
+      clearKey(helpGuideStateKey(targetIdentityId));
+      queryClient.setQueryData(helpGuideStateQueryKey(targetIdentityId), data);
+      queryClient.setQueryData<UserSettingsResponse>(["/api/settings"], (prev) =>
+        prev
+          ? {
+              ...prev,
+              helpGuideVersion: data.helpGuideVersion,
+              helpGuideCompletedAt: data.helpGuideCompletedAt,
+            }
+          : prev,
+      );
+      window.dispatchEvent(new Event("help-guide-reset"));
+      toast({ title: "Welcome guide reopened" });
+    },
+    onError: () => {
+      toast({ title: "Failed to reset welcome guide", variant: "destructive" });
     },
   });
 
@@ -2106,15 +2139,14 @@ export default function SettingsTab(props: SettingsTabProps) {
                   <Button
                     size="sm"
                     variant="outline"
+                    disabled={!identityId || replayHelpGuide.isPending}
                     onClick={() => {
-                      if (identityId) {
-                        clearKey(helpGuideStateKey(identityId));
-                        window.dispatchEvent(new Event("help-guide-reset"));
-                      }
-                      toast({ title: "Welcome guide reopened" });
+                      if (!identityId) return;
+                      replayHelpGuide.mutate(identityId);
                     }}
                     data-testid="button-replay-help-guide"
                   >
+                    {replayHelpGuide.isPending ? <Loader2 className="h-3.5 w-3.5 mr-1.5 animate-spin" /> : null}
                     Replay guide
                   </Button>
                 </div>

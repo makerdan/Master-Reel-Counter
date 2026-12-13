@@ -1,6 +1,6 @@
 import { useState, useRef, useEffect, useCallback } from "react";
 import { HelpCircle, Camera, MapPin, Flag, Eye, EyeOff, ZoomIn, Move, RotateCw, ChevronLeft, ChevronRight, Plus, Trash2, Pencil, Download, FileText, Mail, Lock, Undo2, History, Users, Share2, AlertCircle, AlertTriangle, StickyNote, Focus, ArrowUpDown, ArrowUp, ImagePlus, Check, X, Copy, Cable, Folder, FolderPlus, FolderInput, Search, MoreVertical, Settings, LogOut, BarChart3, CheckCircle2, Hash, Ruler, ExternalLink, MessageSquare, Loader2, ScanLine, Grid3X3, ListChecks, Sparkles, SquareCheck, Send, Bot, User, RotateCcw, HardDrive, Globe, FileSpreadsheet, Clock, Shield, Flame, Activity, Award, Layers, Target, MessageCircle, Reply, Palette, Type, Sliders } from "lucide-react";
-import { useMutation } from "@tanstack/react-query";
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { apiRequest } from "@/lib/queryClient";
 import { useToast } from "@/hooks/use-toast";
 import { Button } from "@/components/ui/button";
@@ -44,29 +44,119 @@ const onboardingArticles = ONBOARDING_ARTICLE_IDS.map((id) => {
   return article;
 });
 
+export const HELP_GUIDE_STATE_ENDPOINT = "/api/help-guide-state";
+
+export interface HelpGuideStateResponse {
+  helpGuideVersion: number;
+  helpGuideCompletedAt: string | null;
+}
+
+export const helpGuideStateQueryKey = (identityId: string) =>
+  [HELP_GUIDE_STATE_ENDPOINT, identityId] as const;
+
 /** Concise first-run guidance shared across dashboard and session surfaces. */
 export function HelpOnboarding() {
   const [open, setOpen] = useState(false);
   const [, setLocation] = useLocation();
-  const { user, identityId } = useAuth();
+  const { user, identityId, isGuest } = useAuth();
+  const queryClient = useQueryClient();
+
+  const isApprovedAccount = Boolean(
+    user && !isGuest && user.approved && !user.rejected && identityId,
+  );
+  const dismissedMarker = `dismissed:${HELP_CONTENT_VERSION}`;
+  const isCachedDismissed = Boolean(
+    isApprovedAccount && identityId && readKey(helpGuideStateKey(identityId)) === dismissedMarker,
+  );
+
+  const { data: serverHelpGuideState } = useQuery<HelpGuideStateResponse>({
+    queryKey: identityId
+      ? helpGuideStateQueryKey(identityId)
+      : [HELP_GUIDE_STATE_ENDPOINT, "signed-out"],
+    queryFn: async () => {
+      const res = await fetch(HELP_GUIDE_STATE_ENDPOINT, { credentials: "include" });
+      if (!res.ok) throw new Error(`${res.status}: Failed to fetch help guide state`);
+      return res.json();
+    },
+    enabled: isApprovedAccount && !isCachedDismissed,
+    staleTime: 60_000,
+    refetchOnWindowFocus: false,
+  });
+
+  const persistDismissal = useMutation({
+    mutationFn: async (_targetIdentityId: string) => {
+      const res = await apiRequest("PATCH", HELP_GUIDE_STATE_ENDPOINT, {
+        helpGuideVersion: HELP_CONTENT_VERSION,
+      });
+      return res.json() as Promise<HelpGuideStateResponse>;
+    },
+    onSuccess: (data, targetIdentityId) => {
+      queryClient.setQueryData(helpGuideStateQueryKey(targetIdentityId), data);
+      queryClient.setQueryData<Record<string, unknown>>(["/api/settings"], (prev) =>
+        prev
+          ? {
+              ...prev,
+              helpGuideVersion: data.helpGuideVersion,
+              helpGuideCompletedAt: data.helpGuideCompletedAt,
+            }
+          : prev,
+      );
+    },
+  });
 
   useEffect(() => {
-    if (!identityId || !user) return;
-    setOpen(readKey(helpGuideStateKey(identityId)) !== `dismissed:${HELP_CONTENT_VERSION}`);
-  }, [identityId, user]);
+    if (!isApprovedAccount || !identityId) {
+      setOpen(false);
+      return;
+    }
+    if (isCachedDismissed) {
+      setOpen(false);
+      return;
+    }
+    if (!serverHelpGuideState) {
+      setOpen(false);
+      return;
+    }
+    if (serverHelpGuideState.helpGuideVersion >= HELP_CONTENT_VERSION) {
+      writeKey(helpGuideStateKey(identityId), dismissedMarker);
+      setOpen(false);
+      return;
+    }
+    setOpen(true);
+  }, [isApprovedAccount, identityId, isCachedDismissed, serverHelpGuideState, dismissedMarker]);
 
   useEffect(() => {
-    const replay = () => setOpen(true);
+    const replay = () => {
+      if (isApprovedAccount) setOpen(true);
+    };
     window.addEventListener("help-guide-reset", replay);
     return () => window.removeEventListener("help-guide-reset", replay);
-  }, []);
+  }, [isApprovedAccount]);
 
   const dismiss = () => {
-    if (identityId) writeKey(helpGuideStateKey(identityId), `dismissed:${HELP_CONTENT_VERSION}`);
     setOpen(false);
+    if (!isApprovedAccount || !identityId) return;
+    writeKey(helpGuideStateKey(identityId), dismissedMarker);
+    const targetIdentityId = identityId;
+    void queryClient.cancelQueries({ queryKey: helpGuideStateQueryKey(targetIdentityId) });
+    const optimisticState: HelpGuideStateResponse = {
+      helpGuideVersion: HELP_CONTENT_VERSION,
+      helpGuideCompletedAt: new Date().toISOString(),
+    };
+    queryClient.setQueryData(helpGuideStateQueryKey(targetIdentityId), optimisticState);
+    queryClient.setQueryData<Record<string, unknown>>(["/api/settings"], (prev) =>
+      prev
+        ? {
+            ...prev,
+            helpGuideVersion: optimisticState.helpGuideVersion,
+            helpGuideCompletedAt: optimisticState.helpGuideCompletedAt,
+          }
+        : prev,
+    );
+    persistDismissal.mutate(targetIdentityId);
   };
 
-  if (!user) return null;
+  if (!isApprovedAccount) return null;
   return (
     <Dialog modal={false} open={open} onOpenChange={(next) => { if (!next) dismiss(); }}>
       <DialogContent overlayClassName="pointer-events-none" className="max-w-md" data-testid="dialog-help-onboarding">
