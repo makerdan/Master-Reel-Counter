@@ -252,7 +252,7 @@ test("Reel IDs: Jump controls never change the starting photo location", async (
 });
 
 test("Quick Entry keeps a captured photo at its final location in Reel IDs and Photos Reel", async ({
-  page, request, cleanupIds,
+  page, context, request, cleanupIds,
 }) => {
   await page.setViewportSize({ width: 1280, height: 900 });
   const session = await createSessionViaApi(request, `Quick Entry photo location ${Date.now()}`);
@@ -270,8 +270,40 @@ test("Quick Entry keeps a captured photo at its final location in Reel IDs and P
     return capturedPhotoId;
   }).toBeGreaterThan(0);
 
+  let releaseFirstPatch!: () => void;
+  let notifyFirstPatchStarted!: () => void;
+  const firstPatchGate = new Promise<void>(resolve => { releaseFirstPatch = resolve; });
+  const firstPatchStarted = new Promise<void>(resolve => { notifyFirstPatchStarted = resolve; });
+  const locationPatchBodies: Array<{ aisle: string; section: string }> = [];
+  await context.route(`**/api/photos/${capturedPhotoId}`, async route => {
+    if (route.request().method() === "PATCH") {
+      locationPatchBodies.push(route.request().postDataJSON() as { aisle: string; section: string });
+      if (locationPatchBodies.length === 1) {
+        notifyFirstPatchStarted();
+        await firstPatchGate;
+      }
+    }
+    await route.continue();
+  });
+
   await page.getByTestId("input-aisle").fill("B");
-  await page.getByTestId("input-section").fill("004");
+  const quickEntrySection = page.getByTestId("input-section");
+  await quickEntrySection.fill("003");
+  try {
+    await firstPatchStarted;
+    expect(locationPatchBodies[0]).toEqual({ aisle: "B", section: "003" });
+
+    await quickEntrySection.fill("004");
+    await expect(quickEntrySection).toHaveValue("004");
+    // Let the debounced newer save run while the first PATCH remains blocked.
+    await page.waitForTimeout(400);
+    expect(locationPatchBodies).toHaveLength(1);
+  } finally {
+    releaseFirstPatch();
+  }
+  await expect.poll(() => locationPatchBodies.length).toBe(2);
+  expect(locationPatchBodies[1]).toEqual({ aisle: "B", section: "004" });
+
   await expect.poll(async () => {
     const response = await request.get(`/api/sessions/${session.id}/photos`);
     const savedPhotos = await response.json() as Array<{ id: number; aisle: string; section: string }>;

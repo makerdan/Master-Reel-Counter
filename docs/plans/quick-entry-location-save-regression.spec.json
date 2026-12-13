@@ -1,0 +1,32 @@
+{
+  "claim": "quick-entry-location-save-regression-1555",
+  "title": "Catch delayed Quick Entry saves overwriting newer locations",
+  "scope": "Assigned Task 1555, with the user's approved narrow validation-only addition: add a Playwright regression in tests/photo-workflow.spec.ts for Quick Entry photo-location saves. After capturing a photo, deliberately hold its first location PATCH, change the Section to a newer value while that request is pending, then release the request and verify the newest location persists in the photo record, Reel IDs and Photos Reel. Also update only the stale expected package-scripts digest in scripts/workspace-skill-sync.test.mjs to match the unchanged package.json scripts. Do not change application behavior, package scripts, validation workloads, or unrelated flows.",
+  "tier": "test-heavy",
+  "why": "The required UI interaction and persisted photo/Photos Reel assertions run in the registered browser-tests step; lower tiers do not execute this Playwright file.",
+  "coverage": "docs/validation/manifest.json tiers.test-heavy browser-tests runs scripts/run-browser-tests.mjs and includes tests/photo-workflow.spec.ts. Use TASK_ID and TASK_PLAN_FILE with npm run gate:run -- --tier test-heavy; focused browser diagnostics may supplement but not replace the complete bound tier.",
+  "approval": {
+    "reference": "Assigned Task 1555 and the user's explicit approval to correct the stale validation-test expectation",
+    "direction": "Add the specified delayed Quick Entry photo-location save regression and update only the stale expected digest in the unrelated validation test so the unchanged package scripts are accurately represented.",
+    "applicability": "The approved addition is limited to the exact package-scripts digest assertion in scripts/workspace-skill-sync.test.mjs; no application behavior, package scripts, validation workloads, or unrelated tests."
+  },
+  "ignoredBaselines": [],
+  "ownedBaselines": [],
+  "assertions": [
+    {
+      "requirement": "R1 A newer Quick Entry location wins after the first save is delayed",
+      "check": "In tests/photo-workflow.spec.ts, hold the captured photo's first PATCH after it submits B/003, change Section to 004 before releasing it, and assert the final persisted photo is B/004; after saving and leaving Quick Entry, assert Reel IDs location inputs and the Photos Reel strip card also show B/004."
+    },
+    {
+      "requirement": "R2 The preservation check matches the unchanged package scripts",
+      "check": "In scripts/workspace-skill-sync.test.mjs, assert the SHA-256 digest of the current package.json scripts object using 70e2adc8c7f3ca0ce1d0c8392cb4b798d5602d291de4b534494cd9034cdfe49b while preserving all other existing contract assertions."
+    }
+  ],
+  "regression": {
+    "form": "self",
+    "material": false,
+    "rationale": "Both authorized changes are test-only: one guards existing Quick Entry location behavior, and the other corrects a stale expected digest without changing the package scripts or validation workload.",
+    "testLocation": "tests/photo-workflow.spec.ts — Quick Entry keeps a captured photo at its final location in Reel IDs and Photos Reel; scripts/workspace-skill-sync.test.mjs — all unrelated scripts, validation order/budgets and private-state ignore bytes are preserved",
+    "assertion": "The delayed first PATCH overlaps a newer Section edit while the photo and both location views end at B/004; the preservation test compares the current scripts digest with 70e2adc8c7f3ca0ce1d0c8392cb4b798d5602d291de4b534494cd9034cdfe49b."
+  }
+}
