@@ -236,9 +236,11 @@ test.describe("undo/redo parity @undo", () => {
     const deleteButton = page.getByTestId(`button-delete-photo-mobile-${keeper.id}`);
     await expect(keepButton).toBeVisible();
     await expect(keepButton).toHaveAttribute("aria-label", "Keep Pin, Remove Other Pins");
+    await expect(keepButton).not.toHaveAttribute("aria-describedby");
     await expect(deleteButton).toBeVisible();
     await expect(deleteButton).toHaveAttribute("aria-label", "Delete Photo Entirely");
-    await expect(group.getByText(/Keep removes other duplicate pins and their entries/i).first()).toBeVisible();
+    await expect(deleteButton).not.toHaveAttribute("aria-describedby");
+    await expect(group.getByText(/Keep removes other duplicate pins and their entries/i)).toHaveCount(0);
     await expect(page.getByRole("button", { name: "Keep Pin, Remove Other Pins", exact: true }).first()).toBeVisible();
     await expect(page.getByRole("button", { name: "Delete Photo Entirely", exact: true }).first()).toBeVisible();
 
@@ -272,9 +274,15 @@ test.describe("undo/redo parity @undo", () => {
     await page.goto(`/session/${session.id}?tab=flagged`);
     const group = page.getByTestId("dup-group-label||DUP-R||A||1");
     await expect(group).toBeVisible({ timeout: 15_000 });
+    await expect(group.getByText(/Keep removes other duplicate pins and their entries/i)).toHaveCount(0);
+    const keepButton = page.getByTestId(`button-keep-${deletedPin.id}`);
+    await expect(keepButton).toBeVisible();
+    await expect(keepButton).toHaveAccessibleName("Keep Pin, Remove Other Pins");
+    await expect(keepButton).not.toHaveAttribute("aria-describedby");
     const deleteButton = page.getByTestId(`button-delete-photo-${deletedPin.id}`);
     await expect(deleteButton).toBeVisible();
     await expect(deleteButton).toHaveAccessibleName("Delete Photo Entirely");
+    await expect(deleteButton).not.toHaveAttribute("aria-describedby");
     await deleteButton.click();
 
     await expect.poll(async () => sortedIds((await readDuplicateReviewData(request, session.id)).photos)).toEqual([survivorPhoto.id]);

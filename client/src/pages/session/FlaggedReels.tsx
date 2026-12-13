@@ -332,12 +332,6 @@ function DupPinTile({
           <MapPin className="h-4 w-4 text-muted-foreground" />
         </div>
       )}
-      <p
-        id={`text-dup-action-effects-${pin.pinId}`}
-        className="px-1.5 pt-1 text-[9px] leading-tight text-muted-foreground"
-      >
-        Keep removes other duplicate pins and their entries. Delete removes this photo, its pins, and entries.
-      </p>
       <div className="hidden sm:block p-1.5 space-y-1">
         {pin.wireDetails && (
           <p className="text-[10px] font-mono font-semibold truncate" data-testid={`text-dup-wire-${pin.pinId}`}>
@@ -371,7 +365,6 @@ function DupPinTile({
               data-testid={`button-keep-${pin.pinId}`}
               title="Keep Pin, Remove Other Pins"
               aria-label="Keep Pin, Remove Other Pins"
-              aria-describedby={`text-dup-action-effects-${pin.pinId}`}
             >
               {keepMutation.isPending ? <Loader2 className="h-3 w-3 shrink-0 animate-spin" /> : <Check className="h-3 w-3 shrink-0" />}
               <span>Keep Pin, Remove Other Pins</span>
@@ -386,7 +379,6 @@ function DupPinTile({
             data-testid={`button-delete-photo-${pin.pinId}`}
             title="Delete Photo Entirely"
             aria-label="Delete Photo Entirely"
-            aria-describedby={`text-dup-action-effects-${pin.pinId}`}
           >
             {deletePhotoMutation.isPending ? <Loader2 className="h-3 w-3 shrink-0 animate-spin" /> : <Trash2 className="h-3 w-3 shrink-0" />}
             <span>Delete Photo Entirely</span>
@@ -404,7 +396,6 @@ function DupPinTile({
             data-testid={`button-keep-mobile-${pin.pinId}`}
             title="Keep Pin, Remove Other Pins"
             aria-label="Keep Pin, Remove Other Pins"
-            aria-describedby={`text-dup-action-effects-${pin.pinId}`}
           >
             {keepMutation.isPending ? <Loader2 className="h-3 w-3 shrink-0 animate-spin" /> : <Check className="h-3 w-3 shrink-0" />}
             <span>Keep Pin, Remove Other Pins</span>
@@ -419,7 +410,6 @@ function DupPinTile({
           data-testid={`button-delete-photo-mobile-${pin.pinId}`}
           title="Delete Photo Entirely"
           aria-label="Delete Photo Entirely"
-          aria-describedby={`text-dup-action-effects-${pin.pinId}`}
         >
           {deletePhotoMutation.isPending ? <Loader2 className="h-3 w-3 shrink-0 animate-spin" /> : <Trash2 className="h-3 w-3 shrink-0" />}
           <span>Delete Photo Entirely</span>
