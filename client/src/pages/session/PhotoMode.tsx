@@ -315,6 +315,29 @@ export default function PhotoMode({ sessionId, photos, navigateToPhotoId, naviga
   const [suggestionIndex, setSuggestionIndex] = useState(-1);
   const [suggestionPos, setSuggestionPos] = useState<{ top: number; bottom: number; left: number; width: number } | null>(null);
   const suggestionsRef = useRef<HTMLDivElement | null>(null);
+  const suggestionBlurTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const committedSuggestionBlurTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  const clearSuggestionBlurTimer = useCallback(() => {
+    if (suggestionBlurTimerRef.current) {
+      clearTimeout(suggestionBlurTimerRef.current);
+      suggestionBlurTimerRef.current = null;
+    }
+  }, []);
+
+  const clearCommittedSuggestionBlurTimer = useCallback(() => {
+    if (committedSuggestionBlurTimerRef.current) {
+      clearTimeout(committedSuggestionBlurTimerRef.current);
+      committedSuggestionBlurTimerRef.current = null;
+    }
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      clearSuggestionBlurTimer();
+      clearCommittedSuggestionBlurTimer();
+    };
+  }, [clearSuggestionBlurTimer, clearCommittedSuggestionBlurTimer]);
 
   useEffect(() => {
     if (!activeSuggestionPin) return;
@@ -3890,6 +3913,7 @@ export default function PhotoMode({ sessionId, photos, navigateToPhotoId, naviga
                             className="input-caps"
                             value={pin.wireDetails || ""}
                             onChange={(e) => {
+                              clearSuggestionBlurTimer();
                               const val = e.target.value.toUpperCase();
                               updatePinField(pin.id, "wireDetails", val);
                               const matches = lookupCatalog(val, userParsedCatalog, "footage-ascending");
@@ -3905,6 +3929,7 @@ export default function PhotoMode({ sessionId, photos, navigateToPhotoId, naviga
                               }
                             }}
                             onFocus={(e) => {
+                              clearSuggestionBlurTimer();
                               setSelectedPinId(pin.id);
                               setSuggestionIndex(-1);
                               scrollInputIntoView(e.currentTarget);
@@ -3919,7 +3944,9 @@ export default function PhotoMode({ sessionId, photos, navigateToPhotoId, naviga
                               }
                             }}
                             onBlur={() => {
-                              setTimeout(() => {
+                              clearSuggestionBlurTimer();
+                              suggestionBlurTimerRef.current = setTimeout(() => {
+                                suggestionBlurTimerRef.current = null;
                                 setActiveSuggestionPin(null);
                                 setSuggestionIndex(-1);
                                 setSuggestionPos(null);
@@ -3964,6 +3991,7 @@ export default function PhotoMode({ sessionId, photos, navigateToPhotoId, naviga
                                       updatePinField(pin.id, "aliasUsed", s.aliasLabel);
                                       appendAliasToPhotoNotes(s.aliasLabel, pin.label);
                                     }
+                                    clearSuggestionBlurTimer();
                                     setActiveSuggestionPin(null);
                                     setSuggestions([]);
                                     setSuggestionIndex(-1);
@@ -3972,6 +4000,7 @@ export default function PhotoMode({ sessionId, photos, navigateToPhotoId, naviga
                                     if (nextInput) setTimeout(() => nextInput.focus(), 0);
                                   }
                                 } else if (e.key === "Escape") {
+                                  clearSuggestionBlurTimer();
                                   setActiveSuggestionPin(null);
                                   setSuggestions([]);
                                   setSuggestionIndex(-1);
@@ -4017,6 +4046,7 @@ export default function PhotoMode({ sessionId, photos, navigateToPhotoId, naviga
                                         updatePinField(pin.id, "aliasUsed", s.aliasLabel);
                                         appendAliasToPhotoNotes(s.aliasLabel, pin.label);
                                       }
+                                      clearSuggestionBlurTimer();
                                       setActiveSuggestionPin(null);
                                       setSuggestions([]);
                                       setSuggestionIndex(-1);
@@ -4511,6 +4541,7 @@ export default function PhotoMode({ sessionId, photos, navigateToPhotoId, naviga
               <Input
                 value={committedEditState.wireDetails}
                 onChange={(e) => {
+                  clearCommittedSuggestionBlurTimer();
                   const val = e.target.value.toUpperCase();
                   setCommittedEditState(s => ({ ...s, wireDetails: val }));
                   if (val.length >= 2) {
@@ -4523,13 +4554,20 @@ export default function PhotoMode({ sessionId, photos, navigateToPhotoId, naviga
                   }
                 }}
                 onFocus={() => {
+                  clearCommittedSuggestionBlurTimer();
                   if (committedEditState.wireDetails.length >= 2) {
                     const matches = lookupCatalog(committedEditState.wireDetails, userParsedCatalog, "footage-ascending");
                     setCommittedCatalogSuggestions(matches);
                     setShowCommittedCatalogSuggestions(matches.length > 0);
                   }
                 }}
-                onBlur={() => setTimeout(() => setShowCommittedCatalogSuggestions(false), 200)}
+                onBlur={() => {
+                  clearCommittedSuggestionBlurTimer();
+                  committedSuggestionBlurTimerRef.current = setTimeout(() => {
+                    committedSuggestionBlurTimerRef.current = null;
+                    setShowCommittedCatalogSuggestions(false);
+                  }, 200);
+                }}
                 className="h-8 text-sm uppercase"
                 autoComplete="off"
                 data-testid="input-committed-catalog"
@@ -4541,7 +4579,7 @@ export default function PhotoMode({ sessionId, photos, navigateToPhotoId, naviga
                       key={s.catalog}
                       type="button"
                       className="w-full text-left px-2 py-1.5 text-xs hover:bg-accent hover:text-accent-foreground border-b border-border/30 last:border-0"
-                      onMouseDown={(e) => { e.preventDefault(); applyCommittedCatalogMatch(s); }}
+                      onMouseDown={(e) => { e.preventDefault(); clearCommittedSuggestionBlurTimer(); applyCommittedCatalogMatch(s); }}
                       data-testid={`committed-suggestion-${s.catalog}`}
                     >
                       <span className="font-mono font-semibold">{s.catalog}</span>

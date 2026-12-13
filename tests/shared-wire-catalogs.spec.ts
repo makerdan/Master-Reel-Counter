@@ -192,6 +192,27 @@ async function expectCatalogOrder(list: Locator, catalogs: string[]) {
   await expect(list.getByRole("button").locator("span.font-mono")).toHaveText(catalogs);
 }
 
+async function waitForFieldLayoutSettled(field: Locator) {
+  await field.evaluate(element => new Promise<void>((resolve, reject) => {
+    let previousTop = element.getBoundingClientRect().top;
+    let previousScrollY = window.scrollY;
+    let stableFrames = 0;
+    let frames = 0;
+    const settle = () => {
+      frames++;
+      const top = element.getBoundingClientRect().top;
+      const scrollY = window.scrollY;
+      stableFrames = top === previousTop && scrollY === previousScrollY ? stableFrames + 1 : 0;
+      previousTop = top;
+      previousScrollY = scrollY;
+      if (stableFrames >= 10) resolve();
+      else if (frames >= 120) reject(new Error("Draft row layout/scroll did not settle"));
+      else requestAnimationFrame(settle);
+    };
+    requestAnimationFrame(settle);
+  }));
+}
+
 test("Reel IDs draft and committed suggestions sort by length on typing and focus without changing selection", async ({ page, request }) => {
   test.setTimeout(90000);
   // Keep the photo preview and draft row visible together: the existing editor
@@ -220,21 +241,7 @@ test("Reel IDs draft and committed suggestions sort by length on typing and focu
     await expect(page.getByRole("button", { name: "Close preview", exact: true })).toBeVisible();
     // Selecting the row opens the crop preview and smoothly centers it. Wait for
     // that existing layout/scroll behavior before testing the floating dropdown.
-    await field.evaluate(element => new Promise<void>((resolve, reject) => {
-      let previous = element.getBoundingClientRect().top;
-      let stableFrames = 0;
-      let frames = 0;
-      const settle = () => {
-        frames++;
-        const top = element.getBoundingClientRect().top;
-        stableFrames = top === previous ? stableFrames + 1 : 0;
-        previous = top;
-        if (stableFrames >= 10) resolve();
-        else if (frames >= 120) reject(new Error("Draft row did not settle after selecting its preview"));
-        else requestAnimationFrame(settle);
-      };
-      requestAnimationFrame(settle);
-    }));
+    await waitForFieldLayoutSettled(field);
     await field.fill("THHN20YL");
     await expectCatalogOrder(suggestions, yellowReels);
     await page.getByTestId("input-footage-0").focus();
@@ -269,15 +276,22 @@ test("Reel IDs draft and committed suggestions sort by length on typing and focu
     // Verify dropup orientation (less than 180px space below the input) also shows exact + longer prefix matches.
     const rowBottom = await field.evaluate(el => Math.ceil(el.getBoundingClientRect().bottom));
     await page.setViewportSize({ width: 1280, height: Math.max(400, rowBottom + 80) });
+    await waitForFieldLayoutSettled(field);
     await field.fill("THHN20YL50");
     await field.fill("THHN20YL500");
     await expectCatalogOrder(suggestions, ["THHN20YL500", "THHN20YL5000"]);
     const opensUpward = await suggestions.evaluate(el => Boolean((el as HTMLElement).style.bottom) && !(el as HTMLElement).style.top);
     expect(opensUpward).toBe(true);
     await page.setViewportSize({ width: 1280, height: 2000 });
+    await waitForFieldLayoutSettled(field);
 
     await field.fill("SORTREEL");
     const fixtureOrder = ["SORTREELZ", "SORTREELA", "SORTREELB", "SORTREEL500"];
+    await expectCatalogOrder(suggestions, fixtureOrder);
+    // Rapid blur -> refocus within the 200ms blur-dismiss window must not let the stale blur timer hide suggestions.
+    await page.getByTestId("input-footage-0").focus();
+    await field.focus();
+    await page.waitForTimeout(260);
     await expectCatalogOrder(suggestions, fixtureOrder);
     await page.getByTestId("input-footage-0").focus();
     await expect(suggestions).toBeHidden();
