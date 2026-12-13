@@ -24,7 +24,7 @@ import { ToastAction } from "@/components/ui/toast";
 import { useAuth } from "@/hooks/use-auth";
 import type { Entry, Pin, Photo, ReviewResponse } from "@shared/schema";
 import { classifyEntryPhotoStatus } from "@shared/entryPhotoClassification";
-import { detectDuplicatePins, detectSameReelDuplicates, loadScannerResults, type DuplicateGroup, type DuplicatePinInfo } from "@/lib/duplicateDetector";
+import { detectDuplicatePins, detectSameReelDuplicates, duplicateGroupKey, loadScannerResults, type DuplicateGroup, type DuplicatePinInfo } from "@/lib/duplicateDetector";
 import { disregardedDupsKey } from "@/lib/storageKeys";
 import { evictFlaggedParentPhoto, loadFlaggedParentPhoto } from "@/lib/flaggedPhotoCache";
 import { lookupCatalog, type ParsedCatalogEntry } from "@/lib/wireReference";
@@ -216,24 +216,6 @@ function PinLocationPhoto({
       {children}
     </div>
   );
-}
-
-/**
- * Generates a stable DB key for a duplicate group.
- * Key format v1 — all string segments are upper-cased and trimmed so that
- * normalisation changes to aisle/section/label values do not break persisted dismissals.
- *   label-match:  `label||{LABEL}||{AISLE}||{SECTION}`
- *   same-reel:    `samereel||{ID}||{ID}||…`  (pin IDs sorted ascending)
- */
-function dupGroupKey(group: DuplicateGroup): string {
-  if (group.groupType === "same-reel") {
-    const sortedIds = group.pins.map(p => p.pinId).sort((a, b) => a - b);
-    return `samereel||${sortedIds.join("||")}`;
-  }
-  const normLabel = (group.label ?? "").trim().toUpperCase();
-  const normAisle = (group.aisle ?? "").trim().toUpperCase();
-  const normSection = (group.section ?? "").trim().toUpperCase();
-  return `label||${normLabel}||${normAisle}||${normSection}`;
 }
 
 function DupPinTile({
@@ -970,7 +952,7 @@ export default function FlaggedReels({
   }, [sessionPins, sessionPhotos, sessionId]);
 
   const visibleDupGroups = useMemo(
-    () => duplicateGroups.filter((g) => !disregardedKeys.has(dupGroupKey(g))),
+    () => duplicateGroups.filter((g) => !disregardedKeys.has(duplicateGroupKey(g))),
     [duplicateGroups, disregardedKeys],
   );
 
@@ -998,7 +980,7 @@ export default function FlaggedReels({
   }, [sessionId, migrated]);
 
   function handleDisregard(group: DuplicateGroup) {
-    const key = dupGroupKey(group);
+    const key = duplicateGroupKey(group);
     setLocalDismissed(prev => new Set(prev).add(key));
     setPendingDismissalCount(count => count + 1);
     apiRequest("POST", `/api/sessions/${sessionId}/dismissed-duplicates`, { key })
@@ -1279,7 +1261,7 @@ export default function FlaggedReels({
             <div className="grid gap-2">
               {visibleDupGroups.map((group) => {
                 const isSameReel = group.groupType === "same-reel";
-                const groupKey = dupGroupKey(group);
+                const groupKey = duplicateGroupKey(group);
                 return (
                 <div
                   key={groupKey}

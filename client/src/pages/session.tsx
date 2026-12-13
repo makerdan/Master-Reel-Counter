@@ -1,4 +1,4 @@
-import { useState, useEffect, useCallback, useRef } from "react";
+import { useState, useEffect, useCallback, useRef, useMemo } from "react";
 import { useQuery, useMutation, useIsMutating } from "@tanstack/react-query";
 import { useLocation, useRoute } from "wouter";
 import {
@@ -40,6 +40,9 @@ import { useToast } from "@/hooks/use-toast";
 import { ToastAction } from "@/components/ui/toast";
 import { getPdfExportFailure } from "@shared/pdf-export-errors";
 import { classifyEntryPhotoStatus } from "@shared/entryPhotoClassification";
+import type { ReviewResponse } from "@shared/schema";
+import { detectDuplicatePins, detectSameReelDuplicates, duplicateGroupKey, loadScannerResults } from "@/lib/duplicateDetector";
+import { disregardedDupsKey } from "@/lib/storageKeys";
 import type { Session, Entry, Photo, Pin } from "@shared/schema";
 import PhotoMode from "./session/PhotoMode";
 import { ErrorBoundary } from "@/components/error-boundary";
@@ -375,10 +378,65 @@ function SessionWorkspace({
     queryKey: ["/api/sessions", sessionId.toString(), "pins"],
     enabled: sessionId > 0,
   });
+  const { data: flaggedPins = [] } = useQuery<Pin[]>({
+    queryKey: ["/api/sessions", sessionId.toString(), "flagged-pins"],
+    queryFn: async () => {
+      const response = await fetch(`/api/sessions/${sessionId}/flagged-pins`, { credentials: "include" });
+      if (!response.ok) throw new Error("Failed to load flagged pins");
+      return response.json();
+    },
+    enabled: sessionId > 0,
+  });
+  const { data: reviewResponses = [] } = useQuery<ReviewResponse[]>({
+    queryKey: ["/api/sessions", sessionId.toString(), "review-responses"],
+    enabled: sessionId > 0 && !isGuest,
+  });
+  const { data: dismissedDuplicateKeys = [] } = useQuery<string[]>({
+    queryKey: ["/api/sessions", sessionId.toString(), "dismissed-duplicates"],
+    enabled: sessionId > 0,
+  });
   const pinByEntryId = new Map(sessionPins.filter(p => p.entryId).map(p => [p.entryId!, p]));
   const photoStatusReady = entriesLoaded && photosLoaded && pinsLoaded;
   const pinnedEntryIds = new Set(pinByEntryId.keys());
   const sessionPhotoIds = new Set(photos.map(photo => photo.id));
+  const flaggedReviewEntryCount = useMemo(() => {
+    if (isGuest) return 0;
+    const entryIds = new Set(entries.map(entry => entry.id));
+    return new Set(
+      reviewResponses
+        .filter(response => response.verdict === "flagged" && entryIds.has(response.entryId))
+        .map(response => response.entryId),
+    ).size;
+  }, [entries, isGuest, reviewResponses]);
+  const flaggedDuplicateCount = useMemo(() => {
+    if (!sessionPins.length || !photos.length) return 0;
+    const scannerResults = loadScannerResults(sessionId);
+    const duplicateGroups = [
+      ...detectDuplicatePins(sessionPins, photos, scannerResults),
+      ...detectSameReelDuplicates(sessionPins, photos, scannerResults),
+    ];
+    const disregardedKeys = new Set(dismissedDuplicateKeys);
+    try {
+      const legacyKeys: unknown = JSON.parse(readKey(disregardedDupsKey(sessionId)) || "[]");
+      if (Array.isArray(legacyKeys)) {
+        for (const key of legacyKeys) {
+          if (typeof key === "string") disregardedKeys.add(key);
+        }
+      }
+    } catch {}
+    return duplicateGroups.filter(group => !disregardedKeys.has(duplicateGroupKey(group))).length;
+  }, [dismissedDuplicateKeys, photos, sessionId, sessionPins]);
+  const flaggedMissingPhotoCount = photoStatusReady
+    ? entries.filter(entry => {
+        const status = classifyEntryPhotoStatus(entry, pinnedEntryIds, sessionPhotoIds);
+        return status === "no-pin" || status === "no-photo";
+      }).length
+    : 0;
+  const flaggedIssueCount =
+    flaggedPins.length +
+    flaggedReviewEntryCount +
+    flaggedDuplicateCount +
+    flaggedMissingPhotoCount;
 
   const { data: serverActiveTasks } = useQuery<{ pdf: boolean; excel: boolean; scan: boolean }>({
     queryKey: ["/api/sessions", sessionId.toString(), "active-tasks"],
@@ -1234,20 +1292,19 @@ function SessionWorkspace({
                 <TabsTrigger value="strip" className="flex-1 py-2.5 sm:py-1.5 text-white/70 data-[state=active]:bg-blue-800 data-[state=active]:text-white data-[state=active]:shadow-md" data-testid="tab-strip-mode" aria-label="Photos Reel">
                   <LayoutGrid className="h-6 w-6 sm:h-4 sm:w-4 sm:mr-1" />
                   <span className="hidden sm:inline">Photos Reel</span>
-                  {photos.length > 0 && (
-                    <span className="sm:hidden ml-0.5 text-[9px] font-bold leading-none bg-white/25 rounded-full px-1 py-0.5 tabular-nums" data-testid="badge-tab-strip">{photos.length}</span>
-                  )}
                 </TabsTrigger>
                 <TabsTrigger value="photo" className="flex-1 py-2.5 sm:py-1.5 text-white/70 data-[state=active]:bg-blue-800 data-[state=active]:text-white data-[state=active]:shadow-md" data-testid="tab-photo-mode" aria-label="Reel IDs">
                   <Camera className="h-6 w-6 sm:h-4 sm:w-4 sm:mr-1" />
                   <span className="hidden sm:inline">Reel IDs</span>
-                  {entries.length > 0 && (
-                    <span className="sm:hidden ml-0.5 text-[9px] font-bold leading-none bg-white/25 rounded-full px-1 py-0.5 tabular-nums" data-testid="badge-tab-photo">{entries.length}</span>
-                  )}
                 </TabsTrigger>
                 <TabsTrigger value="flagged" className="flex-1 py-2.5 sm:py-1.5 text-white/70 data-[state=active]:bg-blue-800 data-[state=active]:text-white data-[state=active]:shadow-md" data-testid="tab-flagged-mode" aria-label="Flagged">
                   <Flag className="h-6 w-6 sm:h-4 sm:w-4 sm:mr-1" />
                   <span className="hidden sm:inline">Flagged</span>
+                  {flaggedIssueCount > 0 && (
+                    <span className="sm:hidden ml-0.5 text-[9px] font-bold leading-none bg-white/25 rounded-full px-1 py-0.5 tabular-nums" data-testid="badge-tab-flagged">
+                      {flaggedIssueCount}
+                    </span>
+                  )}
                 </TabsTrigger>
                 {!isGuest && <TabsTrigger value="review" className="flex-1 py-2.5 sm:py-1.5 text-white/70 data-[state=active]:bg-blue-800 data-[state=active]:text-white data-[state=active]:shadow-md" data-testid="tab-review-mode" aria-label="Review">
                   <ClipboardCheck className="h-6 w-6 sm:h-4 sm:w-4 sm:mr-1" />
@@ -1256,11 +1313,6 @@ function SessionWorkspace({
                 {!isGuest && <TabsTrigger value="results" className="flex-1 py-2.5 sm:py-1.5 text-white/70 data-[state=active]:bg-blue-800 data-[state=active]:text-white data-[state=active]:shadow-md" data-testid="tab-results-mode" aria-label="Final Results">
                   <BarChart2 className="h-6 w-6 sm:h-4 sm:w-4 sm:mr-1" />
                   <span className="hidden sm:inline">Final Results</span>
-                  {displayTotalFootage > 0 && (
-                    <span className="sm:hidden ml-0.5 text-[9px] font-bold leading-none bg-white/25 rounded-full px-1 py-0.5 tabular-nums" data-testid="badge-tab-results">
-                      {displayTotalFootage >= 1000 ? `${(displayTotalFootage / 1000).toFixed(1)}k ${uLabel}` : `${displayTotalFootage} ${uLabel}`}
-                    </span>
-                  )}
                 </TabsTrigger>
                 }
               </TabsList>

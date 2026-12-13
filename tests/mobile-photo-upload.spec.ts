@@ -1630,7 +1630,8 @@ test.describe("Mobile Flow photo queue @mobile-photo-upload", () => {
     await expect.poll(() => queuedPhotoCount(restoredPage), { timeout: 20_000 }).toBe(0);
     await expect(restoredPage.locator('[data-testid="upload-queue-status"]')).toBeHidden();
     await restoredPage.locator('[data-testid="button-toggle-mobile"]').click();
-    await expect(restoredPage.locator('[data-testid="badge-tab-strip"]')).toHaveText("2");
+    await expect(restoredPage.locator('[data-testid="photo-strip"]')).toBeVisible();
+    await expect(restoredPage.locator('[data-testid^="strip-card-"]')).toHaveCount(2);
 
     const photosResponse = await request.get(`/api/sessions/${session.id}/photos`);
     expect(photosResponse.ok()).toBe(true);

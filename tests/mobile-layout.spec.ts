@@ -5,7 +5,7 @@
  *   2. WS reconnect countdown banner (text-ws-reconnecting-mobile) renders when
  *      wsStatus=reconnecting (browser online, WS dropped).
  */
-import { test, expect, createSessionViaApi, uploadTestPhoto } from "./fixtures";
+import { test, expect, createEntryViaApi, createSessionViaApi, uploadTestPhoto } from "./fixtures";
 import type { Page } from "@playwright/test";
 import { initializeOfflineQueueSchema } from "./helpers/offline-queue-database";
 import {
@@ -1121,6 +1121,111 @@ test.describe("mobile layout parity @mobile", () => {
     expect(flaggedReads, "a horizontal tab swipe must not refresh Flagged data").toBe(beforeSwipe);
   });
 
+  test("mobile session tabs show only the Flagged issue count and keep it current", async ({
+    page, request,
+  }) => {
+    const session = await createSessionViaApi(request, `Session tab issue badge ${Date.now()}`);
+    const makePhotoEntry = async (tag: string) => {
+      const photo = await uploadTestPhoto(request, session.id);
+      const entry = await createEntryViaApi(request, session.id, { reelTag: tag });
+      const linked = await request.patch(`/api/entries/${entry.id}`, { data: { photoId: photo.id } });
+      expect(linked.ok(), await linked.text()).toBe(true);
+      return { photo, entry };
+    };
+    const addPin = async (
+      photoId: number,
+      entryId: number | undefined,
+      label: string,
+      xPercent = 45,
+      yPercent = 45,
+    ) => {
+      const response = await request.post(`/api/photos/${photoId}/pins`, {
+        data: {
+          sessionId: session.id,
+          ...(entryId === undefined ? {} : { entryId }),
+          xPercent,
+          yPercent,
+          label,
+          reelCount: 1,
+          wireDetails: label,
+          vendorCode: "SWR",
+          footage: 250,
+        },
+      });
+      expect(response.ok(), await response.text()).toBe(true);
+      return response.json() as Promise<{ id: number }>;
+    };
+
+    const duplicateOne = await makePhotoEntry("DUPLICATE-ONE");
+    const duplicateTwo = await makePhotoEntry("DUPLICATE-TWO");
+    const flaggedPhoto = await uploadTestPhoto(request, session.id);
+    const flaggedPin = await addPin(flaggedPhoto.id, undefined, "FLAGGED-ONLY");
+    await addPin(duplicateOne.photo.id, duplicateOne.entry.id, "DUP-CHECK");
+    await addPin(duplicateTwo.photo.id, duplicateTwo.entry.id, "DUP-CHECK");
+    const flagResponse = await request.patch(`/api/pins/${flaggedPin.id}/flag`, {
+      data: { flagged: true, flagReason: "Badge count regression" },
+    });
+    expect(flagResponse.ok(), await flagResponse.text()).toBe(true);
+
+    const reviewFixture = await makePhotoEntry("REVIEW-FLAGGED");
+    await addPin(reviewFixture.photo.id, reviewFixture.entry.id, "REVIEW-CHECK");
+    const reviewResponse = await request.post(`/api/sessions/${session.id}/review-responses`, {
+      data: { entryId: reviewFixture.entry.id, verdict: "flagged", flagReason: "Review badge count" },
+    });
+    expect(reviewResponse.ok(), await reviewResponse.text()).toBe(true);
+
+    const noPin = await makePhotoEntry("NO-PIN-ENTRY");
+    const noPhoto = await createEntryViaApi(request, session.id, { reelTag: "NO-PHOTO-ENTRY" });
+
+    await page.goto(`/session/${session.id}?tab=strip`);
+    const welcomeDialog = page.getByRole("dialog", { name: "Welcome to Master Reel Counter" });
+    if (await welcomeDialog.isVisible({ timeout: 2000 }).catch(() => false)) {
+      await welcomeDialog.getByRole("button", { name: "Not now", exact: true }).click();
+    }
+    await page.getByTestId("button-toggle-mobile").click();
+    await expect(page.getByTestId("tab-strip-mode")).toBeVisible();
+    await expect(page.getByTestId("tab-flagged-mode")).toBeVisible();
+    await expect(page.getByTestId("badge-tab-flagged")).toHaveText("5");
+    for (const tabTestId of ["tab-strip-mode", "tab-photo-mode", "tab-review-mode", "tab-results-mode"]) {
+      await expect(page.getByTestId(tabTestId).locator(".tabular-nums")).toHaveCount(0);
+    }
+
+    await page.setViewportSize({ width: 1280, height: 900 });
+    await expect(page.getByTestId("tab-strip-mode")).toContainText("Photos Reel");
+    await expect(page.getByTestId("tab-photo-mode")).toContainText("Reel IDs");
+    await expect(page.getByTestId("tab-flagged-mode")).toContainText("Flagged");
+    await expect(page.getByTestId("tab-review-mode")).toContainText("Review");
+    await expect(page.getByTestId("tab-results-mode")).toContainText("Final Results");
+    await expect(page.getByTestId("badge-tab-flagged")).toBeHidden();
+    await page.setViewportSize({ width: 390, height: 844 });
+
+    await page.getByTestId("tab-flagged-mode").click();
+    await expect(page.getByTestId("text-flagged-heading")).toBeVisible();
+    await expect(page.getByTestId("section-no-pin")).toContainText("Entries Without Pin Markers (1)");
+    await expect(page.getByTestId("section-no-photo")).toContainText("Entries Without Photos (1)");
+    await expect(page.getByTestId("section-duplicates")).toContainText("Possible Duplicates (1)");
+
+    await page.getByTestId("button-disregard-label||DUP-CHECK||A||1").click();
+    await expect(page.getByTestId("badge-tab-flagged")).toHaveText("4");
+    await page.getByTestId(`button-resolve-mobile-${flaggedPin.id}`).click();
+    await expect(page.getByTestId("badge-tab-flagged")).toHaveText("3");
+    await page.getByTestId(`button-unflag-review-${reviewFixture.entry.id}`).click();
+    await page.getByTestId("button-confirm-unflag-review").click();
+    await expect(page.getByTestId("badge-tab-flagged")).toHaveText("2");
+
+    await page.getByTestId(`button-issue-link-photo-${noPhoto.id}`).click();
+    await page.getByTestId(`select-issue-photo-${noPhoto.id}`).selectOption(String(duplicateOne.photo.id));
+    await page.getByTestId(`button-issue-save-photo-${noPhoto.id}`).click();
+    await expect(page.getByTestId(`text-issue-photo-status-${noPhoto.id}`)).toHaveText("Photo linked — missing pin marker");
+    await expect(page.getByTestId("badge-tab-flagged")).toHaveText("2");
+    const linkedPin = await addPin(duplicateOne.photo.id, noPhoto.id, "NO-PHOTO-LINK", 5, 5);
+    await expect(page.getByTestId("badge-tab-flagged")).toHaveText("1");
+    await page.getByTestId(`button-issue-delete-entry-${noPin.entry.id}`).click();
+    await page.getByTestId(`button-issue-delete-confirm-${noPin.entry.id}`).click();
+    await expect(page.getByTestId("badge-tab-flagged")).toHaveCount(0);
+    expect(linkedPin.id).toBeGreaterThan(0);
+  });
+
   test("iOS standalone pull-to-refresh works across all Session tabs and ignores excluded gestures", async ({
     page, request, cleanupIds,
   }) => {
@@ -1536,6 +1641,9 @@ test.describe("mobile layout parity @mobile", () => {
       await expect(guestPage.getByTestId("tab-flagged-mode")).toBeVisible();
       await expect(guestPage.getByTestId("tab-review-mode")).toHaveCount(0);
       await expect(guestPage.getByTestId("tab-results-mode")).toHaveCount(0);
+      await expect(guestPage.getByTestId("badge-tab-flagged")).toHaveText("2");
+      await expect(guestPage.getByTestId("badge-tab-strip")).toHaveCount(0);
+      await expect(guestPage.getByTestId("badge-tab-photo")).toHaveCount(0);
 
       // ── Photos Reel tab ──
       const area = guestPage.getByTestId("pull-to-refresh-area");
@@ -1577,6 +1685,7 @@ test.describe("mobile layout parity @mobile", () => {
       await guestPage.getByTestId("tab-flagged-mode").click();
       await expect(guestPage.getByTestId("button-refresh-flagged")).toBeVisible();
       await expect(guestPage.getByTestId("text-flagged-heading")).toBeVisible();
+      await expect(guestPage.getByTestId("section-no-pin")).toContainText("Entries Without Pin Markers (1)");
       const sortSelect = guestPage.getByTestId("select-sort");
       await expect(sortSelect).toBeVisible();
       await sortSelect.selectOption("label");

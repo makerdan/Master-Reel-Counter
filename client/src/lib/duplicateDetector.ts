@@ -39,6 +39,18 @@ export interface DuplicateGroup {
   groupType: "label-match" | "same-reel";
 }
 
+/** Stable persisted key shared by duplicate detection and session-tab counts. */
+export function duplicateGroupKey(group: DuplicateGroup): string {
+  if (group.groupType === "same-reel") {
+    const sortedIds = group.pins.map(p => p.pinId).sort((a, b) => a - b);
+    return `samereel||${sortedIds.join("||")}`;
+  }
+  const normLabel = (group.label ?? "").trim().toUpperCase();
+  const normAisle = (group.aisle ?? "").trim().toUpperCase();
+  const normSection = (group.section ?? "").trim().toUpperCase();
+  return `label||${normLabel}||${normAisle}||${normSection}`;
+}
+
 export function detectDuplicatePins(
   pins: Pin[],
   photos: Photo[],
