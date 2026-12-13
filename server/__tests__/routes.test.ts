@@ -6584,6 +6584,169 @@ describe("account capability route guard", () => {
     }
   });
 
+  test("mounted photo duplication respects locked-session checks before copying", {
+    timeout: 60000,
+  }, async (t) => {
+    const editorId = `photo-duplicate-locked-editor-${randomUUID()}`;
+    const context = await buildProductionPatchRouteContext(
+      false,
+      false,
+      (req, ownerId) => typeof req.headers["x-test-identity"] === "string"
+        ? req.headers["x-test-identity"] as string
+        : ownerId,
+    );
+    const previousGetUserByClerkUserId = authStorage.getUserByClerkUserId;
+    const previousGetUser = authStorage.getUser;
+    const previousCreateActivityLog = storage.createActivityLog;
+    type StorageCopyCall = { bucket: string; source: string; destination: string };
+    const copyCalls: StorageCopyCall[] = [];
+    const trackedObjects = new Map<string, string>();
+    const activityCalls: unknown[] = [];
+    const pendingActivityWrites = new Set<Promise<unknown>>();
+    const roomEvents: unknown[] = [];
+    let ownerSessionId: number | undefined;
+    let existingRoom: Set<any> | undefined;
+    let testRoom: Set<any> | undefined;
+    const socket = {
+      readyState: 1,
+      send: (message: string) => roomEvents.push(JSON.parse(message)),
+    } as any;
+
+    try {
+      const [sourcePhoto] = await db.select()
+        .from(databaseSchema.photos)
+        .where(eq(databaseSchema.photos.id, context.photoId));
+      assert.ok(sourcePhoto, "the mounted route fixture must seed the source photo");
+      ownerSessionId = sourcePhoto.sessionId;
+      const sourceFilename = sourcePhoto.objectStorageKey.split("/").at(-1)!;
+      trackedObjects.set(sourcePhoto.objectStorageKey, "tracked source object");
+      const [ownerSession] = await db.select()
+        .from(databaseSchema.countingSessions)
+        .where(eq(databaseSchema.countingSessions.id, ownerSessionId));
+      assert.ok(ownerSession, "the mounted route fixture must seed the owner session");
+      await storage.updateSession(ownerSessionId, { isLocked: true });
+      await db.insert(databaseSchema.sessionCollaborators).values({
+        sessionId: ownerSessionId,
+        userId: editorId,
+        role: "editor",
+      });
+
+      const ownerAccount = await authStorage.getUser(context.userId);
+      assert.ok(ownerAccount, "the owner account fixture must be available");
+      const editorAccount = {
+        ...ownerAccount,
+        id: editorId,
+        capabilities: {
+          ...ownerAccount.capabilities,
+          photo_management: true,
+          session_create: false,
+        },
+      };
+      existingRoom = sessionRooms.get(ownerSessionId);
+      testRoom = existingRoom ?? new Set<any>();
+      testRoom.add(socket);
+      if (!existingRoom) sessionRooms.set(ownerSessionId, testRoom);
+
+      authStorage.getUserByClerkUserId = async (userId: string) =>
+        userId === editorId ? editorAccount as any
+          : previousGetUserByClerkUserId.call(authStorage, userId);
+      authStorage.getUser = async (userId: string) =>
+        userId === editorId ? editorAccount as any
+          : previousGetUser.call(authStorage, userId);
+      storage.createActivityLog = ((log: any) => {
+        activityCalls.push(log);
+        const write = previousCreateActivityLog.call(storage, log);
+        pendingActivityWrites.add(write);
+        void write.then(
+          () => pendingActivityWrites.delete(write),
+          () => pendingActivityWrites.delete(write),
+        );
+        return write;
+      }) as typeof storage.createActivityLog;
+      t.mock.method(objectStorageClient, "bucket", (bucketName: string) => ({
+        file: (objectName: string) => {
+          const trackedKey = objectName.endsWith(`/uploads/${sourceFilename}`)
+            ? sourcePhoto.objectStorageKey
+            : objectName;
+          return {
+            name: objectName,
+            copy: async (destination: { name: string }) => {
+              const bytes = trackedObjects.get(trackedKey);
+              assert.equal(bytes, "tracked source object", "copy must use the tracked original object");
+              copyCalls.push({ bucket: bucketName, source: objectName, destination: destination.name });
+              trackedObjects.set(destination.name, bytes);
+            },
+          };
+        },
+      }) as any);
+
+      const duplicate = async (userId: string) => {
+        const response = await fetch(`${context.baseUrl}/api/photos/${context.photoId}/duplicate`, {
+          method: "POST",
+          headers: { "x-test-identity": userId },
+          signal: AbortSignal.timeout(15000),
+        });
+        return { status: response.status, body: await response.json() as any };
+      };
+      const waitForActivityWrites = async () => {
+        await new Promise<void>((resolve) => setImmediate(resolve));
+        while (pendingActivityWrites.size > 0) {
+          await Promise.allSettled([...pendingActivityWrites]);
+        }
+      };
+
+      const editorDenied = await duplicate(editorId);
+      assert.equal(editorDenied.status, 403);
+      assert.deepEqual(editorDenied.body, { message: "This session is locked" });
+      await waitForActivityWrites();
+      assert.deepEqual(copyCalls, [], "a locked editor must not copy the tracked object");
+      assert.deepEqual(roomEvents, [], "a locked editor denial must not broadcast");
+      assert.deepEqual(activityCalls, [], "a locked editor denial must not create an activity event");
+      assert.deepEqual(trackedObjects.size, 1, "a locked editor denial must not create another storage object");
+      assert.equal((await db.select().from(databaseSchema.photos)
+        .where(eq(databaseSchema.photos.sessionId, ownerSessionId))).length, 1,
+      "a locked editor denial must not create a photo row");
+      assert.deepEqual(await db.select().from(databaseSchema.activityLogs)
+        .where(eq(databaseSchema.activityLogs.sessionId, ownerSessionId)), [],
+      "a locked editor denial must not persist an activity row");
+
+      const ownerDuplicated = await duplicate(context.userId);
+      assert.equal(ownerDuplicated.status, 200, JSON.stringify(ownerDuplicated.body));
+      assert.equal(ownerDuplicated.body.sessionId, ownerSessionId);
+      assert.notEqual(ownerDuplicated.body.objectStorageKey, sourcePhoto.objectStorageKey,
+        "the owner duplicate must receive its own storage key");
+      assert.equal(copyCalls.length, 1, "the owner copies the tracked source exactly once");
+      const ownerCopy = copyCalls.at(0) as StorageCopyCall | undefined;
+      assert.ok(ownerCopy, "the owner duplicate must copy the tracked source");
+      assert.equal(trackedObjects.get(ownerCopy.destination), "tracked source object");
+      await waitForActivityWrites();
+      assert.equal(activityCalls.length, 1, "the owner duplicate records an activity event");
+      assert.ok(roomEvents.some((event: any) =>
+        event.type === "sync" && event.entity === "photos" && event.sessionId === ownerSessionId));
+      assert.ok(roomEvents.some((event: any) =>
+        event.type === "activity" && event.action === "photo_duplicated"));
+      const logs = await db.select().from(databaseSchema.activityLogs)
+        .where(eq(databaseSchema.activityLogs.sessionId, ownerSessionId));
+      assert.equal(logs.length, 1);
+      assert.equal(logs[0]?.action, "photo_duplicated");
+      assert.equal((await db.select().from(databaseSchema.photos)
+        .where(eq(databaseSchema.photos.sessionId, ownerSessionId))).length, 2);
+      const [stillLocked] = await db.select()
+        .from(databaseSchema.countingSessions)
+        .where(eq(databaseSchema.countingSessions.id, ownerSessionId));
+      assert.equal(stillLocked?.isLocked, true, "the owner exception must not unlock the session");
+    } finally {
+      authStorage.getUserByClerkUserId = previousGetUserByClerkUserId;
+      authStorage.getUser = previousGetUser;
+      storage.createActivityLog = previousCreateActivityLog;
+      if (testRoom && ownerSessionId !== undefined) {
+        testRoom.delete(socket);
+        if (!existingRoom && testRoom.size === 0) sessionRooms.delete(ownerSessionId);
+      }
+      await context.cleanup();
+    }
+  });
+
   test("resetting a session requires the session deletion capability", async () => {
     const resetPaths = [
       "/api/sessions/34/reset-to-photos",
