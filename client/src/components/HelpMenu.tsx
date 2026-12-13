@@ -851,9 +851,9 @@ export function SessionSections() {
         <AccordionContent className="space-y-1 pb-4">
           <p className="text-[13px] text-muted-foreground leading-relaxed mb-2">A visual grid of every photo in the session, grouped and sorted by aisle then section. Use it to review coverage, manage individual photos, and navigate back to any shot.</p>
           <FeatureRow
-            icon={<span className="text-xs font-mono font-bold text-[hsl(200_70%_45%)]">086</span>}
+            icon={<span className="text-xs font-mono font-bold text-[hsl(200_70%_45%)]">i086</span>}
             label="Sequence Badge"
-            description="Each photo card shows a 3-digit sequence number (e.g. 086) extracted from its filename for quick identification."
+            description="Each photo card shows an image number prefixed with i (e.g. i086) extracted from its filename for quick identification."
           />
           <FeatureRow
             icon={<HelpIcon icon={Eye} />}

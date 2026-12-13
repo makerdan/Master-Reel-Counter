@@ -258,7 +258,7 @@ test("all unrelated scripts, validation order/budgets and private-state ignore b
   // Other scripts, workloads, budgets and ignore rules remain protected.
   // Future policy amendments must update these assertions.
   assert.equal(sha(JSON.stringify(JSON.parse(readFileSync("package.json")).scripts)),
-    "62fe71356cb6dc46ca70f414592212ae0f3475602c5d5d1ab481a51409bd97fd");
+    "ad195a24658029c880ef930ebd4697833acba9846a80253b126b922b2bb8acdb");
   const scripts = JSON.parse(readFileSync("package.json")).scripts;
   assert.equal(scripts["test:migration-contract"], "node --test scripts/__tests__/migration-contract.test.mjs");
   assert.equal(scripts["test:release-schema-contract"], "node --test scripts/__tests__/release-schema-preflight.test.mjs");

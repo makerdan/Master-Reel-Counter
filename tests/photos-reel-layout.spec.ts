@@ -1,4 +1,5 @@
 import sharp from "sharp";
+import pg from "pg";
 import { test, expect, createSessionViaApi } from "./fixtures";
 
 type UploadedPhoto = {
@@ -47,6 +48,28 @@ async function uploadStripPhoto(
   });
   expect(photoResponse.ok(), await photoResponse.text()).toBe(true);
   return (await photoResponse.json()) as UploadedPhoto;
+}
+
+async function setPhotoFilenamesForFixture(
+  sessionId: number,
+  filenames: Array<{ photoId: number; filename: string }>,
+) {
+  if (!process.env.DATABASE_URL) {
+    throw new Error("Photos Reel layout fixture requires its isolated browser database");
+  }
+  const database = new pg.Client({ connectionString: process.env.DATABASE_URL });
+  await database.connect();
+  try {
+    for (const { photoId, filename } of filenames) {
+      const result = await database.query(
+        "UPDATE photos SET original_filename = $1 WHERE id = $2 AND session_id = $3 RETURNING id",
+        [filename, photoId, sessionId],
+      );
+      expect(result.rowCount, `photo ${photoId} should belong to fixture session ${sessionId}`).toBe(1);
+    }
+  } finally {
+    await database.end();
+  }
 }
 
 async function openPhotosReel(
@@ -200,7 +223,7 @@ test.describe("Photos Reel row layout and number size @photos-reel-layout", () =
     });
 
     const unaffiliated2 = await uploadStripPhoto(request, session.id, {
-      filename: "IMG_107.png",
+      filename: "x.png",
       aisle: "ROW",
       section: "1",
       color: { r: 150, g: 140, b: 40 },
@@ -268,9 +291,44 @@ test.describe("Photos Reel row layout and number size @photos-reel-layout", () =
     ];
     const section1Ids = section1Photos.map((p) => p.id);
 
+    // atomicCreatePhoto stores generated names; seed these two legacy filename
+    // shapes directly in the isolated browser database to exercise both paths.
+    await setPhotoFilenamesForFixture(session.id, [
+      { photoId: otherSectionParent.id, filename: "IMG_324.png" },
+      { photoId: unaffiliated2.id, filename: "x" },
+    ]);
+
     // --- Desktop viewport (3-column grid) ---
     await page.setViewportSize({ width: 1280, height: 900 });
     await openPhotosReel(page, session.id);
+
+    await expect(page.getByTestId(`strip-seq-${otherSectionParent.id}`)).toHaveText("i324");
+    await expect(page.getByTestId(`strip-seq-${unaffiliated2.id}`)).toHaveText(`i${unaffiliated2.id}`);
+
+    await page.getByTestId(`button-strip-link-${unlinkedDetail.id}`).click();
+    const parentPicker = page.getByTestId(`select-strip-link-${unlinkedDetail.id}`);
+    const actualParentOptions = (await parentPicker.locator("option").allTextContents()).slice(1);
+    const generatedSequence = (photoId: number) => String(photoId).padStart(4, "0").slice(-3);
+    const expectedParentOptions = [
+      { aisle: "ROW", section: "0", order: 324, imageNumber: "324" },
+      {
+        aisle: "ROW",
+        section: "1",
+        order: Number(generatedSequence(parent1.id)),
+        imageNumber: generatedSequence(parent1.id),
+      },
+      {
+        aisle: "ROW",
+        section: "1",
+        order: Number(generatedSequence(unaffiliated1.id)),
+        imageNumber: generatedSequence(unaffiliated1.id),
+      },
+      { aisle: "ROW", section: "1", order: unaffiliated2.id, imageNumber: String(unaffiliated2.id) },
+    ]
+      .sort((a, b) => a.order - b.order)
+      .map(({ aisle, section, imageNumber }) => `${aisle} / ${section} · i${imageNumber}`);
+    expect(actualParentOptions).toEqual(expectedParentOptions);
+    expect(actualParentOptions.every((option) => !option.includes("#i"))).toBe(true);
 
     const desktopBoxes = {
       orphanDetail: await getCardBox(page, orphanDetail.id),

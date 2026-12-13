@@ -1,0 +1,45 @@
+{
+  "claim": "photos-reel-image-number-prefix-task-1606",
+  "title": "Prefix Photos Reel image numbers with i",
+  "scope": "In Photos Reel only, prepend lowercase i to every displayed photo image number, including 3-character filename suffixes and short-filename photo ID fallbacks. Keep candidate parents in ascending numeric order. Remove the redundant # from parent-photo picker labels so they show aisle / section · i followed by the image number. Update the Photos Reel Sequence Badge Help Guide example to i086. Preserve the current 20px bold monospace styling and prevent horizontal overflow on desktop and mobile. Add browser assertions for filename-derived and fallback labels, picker option text and ordering, and typography/overflow at 1280px and 390px. Per the user's explicit authorization, update only the stale expected package-scripts digest in scripts/workspace-skill-sync.test.mjs to the value derived from the unchanged package.json, so the required test-heavy workload can proceed. Do not change package.json, validation workloads, other test assertions, numbers, filenames, labels outside Photos Reel, database derivation or storage, or PDF/Excel exports.",
+  "tier": "test-heavy",
+  "why": "The test-heavy tier is the lightest registered workload that runs the Photos Reel Playwright browser suite through browser-tests, alongside typecheck.",
+  "coverage": "docs/validation/manifest.json tiers.test-heavy includes typecheck and browser-tests via node scripts/run-browser-tests.mjs, which discovers tests/photos-reel-layout.spec.ts; run the complete bound workload with TASK_ID and TASK_PLAN_FILE using npm run gate:run -- --tier test-heavy.",
+  "approval": {
+    "reference": "Assigned project Task 1606 in the active conversation and .local/tasks/task-1606.md; user explicitly authorized the digest-only validation amendment in the active conversation.",
+    "direction": "Prefix Photos Reel image numbers with i, clean up parent-photo picker labels, update the Help Guide example, add the specified browser coverage, and update only the stale expected package-scripts digest in scripts/workspace-skill-sync.test.mjs.",
+    "applicability": "The assignment covers Photos Reel labels, its Help Guide entry and layout browser test. The user additionally authorized changing only the expected digest in scripts/workspace-skill-sync.test.mjs to match unchanged package.json. No other validation, package-script, feature or label changes are authorized."
+  },
+  "ignoredBaselines": [],
+  "ownedBaselines": [],
+  "assertions": [
+    {
+      "requirement": "R1: Filename and fallback image numbers are prefixed",
+      "check": "tests/photos-reel-layout.spec.ts — assert exact i-prefixed text for a photo whose filename stem ends in three digits and for a short-filename photo that falls back to its numeric ID."
+    },
+    {
+      "requirement": "R2: Parent picker labels are clean and numerically sorted",
+      "check": "tests/photos-reel-layout.spec.ts — assert candidate option labels use the aisle / section · i followed by the numeric image number, without #i, and retain ascending numeric sequence order."
+    },
+    {
+      "requirement": "R3: Image numbers fit at desktop and mobile widths",
+      "check": "tests/photos-reel-layout.spec.ts — at 1280px and 390px, assert 20px bold monospace text and sequence/card scrollWidth <= clientWidth + 1."
+    },
+    {
+      "requirement": "R4: Help Guide uses the prefixed example",
+      "check": "The Photos Reel Sequence Badge Help Guide entry displays i086 as its example."
+    },
+    {
+      "requirement": "R5: Workspace script contract matches package.json",
+      "check": "scripts/workspace-skill-sync.test.mjs — update only the expected JSON package-scripts digest to ad195a24658029c880ef930ebd4697833acba9846a80253b126b922b2bb8acdb, matching unchanged package.json."
+    }
+  ],
+  "regression": {
+    "form": "normal",
+    "material": true,
+    "rationale": "This changes existing user-visible Photos Reel labels and picker options; assertions must prevent missing prefixes, duplicated punctuation, changed ordering, and card overflow from returning. The user separately authorized correcting a stale assertion so the full required validation tier can execute.",
+    "covers": "Photos Reel cards and parent-photo link picker options must render each image number with a leading i for filename-derived and fallback-ID values, without #i duplication or horizontal card overflow on desktop and mobile; the workspace contract must pin the current unchanged package.json scripts.",
+    "testLocation": "tests/photos-reel-layout.spec.ts — Photos Reel row layout and number size (@photos-reel-layout); scripts/workspace-skill-sync.test.mjs — package-scripts digest preservation assertion.",
+    "assertion": "Assert exact i-prefixed card text for both derivation paths; assert picker option text ends in · i followed by the numeric image number, contains no #i, and remains numerically sorted; at 1280px and 390px assert 20px bold monospace typography and sequence/card scrollWidth <= clientWidth + 1. Assert the expected package-scripts digest is ad195a24658029c880ef930ebd4697833acba9846a80253b126b922b2bb8acdb while package.json remains unchanged."
+  }
+}

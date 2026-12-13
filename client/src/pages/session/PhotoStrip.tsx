@@ -28,7 +28,7 @@ function photoUrl(key: string): string {
 
 function photoSeqLabel(photo: Photo): string {
   const stem = (photo.originalFilename || "").replace(/\.\w+$/, "");
-  return stem.length >= 3 ? stem.slice(-3) : String(photo.id);
+  return `i${stem.length >= 3 ? stem.slice(-3) : String(photo.id)}`;
 }
 
 function sortPhotos(photos: Photo[]): Photo[] {
@@ -970,7 +970,7 @@ function PhotoCard({
               <option value="" disabled>Select a photo…</option>
               {candidateParents.map((p) => (
                 <option key={p.id} value={p.id}>
-                  {p.aisle || "—"} / {p.section || "—"} · #{photoSeqLabel(p)}
+                  {p.aisle || "—"} / {p.section || "—"} · {photoSeqLabel(p)}
                 </option>
               ))}
             </select>
