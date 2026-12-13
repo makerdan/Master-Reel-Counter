@@ -35,6 +35,7 @@ import { Writable } from "node:stream";
 import ts from "typescript";
 import { pdfJobs } from "../routes/pdf-jobs.js";
 import { registerAdminRoutes } from "../routes/admin.js";
+import { sessionRooms } from "../routes/realtime.js";
 
 test("route cleanup timers stop when their HTTP server closes", () => {
   type FakeTimer = {
@@ -6229,6 +6230,199 @@ describe("account capability route guard", () => {
             : { message: "capability_denied", capability: operation.capability }, context);
         }
       }
+    }
+  });
+
+  test("mounted photo duplication blocks foreign and viewer access before copying", {
+    timeout: 60000,
+  }, async (t) => {
+    const editorId = `photo-duplicate-editor-${randomUUID()}`;
+    const viewerId = `photo-duplicate-viewer-${randomUUID()}`;
+    const foreignId = `photo-duplicate-foreign-${randomUUID()}`;
+    const context = await buildProductionPatchRouteContext(
+      false,
+      false,
+      (req, ownerId) => typeof req.headers["x-test-identity"] === "string"
+        ? req.headers["x-test-identity"] as string
+        : ownerId,
+    );
+    const previousGetUserByClerkUserId = authStorage.getUserByClerkUserId;
+    const previousGetUser = authStorage.getUser;
+    const previousCreateActivityLog = storage.createActivityLog;
+    type StorageCopyCall = { bucket: string; source: string; destination: string };
+    const copyCalls: StorageCopyCall[] = [];
+    const getFirstCopyCall = (): StorageCopyCall | undefined => copyCalls[0];
+    const trackedObjects = new Map<string, string>();
+    const activityCalls: unknown[] = [];
+    const pendingActivityWrites = new Set<Promise<unknown>>();
+    const roomEvents: unknown[] = [];
+    let ownerSessionId: number | undefined;
+    let existingRoom: Set<any> | undefined;
+    let testRoom: Set<any> | undefined;
+    const socket = {
+      readyState: 1,
+      send: (message: string) => roomEvents.push(JSON.parse(message)),
+    } as any;
+
+    try {
+      const [sourcePhoto] = await db.select()
+        .from(databaseSchema.photos)
+        .where(eq(databaseSchema.photos.id, context.photoId));
+      assert.ok(sourcePhoto, "the mounted route fixture must seed the source photo");
+      ownerSessionId = sourcePhoto.sessionId;
+      const sourceFilename = sourcePhoto.objectStorageKey.split("/").at(-1)!;
+      trackedObjects.set(sourcePhoto.objectStorageKey, "tracked source object");
+      assert.equal(trackedObjects.get(sourcePhoto.objectStorageKey), "tracked source object");
+      const ownerAccount = await authStorage.getUser(context.userId);
+      assert.ok(ownerAccount, "the owner account fixture must be available");
+      const makeAccount = (id: string) => ({
+        ...ownerAccount,
+        id,
+        capabilities: {
+          ...ownerAccount.capabilities,
+          photo_management: true,
+          session_create: false,
+        },
+      });
+      const editorAccount = makeAccount(editorId);
+      const viewerAccount = makeAccount(viewerId);
+      const foreignAccount = makeAccount(foreignId);
+      const [foreignSession] = await db.insert(databaseSchema.countingSessions).values({
+        userId: foreignId,
+        name: `__photo-duplicate-foreign-${randomUUID()}__`,
+      }).returning();
+      await db.insert(databaseSchema.sessionCollaborators).values({
+        sessionId: ownerSessionId,
+        userId: editorId,
+        role: "editor",
+      });
+      await db.insert(databaseSchema.sessionCollaborators).values({
+        sessionId: ownerSessionId,
+        userId: viewerId,
+        role: "viewer",
+      });
+
+      existingRoom = sessionRooms.get(ownerSessionId);
+      testRoom = existingRoom ?? new Set<any>();
+      testRoom.add(socket);
+      if (!existingRoom) sessionRooms.set(ownerSessionId, testRoom);
+
+      authStorage.getUserByClerkUserId = async (userId: string) =>
+        userId === editorId ? editorAccount as any
+          : userId === viewerId ? viewerAccount as any
+          : userId === foreignId ? foreignAccount as any
+            : previousGetUserByClerkUserId.call(authStorage, userId);
+      authStorage.getUser = async (userId: string) =>
+        userId === editorId ? editorAccount as any
+          : userId === viewerId ? viewerAccount as any
+          : userId === foreignId ? foreignAccount as any
+            : previousGetUser.call(authStorage, userId);
+      storage.createActivityLog = ((log: any) => {
+        activityCalls.push(log);
+        const write = previousCreateActivityLog.call(storage, log);
+        pendingActivityWrites.add(write);
+        void write.then(
+          () => pendingActivityWrites.delete(write),
+          () => pendingActivityWrites.delete(write),
+        );
+        return write;
+      }) as typeof storage.createActivityLog;
+      t.mock.method(objectStorageClient, "bucket", (bucketName: string) => ({
+        file: (objectName: string) => {
+          const trackedKey = objectName.endsWith(`/uploads/${sourceFilename}`)
+            ? sourcePhoto.objectStorageKey
+            : objectName;
+          return {
+            name: objectName,
+            copy: async (destination: { name: string }) => {
+              const bytes = trackedObjects.get(trackedKey);
+              assert.equal(bytes, "tracked source object", "copy must use the tracked original object");
+              copyCalls.push({ bucket: bucketName, source: objectName, destination: destination.name });
+              trackedObjects.set(destination.name, bytes);
+            },
+          };
+        },
+      }) as any);
+
+      const duplicate = async (userId: string) => {
+        const response = await fetch(`${context.baseUrl}/api/photos/${context.photoId}/duplicate`, {
+          method: "POST",
+          headers: { "x-test-identity": userId },
+          signal: AbortSignal.timeout(15000),
+        });
+        return { status: response.status, body: await response.json() as any };
+      };
+      const waitForActivityWrites = async () => {
+        await new Promise<void>((resolve) => setImmediate(resolve));
+        while (pendingActivityWrites.size > 0) {
+          await Promise.allSettled([...pendingActivityWrites]);
+        }
+      };
+
+      const denied = await duplicate(foreignId);
+      assert.equal(denied.status, 404);
+      assert.deepEqual(denied.body, { message: "Photo not found" });
+      await waitForActivityWrites();
+      assert.deepEqual(copyCalls, [], "foreign-session denial must not copy the tracked object");
+      assert.deepEqual(roomEvents, [], "foreign-session denial must not broadcast to the source session");
+      assert.deepEqual(activityCalls, [], "foreign-session denial must not create an activity event");
+      assert.equal((await db.select().from(databaseSchema.photos)
+        .where(eq(databaseSchema.photos.sessionId, ownerSessionId))).length, 1,
+      "foreign-session denial must not create a photo row");
+      assert.deepEqual(await db.select().from(databaseSchema.activityLogs)
+        .where(eq(databaseSchema.activityLogs.sessionId, ownerSessionId)), [],
+      "foreign-session denial must not persist an activity row");
+
+      const viewerDenied = await duplicate(viewerId);
+      assert.equal(viewerDenied.status, 403);
+      assert.deepEqual(viewerDenied.body, {
+        message: "You don't have permission to duplicate photos",
+      });
+      await waitForActivityWrites();
+      assert.deepEqual(copyCalls, [], "a viewer must not copy the tracked object");
+      assert.deepEqual(roomEvents, [], "a viewer denial must not broadcast to the source session");
+      assert.deepEqual(activityCalls, [], "a viewer denial must not create an activity event");
+      assert.equal((await db.select().from(databaseSchema.photos)
+        .where(eq(databaseSchema.photos.sessionId, ownerSessionId))).length, 1,
+      "a viewer denial must not create a photo row");
+      assert.deepEqual(await db.select().from(databaseSchema.activityLogs)
+        .where(eq(databaseSchema.activityLogs.sessionId, ownerSessionId)), [],
+      "a viewer denial must not persist an activity row");
+
+      const duplicated = await duplicate(editorId);
+      assert.equal(duplicated.status, 200, JSON.stringify(duplicated.body));
+      assert.equal(duplicated.body.sessionId, ownerSessionId);
+      assert.notEqual(duplicated.body.objectStorageKey, sourcePhoto.objectStorageKey,
+        "the duplicate must receive its own storage key");
+      assert.equal(copyCalls.length, 1, "an authorized editor copies the source exactly once");
+      const successfulCopy = getFirstCopyCall();
+      assert.ok(successfulCopy, "the authorized editor must copy the tracked object");
+      assert.notEqual(successfulCopy.source, successfulCopy.destination);
+      assert.equal(trackedObjects.get(successfulCopy.destination), "tracked source object");
+      await waitForActivityWrites();
+      assert.equal(activityCalls.length, 1, "the authorized duplicate records one activity event");
+      const logs = await db.select().from(databaseSchema.activityLogs)
+        .where(eq(databaseSchema.activityLogs.sessionId, ownerSessionId));
+      assert.equal(logs.length, 1);
+      assert.equal(logs[0]?.action, "photo_duplicated");
+      assert.ok(roomEvents.some((event: any) =>
+        event.type === "sync" && event.entity === "photos" && event.sessionId === ownerSessionId));
+      assert.ok(roomEvents.some((event: any) =>
+        event.type === "activity" && event.action === "photo_duplicated"));
+      assert.equal((await db.select().from(databaseSchema.photos)
+        .where(eq(databaseSchema.photos.sessionId, ownerSessionId))).length, 2);
+      assert.equal((await db.select().from(databaseSchema.countingSessions)
+        .where(eq(databaseSchema.countingSessions.id, foreignSession!.id))).length, 1,
+      "the foreign account's separate session remains isolated");
+    } finally {
+      authStorage.getUserByClerkUserId = previousGetUserByClerkUserId;
+      authStorage.getUser = previousGetUser;
+      storage.createActivityLog = previousCreateActivityLog;
+      if (testRoom && ownerSessionId !== undefined) {
+        testRoom.delete(socket);
+        if (!existingRoom && testRoom.size === 0) sessionRooms.delete(ownerSessionId);
+      }
+      await context.cleanup();
     }
   });
 
