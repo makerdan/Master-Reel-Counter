@@ -53,7 +53,7 @@
       "packageScript": "npm run test-heavy",
       "resource": "validation",
       "priority": 3,
-      "timeoutMs": 2400000,
+      "timeoutMs": 2700000,
       "steps": [
         { "name": "startup-smoke", "kind": "smoke", "command": ["bash", "scripts/startup-smoke.sh"] },
         { "name": "startup-smoke-boundaries", "kind": "test", "command": ["node", "--test", "scripts/__tests__/github-actions-empty-database.test.mjs"] },

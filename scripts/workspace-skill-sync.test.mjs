@@ -249,7 +249,7 @@ test("all unrelated scripts, validation order/budgets and private-state ignore b
   // alias, approved test-heavy timeout increase, and merged migration-validation
   // aliases/steps, plus moving npm audit out of test-heavy into its dedicated
   // workflow, registration of the deterministic uploadBackoff unit test, and
-  // the owner-approved 40-minute heavy budget, invite-email and inventory-
+  // the owner-approved 45-minute heavy budget, invite-email and inventory-
   // comparison unit tests, and standalone validation contract suites
   // (test:validation-contracts in standard/standard-plus/heavy and
   // test:unified-gate-contract in heavy) with updated standard (8m) and
@@ -258,7 +258,7 @@ test("all unrelated scripts, validation order/budgets and private-state ignore b
   // Other scripts, workloads, budgets and ignore rules remain protected.
   // Future policy amendments must update these assertions.
   assert.equal(sha(JSON.stringify(JSON.parse(readFileSync("package.json")).scripts)),
-    "70e2adc8c7f3ca0ce1d0c8392cb4b798d5602d291de4b534494cd9034cdfe49b");
+    "62fe71356cb6dc46ca70f414592212ae0f3475602c5d5d1ab481a51409bd97fd");
   const scripts = JSON.parse(readFileSync("package.json")).scripts;
   assert.equal(scripts["test:migration-contract"], "node --test scripts/__tests__/migration-contract.test.mjs");
   assert.equal(scripts["test:release-schema-contract"], "node --test scripts/__tests__/release-schema-preflight.test.mjs");
@@ -274,7 +274,7 @@ test("all unrelated scripts, validation order/budgets and private-state ignore b
   assert.match(scripts["test:unit"], /server\/__tests__\/invite-email\.test\.ts/,
     "the invite-email test must remain registered in the unit workload");
   for (const [path, hash] of [
-    ["docs/validation/manifest.json", "d6c8f44c1c7d277e4cedf7595bbee5794a41c654d1d7b6d7d3c82118797cacda"],
+    ["docs/validation/manifest.json", "cf9ad0e841e7d31d8e73829ea79045814df4fbcab6d3a58725ac5ee5465d8922"],
     ["playwright.config.ts", "01e1e467d131d1898b93f1b1b34b98c0fdfeb5c2974eb83b79ce12289198c980"],
     ["scripts/run-browser-tests.mjs", "ed8e967f05b2d8073c50d0faba8d1be19260d62bf4fe3d2cf37c65fcc5c87186"],
     [".gitignore", "bf0957e64dddaab8c18caeac8b9da5e975059598f3b1c4159fee2050b9ff869f"],
@@ -282,7 +282,7 @@ test("all unrelated scripts, validation order/budgets and private-state ignore b
   ]) assert.equal(sha(readFileSync(path)), hash, path);
   const steps = JSON.parse(readFileSync("docs/validation/manifest.json")).tiers["test-heavy"];
   assert.equal(steps.priority, 3);
-  assert.equal(steps.timeoutMs, 2400000);
+  assert.equal(steps.timeoutMs, 2700000);
   assert.equal(steps.steps.length, 21);
   assert.equal(steps.steps.at(-1).name, "browser-tests");
   const browserConfig = readFileSync("playwright.config.ts", "utf8");

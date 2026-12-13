@@ -38,6 +38,18 @@
       "note": "Non-ignored watch only. One failure in complete bound run 544ef95d-9aea-4d63-a31f-c0a6e01e6364 while restoring /api/settings; exact supported isolated retry 82c8bf0a-7ee7-4294-8cc0-324b00bc8d62 executed and passed. Test file, suite, mobile upload/settings sources and dependencies were untouched. Classified under the Single intermittent failure rule, not as pre-existing provenance and not an ignored baseline. See docs/validation/dashboard-reset-click-lock-handoff.md."
     },
     {
+      "id": "shared-wire-catalog-suggestions-single-intermittent",
+      "suite": "tests/shared-wire-catalogs.spec.ts",
+      "test": "Reel IDs draft and committed suggestions sort by length on typing and focus without changing selection",
+      "signature": "Error: expect(locator).toHaveText(expected) failed\n\nLocator: getByTestId('suggestions-0').getByRole('button').locator('span.font-mono')\nTimeout: 5000ms\nExpected: SORTREELZ, SORTREELA, SORTREELB, SORTREEL500\nReceived: []\n14 × locator resolved to 0 elements",
+      "status": "intermittent",
+      "owner": "Application maintainers",
+      "observedOn": "2026-12-13",
+      "reviewBy": "2027-01-12",
+      "verifiedOn": "2026-12-13",
+      "note": "Non-ignored watch only. Exactly one unlisted browser failure in complete bound test-heavy run 51366f2c-f02e-4064-acda-55db6eafeea8: 355 browser cases passed, two were skipped, and all 20 other tier steps succeeded. The exact one-case retry fb1bbb0b-600c-4b28-86bb-d31415a9cfbb executed and passed against the same source fingerprint. This test and its Reel ID suggestion sources were untouched by the task diff; the failure snapshot showed a session-ownership reconnect state, but the cause is unproven. Classified under Single intermittent failure, not as pre-existing provenance or an ignored baseline. See docs/validation/help-guide-identity-handoff.md."
+    },
+    {
       "id": "flagged-photo-cache-quota-overlay",
       "suite": "tests/flagged-photo-cache.spec.ts",
       "test": "falls back to the ordinary image request when cache writes run out of space",

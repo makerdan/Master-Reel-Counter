@@ -147,7 +147,11 @@ const SingleEntryMode = forwardRef<SingleEntryModeHandle, SingleEntryModeProps>(
     defaultSection,
     getNextSectionForAisle,
   );
-  const prevDefaultsRef = useRef({ aisle: defaultAisle || "", section: defaultQuickEntrySection });
+  const prevDefaultsRef = useRef({
+    aisle: defaultAisle || "",
+    section: defaultQuickEntrySection,
+    receivingDefault: mobileReceivingDefault,
+  });
   const manualSectionEditRef = useRef(false);
   const sectionSuggestionLockedRef = useRef(false);
 
@@ -340,6 +344,8 @@ const SingleEntryMode = forwardRef<SingleEntryModeHandle, SingleEntryModeProps>(
 
   useEffect(() => {
     if (editingEntry) return;
+    const aisleDefaultChanged = prevDefaultsRef.current.aisle !== (defaultAisle || "");
+    const receivingDefaultChanged = prevDefaultsRef.current.receivingDefault !== mobileReceivingDefault;
     if (defaultAisle !== undefined) {
       setForm(prev => {
         if (!prev.aisle || prev.aisle === prevDefaultsRef.current.aisle) {
@@ -374,10 +380,15 @@ const SingleEntryMode = forwardRef<SingleEntryModeHandle, SingleEntryModeProps>(
       });
       if (mayUpdateSection) prevDefaultsRef.current.section = effectiveDefaultSection;
     }
-    if (defaultAisle !== undefined && (getNextReceivingSection || getNextAutoSection)) {
+    if (
+      defaultAisle !== undefined
+      && (getNextReceivingSection || getNextAutoSection)
+      && (aisleDefaultChanged || receivingDefaultChanged)
+    ) {
       setReceivingChecked(mobileReceivingDefault);
     }
     prevDefaultsRef.current.aisle = defaultAisle || "";
+    prevDefaultsRef.current.receivingDefault = mobileReceivingDefault;
   }, [defaultAisle, defaultSection, editingEntry, getNextReceivingSection, getNextAutoSection, form.section, keepLocation]);
 
   const getCatalogMatch = (reelTag: string): ParsedCatalogEntry | null => {
@@ -806,7 +817,11 @@ const SingleEntryMode = forwardRef<SingleEntryModeHandle, SingleEntryModeProps>(
           Boolean(getNextReceivingSection)
           && isReceivingAisle(resetAisle),
         );
-        prevDefaultsRef.current = { aisle: resetAisle, section: resetSection };
+        prevDefaultsRef.current = {
+          aisle: resetAisle,
+          section: resetSection,
+          receivingDefault: mobileReceivingDefault,
+        };
         manualSectionEditRef.current = false;
         sectionSuggestionLockedRef.current = keepLocation;
         setFootageOverride(false);

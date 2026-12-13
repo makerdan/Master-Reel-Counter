@@ -80,6 +80,50 @@ test.describe("support help", () => {
     await expect(dialog).not.toBeVisible();
   });
 
+  test("approved identities keep separate onboarding dismissal state when switching accounts", async ({
+    page,
+    secondApprovedIdentity,
+  }) => {
+    const firstApprovedEmail = process.env.E2E_CLERK_EMAIL;
+    expect(firstApprovedEmail).toBeTruthy();
+
+    await page.goto("/");
+    const dialog = page.getByTestId("dialog-help-onboarding");
+    await expect(dialog).toBeVisible();
+    await dialog.getByTestId("button-dismiss-help-onboarding").click();
+    await expect(dialog).not.toBeVisible();
+
+    await clerkTesting.signOut({ page });
+    await page.goto("/sign-in");
+    await clerkTesting.signIn({
+      page,
+      emailAddress: secondApprovedIdentity.email,
+    });
+    await page.goto("/");
+
+    await expect(dialog).toBeVisible();
+    await dialog.getByTestId("button-dismiss-help-onboarding").click();
+    await expect(dialog).not.toBeVisible();
+
+    await clerkTesting.signOut({ page });
+    await page.goto("/sign-in");
+    await clerkTesting.signIn({
+      page,
+      emailAddress: firstApprovedEmail!,
+    });
+    await page.goto("/");
+    await expect(dialog).not.toBeVisible();
+
+    await clerkTesting.signOut({ page });
+    await page.goto("/sign-in");
+    await clerkTesting.signIn({
+      page,
+      emailAddress: secondApprovedIdentity.email,
+    });
+    await page.goto("/");
+    await expect(dialog).not.toBeVisible();
+  });
+
   test("dashboard, session, and Mobile Flow Help expose their matching topics", async ({
     page,
     request,
