@@ -682,3 +682,181 @@ test("Final Results renders mobile comparison cards with zero overflow, filterin
   await page.keyboard.press("Escape");
   await expect(page.getByTestId("dialog-tally-location-preview")).toBeHidden();
 });
+
+test("Final Results filters desktop unmatched rows and resets lavender chips across sessions and themes", async ({
+  page,
+  request,
+}) => {
+  test.setTimeout(120_000);
+  await page.setViewportSize({ width: 1280, height: 900 });
+
+  const firstSession = await createSessionViaApi(request, `Desktop Inventory A ${Date.now()}`);
+  const secondSession = await createSessionViaApi(request, `Desktop Inventory B ${Date.now()}`);
+  const addPin = async (sessionId: number, catalog: string, label: string) => {
+    const photo = await uploadTestPhoto(request, sessionId);
+    const response = await request.post(`/api/photos/${photo.id}/pins`, {
+      data: {
+        xPercent: 50,
+        yPercent: 50,
+        label,
+        reelCount: 1,
+        wireDetails: catalog,
+        vendorCode: "VEND",
+        footage: 250,
+      },
+    });
+    expect(response.ok(), await response.text()).toBe(true);
+  };
+  const saveInventory = async (sessionId: number, filename: string, csv: string) => {
+    const response = await request.post(`/api/sessions/${sessionId}/inventory-file`, {
+      headers: {
+        "Content-Type": "application/octet-stream",
+        "X-Inventory-Filename": filename,
+      },
+      data: Buffer.from(csv),
+    });
+    expect(response.ok(), await response.text()).toBe(true);
+  };
+
+  await addPin(firstSession.id, "MATCH-A", "1");
+  await addPin(firstSession.id, "SESSION-ONLY-A", "2");
+  await saveInventory(
+    firstSession.id,
+    "desktop-a.csv",
+    "Catalog,Vendor,Reel Count,Footage\nMATCH-A,VEND,1,250\nSHEET-ONLY-A,VEND,2,500\n",
+  );
+  await addPin(secondSession.id, "MATCH-B", "1");
+  await saveInventory(
+    secondSession.id,
+    "desktop-b.csv",
+    "Catalog,Vendor,Reel Count,Footage\nMATCH-B,VEND,1,250\nSHEET-ONLY-B,VEND,2,500\n",
+  );
+
+  await page.goto(`/session/${firstSession.id}?tab=results`);
+  await dismissWelcome(page);
+  const waitForInventoryFile = async (filename: string) => {
+    const inventoryFilename = page.getByTestId("text-inventory-filename");
+    const retrySession = page.getByTestId("button-retry-session");
+    await expect.poll(async () => {
+      if (await inventoryFilename.isVisible().catch(() => false)) return "loaded";
+      if (await retrySession.isVisible().catch(() => false)) return "error";
+      return "loading";
+    }, { timeout: 15_000 }).not.toBe("loading");
+    if (await retrySession.isVisible().catch(() => false)) {
+      await retrySession.click();
+    }
+    await expect(inventoryFilename).toHaveText(filename, { timeout: 15_000 });
+  };
+  await waitForInventoryFile("desktop-a.csv");
+  const tally = page.getByTestId("table-tally");
+  await expect(tally).toBeVisible();
+  const getVisibleCatalogs = () =>
+    tally.locator("tbody tr").evaluateAll((rows) =>
+      rows.map((row) => (row.querySelector('[data-testid^="text-catalog-"]') as HTMLElement | null)?.innerText.trim()),
+    );
+  expect(await getVisibleCatalogs()).toEqual(["MATCH-A", "SESSION-ONLY-A", "SHEET-ONLY-A"]);
+
+  const hideUnmatchedCheckbox = page.getByTestId("checkbox-hide-unmatched");
+  const hideUnmatchedLabel = page.getByTestId("label-hide-unmatched");
+  await expect(hideUnmatchedCheckbox).toHaveAttribute("aria-checked", "false");
+
+  const measureContrast = async (testId: string) =>
+    (testId === "badge-unmatched" ? page.getByTestId(testId).first() : page.getByTestId(testId))
+      .evaluate((element) => {
+      const parseColor = (value: string) => {
+        const channels = value.match(/[\d.]+/g)?.map(Number);
+        if (!channels || channels.length < 3) throw new Error(`Unsupported computed color: ${value}`);
+        return [channels[0], channels[1], channels[2], channels[3] ?? 1] as const;
+      };
+      const ancestry: Element[] = [];
+      for (let current: Element | null = element; current; current = current.parentElement) {
+        ancestry.unshift(current);
+      }
+      let background = [255, 255, 255];
+      for (const ancestor of ancestry) {
+        const [red, green, blue, alpha] = parseColor(getComputedStyle(ancestor).backgroundColor);
+        background = [
+          red * alpha + background[0] * (1 - alpha),
+          green * alpha + background[1] * (1 - alpha),
+          blue * alpha + background[2] * (1 - alpha),
+        ];
+      }
+      const foreground = parseColor(getComputedStyle(element).color).slice(0, 3);
+      const luminance = (color: number[]) => {
+        const linear = color.map((channel) => {
+          const normalized = channel / 255;
+          return normalized <= 0.04045
+            ? normalized / 12.92
+            : ((normalized + 0.055) / 1.055) ** 2.4;
+        });
+        return linear[0] * 0.2126 + linear[1] * 0.7152 + linear[2] * 0.0722;
+      };
+      const values = [luminance(foreground), luminance(background)].sort((a, b) => b - a);
+      return {
+        ratio: (values[0] + 0.05) / (values[1] + 0.05),
+        background,
+        foreground,
+      };
+    });
+
+  // Avoid measuring Tailwind's 150ms color interpolation between the two palettes.
+  await page.addStyleTag({
+    content: "*, *::before, *::after { transition-duration: 0s !important; }",
+  });
+  for (const dark of [false, true]) {
+    await page.locator("html").evaluate((root, useDark) => {
+      root.classList.toggle("dark", useDark);
+    }, dark);
+    for (const testId of ["badge-unmatched", "summary-unmatched", "filter-inventory-unmatched"]) {
+      const chip = page.getByTestId(testId);
+      const target = testId === "badge-unmatched" ? chip.first() : chip;
+      await expect(target).toHaveClass(/bg-violet-100/);
+      await expect(target).toHaveClass(/text-violet-800/);
+      await expect(target).toHaveClass(/dark:bg-violet-400\/(?:15|20)/);
+      await expect(target).toHaveClass(/dark:text-violet-200/);
+      const contrast = await measureContrast(testId);
+      expect(contrast.background[2], `${testId} should keep its lavender background`).toBeGreaterThan(
+        contrast.background[0],
+      );
+      expect(
+        contrast.ratio,
+        `${testId} contrast in ${dark ? "dark" : "light"} theme: ${JSON.stringify({
+          foreground: contrast.foreground,
+          background: contrast.background,
+        })}`,
+      ).toBeGreaterThanOrEqual(4.5);
+    }
+  }
+  await page.locator("html").evaluate((root) => root.classList.remove("dark"));
+
+  await hideUnmatchedLabel.click();
+  await expect(hideUnmatchedCheckbox).toHaveAttribute("aria-checked", "true");
+  expect(await getVisibleCatalogs()).toEqual(["MATCH-A"]);
+  await hideUnmatchedLabel.click();
+  await expect(hideUnmatchedCheckbox).toHaveAttribute("aria-checked", "false");
+  expect(await getVisibleCatalogs()).toEqual(["MATCH-A", "SESSION-ONLY-A", "SHEET-ONLY-A"]);
+
+  await hideUnmatchedLabel.click();
+  await page.getByTestId("button-clear-inventory").click();
+  await expect(page.getByTestId("text-inventory-filename")).toHaveCount(0);
+  await expect(page.getByTestId("checkbox-hide-unmatched")).toHaveCount(0);
+  await page.getByTestId("input-inventory-file").setInputFiles({
+    name: "desktop-a-again.csv",
+    mimeType: "text/csv",
+    buffer: Buffer.from("Catalog,Vendor,Reel Count,Footage\nMATCH-A,VEND,1,250\nSHEET-ONLY-A,VEND,2,500\n"),
+  });
+  await waitForInventoryFile("desktop-a-again.csv");
+  await expect(hideUnmatchedCheckbox).toHaveAttribute("aria-checked", "false");
+  expect(await getVisibleCatalogs()).toEqual(["MATCH-A", "SESSION-ONLY-A", "SHEET-ONLY-A"]);
+
+  await hideUnmatchedLabel.click();
+  // Change the route in-place so the same page instance receives the new session ID.
+  await page.evaluate((sessionId) => {
+    window.history.pushState({}, "", `/session/${sessionId}?tab=results`);
+    window.dispatchEvent(new PopStateEvent("popstate", { state: window.history.state }));
+  }, secondSession.id);
+  await expect(page).toHaveURL(new RegExp(`/session/${secondSession.id}\\?tab=results`));
+  await waitForInventoryFile("desktop-b.csv");
+  await expect(page.getByTestId("checkbox-hide-unmatched")).toHaveAttribute("aria-checked", "false");
+  await expect(page.getByTestId("table-tally").getByText("SHEET-ONLY-B", { exact: true })).toBeVisible();
+});
