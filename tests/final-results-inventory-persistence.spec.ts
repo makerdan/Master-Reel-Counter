@@ -683,6 +683,189 @@ test("Final Results renders mobile comparison cards with zero overflow, filterin
   await expect(page.getByTestId("dialog-tally-location-preview")).toBeHidden();
 });
 
+test("Final Results provides a temporary, naturally grouped positive-variance field check", async ({
+  page,
+  request,
+}) => {
+  test.setTimeout(120_000);
+  await page.setViewportSize({ width: 390, height: 844 });
+
+  const session = await createSessionViaApi(request, `Field Check ${Date.now()}`);
+  const pngBuffer = Buffer.from(
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==",
+    "base64",
+  );
+  const uploadAtLocation = async (aisle: string, section: string, suffix: string) => {
+    const uploadResponse = await request.post("/api/uploads/direct", {
+      multipart: {
+        file: { name: `field-check-${suffix}.png`, mimeType: "image/png", buffer: pngBuffer },
+      },
+    });
+    expect(uploadResponse.ok(), await uploadResponse.text()).toBe(true);
+    const { objectPath } = await uploadResponse.json() as { objectPath: string };
+    const photoResponse = await request.post(`/api/sessions/${session.id}/photos`, {
+      data: {
+        objectStorageKey: objectPath,
+        originalFilename: `field-check-${suffix}.png`,
+        mimeType: "image/png",
+        fileSize: pngBuffer.byteLength,
+        aisle,
+        section,
+        notes: "",
+        isDetailShot: false,
+      },
+    });
+    expect(photoResponse.ok(), await photoResponse.text()).toBe(true);
+    return await photoResponse.json() as { id: number };
+  };
+
+  const pinDefinitions = [
+    { aisle: "10", section: "2", label: "10", catalog: "WIRE-A", reelCount: 1, footage: 500 },
+    { aisle: "2", section: "10", label: "20", catalog: "WIRE-A", reelCount: 1, footage: 500 },
+    { aisle: "2", section: "2", label: "30", catalog: "WIRE-A", reelCount: 1, footage: 500 },
+    { aisle: "2", section: "1", label: "40", catalog: "WIRE-B", reelCount: 1, footage: 100 },
+  ];
+  const pinIds: number[] = [];
+  for (const [index, definition] of pinDefinitions.entries()) {
+    const photo = await uploadAtLocation(definition.aisle, definition.section, String(index));
+    const pinResponse = await request.post(`/api/photos/${photo.id}/pins`, {
+      data: {
+        xPercent: 25 + index * 10,
+        yPercent: 35 + index * 10,
+        label: definition.label,
+        reelCount: definition.reelCount,
+        wireDetails: definition.catalog,
+        vendorCode: "ENC",
+        footage: definition.footage,
+      },
+    });
+    expect(pinResponse.ok(), await pinResponse.text()).toBe(true);
+    pinIds.push((await pinResponse.json() as { id: number }).id);
+  }
+
+  await page.goto(`/session/${session.id}?tab=results`);
+  await dismissWelcome(page);
+  await page.getByTestId("button-toggle-mobile").click();
+  await expect(page.getByTestId("final-results-tab")).toBeVisible();
+  await expect(page.getByTestId("positive-variance-field-check")).toHaveCount(0);
+
+  const inventoryFile = page.getByTestId("input-inventory-file");
+  const uploadInventory = async (filename: string, csv: string) => {
+    await inventoryFile.setInputFiles({
+      name: filename,
+      mimeType: "text/csv",
+      buffer: Buffer.from(csv),
+    });
+    await expect(page.getByTestId("text-inventory-filename")).toHaveText(filename);
+  };
+  await uploadInventory(
+    "field-check.csv",
+    "Catalog,Vendor,Reel Count,Footage\nWIRE-A,ENC,1,1000\nWIRE-B,ENC,1,200\n",
+  );
+
+  const panel = page.getByTestId("positive-variance-field-check");
+  const toggle = page.getByTestId("button-toggle-positive-variance-field-check");
+  await expect(panel).toBeVisible();
+  await expect(toggle).toHaveAttribute("aria-expanded", "false");
+  await expect(page.getByTestId("field-check-positive-count")).toHaveText("1");
+  await expect(page.getByTestId("positive-variance-field-check-content")).toBeHidden();
+
+  await toggle.click();
+  await expect(toggle).toHaveAttribute("aria-expanded", "true");
+  const aisleOrder = await panel.getByTestId("field-check-aisle").evaluateAll(elements =>
+    elements.map(element => element.getAttribute("data-aisle")),
+  );
+  expect(aisleOrder).toEqual(["2", "10"]);
+  const firstAisleSections = await panel.getByTestId("field-check-aisle").first()
+    .getByTestId("field-check-section").evaluateAll(elements =>
+      elements.map(element => element.getAttribute("data-section")),
+    );
+  expect(firstAisleSections).toEqual(["2", "10"]);
+  await expect(panel.getByText("WIRE-A")).toHaveCount(3);
+  await expect(panel.getByText("WIRE-B")).toHaveCount(0);
+  await expect(panel.getByText("Pin 30 · 1 reel · 500 ft per reel")).toBeVisible();
+  await expect(panel.getByText("Each positive variance applies to the catalog/vendor total. It is not assigned to any individual pin.")).toBeVisible();
+
+  const checkedPin = page.getByTestId(`checkbox-field-check-pin-${pinIds[2]}`);
+  const checkedPinLabel = panel.locator(`[data-pin-id="${pinIds[2]}"] label`);
+  const labelBox = await checkedPinLabel.boundingBox();
+  expect(labelBox).not.toBeNull();
+  expect(labelBox!.height).toBeGreaterThanOrEqual(44);
+  await checkedPin.click();
+  await expect(checkedPin).toHaveAttribute("aria-checked", "true");
+  await checkedPin.click();
+  await expect(checkedPin).toHaveAttribute("aria-checked", "false");
+  await checkedPin.click();
+  await expect(checkedPin).toHaveAttribute("aria-checked", "true");
+
+  await page.getByTestId(`button-field-check-photo-${pinIds[2]}`).click();
+  await expect(page.getByTestId("dialog-tally-location-preview")).toBeVisible();
+  await expect(page.getByTestId("text-preview-pin")).toHaveText("30");
+  await expect(page.getByTestId("text-tally-photo-position")).toHaveText("Photo 1 of 3");
+  await page.getByTestId("button-tally-photo-next").click();
+  await expect(page.getByTestId("text-preview-pin")).toHaveText("20");
+  await page.getByTestId("button-tally-photo-previous").click();
+  await expect(page.getByTestId("text-preview-pin")).toHaveText("30");
+  await page.keyboard.press("Escape");
+  await expect(page.getByTestId("dialog-tally-location-preview")).toBeHidden();
+
+  const overflowMetrics = await page.evaluate(() => ({
+    document: document.documentElement.scrollWidth - document.documentElement.clientWidth,
+    tab: (() => {
+      const tab = document.querySelector('[data-testid="final-results-tab"]');
+      return tab ? tab.scrollWidth - tab.clientWidth : 0;
+    })(),
+  }));
+  expect(overflowMetrics.document).toBeLessThanOrEqual(0);
+  expect(overflowMetrics.tab).toBeLessThanOrEqual(0);
+
+  await uploadInventory(
+    "field-check-updated.csv",
+    "Catalog,Vendor,Reel Count,Footage\nWIRE-A,ENC,1,1200\nWIRE-B,ENC,1,200\n",
+  );
+  await expect(page.getByTestId("field-check-positive-count")).toHaveText("1");
+  await expect(checkedPin).toHaveAttribute("aria-checked", "false");
+
+  await checkedPin.click();
+  await expect(checkedPin).toHaveAttribute("aria-checked", "true");
+  await page.reload();
+  await dismissWelcome(page);
+  await page.getByTestId("button-toggle-mobile").click();
+  await expect(page.getByTestId("final-results-tab")).toBeVisible();
+  await expect(page.getByTestId("text-inventory-filename")).toHaveText("field-check-updated.csv");
+  const reloadedToggle = page.getByTestId("button-toggle-positive-variance-field-check");
+  await expect(reloadedToggle).toHaveAttribute("aria-expanded", "false");
+  await reloadedToggle.click();
+  await expect(page.getByTestId(`checkbox-field-check-pin-${pinIds[2]}`)).toHaveAttribute("aria-checked", "false");
+});
+
+test("Final Results explains empty and no-positive-variance field checks", async ({ page, request }) => {
+  test.setTimeout(120_000);
+  const session = await createSessionViaApi(request, `Empty Field Check ${Date.now()}`);
+
+  await page.goto(`/session/${session.id}?tab=results`);
+  await dismissWelcome(page);
+  await page.getByTestId("input-inventory-file").setInputFiles({
+    name: "no-positive-variance.csv",
+    mimeType: "text/csv",
+    buffer: Buffer.from("Catalog,Vendor,Reel Count,Footage\nSHEET-ONLY,VEND,2,800\n"),
+  });
+  await expect(page.getByTestId("text-inventory-filename")).toHaveText("no-positive-variance.csv");
+  const toggle = page.getByTestId("button-toggle-positive-variance-field-check");
+  await expect(page.getByTestId("field-check-positive-count")).toHaveText("0");
+  await toggle.click();
+  await expect(page.getByTestId("field-check-no-positive-variances")).toBeVisible();
+
+  await page.getByTestId("input-inventory-file").setInputFiles({
+    name: "empty-comparison.csv",
+    mimeType: "text/csv",
+    buffer: Buffer.from("Catalog,Vendor,Reel Count,Footage\nZERO-ROW,VEND,0,0\n"),
+  });
+  await expect(page.getByTestId("text-inventory-filename")).toHaveText("empty-comparison.csv");
+  await expect(page.getByTestId("field-check-positive-count")).toHaveText("0");
+  await expect(page.getByTestId("field-check-empty-comparison")).toBeVisible();
+});
+
 test("Final Results filters desktop unmatched rows and resets lavender chips across sessions and themes", async ({
   page,
   request,
@@ -754,7 +937,11 @@ test("Final Results filters desktop unmatched rows and resets lavender chips acr
     tally.locator("tbody tr").evaluateAll((rows) =>
       rows.map((row) => (row.querySelector('[data-testid^="text-catalog-"]') as HTMLElement | null)?.innerText.trim()),
     );
-  expect(await getVisibleCatalogs()).toEqual(["MATCH-A", "SESSION-ONLY-A", "SHEET-ONLY-A"]);
+  await expect.poll(() => getVisibleCatalogs(), { timeout: 15_000 }).toEqual([
+    "MATCH-A",
+    "SESSION-ONLY-A",
+    "SHEET-ONLY-A",
+  ]);
 
   const hideUnmatchedCheckbox = page.getByTestId("checkbox-hide-unmatched");
   const hideUnmatchedLabel = page.getByTestId("label-hide-unmatched");

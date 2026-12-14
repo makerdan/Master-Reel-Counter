@@ -50,6 +50,85 @@ type LocationPreviewState = {
   activeIndex: number;
 };
 
+type FieldCheckPin = TallyRow["locations"][number] & {
+  checkId: string;
+};
+
+interface FieldCheckCandidate {
+  key: string;
+  catalog: string;
+  vendorCode: string;
+  previewLocations: TallyRow["locations"];
+  locations: FieldCheckPin[];
+}
+
+interface FieldCheckAisle {
+  aisle: string;
+  sections: {
+    section: string;
+    candidates: FieldCheckCandidate[];
+  }[];
+}
+
+const locationCollator = new Intl.Collator(undefined, { numeric: true, sensitivity: "base" });
+
+function buildPositiveVarianceFieldCheckGroups(rows: ComparedRow[]): FieldCheckAisle[] {
+  const aisles = new Map<string, Map<string, Map<string, FieldCheckCandidate>>>();
+  for (const row of rows) {
+    if (getInventoryVarianceDirection(row) !== "over") continue;
+
+    for (const [index, location] of row.locations.entries()) {
+      const aisle = location.aisle.trim();
+      const section = location.section.trim();
+      let sections = aisles.get(aisle);
+      if (!sections) {
+        sections = new Map();
+        aisles.set(aisle, sections);
+      }
+      let candidates = sections.get(section);
+      if (!candidates) {
+        candidates = new Map();
+        sections.set(section, candidates);
+      }
+
+      const key = JSON.stringify([row.catalog, row.vendorCode]);
+      let candidate = candidates.get(key);
+      if (!candidate) {
+        candidate = {
+          key,
+          catalog: row.catalog,
+          vendorCode: row.vendorCode,
+          previewLocations: sortLocations(row.locations),
+          locations: [],
+        };
+        candidates.set(key, candidate);
+      }
+      const identity = location.pinId != null
+        ? `pin:${location.pinId}`
+        : `location:${JSON.stringify([row.catalog, row.vendorCode, aisle, section, location.photoId, location.pinLabel, index])}`;
+      candidate.locations.push({ ...location, checkId: identity });
+    }
+  }
+
+  return Array.from(aisles, ([aisle, sections]) => ({
+    aisle,
+    sections: Array.from(sections, ([section, candidates]) => ({
+      section,
+      candidates: Array.from(candidates.values())
+        .map(candidate => ({
+          ...candidate,
+          locations: candidate.locations.sort((a, b) =>
+            locationCollator.compare(a.pinLabel ?? "", b.pinLabel ?? "") ||
+            locationCollator.compare(a.checkId, b.checkId),
+          ),
+        }))
+        .sort((a, b) =>
+          locationCollator.compare(a.catalog, b.catalog) ||
+          locationCollator.compare(a.vendorCode, b.vendorCode),
+        ),
+    })).sort((a, b) => locationCollator.compare(a.section, b.section)),
+  })).sort((a, b) => locationCollator.compare(a.aisle, b.aisle));
+}
 // ─── LocationList (collapsible) ──────────────────────────────────────────────
 
 function sortLocations(locations: TallyRow["locations"]) {
@@ -467,6 +546,8 @@ export default function FinalResultsTab({
   const [inventorySearch, setInventorySearch] = useState("");
   const [inventorySort, setInventorySort] = useState<InventorySort>("catalog");
   const [hideUnmatched, setHideUnmatched] = useState(false);
+  const [fieldCheckExpanded, setFieldCheckExpanded] = useState(false);
+  const [checkedFieldLocations, setCheckedFieldLocations] = useState<Set<string>>(() => new Set());
 
   useEffect(() => {
     let active = true;
@@ -666,6 +747,19 @@ export default function FinalResultsTab({
     ),
     [comparedRows],
   );
+
+  const positiveVarianceRows = useMemo(
+    () => visibleComparedRows.filter(row => getInventoryVarianceDirection(row) === "over"),
+    [visibleComparedRows],
+  );
+  const fieldCheckGroups = useMemo(
+    () => buildPositiveVarianceFieldCheckGroups(positiveVarianceRows),
+    [positiveVarianceRows],
+  );
+
+  useEffect(() => {
+    setCheckedFieldLocations(new Set());
+  }, [inventory, tallyRows]);
 
   const summaryStats = useMemo(() => {
     if (!inventory) return null;
@@ -1326,6 +1420,156 @@ export default function FinalResultsTab({
                   <span>{summaryStats.unmatched} unmatched</span>
                 </div>
               </div>
+            )}
+            {inventory && (
+              <section
+                className="min-w-0 overflow-hidden rounded-md border border-green-600/25 bg-green-500/[0.03]"
+                data-testid="positive-variance-field-check"
+                aria-labelledby="heading-positive-variance-field-check"
+              >
+                <button
+                  type="button"
+                  className="flex min-h-[48px] w-full min-w-0 items-center justify-between gap-3 px-3 py-2 text-left hover:bg-muted/40 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
+                  aria-expanded={fieldCheckExpanded}
+                  aria-controls="positive-variance-field-check-content"
+                  onClick={() => setFieldCheckExpanded(value => !value)}
+                  data-testid="button-toggle-positive-variance-field-check"
+                >
+                  <span className="flex min-w-0 items-center gap-2">
+                    {fieldCheckExpanded
+                      ? <ChevronUp className="h-4 w-4 shrink-0 text-muted-foreground" />
+                      : <ChevronDown className="h-4 w-4 shrink-0 text-muted-foreground" />}
+                    <span id="heading-positive-variance-field-check" className="min-w-0 text-sm font-medium">
+                      Positive variance field check
+                    </span>
+                  </span>
+                  <span className="shrink-0 rounded-full bg-green-600/10 px-2 py-0.5 text-xs font-semibold tabular-nums text-green-800 dark:text-green-300" data-testid="field-check-positive-count">
+                    {positiveVarianceRows.length}
+                  </span>
+                </button>
+                {fieldCheckExpanded && (
+                  <div
+                    id="positive-variance-field-check-content"
+                    className="min-w-0 space-y-3 border-t px-3 py-3"
+                    data-testid="positive-variance-field-check-content"
+                  >
+                    <p className="text-xs leading-relaxed text-muted-foreground">
+                      Each positive variance applies to the catalog/vendor total. It is not assigned to any individual pin.
+                    </p>
+                    {!visibleComparedRows.length ? (
+                      <p className="rounded-md bg-muted/40 px-3 py-2 text-xs text-muted-foreground" data-testid="field-check-empty-comparison">
+                        No inventory comparison rows are available to check.
+                      </p>
+                    ) : !positiveVarianceRows.length ? (
+                      <p className="rounded-md bg-muted/40 px-3 py-2 text-xs text-muted-foreground" data-testid="field-check-no-positive-variances">
+                        No positive variances to check.
+                      </p>
+                    ) : !fieldCheckGroups.length ? (
+                      <p className="rounded-md bg-muted/40 px-3 py-2 text-xs text-muted-foreground" data-testid="field-check-no-locations">
+                        Positive variances have no recorded pin locations.
+                      </p>
+                    ) : (
+                      <div className="min-w-0 space-y-3">
+                        {fieldCheckGroups.map(aisleGroup => (
+                          <section
+                            key={aisleGroup.aisle || "(unassigned)"}
+                            className="min-w-0 space-y-2 rounded-md border bg-background/70 p-2.5 sm:p-3"
+                            data-testid="field-check-aisle"
+                            data-aisle={aisleGroup.aisle}
+                          >
+                            <h3 className="text-sm font-semibold break-words">
+                              Aisle {aisleGroup.aisle || "Unassigned"}
+                            </h3>
+                            {aisleGroup.sections.map(sectionGroup => (
+                              <section
+                                key={`${aisleGroup.aisle}:${sectionGroup.section}`}
+                                className="min-w-0 space-y-2 border-t pt-2"
+                                data-testid="field-check-section"
+                                data-section={sectionGroup.section}
+                              >
+                                <h4 className="text-xs font-semibold text-muted-foreground break-words">
+                                  Section {sectionGroup.section || "Unassigned"}
+                                </h4>
+                                {sectionGroup.candidates.map(candidate => (
+                                  <div key={candidate.key} className="min-w-0 space-y-1.5">
+                                    <p className="break-words text-xs font-medium">
+                                      {candidate.catalog}
+                                      <span className="text-muted-foreground">
+                                        {candidate.vendorCode ? ` · ${candidate.vendorCode}` : " · No vendor"}
+                                      </span>
+                                    </p>
+                                    <ul className="min-w-0 space-y-1.5">
+                                      {candidate.locations.map((location, index) => {
+                                        const photoActionAvailable =
+                                          location.photoId != null && location.pinId != null;
+                                        const pinSummary = [
+                                          location.pinLabel ?? "Unlabeled pin",
+                                          `${location.reelCount} ${location.reelCount === 1 ? "reel" : "reels"}`,
+                                          location.footage != null
+                                            ? `${toDisplayUnit(location.footage, currentUnit).toLocaleString()} ${uLabel} per reel`
+                                            : null,
+                                        ].filter(Boolean).join(" · ");
+                                        return (
+                                          <li
+                                            key={location.checkId}
+                                            className="flex min-w-0 flex-col gap-1.5 rounded-md border border-border/70 bg-muted/20 p-2 sm:flex-row sm:items-center sm:justify-between"
+                                            data-testid="field-check-pin"
+                                            data-pin-id={location.pinId}
+                                          >
+                                            <label
+                                              htmlFor={`field-check-${location.checkId}`}
+                                              className="flex min-h-[44px] min-w-0 flex-1 cursor-pointer items-center gap-2 rounded px-1 py-1 text-xs"
+                                            >
+                                              <Checkbox
+                                                id={`field-check-${location.checkId}`}
+                                                checked={checkedFieldLocations.has(location.checkId)}
+                                                onCheckedChange={checked => {
+                                                  setCheckedFieldLocations(previous => {
+                                                    const next = new Set(previous);
+                                                    if (checked === true) next.add(location.checkId);
+                                                    else next.delete(location.checkId);
+                                                    return next;
+                                                  });
+                                                }}
+                                                aria-label={`Mark ${pinSummary} at aisle ${aisleGroup.aisle || "unassigned"}, section ${sectionGroup.section || "unassigned"} checked`}
+                                                data-testid={location.pinId != null
+                                                  ? `checkbox-field-check-pin-${location.pinId}`
+                                                  : `checkbox-field-check-${aisleGroup.aisle}-${sectionGroup.section}-${index}`}
+                                              />
+                                              <span className="min-w-0 break-words">{pinSummary}</span>
+                                            </label>
+                                            {photoActionAvailable && (
+                                              <Button
+                                                type="button"
+                                                variant="outline"
+                                                size="sm"
+                                                className="min-h-[44px] w-full shrink-0 text-xs sm:min-h-[40px] sm:w-auto"
+                                                onClick={() => showLocationPreview(
+                                                  location.photoId!,
+                                                  location.pinId!,
+                                                  candidate.previewLocations,
+                                                )}
+                                                data-testid={`button-field-check-photo-${location.pinId}`}
+                                              >
+                                                <MapPin className="mr-1.5 h-3.5 w-3.5" />
+                                                View photo
+                                              </Button>
+                                            )}
+                                          </li>
+                                        );
+                                      })}
+                                    </ul>
+                                  </div>
+                                ))}
+                              </section>
+                            ))}
+                          </section>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                )}
+              </section>
             )}
           </div>
         )}
