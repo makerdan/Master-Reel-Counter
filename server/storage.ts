@@ -2554,9 +2554,15 @@ export class DatabaseStorage implements IStorage {
     const collabs = await db.select().from(sessionCollaborators)
       .where(eq(sessionCollaborators.userId, userId));
     if (collabs.length > 0) {
-      const sharedSessionIds = collabs.map(c => c.sessionId);
+      const collaboratorSessionIds = collabs.map(c => c.sessionId);
       const sharedSessions = await db.select().from(countingSessions)
-        .where(inArray(countingSessions.id, sharedSessionIds));
+        .where(and(
+          inArray(countingSessions.id, collaboratorSessionIds),
+          isNull(countingSessions.deletedAt),
+        ));
+      // Use this active-only candidate set for every shared search path,
+      // including entry matching and the snippets derived from those entries.
+      const sharedSessionIds = sharedSessions.map(session => session.id);
 
       const textMatchedShared = new Set<number>();
       if (lowerQuery) {

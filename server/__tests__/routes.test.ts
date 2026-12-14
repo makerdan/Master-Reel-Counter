@@ -3736,6 +3736,39 @@ async function buildProductionPatchRouteContext(
   }
 }
 
+test("shared-session search hides entry snippets after the owner trashes a session", { timeout: 30000 }, async (t) => {
+  const context = await buildProductionPatchRouteContext(false, true);
+  t.after(async () => {
+    t.mock.restoreAll();
+    await context.cleanup();
+  });
+
+  const photo = await storage.getPhoto(context.photoId);
+  assert.ok(photo, "the fixture photo identifies the shared session");
+  const sessionId = photo.sessionId;
+  const token = `trashed-shared-search-${randomUUID()}`;
+  await db.update(databaseSchema.entries)
+    .set({ notes: token })
+    .where(eq(databaseSchema.entries.id, context.entryId));
+
+  const search = () => fetch(
+    `${context.baseUrl}/api/search/sessions?q=${encodeURIComponent(token)}&inside=true`,
+  );
+  const activeResponse = await search();
+  assert.equal(activeResponse.status, 200);
+  const activeResult = await activeResponse.json();
+  assert.deepEqual(activeResult.sharedIds, [sessionId], "active collaborator sessions remain searchable");
+  assert.equal(activeResult.entrySnippets[sessionId]?.[0]?.preview, token);
+
+  await storage.softDeleteSession(sessionId);
+  const trashedResponse = await search();
+  assert.equal(trashedResponse.status, 200);
+  const trashedResult = await trashedResponse.json();
+  assert.deepEqual(trashedResult.sharedIds, [], "trashed shared sessions are not search candidates");
+  assert.equal(trashedResult.entrySnippets[sessionId], undefined, "trashed entry snippets are not disclosed");
+  assert.equal(trashedResult.reasons[sessionId], undefined, "trashed session match reasons are not returned");
+});
+
 test("stale photo-registration HTTP denial contracts preserve pending uploads", { timeout: 45000 }, async (t) => {
   const context = await buildProductionPatchRouteContext(false, true);
   t.after(async () => {
