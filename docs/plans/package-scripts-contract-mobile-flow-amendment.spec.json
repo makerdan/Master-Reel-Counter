@@ -1,0 +1,36 @@
+{
+  "title": "Keep package scripts stable and preserve Quick Entry Receiving values",
+  "tier": "test-heavy",
+  "why": "The workspace-skill contract runs in test-heavy, and the approved Mobile Flow repair is exercised by the browser-tests workload. The unchanged full tier also covers the complete unit-test workload.",
+  "coverage": "docs/validation/manifest.json test-heavy includes workspace-skill-contract, unit-tests, typecheck, and browser-tests selecting tests/mobile-layout.spec.ts. Keep every existing step, order, and budget; diagnostics supplement but do not replace the full bound workload.",
+  "scope": "Retain the complete original package scripts contract change: protect every package.json script except test:unit against unauthorized value changes, additions, and removals; preserve the required test:unit command prefix and required unit-test registrations while allowing additive test paths; keep the positive and negative contract fixtures in scripts/workspace-skill-sync.test.mjs. Add only the user-authorized repair for the known Quick Entry Mobile Flow failure in tests/mobile-layout.spec.ts, \"Quick Entry preserves Receiving sections across queued captures and toggle changes\": after editing a custom aisle and section and toggling Receiving back on, the section was empty instead of the expected next Receiving section 015. The component currently resets the Receiving checkbox from its default during unrelated form-section/callback updates. Change it so user toggles remain stable during those updates while a real parent default-aisle change can still synchronize the checkbox. Preserve the test's current input sequence, assertions, queued capture setup, save request assertions, and all existing package-script protections. Do not alter scripts other than the original contract test, package.json, validation workloads/budgets, dependencies, queue semantics, or unrelated mobile behavior. No failure is waived: the previously self-classified browser failure is now explicitly included in this revision's repair scope; the test-heavy tier must pass.",
+  "approval": {
+    "reference": "User authorization in the active conversation: \"Authorize the Mobile Flow repair\" for Task 1566.",
+    "direction": "Expand Task 1566 to repair the repeated Quick Entry Receiving-section browser failure in addition to the package scripts contract change.",
+    "applicability": "This revision adds only the previously failing Mobile Flow behavior and its recurrence coverage. The existing test-heavy binding remains unchanged; no failure is ignored, and no validation workload or budget changes are authorized."
+  },
+  "ignoredBaselines": [],
+  "ownedBaselines": [],
+  "assertions": [
+    {
+      "requirement": "R1: Additive unit-test registrations remain compatible with the package scripts contract.",
+      "check": "scripts/workspace-skill-sync.test.mjs accepts an extra test:unit path while preserving the required command prefix and registrations."
+    },
+    {
+      "requirement": "R2: Protected package scripts and required unit registrations remain enforced.",
+      "check": "Negative fixtures in scripts/workspace-skill-sync.test.mjs reject protected script value changes, additions, removals, and removal of a required unit-test path."
+    },
+    {
+      "requirement": "R3: Quick Entry preserves Receiving state while users edit fields and toggle the mode.",
+      "check": "tests/mobile-layout.spec.ts, \"Quick Entry preserves Receiving sections across queued captures and toggle changes\", keeps the test's current sequence and verifies the computed section 015 after re-enabling Receiving, restores the custom A-12/7 location when disabled, and saves the expected Receiving/015 values."
+    }
+  ],
+  "regression": {
+    "form": "normal",
+    "material": true,
+    "rationale": "The approved amendment changes an existing user-visible Mobile Flow behavior as well as the existing package scripts contract. The browser test must continue to detect loss of the Receiving section when users switch between Receiving and a custom location.",
+    "covers": "An additive test:unit registration must not fail the workspace-skill contract; unauthorized non-test:unit script changes and removed required unit tests must still fail; and unrelated form updates must not reset a user's Receiving checkbox or clear its computed section.",
+    "testLocation": "scripts/workspace-skill-sync.test.mjs — package scripts positive and negative fixtures; tests/mobile-layout.spec.ts — \"Quick Entry preserves Receiving sections across queued captures and toggle changes\"",
+    "assertion": "The scripts fixture accepts additive unit paths and rejects protected changes or removed required registrations. The real Mobile Flow browser case retains the queued section 012 plus step 3 setup, toggles Receiving off, edits A-12/7, re-enables it and asserts section 015, toggles off to recover A-12/7, and verifies the saved request contains Receiving/015."
+  }
+}

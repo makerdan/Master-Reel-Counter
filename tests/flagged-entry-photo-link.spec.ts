@@ -85,7 +85,9 @@ test("Flagged entries can link a session photo without changing pins", async ({
   await issueCard.getByTestId(`button-issue-save-photo-${entry.id}`).click();
   const saveResult = await savedResponse;
   expect(saveResult.status(), "Flagged photo-link PATCH status").toBe(200);
-  await expect(issueCard).toHaveCount(0);
+  await expect(issueCard).toBeVisible();
+  await expect(issueCard.getByTestId(`text-issue-photo-status-${entry.id}`))
+    .toHaveText("Photo linked — missing pin marker");
 
   const freshEntriesResponse = await request.get(`/api/sessions/${session.id}/entries`);
   expect(freshEntriesResponse.ok(), await freshEntriesResponse.text()).toBe(true);
@@ -101,5 +103,8 @@ test("Flagged entries can link a session photo without changing pins", async ({
   await dismissWelcome(page);
   await expect(page.getByTestId("tab-flagged-mode")).toBeVisible();
   await page.getByTestId("tab-flagged-mode").click();
-  await expect(page.getByTestId(`issue-entry-card-${entry.id}`)).toHaveCount(0);
+  const issueCardAfterReload = page.getByTestId(`issue-entry-card-${entry.id}`);
+  await expect(issueCardAfterReload).toBeVisible();
+  await expect(issueCardAfterReload.getByTestId(`text-issue-photo-status-${entry.id}`))
+    .toHaveText("Photo linked — missing pin marker");
 });

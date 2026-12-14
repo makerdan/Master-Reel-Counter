@@ -384,6 +384,7 @@ const SingleEntryMode = forwardRef<SingleEntryModeHandle, SingleEntryModeProps>(
       defaultAisle !== undefined
       && (getNextReceivingSection || getNextAutoSection)
       && (aisleDefaultChanged || receivingDefaultChanged)
+      && !formDirtyRef.current
     ) {
       setReceivingChecked(mobileReceivingDefault);
     }

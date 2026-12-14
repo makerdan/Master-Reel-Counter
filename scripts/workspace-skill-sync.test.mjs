@@ -13,10 +13,35 @@ import * as helper from "./workspace-skill-sync.mjs";
 const SCRIPT = join(process.cwd(), "scripts/workspace-skill-sync.mjs");
 const retired = ["refresh", "validate", "audit", "load"];
 const sha = (bytes) => createHash("sha256").update(bytes).digest("hex");
+const UNIT_TEST_COMMAND_PREFIX = "node --import tsx/esm --test ";
+const REQUIRED_UNIT_TESTS = [
+  "client/src/lib/__tests__/inventoryComparison.test.ts",
+  "client/src/lib/__tests__/uploadBackoff.test.ts",
+  "server/__tests__/invite-email.test.ts",
+];
+const PROTECTED_SCRIPTS_SHA256 = "d8840bf10d1a8201e1c402cdf9b80f93ce3549a2675fcc19c8bf41c8f9672f44";
 const body = "private fixture instruction\n";
 const revision = "private-fixture-revision";
 // Independent encoding oracle: path NUL bytes NUL, in locale-sorted path order.
 const fingerprint = sha(`references/private.md\0nested private text\n\0SKILL.md\0${body}\0`);
+
+function assertPackageScriptsContract(scripts) {
+  const protectedScripts = Object.fromEntries(
+    Object.entries(scripts)
+      .filter(([name]) => name !== "test:unit")
+      .sort(([left], [right]) => left < right ? -1 : left > right ? 1 : 0),
+  );
+  assert.equal(sha(JSON.stringify(protectedScripts)), PROTECTED_SCRIPTS_SHA256,
+    "all scripts except test:unit must remain unchanged");
+
+  const unitCommand = scripts["test:unit"];
+  assert.ok(typeof unitCommand === "string" && unitCommand.startsWith(UNIT_TEST_COMMAND_PREFIX),
+    "test:unit must retain its required command prefix");
+  const registeredTests = new Set(unitCommand.slice(UNIT_TEST_COMMAND_PREFIX.length).trim().split(/\s+/));
+  for (const path of REQUIRED_UNIT_TESTS) {
+    assert.ok(registeredTests.has(path), `the ${path} test must remain registered in test:unit`);
+  }
+}
 
 function snapshot(root) {
   const rows = [];
@@ -244,22 +269,34 @@ test("active repository callers and instructions do not invoke retired operation
     assert.doesNotMatch(readFileSync(path, "utf8"), pattern, path);
   }
 });
-test("all unrelated scripts, validation order/budgets and private-state ignore bytes are preserved", () => {
-  // Exact authorized deltas: four retired aliases, the retained gate:migrate-storage
-  // alias, approved test-heavy timeout increase, and merged migration-validation
-  // aliases/steps, plus moving npm audit out of test-heavy into its dedicated
-  // workflow, registration of the deterministic uploadBackoff unit test, and
-  // the owner-approved 45-minute heavy budget, invite-email and inventory-
-  // comparison unit tests, and standalone validation contract suites
-  // (test:validation-contracts in standard/standard-plus/heavy and
-  // test:unified-gate-contract in heavy) with updated standard (8m) and
-  // standard-plus (10m) tier budgets, plus isolated browser upload storage and
-  // registration of offlineQueueAutoSection.test.ts in test:unit.
-  // Other scripts, workloads, budgets and ignore rules remain protected.
-  // Future policy amendments must update these assertions.
-  assert.equal(sha(JSON.stringify(JSON.parse(readFileSync("package.json")).scripts)),
-    "ad195a24658029c880ef930ebd4697833acba9846a80253b126b922b2bb8acdb");
+test("additive unit-test registrations do not break the package scripts contract", () => {
   const scripts = JSON.parse(readFileSync("package.json")).scripts;
+  assert.doesNotThrow(() => assertPackageScriptsContract({
+    ...scripts,
+    "test:unit": `${scripts["test:unit"]} scripts/__tests__/future-unit-test.test.mjs`,
+  }));
+});
+test("protected script additions, removals, and edits fail the package scripts contract", () => {
+  const scripts = JSON.parse(readFileSync("package.json")).scripts;
+  const changedValue = { ...scripts, "test:workspace-skill": "node --test changed.test.mjs" };
+  const addedScript = { ...scripts, "unexpected:script": "node scripts/unexpected.mjs" };
+  const { "workspace-skill:status": _removed, ...removedScript } = scripts;
+
+  for (const fixture of [changedValue, addedScript, removedScript]) {
+    assert.throws(() => assertPackageScriptsContract(fixture));
+  }
+});
+test("removing a required unit test fails the package scripts contract", () => {
+  const scripts = JSON.parse(readFileSync("package.json")).scripts;
+  const removedTest = REQUIRED_UNIT_TESTS[0];
+  assert.throws(() => assertPackageScriptsContract({
+    ...scripts,
+    "test:unit": scripts["test:unit"].replace(removedTest, ""),
+  }));
+});
+test("all unrelated scripts, validation order/budgets and private-state ignore bytes are preserved", () => {
+  const scripts = JSON.parse(readFileSync("package.json")).scripts;
+  assertPackageScriptsContract(scripts);
   assert.equal(scripts["test:migration-contract"], "node --test scripts/__tests__/migration-contract.test.mjs");
   assert.equal(scripts["test:release-schema-contract"], "node --test scripts/__tests__/release-schema-preflight.test.mjs");
   assert.equal(
@@ -267,12 +304,6 @@ test("all unrelated scripts, validation order/budgets and private-state ignore b
     "node --test scripts/__tests__/follow-up-source-selection.test.mjs scripts/__tests__/legacy-gate-retirement.test.mjs scripts/__tests__/unified-gate-retry.test.mjs scripts/__tests__/unified-gate-summaries.test.mjs scripts/__tests__/validation-contracts-registration.test.mjs",
   );
   assert.equal(scripts["test:unified-gate-contract"], "node --test scripts/__tests__/unified-gate.test.mjs");
-  assert.match(scripts["test:unit"], /client\/src\/lib\/__tests__\/inventoryComparison\.test\.ts/,
-    "the inventory comparison test must remain registered in the unit workload");
-  assert.match(scripts["test:unit"], /client\/src\/lib\/__tests__\/uploadBackoff\.test\.ts/,
-    "the upload-backoff test must remain registered in the unit workload");
-  assert.match(scripts["test:unit"], /server\/__tests__\/invite-email\.test\.ts/,
-    "the invite-email test must remain registered in the unit workload");
   for (const [path, hash] of [
     ["docs/validation/manifest.json", "cf9ad0e841e7d31d8e73829ea79045814df4fbcab6d3a58725ac5ee5465d8922"],
     ["playwright.config.ts", "01e1e467d131d1898b93f1b1b34b98c0fdfeb5c2974eb83b79ce12289198c980"],

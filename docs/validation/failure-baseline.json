@@ -50,6 +50,18 @@
       "note": "Non-ignored watch only. Exactly one unlisted browser failure in complete bound test-heavy run 51366f2c-f02e-4064-acda-55db6eafeea8: 355 browser cases passed, two were skipped, and all 20 other tier steps succeeded. The exact one-case retry fb1bbb0b-600c-4b28-86bb-d31415a9cfbb executed and passed against the same source fingerprint. This test and its Reel ID suggestion sources were untouched by the task diff; the failure snapshot showed a session-ownership reconnect state, but the cause is unproven. Classified under Single intermittent failure, not as pre-existing provenance or an ignored baseline. See docs/validation/help-guide-identity-handoff.md."
     },
     {
+      "id": "team-dialog-mobile-width-rounding",
+      "suite": "tests/team-dialog-mobile.spec.ts",
+      "test": "team popup contains long content and reachable controls at 1280x900",
+      "signature": "Error: expect(received).toBeCloseTo(expected, precision)\n\nExpected: 448\nReceived: 447.3146667480469\n\nExpected precision: 0\nExpected difference: < 0.5\nReceived difference: 0.685333251953125",
+      "status": "intermittent",
+      "owner": "Application maintainers",
+      "observedOn": "2026-12-13",
+      "reviewBy": "2027-01-12",
+      "verifiedOn": "2026-12-13",
+      "note": "Non-ignored watch only. Exactly one browser failure in complete bound test-heavy run 76127e52-2aeb-4615-ba20-28c744dfbef9: 370 browser cases passed, two were skipped, and all 20 other steps succeeded. The guarded one-case retry 968f92e2-d044-44e0-9cd1-b1676ec940f5 executed and passed against the same source fingerprint. The assigned task diff did not touch tests/team-dialog-mobile.spec.ts or its UI component; the observed subpixel width difference has no established product cause. Classified under the Single intermittent failure rule, not as pre-existing provenance or an ignored baseline. See docs/validation/package-scripts-contract-handoff.md."
+    },
+    {
       "id": "flagged-photo-cache-quota-overlay",
       "suite": "tests/flagged-photo-cache.spec.ts",
       "test": "falls back to the ordinary image request when cache writes run out of space",
