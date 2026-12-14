@@ -10,6 +10,7 @@ async function uploadSizedPhoto(
   height: number,
   filename: string,
   color: { r: number; g: number; b: number },
+  location: { aisle?: string; section?: string } = {},
 ) {
   const buffer = await sharp({
     create: { width, height, channels: 3, background: color },
@@ -29,8 +30,8 @@ async function uploadSizedPhoto(
       originalFilename: filename,
       mimeType: "image/png",
       fileSize: buffer.byteLength,
-      aisle: "A",
-      section: "1",
+      aisle: location.aisle ?? "A",
+      section: location.section ?? "1",
       notes: "",
       isDetailShot: false,
     },
@@ -105,6 +106,156 @@ async function expectPinAligned(
 }
 
 test.describe("Inventory Comparison location preview zoom & pin highlight @tally-location-preview-zoom", () => {
+  test("navigates only distinct photos in the comparison entry's displayed location order", async ({
+    page,
+    request,
+  }) => {
+    test.setTimeout(120_000);
+    const session = await createSessionViaApi(request, `Tally Location Carousel ${Date.now()}`);
+    const firstPhoto = await uploadSizedPhoto(
+      request, session.id, 1200, 800, "nav-aisle-2-section-1.png",
+      { r: 40, g: 110, b: 180 }, { aisle: "2", section: "1" },
+    );
+    const secondPhoto = await uploadSizedPhoto(
+      request, session.id, 1200, 800, "nav-aisle-2-section-4.png",
+      { r: 170, g: 75, b: 45 }, { aisle: "2", section: "4" },
+    );
+    const thirdPhoto = await uploadSizedPhoto(
+      request, session.id, 1200, 800, "nav-aisle-10-section-2.png",
+      { r: 80, g: 150, b: 75 }, { aisle: "10", section: "2" },
+    );
+    const unrelatedPhoto = await uploadSizedPhoto(
+      request, session.id, 1200, 800, "unrelated-aisle-1-section-1.png",
+      { r: 120, g: 80, b: 160 }, { aisle: "1", section: "1" },
+    );
+
+    const firstPin = await createPin(request, firstPhoto.id, {
+      label: "12",
+      wireDetails: "NAV-WIRE",
+      xPercent: 25,
+      yPercent: 30,
+    });
+    const duplicatePhotoPin = await createPin(request, firstPhoto.id, {
+      label: "14",
+      wireDetails: "NAV-WIRE",
+      xPercent: 80,
+      yPercent: 75,
+    });
+    const secondPin = await createPin(request, secondPhoto.id, {
+      label: "11",
+      wireDetails: "NAV-WIRE",
+      xPercent: 45,
+      yPercent: 55,
+    });
+    const thirdPin = await createPin(request, thirdPhoto.id, {
+      label: "13",
+      wireDetails: "NAV-WIRE",
+      xPercent: 65,
+      yPercent: 70,
+    });
+    await createPin(request, unrelatedPhoto.id, {
+      label: "99",
+      wireDetails: "OTHER-WIRE",
+      xPercent: 50,
+      yPercent: 50,
+    });
+
+    await page.setViewportSize({ width: 1280, height: 900 });
+    await page.goto(`/session/${session.id}?tab=results`);
+    await dismissWelcome(page);
+    const targetDesktopRow = page.locator('[data-testid^="row-tally-"]').filter({ hasText: "NAV-WIRE" });
+    await targetDesktopRow.getByTestId("button-toggle-locations").click();
+    await page.getByRole("button", { name: /^Pin 12 — Aisle 2 \/ Sec 1/ }).click();
+
+    const dialog = page.getByTestId("dialog-tally-location-preview");
+    const position = dialog.getByTestId("text-tally-photo-position");
+    const previous = dialog.getByTestId("button-tally-photo-previous");
+    const next = dialog.getByTestId("button-tally-photo-next");
+    const image = dialog.getByTestId("img-tally-location-preview");
+    const transform = dialog.getByTestId("tally-location-photo-transform");
+    const aisleSection = dialog.getByText("2 / 1", { exact: true });
+
+    await expect(dialog).toBeVisible();
+    await expect(position).toHaveText("Photo 1 of 3");
+    await expect(previous).toBeDisabled();
+    await expect(next).toBeEnabled();
+    await expect(dialog.getByTestId("text-preview-pin")).toHaveText("12");
+    await expect(aisleSection).toBeVisible();
+    await expect(dialog.getByTestId(`pin-highlight-tally-${firstPin.id}`)).toBeVisible();
+    await expect(dialog.getByTestId(`pin-highlight-tally-${duplicatePhotoPin.id}`)).toHaveCount(0);
+    const firstImageSrc = await image.getAttribute("src");
+    expect(firstImageSrc).toContain(firstPhoto.objectStorageKey);
+
+    // Establish both zoom and pan before changing photos.
+    const zoomIn = dialog.getByTestId("button-tally-photo-zoom-in");
+    for (let i = 0; i < 4; i++) await zoomIn.click();
+    await expect(transform).toHaveAttribute("data-zoom-scale", "3");
+    const viewport = dialog.getByTestId("tally-location-photo-viewport");
+    const viewportBox = (await viewport.boundingBox())!;
+    await page.mouse.move(viewportBox.x + viewportBox.width / 2, viewportBox.y + viewportBox.height / 2);
+    await page.mouse.down();
+    await page.mouse.move(viewportBox.x + viewportBox.width / 2 + 70, viewportBox.y + viewportBox.height / 2 + 55);
+    await page.mouse.up();
+    await expect.poll(async () => Number(await transform.getAttribute("data-pan-x"))).not.toBe(0);
+
+    await next.click();
+    await expect(position).toHaveText("Photo 2 of 3");
+    await expect(dialog.getByTestId("text-preview-pin")).toHaveText("11");
+    await expect(dialog.getByText("2 / 4", { exact: true })).toBeVisible();
+    await expect(dialog.getByTestId(`pin-highlight-tally-${secondPin.id}`)).toBeVisible();
+    await expect(dialog.getByTestId(`pin-highlight-tally-${firstPin.id}`)).toHaveCount(0);
+    await expect(transform).toHaveAttribute("data-zoom-scale", "1");
+    await expect(transform).toHaveAttribute("data-pan-x", "0");
+    await expect(transform).toHaveAttribute("data-pan-y", "0");
+    const secondImageSrc = await image.getAttribute("src");
+    expect(secondImageSrc).toContain(secondPhoto.objectStorageKey);
+    expect(secondImageSrc).not.toBe(firstImageSrc);
+
+    await next.click();
+    await expect(position).toHaveText("Photo 3 of 3");
+    await expect(next).toBeDisabled();
+    await expect(dialog.getByTestId("text-preview-pin")).toHaveText("13");
+    await expect(dialog.getByText("10 / 2", { exact: true })).toBeVisible();
+    await expect(dialog.getByTestId(`pin-highlight-tally-${thirdPin.id}`)).toBeVisible();
+    const thirdImageSrc = await image.getAttribute("src");
+    expect(thirdImageSrc).toContain(thirdPhoto.objectStorageKey);
+    expect(thirdImageSrc).not.toBe(unrelatedPhoto.objectStorageKey);
+    await previous.click();
+    await expect(position).toHaveText("Photo 2 of 3");
+
+    await page.keyboard.press("Escape");
+    await expect(dialog).toBeHidden();
+    const unrelatedDesktopRow = page.locator('[data-testid^="row-tally-"]').filter({ hasText: "OTHER-WIRE" });
+    await unrelatedDesktopRow.getByTestId("button-toggle-locations").click();
+    await page.getByRole("button", { name: /^Pin 99 — Aisle 1 \/ Sec 1/ }).click();
+    const singlePhotoDialog = page.getByTestId("dialog-tally-location-preview");
+    await expect(singlePhotoDialog).toBeVisible();
+    await expect(singlePhotoDialog.getByTestId("button-tally-photo-previous")).toHaveCount(0);
+    await expect(singlePhotoDialog.getByTestId("button-tally-photo-next")).toHaveCount(0);
+
+    // The mobile location link opens the same scoped, ordered carousel.
+    await page.keyboard.press("Escape");
+    await expect(singlePhotoDialog).toBeHidden();
+    await page.setViewportSize({ width: 390, height: 844 });
+    await page.reload();
+    await dismissWelcome(page);
+    await page.getByTestId("button-toggle-mobile").click();
+    const mobileList = page.getByTestId("mobile-tally-list");
+    await expect(mobileList).toBeVisible();
+    const targetCard = mobileList.locator("article").filter({
+      has: page.getByText("NAV-WIRE", { exact: true }),
+    }).first();
+    await targetCard.locator('[data-testid^="mobile-toggle-locations-"]').click();
+    await targetCard.getByRole("button", { name: /^Pin 12 — Aisle 2 \/ Sec 1/ }).click();
+    const mobileDialog = page.getByTestId("dialog-tally-location-preview");
+    await expect(mobileDialog.getByTestId("text-tally-photo-position")).toHaveText("Photo 1 of 3");
+    await expect(mobileDialog.getByTestId("button-tally-photo-previous")).toBeDisabled();
+    await mobileDialog.getByTestId("button-tally-photo-next").click();
+    await expect(mobileDialog.getByTestId("text-preview-pin")).toHaveText("11");
+    await expect(mobileDialog.getByText("2 / 4", { exact: true })).toBeVisible();
+    await expect(mobileDialog.getByTestId("button-tally-photo-next")).toBeEnabled();
+  });
+
   test("supports button zoom, cursor-anchored wheel zoom, clamped drag pan, reset, and pin alignment", async ({
     page,
     request,

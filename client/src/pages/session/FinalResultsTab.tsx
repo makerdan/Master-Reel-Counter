@@ -1,7 +1,7 @@
 import { useState, useMemo, useRef, useCallback, useEffect } from "react";
 import { useQuery } from "@tanstack/react-query";
 import {
-  BarChart2, ChevronDown, ChevronUp, X, CheckCircle2, AlertTriangle, XCircle, FileSpreadsheet, Info, Flag, Download, Search, MapPin, ArrowUpDown,
+  BarChart2, ChevronDown, ChevronUp, ChevronLeft, ChevronRight, X, CheckCircle2, AlertTriangle, XCircle, FileSpreadsheet, Info, Flag, Download, Search, MapPin, ArrowUpDown,
 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
@@ -44,6 +44,12 @@ interface TallyRow {
 
 type ComparedRow = BaseComparedRow<TallyRow>;
 
+type LocationPreviewChoice = { photo: Photo; pin: Pin };
+type LocationPreviewState = {
+  choices: LocationPreviewChoice[];
+  activeIndex: number;
+};
+
 // ─── LocationList (collapsible) ──────────────────────────────────────────────
 
 function sortLocations(locations: TallyRow["locations"]) {
@@ -67,7 +73,11 @@ function LocationList({
 }: {
   locations: TallyRow["locations"];
   currentUnit: UnitType;
-  onPinClick?: (photoId: number, pinId: number) => void;
+  onPinClick?: (
+    photoId: number,
+    pinId: number,
+    orderedLocations: TallyRow["locations"],
+  ) => void;
   variant?: "desktop" | "mobile";
   rowIndex?: number;
 }) {
@@ -111,7 +121,7 @@ function LocationList({
                     <button
                       type="button"
                       className="w-full min-h-[44px] flex items-center justify-between gap-2 rounded-md border border-blue-500/30 bg-blue-500/5 px-3 py-2 text-left text-xs font-mono text-blue-700 dark:text-blue-400 active:bg-blue-500/15 transition-colors break-words"
-                      onClick={() => onPinClick!(loc.photoId!, loc.pinId!)}
+                      onClick={() => onPinClick!(loc.photoId!, loc.pinId!, sortedLocations)}
                       data-testid={`mobile-link-pin-location-${rowIndex ?? 0}-${i}`}
                     >
                       <span className="min-w-0 break-words">{label}</span>
@@ -153,7 +163,7 @@ function LocationList({
                   <button
                     type="button"
                     className="text-blue-600 dark:text-blue-400 underline hover:text-blue-800 dark:hover:text-blue-300 cursor-pointer transition-colors text-left"
-                    onClick={() => onPinClick!(loc.photoId!, loc.pinId!)}
+                    onClick={() => onPinClick!(loc.photoId!, loc.pinId!, sortedLocations)}
                     data-testid={`link-pin-location-${i}`}
                   >
                     {label}
@@ -364,13 +374,46 @@ export default function FinalResultsTab({
 
   const entryMap = useMemo(() => new Map(entries.map(e => [e.id, e])), [entries]);
   const pinMap = useMemo(() => new Map(sessionPins.map(pin => [pin.id, pin])), [sessionPins]);
-  const [locationPreview, setLocationPreview] = useState<{ photo: Photo; pin: Pin } | null>(null);
-  const showLocationPreview = useCallback((photoId: number, pinId: number) => {
-    const photo = photoMap.get(photoId);
-    const pin = pinMap.get(pinId);
-    if (photo && pin && photo.sessionId === sessionId && pin.photoId === photoId) {
-      setLocationPreview({ photo, pin });
+  const [locationPreview, setLocationPreview] = useState<LocationPreviewState | null>(null);
+  const showLocationPreview = useCallback((
+    photoId: number,
+    pinId: number,
+    orderedLocations: TallyRow["locations"],
+  ) => {
+    const clickedLocation = orderedLocations.find(
+      location => location.photoId === photoId && location.pinId === pinId,
+    );
+    const clickedPhoto = photoMap.get(photoId);
+    const clickedPin = pinMap.get(pinId);
+    if (
+      !clickedLocation ||
+      !clickedPhoto ||
+      !clickedPin ||
+      clickedPhoto.sessionId !== sessionId ||
+      clickedPin.photoId !== photoId
+    ) {
+      return;
     }
+
+    const choices: LocationPreviewChoice[] = [];
+    const seenPhotoIds = new Set<number>();
+    for (const location of orderedLocations) {
+      if (location.photoId == null || location.pinId == null || seenPhotoIds.has(location.photoId)) {
+        continue;
+      }
+      const photo = photoMap.get(location.photoId);
+      const pin = pinMap.get(location.pinId);
+      if (!photo || !pin || photo.sessionId !== sessionId || pin.photoId !== photo.id) {
+        continue;
+      }
+      seenPhotoIds.add(photo.id);
+      choices.push({ photo, pin });
+    }
+
+    const activeIndex = choices.findIndex(choice => choice.photo.id === photoId);
+    if (activeIndex < 0) return;
+    choices[activeIndex] = { photo: clickedPhoto, pin: clickedPin };
+    setLocationPreview({ choices, activeIndex });
   }, [photoMap, pinMap, sessionId]);
 
   const tallyRows = useMemo<TallyRow[]>(() => {
@@ -698,6 +741,8 @@ export default function FinalResultsTab({
       },
     }, { throwOnError: true });
   };
+
+  const activeLocationPreview = locationPreview?.choices[locationPreview.activeIndex] ?? null;
 
   return (
     <PullToRefresh
@@ -1318,7 +1363,7 @@ export default function FinalResultsTab({
         )}
       </div>
       <Dialog open={!!locationPreview} onOpenChange={open => { if (!open) setLocationPreview(null); }}>
-        {locationPreview && (
+        {locationPreview && activeLocationPreview && (
           <DialogContent
             className="w-[calc(100vw-2rem)] max-h-[90vh] max-w-3xl overflow-y-auto p-4 sm:p-6"
             data-testid="dialog-tally-location-preview"
@@ -1326,24 +1371,60 @@ export default function FinalResultsTab({
             <DialogHeader>
               <DialogTitle>Location preview</DialogTitle>
               <DialogDescription>
-                {locationPreview.pin.label ? `Pin ${locationPreview.pin.label}` : "Selected pin"}
-                {" · "}Aisle {photoMap.get(locationPreview.photo.id)?.aisle || "—"}
-                {" · "}Section {photoMap.get(locationPreview.photo.id)?.section || "—"}
+                {activeLocationPreview.pin.label ? `Pin ${activeLocationPreview.pin.label}` : "Selected pin"}
+                {" · "}Aisle {activeLocationPreview.photo.aisle || "—"}
+                {" · "}Section {activeLocationPreview.photo.section || "—"}
               </DialogDescription>
             </DialogHeader>
             <div className="space-y-3">
+              {locationPreview.choices.length > 1 && (
+                <div className="flex items-center justify-between gap-3">
+                  <button
+                    type="button"
+                    className="inline-flex min-h-10 items-center gap-1 rounded-md border px-3 text-sm transition-colors hover:bg-muted disabled:pointer-events-none disabled:opacity-40"
+                    onClick={() => setLocationPreview(current => current
+                      ? { ...current, activeIndex: Math.max(0, current.activeIndex - 1) }
+                      : current)}
+                    disabled={locationPreview.activeIndex === 0}
+                    aria-label="Previous location photo"
+                    data-testid="button-tally-photo-previous"
+                  >
+                    <ChevronLeft className="h-4 w-4" />
+                    <span>Previous</span>
+                  </button>
+                  <span className="text-xs text-muted-foreground" data-testid="text-tally-photo-position">
+                    Photo {locationPreview.activeIndex + 1} of {locationPreview.choices.length}
+                  </span>
+                  <button
+                    type="button"
+                    className="inline-flex min-h-10 items-center gap-1 rounded-md border px-3 text-sm transition-colors hover:bg-muted disabled:pointer-events-none disabled:opacity-40"
+                    onClick={() => setLocationPreview(current => current
+                      ? {
+                          ...current,
+                          activeIndex: Math.min(current.choices.length - 1, current.activeIndex + 1),
+                        }
+                      : current)}
+                    disabled={locationPreview.activeIndex === locationPreview.choices.length - 1}
+                    aria-label="Next location photo"
+                    data-testid="button-tally-photo-next"
+                  >
+                    <span>Next</span>
+                    <ChevronRight className="h-4 w-4" />
+                  </button>
+                </div>
+              )}
               <ZoomablePinPhotoViewer
-                resetKey={`${locationPreview.photo.id}:${locationPreview.pin.id}`}
+                resetKey={`${activeLocationPreview.photo.id}:${activeLocationPreview.pin.id}`}
                 photoUrl={
-                  locationPreview.photo.objectStorageKey.startsWith("/uploads/") ||
-                  locationPreview.photo.objectStorageKey.startsWith("/objects/")
-                    ? locationPreview.photo.objectStorageKey
-                    : `/uploads/${locationPreview.photo.objectStorageKey}`
+                  activeLocationPreview.photo.objectStorageKey.startsWith("/uploads/") ||
+                  activeLocationPreview.photo.objectStorageKey.startsWith("/objects/")
+                    ? activeLocationPreview.photo.objectStorageKey
+                    : `/uploads/${activeLocationPreview.photo.objectStorageKey}`
                 }
-                alt={`Photo showing pin ${locationPreview.pin.label || "location"}`}
+                alt={`Photo showing pin ${activeLocationPreview.pin.label || "location"}`}
                 pin={{
-                  xPercent: locationPreview.pin.xPercent,
-                  yPercent: locationPreview.pin.yPercent,
+                  xPercent: activeLocationPreview.pin.xPercent,
+                  yPercent: activeLocationPreview.pin.yPercent,
                 }}
                 wrapperClassName="w-full"
                 viewportClassName="min-h-[180px] max-h-[60vh] border bg-black"
@@ -1353,7 +1434,7 @@ export default function FinalResultsTab({
                   viewport: "tally-location-photo-viewport",
                   transform: "tally-location-photo-transform",
                   image: "img-tally-location-preview",
-                  pinHighlight: `pin-highlight-tally-${locationPreview.pin.id}`,
+                  pinHighlight: `pin-highlight-tally-${activeLocationPreview.pin.id}`,
                   zoomOut: "button-tally-photo-zoom-out",
                   zoomLabel: "text-tally-photo-zoom",
                   zoomIn: "button-tally-photo-zoom-in",
@@ -1362,15 +1443,15 @@ export default function FinalResultsTab({
               />
               <dl className="grid grid-cols-2 gap-x-4 gap-y-2 rounded-md border bg-muted/30 p-3 text-sm">
                 <dt className="text-muted-foreground">Pin</dt>
-                <dd data-testid="text-preview-pin">{locationPreview.pin.label || "Unlabeled"}</dd>
+                <dd data-testid="text-preview-pin">{activeLocationPreview.pin.label || "Unlabeled"}</dd>
                 <dt className="text-muted-foreground">Catalog</dt>
-                <dd>{locationPreview.pin.wireDetails || "(uncataloged)"}</dd>
+                <dd>{activeLocationPreview.pin.wireDetails || "(uncataloged)"}</dd>
                 <dt className="text-muted-foreground">Vendor</dt>
-                <dd>{locationPreview.pin.vendorCode || "—"}</dd>
+                <dd>{activeLocationPreview.pin.vendorCode || "—"}</dd>
                 <dt className="text-muted-foreground">Aisle / section</dt>
-                <dd>{locationPreview.photo.aisle || "—"} / {locationPreview.photo.section || "—"}</dd>
+                <dd>{activeLocationPreview.photo.aisle || "—"} / {activeLocationPreview.photo.section || "—"}</dd>
                 <dt className="text-muted-foreground">Pin position</dt>
-                <dd>{locationPreview.pin.xPercent.toFixed(1)}%, {locationPreview.pin.yPercent.toFixed(1)}%</dd>
+                <dd>{activeLocationPreview.pin.xPercent.toFixed(1)}%, {activeLocationPreview.pin.yPercent.toFixed(1)}%</dd>
               </dl>
             </div>
           </DialogContent>
