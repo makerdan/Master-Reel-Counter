@@ -306,8 +306,8 @@ test("all unrelated scripts, validation order/budgets and private-state ignore b
   assert.equal(scripts["test:unified-gate-contract"], "node --test scripts/__tests__/unified-gate.test.mjs");
   for (const [path, hash] of [
     ["docs/validation/manifest.json", "c012379ed2202cee6acd3d9a326f20975b78869ce14f444dd80a3593d9db507d"],
-    ["playwright.config.ts", "01e1e467d131d1898b93f1b1b34b98c0fdfeb5c2974eb83b79ce12289198c980"],
-    ["scripts/run-browser-tests.mjs", "ed8e967f05b2d8073c50d0faba8d1be19260d62bf4fe3d2cf37c65fcc5c87186"],
+    ["playwright.config.ts", "3e0c713a180fbf794700c087777442a0476790c4d5d49b2c7de01919449726b7"],
+    ["scripts/run-browser-tests.mjs", "cf239cd9a615ee58cb05561c6a3aa64b1002e132a7ba1cc0ff65b51603e7a0cf"],
     [".gitignore", "bf0957e64dddaab8c18caeac8b9da5e975059598f3b1c4159fee2050b9ff869f"],
     [".replitignore", "201ae5654f40fb151fe08baf32dda4d323d8514cdc9e91d8f3fc82a6750b566d"],
   ]) assert.equal(sha(readFileSync(path)), hash, path);
@@ -317,8 +317,10 @@ test("all unrelated scripts, validation order/budgets and private-state ignore b
   assert.equal(steps.steps.length, 20);
   assert.equal(steps.steps.at(-1).name, "browser-tests");
   const browserConfig = readFileSync("playwright.config.ts", "utf8");
-  assert.match(browserConfig, /fullyParallel:\s*false/);
+  assert.match(browserConfig, /fullyParallel:\s*true/);
   assert.match(browserConfig, /workers:\s*1/);
+  assert.match(browserConfig, /BROWSER_TEST_SHARD_CHILD/);
+  assert.match(browserConfig, /reporter:\s*shardChild/);
   assert.match(browserConfig, /actionTimeout:\s*10_000/);
   assert.match(browserConfig, /navigationTimeout:\s*20_000/);
   assert.match(browserConfig, /name:\s*"chromium"/);
@@ -329,6 +331,10 @@ test("all unrelated scripts, validation order/budgets and private-state ignore b
   const browserRunner = readFileSync("scripts/run-browser-tests.mjs", "utf8");
   assert.match(browserRunner, /BROWSER_TEST_LOCAL_IMAGE_DIR/);
   assert.match(browserRunner, /await rm\(browserTestImageDir, \{ recursive: true, force: true \}\)/);
+  assert.match(browserRunner, /BROWSER_TEST_SHARD_COUNT/);
+  assert.match(browserRunner, /--shard=\$\{shard\}\/\$\{shardCount\}/);
+  assert.match(browserRunner, /merge-reports/);
+  assert.match(browserRunner, /PLAYWRIGHT_JSON_OUTPUT_NAME:\s*"test-results\/failure-gate\/playwright\.json"/);
   const validationJob = readFileSync(".github/workflows/validation.yml", "utf8")
     .split("  validate:")[1].split("  validation-result:")[0];
   const jobMinutes = Number(validationJob.match(/^\s+timeout-minutes:\s+(\d+)\s*$/m)?.[1]);

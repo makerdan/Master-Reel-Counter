@@ -333,6 +333,7 @@ test("startup smoke verifies the connected PostgreSQL major before launching the
 });
 
 test("workflow routes validation through the canonical command", () => {
+  const validationJob = sectionBetween("  validate:", "  validation-result:");
   const canonicalStep = sectionBetween(
     "      - name: Run canonical validation",
     "      - name: Upload diagnostic validation artifacts",
@@ -353,11 +354,17 @@ test("workflow routes validation through the canonical command", () => {
     packageJson.scripts["test-heavy"],
     "node scripts/run-tier.mjs test-heavy --allow-no-plan",
   );
+  const browserRunner = readFileSync("scripts/run-browser-tests.mjs", "utf8");
+  assert.match(browserRunner, /BROWSER_TEST_SHARD_COUNT \?\? 4/);
+  assert.match(browserRunner, /--shard=\$\{shard\}\/\$\{shardCount\}/);
+  assert.match(browserRunner, /merge-reports/);
+  assert.match(browserRunner, /PLAYWRIGHT_JSON_OUTPUT_NAME:\s*"test-results\/failure-gate\/playwright\.json"/);
+  assert.doesNotMatch(validationJob, /strategy:\s*\n\s+matrix:/,
+    "CI must use the same canonical sharded runner as local test-heavy");
   assert.equal(
     packageJson.scripts["test:e2e"],
     "node scripts/serial-lock.mjs --resource e2e-port --priority 3 --timeout-ms 900000 -- node scripts/run-typechecked-playwright.mjs",
   );
-  const validationJob = sectionBetween("  validate:", "  validation-result:");
   const jobMinutes = Number(validationJob.match(/^\s+timeout-minutes:\s+(\d+)\s*$/m)?.[1]);
   assert.equal(jobMinutes, 75);
   assert.equal(validationManifest.tiers["test-heavy"].timeoutMs, 3600000);

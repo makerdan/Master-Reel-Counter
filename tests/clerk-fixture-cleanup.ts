@@ -2,7 +2,8 @@ import { createClerkClient } from "@clerk/backend";
 import { readFile, rm, writeFile } from "node:fs/promises";
 import type pg from "pg";
 
-const MARKER_PATH = "tests/.auth/clerk-fixture.json";
+const MARKER_PATH = process.env.BROWSER_TEST_CLERK_FIXTURE_MARKER
+  ?? "tests/.auth/clerk-fixture.json";
 
 export type ClerkBrowserFixture = {
   clerkUserId: string;

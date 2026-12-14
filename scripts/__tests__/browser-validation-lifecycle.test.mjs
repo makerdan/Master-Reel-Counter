@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { existsSync, writeFileSync } from "node:fs";
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { resolve, sep } from "node:path";
 import test from "node:test";
@@ -303,6 +303,13 @@ test("CI keeps its configured port and explicit target", () => {
     PORT: "5000", TEST_BASE_URL: "https://example.invalid",
   }, { allowExternal: true });
   assert.equal(external.external, true, "direct explicit external targets remain supported");
+  assert.equal(
+    resolveBrowserTestTarget({
+      CI: "true", PORT: "5000", BROWSER_TEST_PORT: "41234",
+    }).port,
+    41234,
+    "parallel CI shards may bind distinct explicit local ports",
+  );
 });
 
 test("an occupied test port is rejected instead of reused", async () => {
@@ -432,6 +439,7 @@ async function runnerFixture({ setupStatus = 0, browserStatus = 0, groupGone = t
   const env = {
     PORT: "5000", DATABASE_URL: "postgresql://localhost/workspace_fixture",
     REPLIT_DEV_DOMAIN: "preview.invalid",
+    BROWSER_TEST_SHARD_COUNT: "1",
     ...(occupiedPort ? { BROWSER_TEST_PORT: String(occupiedPort) } : {}),
   };
   const status = await runBrowserValidation({
@@ -470,9 +478,60 @@ test("runner sends the isolated DB and identical target through the real config 
   assert.equal(browser.env.RELEASE_SMOKE_DATABASE_URL, browser.env.DATABASE_URL);
   assert.equal(browser.env.REPLIT_DEV_DOMAIN, undefined);
   assert.equal(config.webServer.env.BROWSER_TEST_LOCAL_IMAGE_DIR, imageDirs[0]);
+  assert.ok(browser.env.BROWSER_TEST_STORAGE_STATE.startsWith(tmpdir()));
+  assert.ok(browser.env.BROWSER_TEST_CLERK_FIXTURE_MARKER.startsWith(tmpdir()));
   assert.equal(imageDirs.length, 1);
   assert.equal(existsSync(imageDirs[0]), false, "the image directory is removed after confirmed process-group exit");
   assert.equal(browser.args.at(-1), "fixture.spec.ts");
+});
+
+test("parallel runner isolates shard targets and merges every blob report to the gate JSON path", async (t) => {
+  const shardRoots = [];
+  let mergeInvocation;
+  const seenPorts = new Set();
+  const status = await runBrowserValidation({
+    env: {
+      PORT: "5000",
+      DATABASE_URL: "postgresql://localhost/workspace_fixture",
+      BROWSER_TEST_SHARD_COUNT: "3",
+    },
+    args: [],
+    runGroup: async (command, args, options) => {
+      const isMerge = args.includes("merge-reports");
+      if (isMerge) {
+        mergeInvocation = { args, env: options.env };
+        return { status: 0, groupGone: true, processGroupId: 1234 };
+      }
+      const shard = Number(options.env.BROWSER_TEST_SHARD_INDEX);
+      assert.equal(options.env.BROWSER_TEST_SHARD_CHILD, "1");
+      assert.equal(options.env.BROWSER_TEST_SHARD_TOTAL, "3");
+      assert.equal(args.at(-1), `--shard=${shard}/3`);
+      assert.notEqual(command, "npm");
+      assert.ok(!seenPorts.has(options.env.BROWSER_TEST_PORT), "each shard has its own port");
+      seenPorts.add(options.env.BROWSER_TEST_PORT);
+      const blobDir = resolve(options.env.BROWSER_TEST_SHARD_ROOT, "blob");
+      await import("node:fs/promises").then(({ mkdir, writeFile }) =>
+        mkdir(blobDir, { recursive: true }).then(() =>
+          writeFile(resolve(blobDir, `report-${shard}.zip`), `shard-${shard}`)));
+      shardRoots.push(options.env.BROWSER_TEST_SHARD_ROOT);
+      return { status: 0, groupGone: true, processGroupId: 1000 + shard };
+    },
+    logger: { log() {}, error: (...args) => { throw new Error(args.map(String).join(" ")); } },
+  });
+  t.after(async () => {
+    for (const root of shardRoots) await rm(resolve(root, ".."), { recursive: true, force: true });
+  });
+  assert.equal(status, 0);
+  assert.equal(seenPorts.size, 3);
+  assert.ok(mergeInvocation, "the report merge command runs after all shards");
+  assert.equal(mergeInvocation.args[2], "--reporter=json,html");
+  assert.match(mergeInvocation.env.PLAYWRIGHT_JSON_OUTPUT_NAME, /test-results\/failure-gate\/playwright\.json/);
+  const blobDir = mergeInvocation.args.at(-1);
+  assert.deepEqual((await readdir(blobDir)).sort(), [
+    "shard-1-report-1.zip",
+    "shard-2-report-2.zip",
+    "shard-3-report-3.zip",
+  ]);
 });
 
 test("runner preserves setup, browser and cleanup failures, and retains data for surviving groups", async (t) => {
@@ -516,7 +575,10 @@ test("uncertain app shutdown prevents all disposable-database connection termina
   }
 
   const status = await runBrowserValidation({
-    env: { PORT: "5000", DATABASE_URL: "postgresql://localhost/workspace_fixture" },
+    env: {
+      PORT: "5000", DATABASE_URL: "postgresql://localhost/workspace_fixture",
+      BROWSER_TEST_SHARD_COUNT: "1",
+    },
     createDatabase: async () => {},
     dropDatabase: (database) => dropTemporaryDatabase(database, {
       createClient: () => new FakeAdminClient(),
@@ -552,7 +614,10 @@ test("runner keeps the startup error visible when disposable database cleanup al
     async end() { adminQueries.push("end"); }
   }
   const status = await runBrowserValidation({
-    env: { PORT: "5000", DATABASE_URL: "postgresql://localhost/workspace_fixture" },
+    env: {
+      PORT: "5000", DATABASE_URL: "postgresql://localhost/workspace_fixture",
+      BROWSER_TEST_SHARD_COUNT: "1",
+    },
     createDatabase: async () => {},
     dropDatabase: (database) => dropTemporaryDatabase(database, {
       createClient: () => new FakeAdminClient(),

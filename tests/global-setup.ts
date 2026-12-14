@@ -60,6 +60,8 @@ async function globalSetup(config: FullConfig) {
   }
   const secretKey = process.env.CLERK_SECRET_KEY!;
   const databaseUrl = process.env.DATABASE_URL!;
+  const authDirectory = process.env.BROWSER_TEST_AUTH_DIR ?? "tests/.auth";
+  const storageStatePath = process.env.BROWSER_TEST_STORAGE_STATE ?? "tests/.auth/user.json";
   const clerkConfig = resolveClerkBootstrapConfig({
     publishableKey: process.env.VITE_CLERK_PUBLISHABLE_KEY,
     runtimeHostname: new URL(BASE_URL).hostname,
@@ -85,7 +87,7 @@ async function globalSetup(config: FullConfig) {
     // fixture writes. In particular, do not create a Clerk user and then
     // discover that an unmigrated database cannot persist its role.
     await assertReleaseSchema(database);
-    await mkdir("tests/.auth", { recursive: true });
+    await mkdir(authDirectory, { recursive: true });
     const previousFixture = await readClerkBrowserFixture();
     if (previousFixture) {
       await cleanupClerkBrowserFixture(clerk, database, previousFixture);
@@ -143,7 +145,7 @@ async function globalSetup(config: FullConfig) {
     await page.goto(`${BASE_URL}/`);
     await authenticatedUser;
 
-    await context.storageState({ path: "tests/.auth/user.json" });
+    await context.storageState({ path: storageStatePath });
   } catch (error) {
     if (createdFixture) {
       try {

@@ -12,6 +12,7 @@ export function publicPreviewPorts(source = readFileSync(new URL("../../.replit"
 
 /** A free-port observation, not a reservation; Playwright must also refuse reuse. */
 export async function allocateFreePort(excludedPorts = publicPreviewPorts()) {
+  const excluded = new Set([...publicPreviewPorts(), ...excludedPorts]);
   const server = createServer();
   for (let attempt = 0; attempt < 16; attempt++) {
     await new Promise((done, reject) => {
@@ -20,7 +21,7 @@ export async function allocateFreePort(excludedPorts = publicPreviewPorts()) {
     });
     const { port } = server.address();
     await new Promise((done) => server.close(done));
-    if (!excludedPorts.includes(port)) return port;
+    if (!excluded.has(port)) return port;
   }
   throw new Error("Could not allocate a browser port distinct from public preview routing.");
 }
@@ -58,10 +59,7 @@ export function resolveBrowserTestTarget(env, {
   if (!local && !allowExternal) throw new Error("Isolated browser TEST_BASE_URL must target a local server.");
   const urlPort = explicitUrl ? Number(explicitUrl.port || (explicitUrl.protocol === "https:" ? 443 : 80)) : undefined;
   if (env.CI) {
-    port = parsePort(env.PORT, "Browser validation PORT");
-    if (env.BROWSER_TEST_PORT !== undefined && parsePort(env.BROWSER_TEST_PORT, "BROWSER_TEST_PORT") !== port) {
-      throw new Error("BROWSER_TEST_PORT conflicts with CI PORT.");
-    }
+    port = parsePort(env.BROWSER_TEST_PORT ?? env.PORT, "Browser validation port");
   } else {
     const requested = env.BROWSER_TEST_PORT ??
       (urlPort && String(urlPort)) ?? (allocatedPort && String(allocatedPort)) ?? env.PORT;

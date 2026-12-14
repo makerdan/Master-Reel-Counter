@@ -26,24 +26,29 @@ function findChromium(): string | undefined {
 }
 const chromiumExecutable = findChromium();
 const { webkitEnabled } = getBrowserProjectCoverage(process.env);
+const shardChild = process.env.BROWSER_TEST_SHARD_CHILD === "1";
 export default defineConfig({
   testDir: "./tests",
   testIgnore: ["release/**"],
-  fullyParallel: false,
+  fullyParallel: true,
   forbidOnly: !!process.env.CI,
   retries: process.env.CI ? 2 : 0,
   workers: 1,
-  // Playwright clears outputDir at startup; keep it apart from earlier step reports.
-  outputDir: "test-results/playwright-artifacts",
-  reporter: [
-    ["html", { open: "never" }],
-    ["json", { outputFile: "test-results/failure-gate/playwright.json" }],
-  ],
+  // Each outer shard owns isolated account/server/database state. Keep tests
+  // inside a shard serial so settings and sign-out journeys cannot collide.
+  // Playwright clears outputDir at startup; shard paths must not overlap.
+  outputDir: process.env.BROWSER_TEST_OUTPUT_DIR ?? "test-results/playwright-artifacts",
+  reporter: shardChild
+    ? [["blob", { outputDir: process.env.BROWSER_TEST_BLOB_DIR ?? "test-results/playwright-blob" }]]
+    : [
+        ["html", { open: "never" }],
+        ["json", { outputFile: "test-results/failure-gate/playwright.json" }],
+      ],
   globalSetup: "./tests/global-setup.ts",
   globalTeardown: "./tests/global-teardown.ts",
   use: {
     baseURL: BASE_URL,
-    storageState: "tests/.auth/user.json",
+    storageState: process.env.BROWSER_TEST_STORAGE_STATE ?? "tests/.auth/user.json",
     extraHTTPHeaders: {
       "x-replit-e2e": "1",
     },
