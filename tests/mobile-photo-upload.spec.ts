@@ -105,6 +105,15 @@ async function queuedPhotoCount(page: import("@playwright/test").Page): Promise<
   }));
 }
 
+function queuedPhotoUpgradeSnapshotMatches(
+  actual: Record<string, unknown> | null,
+  expected: Record<string, unknown>,
+): boolean {
+  return actual !== null
+    && Object.keys(actual).length === Object.keys(expected).length
+    && Object.entries(expected).every(([key, value]) => actual[key] === value);
+}
+
 async function queuedPhotoSnapshot(page: import("@playwright/test").Page) {
   return page.evaluate(async () => {
     const modulePath = "/src/lib/offlineQueue.ts";
@@ -1177,6 +1186,173 @@ test.describe("Mobile Flow photo queue @mobile-photo-upload", () => {
     expect(await queuedPhotoCount(page)).toBe(0);
     expect(uploadResponses).toHaveLength(1);
     expect(registrationResponses).toHaveLength(1);
+  });
+
+  test("queued photo survives a real offline database schema upgrade", async ({ page }) => {
+    const ownerId = "offline-upgrade-owner";
+    const createdAt = 1_765_556_789_000;
+    const photoBytes = "queued-photo-bytes-before-schema-upgrade";
+    const expected = {
+      id: "version-three-photo",
+      registrationKey: "version-three-registration",
+      sessionId: 7321,
+      userId: ownerId,
+      originalFilename: "original-capture.jpg",
+      uploadFilename: "capture-upload.jpg",
+      width: 4032,
+      height: 3024,
+      photoQuality: 91,
+      aisle: "Receiving",
+      section: "014",
+      notes: "captured before the schema upgrade",
+      isReceiving: true,
+      isOnFloor: false,
+      createdAt,
+      uploadedObjectPath: "/uploads/already-uploaded-capture.jpg",
+      isDetailShot: true,
+      parentPhotoId: 811,
+      linkedPinLabel: "Receiving detail",
+      blobType: "image/jpeg",
+      blobSize: Buffer.byteLength(photoBytes),
+      blobSha256: createHash("sha256").update(photoBytes).digest("hex"),
+    };
+    await page.route("**/__offline-queue-v3-upgrade-fixture", route => route.fulfill({
+      contentType: "text/html",
+      body: "<!doctype html><title>Offline queue version-3 fixture</title>",
+    }));
+    await page.goto("/__offline-queue-v3-upgrade-fixture");
+    const apiRequests: string[] = [];
+    page.on("request", request => {
+      const pathname = new URL(request.url()).pathname;
+      if (pathname.startsWith("/api/")) apiRequests.push(`${request.method()} ${pathname}`);
+    });
+
+    const upgraded = await page.evaluate(async ({ expectedPhoto, bytes }) => {
+      const databaseName = "reel-counter-offline";
+      await new Promise<void>((resolve, reject) => {
+        const deletion = indexedDB.deleteDatabase(databaseName);
+        deletion.onsuccess = () => resolve();
+        deletion.onerror = () => reject(deletion.error);
+        deletion.onblocked = () => reject(new Error("Version-3 queue fixture reset was blocked"));
+      });
+
+      await new Promise<void>((resolve, reject) => {
+        const request = indexedDB.open(databaseName, 3);
+        request.onupgradeneeded = () => {
+          const db = request.result;
+          db.createObjectStore("photo-queue", { keyPath: "id" });
+          db.createObjectStore("entry-queue", { keyPath: "id" });
+          db.createObjectStore("photo-upload-cooldowns", { keyPath: "ownerId" });
+          request.transaction!.objectStore("photo-queue").put({
+            id: expectedPhoto.id,
+            registrationKey: expectedPhoto.registrationKey,
+            sessionId: expectedPhoto.sessionId,
+            userId: expectedPhoto.userId,
+            blob: new Blob([bytes], { type: expectedPhoto.blobType }),
+            originalFilename: expectedPhoto.originalFilename,
+            uploadFilename: expectedPhoto.uploadFilename,
+            width: expectedPhoto.width,
+            height: expectedPhoto.height,
+            photoQuality: expectedPhoto.photoQuality,
+            aisle: expectedPhoto.aisle,
+            section: expectedPhoto.section,
+            notes: expectedPhoto.notes,
+            isReceiving: expectedPhoto.isReceiving,
+            isOnFloor: expectedPhoto.isOnFloor,
+            createdAt: expectedPhoto.createdAt,
+            uploadedObjectPath: expectedPhoto.uploadedObjectPath,
+            isDetailShot: expectedPhoto.isDetailShot,
+            parentPhotoId: expectedPhoto.parentPhotoId,
+            linkedPinLabel: expectedPhoto.linkedPinLabel,
+          });
+        };
+        request.onsuccess = () => {
+          request.result.close();
+          resolve();
+        };
+        request.onerror = () => reject(request.error);
+      });
+
+      // Importing the production module alone does not initialize IndexedDB;
+      // this owner-scoped read exercises its actual version-4 openDB upgrade.
+      const queueModuleUrl = "/src/lib/offlineQueue.ts";
+      const queue = await import(/* @vite-ignore */ queueModuleUrl);
+      const ownedPhotos = await queue.getQueuedPhotos(undefined, expectedPhoto.userId);
+      const otherOwnerPhotos = await queue.getQueuedPhotos(undefined, "offline-upgrade-other-owner");
+      const database = await new Promise<IDBDatabase>((resolve, reject) => {
+        const request = indexedDB.open(databaseName);
+        request.onsuccess = () => resolve(request.result);
+        request.onerror = () => reject(request.error);
+      });
+      const version = database.version;
+      const stores = Array.from(database.objectStoreNames).sort();
+      database.close();
+
+      const photo = ownedPhotos[0];
+      if (!photo) {
+        return { photo: null, otherOwnerCount: otherOwnerPhotos.length, version, stores };
+      }
+      const blobSha256 = Array.from(new Uint8Array(await crypto.subtle.digest(
+        "SHA-256",
+        await photo.blob.arrayBuffer(),
+      ))).map(byte => byte.toString(16).padStart(2, "0")).join("");
+      return {
+        photo: {
+          id: photo.id,
+          registrationKey: photo.registrationKey,
+          sessionId: photo.sessionId,
+          userId: photo.userId,
+          originalFilename: photo.originalFilename,
+          uploadFilename: photo.uploadFilename,
+          width: photo.width,
+          height: photo.height,
+          photoQuality: photo.photoQuality,
+          aisle: photo.aisle,
+          section: photo.section,
+          notes: photo.notes,
+          isReceiving: photo.isReceiving,
+          isOnFloor: photo.isOnFloor,
+          createdAt: photo.createdAt,
+          uploadedObjectPath: photo.uploadedObjectPath,
+          isDetailShot: photo.isDetailShot,
+          parentPhotoId: photo.parentPhotoId,
+          linkedPinLabel: photo.linkedPinLabel,
+          blobType: photo.blob.type,
+          blobSize: photo.blob.size,
+          blobSha256,
+        },
+        otherOwnerCount: otherOwnerPhotos.length,
+        version,
+        stores,
+      };
+    }, {
+      expectedPhoto: expected,
+      bytes: photoBytes,
+    });
+
+    expect(upgraded.version, "production queue initialization upgrades v3 to the current schema").toBe(4);
+    expect(upgraded.stores).toEqual([
+      "auto-section-counters",
+      "entry-queue",
+      "photo-queue",
+      "photo-upload-cooldowns",
+    ]);
+    expect(queuedPhotoUpgradeSnapshotMatches(upgraded.photo, expected)).toBe(true);
+    expect(upgraded.photo).toEqual(expected);
+    expect(upgraded.otherOwnerCount, "the original owner remains attached to the queued photo").toBe(0);
+
+    // Negative controls prove the same complete-snapshot comparison rejects
+    // both lost photo bytes and lost registration metadata.
+    expect(queuedPhotoUpgradeSnapshotMatches(null, expected)).toBe(false);
+    expect(queuedPhotoUpgradeSnapshotMatches(
+      { ...upgraded.photo!, blobSha256: "lost-blob-content" },
+      expected,
+    )).toBe(false);
+    expect(queuedPhotoUpgradeSnapshotMatches(
+      { ...upgraded.photo!, registrationKey: "" },
+      expected,
+    )).toBe(false);
+    expect(apiRequests, "schema initialization does not upload or re-register the queued photo").toEqual([]);
   });
 
   test("reconciles both queue stores atomically and only recovers current-owner claims", async ({

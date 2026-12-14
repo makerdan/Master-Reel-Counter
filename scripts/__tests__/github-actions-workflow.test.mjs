@@ -359,8 +359,8 @@ test("workflow routes validation through the canonical command", () => {
   );
   const validationJob = sectionBetween("  validate:", "  validation-result:");
   const jobMinutes = Number(validationJob.match(/^\s+timeout-minutes:\s+(\d+)\s*$/m)?.[1]);
-  assert.equal(jobMinutes, 60);
-  assert.equal(validationManifest.tiers["test-heavy"].timeoutMs, 3000000);
+  assert.equal(jobMinutes, 75);
+  assert.equal(validationManifest.tiers["test-heavy"].timeoutMs, 3600000);
   assert.ok(jobMinutes * 60_000 > validationManifest.tiers["test-heavy"].timeoutMs);
 });
 

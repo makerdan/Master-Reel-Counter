@@ -305,7 +305,7 @@ test("all unrelated scripts, validation order/budgets and private-state ignore b
   );
   assert.equal(scripts["test:unified-gate-contract"], "node --test scripts/__tests__/unified-gate.test.mjs");
   for (const [path, hash] of [
-    ["docs/validation/manifest.json", "6afb9978f9a3d134b112d4f0812273ff9511e5166eab29376b5478dc40dd8d8d"],
+    ["docs/validation/manifest.json", "749269ea0b41c23728e6a13b00ffb72c57b70fa6ac6b3adf54f7ebb27d3ae927"],
     ["playwright.config.ts", "01e1e467d131d1898b93f1b1b34b98c0fdfeb5c2974eb83b79ce12289198c980"],
     ["scripts/run-browser-tests.mjs", "ed8e967f05b2d8073c50d0faba8d1be19260d62bf4fe3d2cf37c65fcc5c87186"],
     [".gitignore", "bf0957e64dddaab8c18caeac8b9da5e975059598f3b1c4159fee2050b9ff869f"],
@@ -313,7 +313,7 @@ test("all unrelated scripts, validation order/budgets and private-state ignore b
   ]) assert.equal(sha(readFileSync(path)), hash, path);
   const steps = JSON.parse(readFileSync("docs/validation/manifest.json")).tiers["test-heavy"];
   assert.equal(steps.priority, 3);
-  assert.equal(steps.timeoutMs, 3000000);
+  assert.equal(steps.timeoutMs, 3600000);
   assert.equal(steps.steps.length, 21);
   assert.equal(steps.steps.at(-1).name, "browser-tests");
   const browserConfig = readFileSync("playwright.config.ts", "utf8");
@@ -332,7 +332,7 @@ test("all unrelated scripts, validation order/budgets and private-state ignore b
   const validationJob = readFileSync(".github/workflows/validation.yml", "utf8")
     .split("  validate:")[1].split("  validation-result:")[0];
   const jobMinutes = Number(validationJob.match(/^\s+timeout-minutes:\s+(\d+)\s*$/m)?.[1]);
-  assert.equal(jobMinutes, 60);
+  assert.equal(jobMinutes, 75);
   assert.ok(jobMinutes * 60_000 > steps.timeoutMs, "CI must allow setup/reporting beyond the heavy budget");
   assert.deepEqual(steps.steps.filter(({ name }) =>
     name === "migration-contract" || name === "release-schema-contract"), [

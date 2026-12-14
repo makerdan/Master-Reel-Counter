@@ -1,0 +1,34 @@
+{
+  "claim": "offline-photo-v3-upgrade-task-1564",
+  "title": "Verify queued photos survive offline database upgrades",
+  "scope": "Add browser regression coverage in tests/mobile-photo-upload.spec.ts that creates a genuine version-3 reel-counter-offline IndexedDB database containing a queued photo, runs the production current-schema initializer, and verifies the same queued blob and registration, owner, filename, and capture metadata remain available. Include a negative control that detects a missing or altered photo. Change production migration code only if the new test proves existing upgrade behavior loses data. Also apply the owner-approved test-heavy timeout increase from 2700000ms (45m) to 3600000ms (60m) with matching 75-minute CI headroom in .github/workflows/validation.yml and contract assertions in scripts/workspace-skill-sync.test.mjs and scripts/__tests__/github-actions-workflow.test.mjs without weakening any checks.",
+  "tier": "test-heavy",
+  "why": "This browser regression must exercise a real IndexedDB version upgrade, and the test-heavy tier includes the full browser-tests workload.",
+  "coverage": "docs/validation/manifest.json test-heavy (3600000ms budget, 75m CI headroom) browser-tests step runs node scripts/run-browser-tests.mjs, including tests/mobile-photo-upload.spec.ts; supported invocation is npm run gate:guard -- --tier test-heavy followed by npm run gate:run -- --tier test-heavy with the provisioned TASK_ID and TASK_PLAN_FILE.",
+  "approval": {
+    "reference": "Assigned Task 1564 and owner AskQuestion approval in the active conversation",
+    "direction": "Verify a queued photo and its registration, ownership, filename, and capture metadata survive upgrading a real version-3 offline database through the production initializer; change production migration code only if the test proves data loss; raise the shared test-heavy budget to 60 minutes (3600000ms) with 75-minute CI headroom so the complete serialized browser suite can finish.",
+    "applicability": "The assigned task authorizes the specified browser coverage and test-heavy validation; the owner explicitly approved raising the test-heavy budget to 60m with matching CI headroom after run 86561547-f6f3-4977-a5f9-413dbd99d74b passed 286 browser tests with 0 failures before hitting the 45m cap. No separate read-only verification was selected."
+  },
+  "ignoredBaselines": [],
+  "ownedBaselines": [],
+  "assertions": [
+    {
+      "requirement": "R1 A version-3 queued photo and its registration, owner, filename, and capture metadata survive the production upgrade.",
+      "check": "Seed the actual version-3 object stores and a Blob before importing or invoking the production queue initializer; after it upgrades to the current schema, compare the complete expected record and blob digest and verify the record remains visible only to its owner."
+    },
+    {
+      "requirement": "R2 The regression assertion detects photo loss or metadata corruption.",
+      "check": "Use a negative-control snapshot with a missing or altered blob/metadata and prove the same preservation assertion rejects it, without changing production code or the real seeded database."
+    }
+  ],
+  "guardContract": "1e19c766f4eb453d7a123df93a10ea43925dc520a10f6fa078b9143d1d2bf4a3",
+  "regression": {
+    "form": "normal",
+    "material": true,
+    "rationale": "Losing a queued photo or its registration metadata during an upgrade could discard user-captured work before it reaches the server.",
+    "covers": "A queued photo's Blob and registration, ownership, filename, and capture metadata must remain unchanged when an existing version-3 offline database is upgraded to the current schema.",
+    "testLocation": "tests/mobile-photo-upload.spec.ts — queued photo survives a real offline database schema upgrade",
+    "assertion": "Seed a genuine version-3 database, run the production schema initializer, and assert the same record and blob digest remain available to the original owner with all required metadata intact; a negative-control snapshot missing or altering the blob or metadata must fail the same preservation check."
+  }
+}
