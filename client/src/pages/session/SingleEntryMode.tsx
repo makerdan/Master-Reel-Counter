@@ -344,11 +344,13 @@ const SingleEntryMode = forwardRef<SingleEntryModeHandle, SingleEntryModeProps>(
 
   useEffect(() => {
     if (editingEntry) return;
-    const aisleDefaultChanged = prevDefaultsRef.current.aisle !== (defaultAisle || "");
+    const previousDefaultAisle = prevDefaultsRef.current.aisle;
+    const previousDefaultSection = prevDefaultsRef.current.section;
+    const aisleDefaultChanged = previousDefaultAisle !== (defaultAisle || "");
     const receivingDefaultChanged = prevDefaultsRef.current.receivingDefault !== mobileReceivingDefault;
-    if (defaultAisle !== undefined) {
+    if (defaultAisle !== undefined && aisleDefaultChanged) {
       setForm(prev => {
-        if (!prev.aisle || prev.aisle === prevDefaultsRef.current.aisle) {
+        if ((!prev.aisle && !formDirtyRef.current) || prev.aisle === previousDefaultAisle) {
           return { ...prev, aisle: defaultAisle };
         }
         return prev;
@@ -362,14 +364,14 @@ const SingleEntryMode = forwardRef<SingleEntryModeHandle, SingleEntryModeProps>(
     if (defaultSection !== undefined || mobileAutoNumberedDefault) {
       const mayUpdateSection = shouldUpdateQuickEntrySection(
         form.section,
-        prevDefaultsRef.current.section,
+        previousDefaultSection,
         manualSectionEditRef.current || sectionSuggestionLockedRef.current,
       );
       setForm(prev => {
         if (
           shouldUpdateQuickEntrySection(
             prev.section,
-            prevDefaultsRef.current.section,
+            previousDefaultSection,
             manualSectionEditRef.current || sectionSuggestionLockedRef.current,
           )
           && prev.section !== effectiveDefaultSection
@@ -1007,12 +1009,17 @@ const SingleEntryMode = forwardRef<SingleEntryModeHandle, SingleEntryModeProps>(
               setReceivingChecked(checked);
               if (checked) {
                 preReceivingSnapshot.current = { aisle: form.aisle, section: form.section };
-                update("aisle", "Receiving");
                 const nextSection = getNextReceivingSection ? getNextReceivingSection() : "000";
+                manualSectionEditRef.current = !mobileReceivingDefault;
+                if (mobileReceivingDefault) {
+                  prevDefaultsRef.current.section = nextSection;
+                }
+                update("aisle", "Receiving");
                 update("section", nextSection);
               } else {
                 const snap = preReceivingSnapshot.current;
                 preReceivingSnapshot.current = null;
+                manualSectionEditRef.current = true;
                 update("aisle", snap ? snap.aisle : "");
                 update("section", snap ? snap.section : "");
               }

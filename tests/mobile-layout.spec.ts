@@ -552,6 +552,8 @@ test.describe("mobile layout parity @mobile", () => {
 
       await receiving.click();
       await expect(receiving).not.toBeChecked();
+      await expect(aisle).toHaveValue("");
+      await expect(section).toHaveValue("");
       await aisle.fill("A-12");
       await section.fill("7");
       await expect(receiving).not.toBeChecked();
