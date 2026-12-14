@@ -464,6 +464,63 @@ test.describe("dashboard session actions", () => {
     }));
   });
 
+  test("cancelling link edits restores saved details and custom reasons survive reload", async ({
+    page,
+    request,
+  }) => {
+    const session = await createSessionViaApi(request, `Photos Reel preserve link edit ${Date.now()}`);
+    const parent = await uploadTestPhoto(request, session.id);
+    const detail = await uploadTestPhoto(request, session.id);
+    const pinResponse = await request.post(`/api/photos/${parent.id}/pins`, {
+      data: { xPercent: 25, yPercent: 35, label: "035" },
+    });
+    expect(pinResponse.ok(), await pinResponse.text()).toBe(true);
+
+    await page.goto(`/session/${session.id}?tab=strip`);
+    await page.getByTestId(`button-strip-link-${detail.id}`).click();
+    await page.getByTestId(`select-strip-link-${detail.id}`).selectOption(String(parent.id));
+    await page.getByTestId(`select-strip-pin-${detail.id}`).selectOption("035");
+    const reasonSelect = page.getByTestId(`select-strip-reason-${detail.id}`);
+    await reasonSelect.selectOption("__custom__");
+    await page.getByTestId(`input-strip-custom-reason-${detail.id}`).fill("Inspection note");
+    await page.getByTestId(`button-strip-confirm-link-${detail.id}`).click();
+
+    const badge = page.getByTestId(`badge-link-info-${detail.id}`);
+    await expect(badge).toHaveText("Inspection note · P035");
+    await expect(badge).toHaveAttribute("title", /\(Inspection note\) · Pin P035$/);
+    await expect(page.getByTestId(`text-link-reason-${detail.id}`)).toHaveText("Inspection note · Pin P035");
+    await page.reload();
+
+    await page.getByTestId(`button-strip-edit-link-${detail.id}`).click();
+    const reloadedReasonSelect = page.getByTestId(`select-strip-reason-${detail.id}`);
+    await expect(reloadedReasonSelect).toHaveValue("Inspection note");
+    await expect(reloadedReasonSelect.locator("option")).toContainText(["Inspection note"]);
+    await page.getByTestId(`select-strip-pin-${detail.id}`).selectOption("");
+    await reloadedReasonSelect.selectOption("Close-up");
+    await page.getByTestId(`button-strip-cancel-link-${detail.id}`).click();
+
+    await expect(badge).toHaveText("Inspection note · P035");
+    await expect(badge).toHaveAttribute("title", /\(Inspection note\) · Pin P035$/);
+    await expect(page.getByTestId(`text-link-reason-${detail.id}`)).toHaveText("Inspection note · Pin P035");
+    let photosResponse = await request.get(`/api/sessions/${session.id}/photos`);
+    expect(photosResponse.ok()).toBe(true);
+    let savedPhotos = await photosResponse.json();
+    expect(savedPhotos).toContainEqual(expect.objectContaining({
+      id: detail.id, parentPhotoId: parent.id, linkReason: "Inspection note", linkedPinLabel: "035",
+    }));
+
+    await page.getByTestId(`button-strip-edit-link-${detail.id}`).click();
+    await expect(page.getByTestId(`select-strip-reason-${detail.id}`)).toHaveValue("Inspection note");
+    await page.getByTestId(`button-strip-confirm-link-${detail.id}`).click();
+    await expect(page.getByTestId(`badge-link-info-${detail.id}`)).toHaveText("Inspection note · P035");
+    photosResponse = await request.get(`/api/sessions/${session.id}/photos`);
+    expect(photosResponse.ok()).toBe(true);
+    savedPhotos = await photosResponse.json();
+    expect(savedPhotos).toContainEqual(expect.objectContaining({
+      id: detail.id, parentPhotoId: parent.id, linkReason: "Inspection note", linkedPinLabel: "035",
+    }));
+  });
+
   test("inline rename can be cancelled without changing the session", async ({ page, request }) => {
     const session = await createSessionViaApi(request, `Dashboard inline rename cancel ${Date.now()}`);
 

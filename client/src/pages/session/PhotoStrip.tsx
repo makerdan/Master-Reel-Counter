@@ -568,6 +568,13 @@ function PhotoCard({
   const candidateParents = allPhotos
     .filter(p => !p.isDetailShot && p.id !== photo.id)
     .sort((a, b) => photoSeqLabel(a).localeCompare(photoSeqLabel(b), undefined, { numeric: true }));
+  const persistedCustomLinkReason = photo.linkReason && !PRESET_LINK_REASONS.includes(photo.linkReason)
+    ? photo.linkReason
+    : null;
+  const availableCustomLinkReasons = [...new Set([
+    ...sessionCustomLinkReasons,
+    ...(persistedCustomLinkReason ? [persistedCustomLinkReason] : []),
+  ])];
 
   const parentPinsForLink = selectedParentForLink
     ? allPins.filter(p => p.photoId === selectedParentForLink && p.label)
@@ -1018,7 +1025,7 @@ function PhotoCard({
                     {PRESET_LINK_REASONS.map((r) => (
                       <option key={r} value={r}>{r}</option>
                     ))}
-                    {sessionCustomLinkReasons.map((r) => (
+                    {availableCustomLinkReasons.map((r) => (
                       <option key={r} value={r}>{r}</option>
                     ))}
                     <option value="__custom__">Custom…</option>
@@ -1047,9 +1054,10 @@ function PhotoCard({
                       setSelectedParentForLink(null);
                       setCustomReasonOpen(false);
                       setCustomReasonText("");
-                      setLinkReason("");
-                      setLinkedPinLabel("");
+                      setLinkReason(photo.linkReason || "");
+                      setLinkedPinLabel(photo.linkedPinLabel || "");
                     }}
+                    data-testid={`button-strip-cancel-link-${photo.id}`}
                   >
                     Cancel
                   </button>
