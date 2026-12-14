@@ -59,7 +59,7 @@ export default defineConfig({
   projects: [
     {
       name: "chromium",
-      grepInvert: /@mobile-image-orientation/,
+      grepInvert: /@mobile-image-orientation|@mobile-location-preview-carousel/,
       use: {
         ...devices["Desktop Chrome"],
         ...(chromiumExecutable ? { launchOptions: { executablePath: chromiumExecutable } } : {}),
@@ -67,7 +67,7 @@ export default defineConfig({
     },
     {
       name: "mobile-chromium",
-      grep: /@mobile-image-orientation/,
+      grep: /@mobile-image-orientation|@mobile-location-preview-carousel/,
       use: {
         ...devices["Pixel 5"],
         ...(chromiumExecutable ? { launchOptions: { executablePath: chromiumExecutable } } : {}),
@@ -76,7 +76,7 @@ export default defineConfig({
     ...(webkitEnabled
       ? [{
           name: "mobile-webkit",
-          grep: /@mobile-image-orientation/,
+          grep: /@mobile-image-orientation|@mobile-location-preview-carousel/,
           use: {
             ...devices["iPhone 13"],
           },

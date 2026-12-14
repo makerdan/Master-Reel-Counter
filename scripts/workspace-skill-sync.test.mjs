@@ -306,7 +306,7 @@ test("all unrelated scripts, validation order/budgets and private-state ignore b
   assert.equal(scripts["test:unified-gate-contract"], "node --test scripts/__tests__/unified-gate.test.mjs");
   for (const [path, hash] of [
     ["docs/validation/manifest.json", "c012379ed2202cee6acd3d9a326f20975b78869ce14f444dd80a3593d9db507d"],
-    ["playwright.config.ts", "3e0c713a180fbf794700c087777442a0476790c4d5d49b2c7de01919449726b7"],
+    ["playwright.config.ts", "db24ec64d59a1f30926e354fd74f538402d750dc5c6b616b04368020e216b39d"],
     ["scripts/run-browser-tests.mjs", "cf239cd9a615ee58cb05561c6a3aa64b1002e132a7ba1cc0ff65b51603e7a0cf"],
     [".gitignore", "bf0957e64dddaab8c18caeac8b9da5e975059598f3b1c4159fee2050b9ff869f"],
     [".replitignore", "201ae5654f40fb151fe08baf32dda4d323d8514cdc9e91d8f3fc82a6750b566d"],
@@ -325,8 +325,8 @@ test("all unrelated scripts, validation order/budgets and private-state ignore b
   assert.match(browserConfig, /navigationTimeout:\s*20_000/);
   assert.match(browserConfig, /name:\s*"chromium"/);
   assert.match(browserConfig, /name:\s*"mobile-chromium"/);
-  assert.match(browserConfig, /grepInvert:\s*\/@mobile-image-orientation\//);
-  assert.match(browserConfig, /grep:\s*\/@mobile-image-orientation\//);
+  assert.match(browserConfig, /grepInvert:\s*\/@mobile-image-orientation\|@mobile-location-preview-carousel\//);
+  assert.match(browserConfig, /grep:\s*\/@mobile-image-orientation\|@mobile-location-preview-carousel\//);
   assert.match(browserConfig, /BROWSER_TEST_LOCAL_IMAGE_DIR/);
   const browserRunner = readFileSync("scripts/run-browser-tests.mjs", "utf8");
   assert.match(browserRunner, /BROWSER_TEST_LOCAL_IMAGE_DIR/);
