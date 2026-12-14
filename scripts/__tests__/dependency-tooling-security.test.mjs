@@ -64,6 +64,9 @@ const from = (consumer, dependency) =>
   createRequire(consumer.resolve(dependency));
 const excel = from(require, "exceljs");
 const archiver = from(excel, "archiver");
+const archiverUtils = from(archiver, "archiver-utils");
+const zipStream = from(archiver, "zip-stream");
+const zipArchiverUtils = from(zipStream, "archiver-utils");
 const readdir = from(archiver, "readdir-glob");
 const minimatch = from(readdir, "minimatch");
 const postcss = from(require, "postcss");
@@ -77,8 +80,14 @@ const selectorConsumers = ["tailwindcss", "@tailwindcss/typography", "postcss-ne
   .map(name => from(require, name));
 const consumers = [
   ["fast-xml-parser", "5.12.0", from(require, "@google-cloud/storage")],
-  ["glob", "14.0.2", from(from(require, "gaxios"), "rimraf")],
-  ["minimatch", "11.0.1", readdir],
+  ["glob", "14.0.6", from(from(require, "gaxios"), "rimraf")],
+  ["glob", "14.0.6", archiverUtils],
+  ["glob", "14.0.6", zipArchiverUtils],
+  ["unzipper", "0.12.5", excel],
+  ["ws", "8.23.0", require],
+  ["ws", "8.23.0", from(require, "openai")],
+  ["http-proxy-middleware", "3.0.11", require],
+  ["minimatch", "11.0.8", readdir],
   ["vite", "7.3.8", require],
   ["vite", "7.3.8", from(require, "@vitejs/plugin-react")],
   ["vite", "7.3.8", from(require, "@tailwindcss/vite")],
@@ -104,7 +113,7 @@ const floors = new Map([
   ["brace-expansion", "5.0.12"],
   ["browserslist", "4.28.9"],
   ["follow-redirects", "1.16.2"],
-  ["minimatch", "11.0.1"],
+  ["minimatch", "11.0.8"],
   ["lodash", "4.18.0"],
   ["sharp", "0.35.5"],
   ["multer", "2.5.0"],
@@ -178,9 +187,21 @@ test("portable locked installs retain fixed Zod and compatible adapters", { time
         const storage = from(installed, "@google-cloud/storage");
         patched(metadata(storage.resolve("fast-xml-parser"), "fast-xml-parser").version, "5.12.0");
         const rimraf = from(from(installed, "gaxios"), "rimraf");
-        patched(metadata(rimraf.resolve("glob"), "glob").version, "14.0.2");
+        patched(metadata(rimraf.resolve("glob"), "glob").version, "14.0.6");
         const installedReaddir = from(from(from(installed, "exceljs"), "archiver"), "readdir-glob");
-        patched(metadata(installedReaddir.resolve("minimatch"), "minimatch").version, "11.0.1");
+        patched(metadata(installedReaddir.resolve("minimatch"), "minimatch").version, "11.0.8");
+        const installedArchiver = from(installed, "exceljs").resolve("archiver");
+        const installedArchiverRequire = createRequire(installedArchiver);
+        for (const consumer of [
+          from(installedArchiverRequire, "archiver-utils"),
+          from(from(installedArchiverRequire, "zip-stream"), "archiver-utils"),
+        ]) {
+          patched(metadata(consumer.resolve("glob"), "glob").version, "14.0.6");
+        }
+        patched(metadata(from(installed, "exceljs").resolve("unzipper"), "unzipper").version, "0.12.5");
+        patched(metadata(installed.resolve("http-proxy-middleware"), "http-proxy-middleware").version, "3.0.11");
+        patched(metadata(installed.resolve("ws"), "ws").version, "8.23.0");
+        patched(metadata(from(installed, "openai").resolve("ws"), "ws").version, "8.23.0");
         const proxy = from(from(installed, "http-proxy-middleware"), "http-proxy");
         patched(metadata(proxy.resolve("follow-redirects"), "follow-redirects").version, "1.16.2");
         patched(metadata(from(installed, "@google-cloud/storage").resolve("fast-xml-parser"),
@@ -195,9 +216,7 @@ test("portable locked installs retain fixed Zod and compatible adapters", { time
 
 function assignedPatched(name, version) {
   if (name === "glob") {
-    // Legacy glob 7 is outside GHSA-3g3m-2fjr-6pw4 and has callback consumers.
-    if (/^7\.\d+\.\d+$/.test(version)) return;
-    return patched(version, "14.0.2");
+    return patched(version, "14.0.6");
   }
   if (name === "esbuild") {
     assert.match(version, /^0\.\d+\.\d+$/, "require a stable esbuild release");
@@ -313,8 +332,11 @@ test("assigned advisory guards reject every original active package/version find
     ["browserslist", ["4.28.1"]],
     ["vite", ["7.3.1", "7.3.6", "7.3.7"]],
     ["follow-redirects", ["1.16.0", "1.16.1"]],
-    ["glob", ["9.0.0", "10.5.0", "13.0.6", "14.0.1"]],
+    ["glob", ["7.2.3", "9.0.0", "10.5.0", "13.0.6", "14.0.1", "14.0.4", "14.0.5"]],
     ["minimatch", ["10.2.5", "10.2.6", "11.0.0"]],
+    ["unzipper", ["0.10.14", "0.12.4"]],
+    ["ws", ["8.21.1", "8.22.2"]],
+    ["http-proxy-middleware", ["3.0.7", "3.0.10"]],
     ["brace-expansion", ["5.0.9"]],
     ["postcss", ["8.5.8"]],
     ["lodash", ["4.17.23"]],
@@ -335,7 +357,7 @@ test("assigned advisory guards reject every original active package/version find
     ...[...floors].map(([name, minimum]) => [name, [minimum]]),
     ["picomatch", ["2.3.2", "3.0.2", "4.0.4"]],
     ["nanoid", ["3.3.18", "5.1.16"]],
-    ["glob", ["7.2.3", "14.0.2", "14.0.4"]],
+    ["glob", ["14.0.6", "14.0.9"]],
     ["esbuild", ["0.25.12", "0.27.2", "0.28.1", "0.28.2"]],
   ]) {
     for (const version of versions) assert.doesNotThrow(() => assignedPatched(name, version));
