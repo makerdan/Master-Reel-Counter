@@ -43,14 +43,34 @@ test("retirement removes only gate steps and npm hooks, preserving application w
   const heavyCommands = new Set(heavy.values());
   for (const name of [
     "typecheck", "storage-lint", "port-reference-scan", "storage-lint-contract",
-    "unit-tests", "vite-hmr-tests", "manifest-parity",
+    "unit-tests", "manifest-parity",
   ]) {
     const command = standardPlus.get(name);
     assert.ok(command, `Standard-Plus must retain the ${name} workload`);
     assert.ok(heavyCommands.has(command), `Heavy must retain the ${name} workload`);
   }
+  assert.equal(
+    standardPlus.get("vite-hmr-tests"),
+    JSON.stringify(["npm", "run", "test:vite-hmr"]),
+    "Standard-Plus must retain the vite-hmr-tests workload",
+  );
+  assert.equal(
+    heavy.has("vite-hmr-tests"),
+    false,
+    "Heavy must not duplicate vite-hmr-tests alongside vite-hmr-recovery-tests",
+  );
+  assert.equal(
+    heavy.get("vite-hmr-recovery-tests"),
+    JSON.stringify(["npm", "run", "test:vite-hmr-recovery"]),
+    "Heavy must cover the Vite HMR workload through vite-hmr-recovery-tests",
+  );
 
   const packageJson = json("package.json");
+  assert.equal(
+    packageJson.scripts["test:vite-hmr-recovery"],
+    "VITE_HMR_RECOVERY=1 npm run test:vite-hmr",
+    "test:vite-hmr-recovery must remain a superset of test:vite-hmr",
+  );
   for (const name of retiredScripts) {
     assert.equal(packageJson.scripts[name], undefined, `retired npm script must stay absent: ${name}`);
   }

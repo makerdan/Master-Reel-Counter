@@ -305,7 +305,7 @@ test("all unrelated scripts, validation order/budgets and private-state ignore b
   );
   assert.equal(scripts["test:unified-gate-contract"], "node --test scripts/__tests__/unified-gate.test.mjs");
   for (const [path, hash] of [
-    ["docs/validation/manifest.json", "749269ea0b41c23728e6a13b00ffb72c57b70fa6ac6b3adf54f7ebb27d3ae927"],
+    ["docs/validation/manifest.json", "c012379ed2202cee6acd3d9a326f20975b78869ce14f444dd80a3593d9db507d"],
     ["playwright.config.ts", "01e1e467d131d1898b93f1b1b34b98c0fdfeb5c2974eb83b79ce12289198c980"],
     ["scripts/run-browser-tests.mjs", "ed8e967f05b2d8073c50d0faba8d1be19260d62bf4fe3d2cf37c65fcc5c87186"],
     [".gitignore", "bf0957e64dddaab8c18caeac8b9da5e975059598f3b1c4159fee2050b9ff869f"],
@@ -314,7 +314,7 @@ test("all unrelated scripts, validation order/budgets and private-state ignore b
   const steps = JSON.parse(readFileSync("docs/validation/manifest.json")).tiers["test-heavy"];
   assert.equal(steps.priority, 3);
   assert.equal(steps.timeoutMs, 3600000);
-  assert.equal(steps.steps.length, 21);
+  assert.equal(steps.steps.length, 20);
   assert.equal(steps.steps.at(-1).name, "browser-tests");
   const browserConfig = readFileSync("playwright.config.ts", "utf8");
   assert.match(browserConfig, /fullyParallel:\s*false/);

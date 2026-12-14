@@ -66,7 +66,6 @@
         { "name": "port-reference-scan", "kind": "lint", "command": ["npm", "run", "check:port-references"] },
         { "name": "storage-lint-contract", "kind": "test", "command": ["npm", "run", "test:storage-lint-contract"] },
         { "name": "unit-tests", "kind": "test", "command": ["npm", "run", "test:unit"] },
-        { "name": "vite-hmr-tests", "kind": "test", "command": ["npm", "run", "test:vite-hmr"] },
         { "name": "vite-hmr-recovery-tests", "kind": "test", "command": ["npm", "run", "test:vite-hmr-recovery"] },
         { "name": "validation-contracts", "kind": "test", "command": ["npm", "run", "test:validation-contracts"] },
         { "name": "unified-gate-contract", "kind": "test", "command": ["npm", "run", "test:unified-gate-contract"] },
