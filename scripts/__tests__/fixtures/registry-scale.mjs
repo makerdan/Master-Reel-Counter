@@ -99,12 +99,36 @@ async function probe(root, mode, expected) {
       assert.equal(result.tasks[scaleId(0)].history.at(-1).state.spec.payload.length, 16 * 1024);
       assert.ok(reads > SCALE.longEvents && reads < SCALE.longEvents * 4 + 10, `unexpected reads: ${reads}`);
       result = { tasks: 1, events: SCALE.longEvents };
+    } else if (mode === "status") {
+      const started = performance.now();
+      const status = originalSpawn(process.execPath, [
+        `--max-old-space-size=${SCALE.oldSpaceMiB}`,
+        join(root, "scripts/unified-gate.mjs"), "status",
+      ], { cwd: root, encoding: "utf8", timeout: 30_000, maxBuffer: 1024 * 1024 });
+      const elapsedMs = performance.now() - started;
+      assert.equal(status.status, 2, status.stderr);
+      const report = JSON.parse(status.stdout);
+      assert.equal(report.status, "BLOCKED");
+      assert.equal(report.tasks, SCALE.tasks + 1);
+      assert.equal(report.historicalBlockers.length, SCALE.tasks + 1);
+      assert.deepEqual(Object.keys(report).sort(), [
+        "baselines", "check", "enforcement", "executionEnvironment", "historicalBlockerScope",
+        "historicalBlockers", "localHooks", "nativeAuthorizationObservation", "pin",
+        "runtimeAcceptance", "status", "tasks", "warnings",
+      ].sort(), "status JSON fields must remain stable");
+      assert.ok(report.historicalBlockers.some((blocker) => blocker.id === scaleId(0)),
+        "status must retain a blocker from the scaled sealed-task history");
+      assert.ok(report.historicalBlockers.some((blocker) => blocker.id === scaleId(SCALE.tasks)),
+        "status must retain a blocker from inline legacy history");
+      assert.ok(elapsedMs < 30_000, `status exceeded 30 seconds (${elapsedMs.toFixed(0)} ms)`);
+      result = { tasks: report.tasks, blockers: report.historicalBlockers.length,
+        elapsedMs: Math.round(elapsedMs) };
     } else result = mergeGuard(root, undefined, mode === "staged");
   } catch (caught) { error = caught.message; }
   if (expected) assert.match(error ?? "", new RegExp(expected));
   else {
     assert.equal(error, undefined);
-    if (mode !== "task") {
+    if (mode !== "task" && mode !== "status") {
       assert.equal(result.tasks, SCALE.tasks);
       assert.equal(result.tombstones, SCALE.tasks);
       assert.equal(result.objects, SCALE.objects + 3);

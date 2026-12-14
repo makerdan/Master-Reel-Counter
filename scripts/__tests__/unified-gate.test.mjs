@@ -20,7 +20,7 @@ import { provision, amend, guard, restorePlan, cancel, classifyFailure, prepareD
   baselineWarnings } from "../lib/unified-gate/plans.mjs";
 import { run, target, classificationLog, proveDead, processesStartedSince } from "../lib/unified-gate/execution.mjs";
 import { summaryHistory, eligibility } from "../lib/unified-gate/summaries.mjs";
-import { SCALE, populateScale, taskDirectory, identityFile } from "./fixtures/registry-scale.mjs";
+import { SCALE, populateScale, scaleId, taskDirectory, identityFile } from "./fixtures/registry-scale.mjs";
 
 const project = resolve(import.meta.dirname, "../..");
 test("gate Git reads retain complete registries larger than four megabytes", (t) => {
@@ -2058,6 +2058,44 @@ test("scaled partitioned registries bound memory and preserve both parents and s
   execute(["add", right.orphan]);
   writeFileSync(join(root, right.orphan), bytes);
   check("staged", "immutable object hash mismatch");
+
+  const inlineIndex = SCALE.tasks;
+  const inlineId = scaleId(inlineIndex);
+  const inlineAt = "2026-01-01T00:00:00.000Z";
+  let priorDigest = null;
+  let eventIndex = 0;
+  const appendInline = (op, state) => {
+    const event = { op, at: inlineAt, previous: priorDigest, state };
+    event.digest = digest(event);
+    write(root, `${taskDirectory(inlineIndex)}/events/${String(eventIndex++).padStart(8, "0")}.json`,
+      event);
+    priorDigest = event.digest;
+  };
+  const inlineState = {
+    id: inlineId, createdAt: inlineAt, status: "reserved", revision: 0,
+    tier: "test-fast", pin, runs: [],
+  };
+  appendInline("provision", inlineState);
+  const sealedInlineState = { ...inlineState, status: "sealed", revision: 1 };
+  appendInline("amend", sealedInlineState);
+  let inlineRuns = [];
+  for (let index = 0; index < 15; index++) {
+    const run = { id: `inline-run-${index}`, state: "RUNNING", payload: "r".repeat(16 * 1024) };
+    inlineRuns = [...inlineRuns, run];
+    appendInline("run", { ...sealedInlineState, runs: inlineRuns });
+    inlineRuns = inlineRuns.map((item) => item.id === run.id ? { ...item, state: "PASS" } : item);
+    appendInline("run", { ...sealedInlineState, runs: inlineRuns });
+  }
+  assert.equal(eventIndex, 32);
+  write(root, `${taskDirectory(inlineIndex)}/manifest.json`, {
+    schemaVersion: 2, id: inlineId, tombstone: true, eventCount: eventIndex, headDigest: priorDigest,
+  });
+  write(root, identityFile(inlineIndex), { schemaVersion: 2, id: inlineId, tombstone: true });
+
+  const status = check("status").result;
+  assert.equal(status.tasks, SCALE.tasks + 1);
+  assert.equal(status.blockers, SCALE.tasks + 1);
+  assert.ok(status.elapsedMs < 30_000);
 });
 
 test("SIGTERM is propagated, cleans the child and never reports PASS", async (t) => {

@@ -52,12 +52,20 @@ export function atomicWrite(root, path, bytes) {
   try { fsyncSync(directory); } finally { closeSync(directory); }
 }
 
-export function pins(root, sealedPin) {
+export function pins(root, sealedPin, verificationCache) {
   const pin = readJson(root, PIN);
   invariant([1, 2].includes(pin.schemaVersion) && pin.source === SOURCE &&
     /^[a-f0-9]{64}$/.test(pin.current), "invalid skill pin");
+  const verifiedContracts = verificationCache?.contracts;
+  const verify = (directory, expected) => {
+    const key = `${resolve(root)}\0${directory}\0${expected}`;
+    if (verifiedContracts?.has(key)) return verifiedContracts.get(key);
+    const result = verifyContract(root, directory, expected, safePath);
+    verifiedContracts?.set(key, result);
+    return result;
+  };
   if (pin.schemaVersion === 2) {
-    verifyContract(root, dirname(SOURCE), pin.current, safePath);
+    verify(dirname(SOURCE), pin.current);
   } else {
     invariant(hash(readFileSync(safePath(root, SOURCE))) === pin.current,
       "canonical skill does not match current pin; stop for owner-directed gate repair");
@@ -65,7 +73,7 @@ export function pins(root, sealedPin) {
   for (const required of new Set([pin.current, sealedPin].filter(Boolean))) {
     const revision = pin.revisions?.[required];
     if (revision?.kind === "normative-package") {
-      verifyContract(root, revision.directory, required, safePath);
+      verify(revision.directory, required);
     } else {
       invariant(typeof revision === "string", "sealed skill revision unavailable");
       invariant(hash(readFileSync(safePath(root, revision))) === required,
@@ -140,6 +148,46 @@ export function tierDefinition(root, tier) {
 }
 export function taskState(record) { return record.history.at(-1).state; }
 const without = (obj, keys) => Object.fromEntries(Object.entries(obj).filter(([k]) => !keys.includes(k)));
+function sameField(left, right, key) {
+  const leftReference = left._wire?.objectRefs?.[key];
+  const rightReference = right._wire?.objectRefs?.[key];
+  if (key === "runs" && Array.isArray(left._runFingerprints) &&
+    Array.isArray(right._runFingerprints)) {
+    return left._runFingerprints.length === right._runFingerprints.length &&
+      left._runFingerprints.every((fingerprint, index) =>
+        fingerprint === right._runFingerprints[index]);
+  }
+  if (key === "runs" && Array.isArray(leftReference) && Array.isArray(rightReference)) {
+    return leftReference.length === rightReference.length &&
+      leftReference.every((reference, index) => reference === rightReference[index]);
+  }
+  if (typeof leftReference === "string" && typeof rightReference === "string") {
+    return leftReference === rightReference;
+  }
+  return stable(left.state[key]) === stable(right.state[key]);
+}
+function sameRunPrefix(left, right, length) {
+  if (Array.isArray(left._runFingerprints) && Array.isArray(right._runFingerprints)) {
+    return left._runFingerprints.length >= length && right._runFingerprints.length >= length &&
+      left._runFingerprints.slice(0, length).every((fingerprint, index) =>
+        fingerprint === right._runFingerprints[index]);
+  }
+  const leftReferences = left._wire?.objectRefs?.runs;
+  const rightReferences = right._wire?.objectRefs?.runs;
+  if (Array.isArray(leftReferences) && Array.isArray(rightReferences)) {
+    return leftReferences.length >= length && rightReferences.length >= length &&
+      leftReferences.slice(0, length).every((reference, index) =>
+        reference === rightReferences[index]);
+  }
+  return stable(left.state.runs.slice(0, length)) === stable(right.state.runs.slice(0, length));
+}
+function sameStateExcept(left, right, ignored = []) {
+  const referenceFields = ["spec", "plan", "runs"];
+  if (stable(without(left.state, [...referenceFields, ...ignored])) !==
+    stable(without(right.state, [...referenceFields, ...ignored]))) return false;
+  return referenceFields.filter((key) => !ignored.includes(key))
+    .every((key) => sameField(left, right, key));
+}
 
 export function validateRegistry(registry) {
   invariant(registry?.schemaVersion === 1 && registry.tasks &&
@@ -170,11 +218,11 @@ export function validateRegistry(registry) {
         invariant(state.id === prior.id && state.createdAt === prior.createdAt, "immutable task identity changed");
         if (event.op === "amend") {
           invariant(state.status === "sealed" && state.revision === prior.revision + 1 &&
-            stable(state.runs) === stable(prior.runs), "invalid amendment");
+            sameField(prev, event, "runs"), "invalid amendment");
           invariant(prior.runs.at(-1)?.state !== "RUNNING", "cannot amend a running task");
         } else if (event.op === "cancel") {
           invariant(["cancelled", "closed"].includes(state.status) &&
-            stable(without(state, ["status", "closure"])) === stable(without(prior, ["status", "closure"])),
+            sameStateExcept(prev, event, ["status", "closure"]),
             "cancellation cannot rewrite bindings or evidence");
           invariant(prior.runs.at(-1)?.state !== "RUNNING", "recover a stopped run before closure");
           invariant(state.closure?.reason?.trim(), "closure reason required");
@@ -183,14 +231,14 @@ export function validateRegistry(registry) {
             state.closure.state === "INCOMPLETE", "administrative closure is not PASS");
         } else {
           invariant(prior.status === "sealed" && state.status === "sealed" &&
-            stable(without(state, ["runs"])) === stable(without(prior, ["runs"])),
+            sameStateExcept(prev, event, ["runs"]),
             "run cannot rewrite plan or binding");
           const a = prior.runs, b = state.runs;
           invariant(b.length === a.length || b.length === a.length + 1, "run evidence dropped");
-          invariant(stable(b.slice(0, Math.max(0, a.length - 1))) ===
-            stable(a.slice(0, Math.max(0, a.length - 1))), "earlier runs rewritten");
+          invariant(sameRunPrefix(prev, event, Math.max(0, a.length - 1)),
+            "earlier runs rewritten");
           if (b.length > a.length) {
-            invariant(stable(b.slice(0, a.length)) === stable(a) &&
+            invariant(sameRunPrefix(prev, event, a.length) &&
               a.at(-1)?.state !== "RUNNING" && b.at(-1).state === "RUNNING", "invalid run start");
           } else {
             invariant(a.at(-1)?.state === "RUNNING" &&
@@ -334,9 +382,10 @@ function committedRegistry(root, ref) {
   const listing = git(root, ["ls-tree", ref, "--", REGISTRY]).stdout.trim();
   return listing ? gitRegistry(root, ref) : emptyRegistry();
 }
-export function mergeGuard(root, candidate, staged = false) {
+export function mergeGuard(root, candidate, staged = false,
+  { verificationCache, objectCache, onTask } = {}) {
   if (isV2(root)) {
-    return mergeV2Guard(root, staged);
+    return mergeV2Guard(root, staged, { verificationCache, objectCache, onTask });
   }
   git(root, ["rev-parse", "--verify", "HEAD"]);
   if (staged) {
@@ -350,7 +399,7 @@ export function mergeGuard(root, candidate, staged = false) {
   }
   for (const record of Object.values(candidate.tasks)) {
     for (const event of record.history) {
-      pins(root, event.state.pin);
+      pins(root, event.state.pin, verificationCache);
       if (event.state.spec?.guardContract) regressionContract(root, safePath, event.state.spec.guardContract);
     }
   }

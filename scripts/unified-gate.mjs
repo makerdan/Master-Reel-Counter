@@ -4,7 +4,7 @@ import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { invariant, pins, readRegistry, taskState, tierDefinition, TIERS, mergeGuard, git,
   environmentAvailability, migrateRegistryStorage, importLegacyRegistry } from "./lib/unified-gate/store.mjs";
-import { forEachTask, isV2 } from "./lib/unified-gate/registry-v2.mjs";
+import { createObjectCache, isV2 } from "./lib/unified-gate/registry-v2.mjs";
 import { provision, amend, guard, restorePlan, cancel, catalog, baselineWarnings, prepareDraft } from "./lib/unified-gate/plans.mjs";
 import { run, classificationLog } from "./lib/unified-gate/execution.mjs";
 import { parseInput } from "./lib/unified-gate/regression.mjs";
@@ -91,22 +91,40 @@ try {
       result = { status: "READY", check: "task/tombstone and committed-history preservation", ...report }; break;
     case "baseline-warnings": result = { warnings: baselineWarnings(root) }; break;
     case "status": {
-      const registry = isV2(root) ? null : readRegistry(root);
-      mergeGuard(root, registry);
+      const partitioned = isV2(root);
+      const registry = partitioned ? null : readRegistry(root);
+      const verificationCache = {
+        contracts: new Map(), regressionContracts: new Map(), readiness: new Set(),
+      };
+      const objectCache = createObjectCache();
+      const sealedTasks = [];
+      let taskCount = 0;
+      mergeGuard(root, registry, false, {
+        verificationCache,
+        objectCache,
+        ...(partitioned ? { onTask: ({ id, state }) => {
+          taskCount++;
+          if (state.status === "sealed") sealedTasks.push({ id, state });
+        } } : {}),
+      });
       for (const name of TIERS) tierDefinition(root, name);
       const historicalBlockers = [];
-      let taskCount = 0;
-      const inspect = (id, record) => {
-        taskCount++;
-        const state = taskState(record); pins(root, state.pin);
-        if (state.status === "sealed") {
-          const taskRegistry = registry ?? { schemaVersion: 1, tasks: { [id]: record }, tombstones: [id] };
-          try { guard(root, { id: state.id, tier: state.tier, planFile: state.planPath }, taskRegistry); }
-          catch (error) { historicalBlockers.push({ id: state.id, reason: error.message }); }
+      if (!partitioned) {
+        for (const [id, record] of Object.entries(registry.tasks)) {
+          taskCount++;
+          const state = taskState(record);
+          if (state.status === "sealed") sealedTasks.push({ id, state, record });
         }
-      };
-      if (isV2(root)) forEachTask(root, ({ id, record }) => inspect(id, record));
-      else for (const [id, record] of Object.entries(registry.tasks)) inspect(id, record);
+      }
+      for (const { id, state, record } of sealedTasks) {
+        const taskRegistry = record ? registry : {
+          schemaVersion: 1, tasks: { [id]: { history: [{ state }] } }, tombstones: [id],
+        };
+        try {
+          guard(root, { id: state.id, tier: state.tier, planFile: state.planPath },
+            taskRegistry, { verificationCache });
+        } catch (error) { historicalBlockers.push({ id: state.id, reason: error.message }); }
+      }
       const executionEnvironment = environmentAvailability(root);
       result = { status: historicalBlockers.length ? "BLOCKED" : "CHECKS_AVAILABLE",
         historicalBlockers,

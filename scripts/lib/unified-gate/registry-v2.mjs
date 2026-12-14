@@ -18,8 +18,13 @@ export const V2_STAGE = `${V2_DIRECTORY}.stage`;
 const ACTIVE_VERSION = 2;
 const ID = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
 const HEX = /^[a-f0-9]{64}$/;
+const OBJECT_CACHE_LIMIT = 16 * 1024 * 1024;
 const pad = (n) => String(n).padStart(8, "0");
 const own = (value) => Object.prototype.hasOwnProperty.call(value, "objectRefs");
+
+export function createObjectCache() {
+  return { entries: new Map(), bytes: 0, limit: OBJECT_CACHE_LIMIT, shareValues: true };
+}
 
 function activeDescriptor(root) {
   const path = safePath(root, REGISTRY);
@@ -46,11 +51,28 @@ function immutableObject(root, value) {
   } else atomicWrite(root, `${V2_DIRECTORY}/objects/${key.slice(0, 2)}/${key}.json`, bytes);
   return key;
 }
-function getObject(root, key) {
+function getObject(root, key, objectCache) {
   invariant(HEX.test(key), "invalid immutable object reference");
+  const cacheKey = `${resolve(root)}\0${key}`;
+  const cached = objectCache?.entries.get(cacheKey);
+  if (cached) {
+    objectCache.entries.delete(cacheKey);
+    objectCache.entries.set(cacheKey, cached);
+    return objectCache.shareValues ? cached.value : structuredClone(cached.value);
+  }
   const bytes = readFileSync(objectPath(root, key));
   invariant(hash(bytes) === key, `immutable object hash mismatch: ${key}`);
-  return JSON.parse(bytes.toString("utf8"));
+  const value = JSON.parse(bytes.toString("utf8"));
+  if (objectCache && bytes.length <= objectCache.limit) {
+    while (objectCache.bytes + bytes.length > objectCache.limit && objectCache.entries.size) {
+      const [oldestKey, oldest] = objectCache.entries.entries().next().value;
+      objectCache.entries.delete(oldestKey);
+      objectCache.bytes -= oldest.bytes;
+    }
+    objectCache.entries.set(cacheKey, { value, bytes: bytes.length });
+    objectCache.bytes += bytes.length;
+  }
+  return value;
 }
 
 function encodeEvent(root, event) {
@@ -70,26 +92,35 @@ function encodeEvent(root, event) {
   wire.digest = digest(wire);
   return wire;
 }
-function decodeEvent(root, wire) {
-  if (!own(wire)) return structuredClone(wire);
+function decodeEvent(root, wire, objectCache) {
+  if (!own(wire)) {
+    const event = structuredClone(wire);
+    if (objectCache && Array.isArray(event.state?.runs)) {
+      Object.defineProperty(event, "_runFingerprints", {
+        value: event.state.runs.map((run) => digest(run)),
+      });
+    }
+    return event;
+  }
   const expected = digest(Object.fromEntries(Object.entries(wire).filter(([key]) => key !== "digest")));
   invariant(wire.format === 2 && wire.digest === expected &&
     wire.objectRefs && typeof wire.objectRefs === "object" && !Array.isArray(wire.objectRefs),
   "changed partitioned event chain");
   const state = structuredClone(wire.state);
   for (const key of ["spec", "plan"]) {
-    if (Object.hasOwn(wire.objectRefs, key)) state[key] = getObject(root, wire.objectRefs[key]);
+    if (Object.hasOwn(wire.objectRefs, key))
+      state[key] = getObject(root, wire.objectRefs[key], objectCache);
   }
   if (Object.hasOwn(wire.objectRefs, "runs")) {
     invariant(Array.isArray(wire.objectRefs.runs), "invalid evidence references");
-    state.runs = wire.objectRefs.runs.map((key) => getObject(root, key));
+    state.runs = wire.objectRefs.runs.map((key) => getObject(root, key, objectCache));
   } else state.runs ??= [];
   const event = { op: wire.op, at: wire.at, previous: wire.previous, state, digest: wire.digest };
   Object.defineProperty(event, "_wire", { value: wire, enumerable: false });
   return event;
 }
 
-function readTask(root, id) {
+function readTask(root, id, objectCache) {
   invariant(ID.test(id ?? ""), "invalid task identity");
   const metaPath = taskPath(root, id, "manifest.json");
   if (!existsSync(metaPath)) {
@@ -98,20 +129,23 @@ function readTask(root, id) {
       `task history manifest missing: ${id}`);
     return null;
   }
-  const meta = JSON.parse(readFileSync(metaPath, "utf8"));
+  const metaBytes = readFileSync(metaPath);
+  const meta = JSON.parse(metaBytes.toString("utf8"));
   invariant(meta.schemaVersion === ACTIVE_VERSION && meta.id === id &&
     meta.tombstone === true && Number.isSafeInteger(meta.eventCount) && meta.eventCount > 0 &&
     HEX.test(meta.headDigest), `invalid task manifest: ${id}`);
   const stonePath = identityPath(root, id);
   invariant(existsSync(stonePath), `permanent tombstone missing: ${id}`);
-  const stone = JSON.parse(readFileSync(stonePath, "utf8"));
+  const stoneBytes = readFileSync(stonePath);
+  const stone = JSON.parse(stoneBytes.toString("utf8"));
   invariant(stone.schemaVersion === ACTIVE_VERSION && stone.id === id && stone.tombstone === true,
     `invalid permanent tombstone: ${id}`);
   const history = [];
   let prior = null;
   for (let index = 0; index < meta.eventCount; index++) {
-    const wire = JSON.parse(readFileSync(taskPath(root, id, `events/${pad(index)}.json`), "utf8"));
-    const event = decodeEvent(root, wire);
+    const bytes = readFileSync(taskPath(root, id, `events/${pad(index)}.json`));
+    const wire = JSON.parse(bytes.toString("utf8"));
+    const event = decodeEvent(root, wire, objectCache);
     invariant(event.previous === (prior?.digest ?? null), `changed event chain: ${id}`);
     prior = event;
     history.push(event);
@@ -128,7 +162,8 @@ function readTask(root, id) {
   if (meta.claimHash) {
     invariant(HEX.test(meta.claimHash) && taskState(record).claim &&
       hash(taskState(record).claim) === meta.claimHash, `task claim mismatch: ${id}`);
-    const claim = JSON.parse(readFileSync(claimPath(root, meta.claimHash), "utf8"));
+    const claimBytes = readFileSync(claimPath(root, meta.claimHash));
+    const claim = JSON.parse(claimBytes.toString("utf8"));
     invariant(claim.schemaVersion === 1 && claim.id === id && claim.claimHash === meta.claimHash,
       `task claim index missing or changed: ${id}`);
   } else invariant(!taskState(record).claim, `task claim index missing: ${id}`);
@@ -161,14 +196,14 @@ function visitSharded(root, category, validateName, visit) {
   });
   return count;
 }
-export function forEachTask(root, visit) {
+export function forEachTask(root, visit, objectCache) {
   let count = 0;
   visitNames(dir(root, "tasks"), (bucket) => {
     invariant(bucket.isDirectory() && /^[a-f0-9]{2}$/.test(bucket.name), "invalid task shard");
     visitNames(dir(root, `tasks/${bucket.name}`), (entry) => {
       invariant(entry.isDirectory() && ID.test(entry.name) && entry.name.slice(0, 2) === bucket.name,
         "unexpected task entry");
-      const task = readTask(root, entry.name);
+      const task = readTask(root, entry.name, objectCache);
       invariant(task, `task manifest missing: ${entry.name}`);
       count++;
       visit(task);
@@ -654,15 +689,16 @@ export function importLegacyTasks(root, sourcePath, expectedHash, { afterFile } 
     check: "history preservation maintenance; not a task-tier PASS" };
 }
 
-function compareTaskHistory(base, candidate, id) {
+function compareTaskHistory(base, candidates, id) {
+  const candidate = candidates.get(id);
   invariant(candidate, `task ID disappeared: ${id}`);
-  invariant(candidate.record.history.length >= base.record.history.length,
+  invariant(candidate.digests.length >= base.digests.length,
     `task history shortened: ${id}`);
-  for (let i = 0; i < base.record.history.length; i++) {
-    invariant(stable(candidate.record.history[i]) === stable(base.record.history[i]),
+  for (let i = 0; i < base.digests.length; i++) {
+    invariant(candidate.digests[i] === base.digests[i],
       `committed task history rewritten: ${id}`);
   }
-  invariant(candidate.meta.claimHash === base.meta.claimHash, `task binding/claim changed: ${id}`);
+  invariant(candidate.claimHash === base.claimHash, `task binding/claim changed: ${id}`);
 }
 function objectNames(root) {
   return visitSharded(root, "objects", (name) => /^[a-f0-9]{64}\.json$/.test(name), () => {});
@@ -679,7 +715,10 @@ function compareObjectSets(baseRoot, candidateRoot) {
   });
 }
 
-export function validateV2Store(root, { verifySource = true, verifyPins = true } = {}) {
+export function validateV2Store(root, {
+  verifySource = true, verifyPins = true, policyRoot = root,
+  verifyGuardContracts = false, verificationCache, objectCache, onTask,
+} = {}) {
   const descriptor = activeDescriptor(root);
   invariant(descriptor, "active registry is not partitioned");
   const internalPath = safePath(root, descriptor.manifest);
@@ -691,28 +730,28 @@ export function validateV2Store(root, { verifySource = true, verifyPins = true }
     descriptor.manifest === `${V2_DIRECTORY}/manifest.json`,
   "active registry source manifest mismatch");
   let tasks = 0, tombstones = 0;
+  const taskClaims = new Map();
   forEachTask(root, (task) => {
-    const stonePath = identityPath(root, task.id);
-    invariant(existsSync(stonePath), `permanent tombstone disappeared: ${task.id}`);
-    const stone = JSON.parse(readFileSync(stonePath, "utf8"));
-    invariant(stone.schemaVersion === ACTIVE_VERSION && stone.id === task.id && stone.tombstone === true,
-      `invalid permanent tombstone: ${task.id}`);
+    const state = taskState(task.record);
     tasks++;
-    if (task.meta.claimHash) {
-      const indexPath = claimPath(root, task.meta.claimHash);
-      invariant(existsSync(indexPath), `local retry claim index missing: ${task.id}`);
-      const index = JSON.parse(readFileSync(indexPath, "utf8"));
-      invariant(index.id === task.id && index.claimHash === task.meta.claimHash,
-        `local retry claim index changed: ${task.id}`);
-    }
+    if (task.meta.claimHash) taskClaims.set(task.id, task.meta.claimHash);
     for (const event of task.record.history) {
-      if (verifyPins) pins(root, event.state.pin);
+      if (verifyPins || policyRoot !== root) pins(policyRoot, event.state.pin, verificationCache);
       if (event.state.spec?.guardContract) {
         // The normal merge guard verifies the adopted policy contract through pins.
         invariant(HEX.test(event.state.spec.guardContract), "invalid historical Regression Guard binding");
+        if (verifyGuardContracts) {
+          const cache = verificationCache?.regressionContracts;
+          const key = `${resolve(policyRoot)}\0${event.state.spec.guardContract}`;
+          if (!cache?.has(key)) {
+            const verified = regressionContract(policyRoot, safePath, event.state.spec.guardContract);
+            cache?.set(key, verified);
+          }
+        }
       }
     }
-  });
+    onTask?.({ id: task.id, state, meta: task.meta, record: task.record });
+  }, objectCache);
   tombstones = visitSharded(root, "identities",
     (name) => ID.test(name.slice(0, -5)) && name.endsWith(".json"), () => {});
   invariant(tasks >= internal.taskCount && tombstones === tasks &&
@@ -727,8 +766,7 @@ export function validateV2Store(root, { verifySource = true, verifyPins = true }
     (name, bucket) => {
     const key = name.slice(0, -5);
     const index = JSON.parse(readFileSync(claimPath(root, key), "utf8"));
-    const task = readTask(root, index.id);
-    invariant(index.schemaVersion === 1 && index.claimHash === key && task?.meta.claimHash === key,
+    invariant(index.schemaVersion === 1 && index.claimHash === key && taskClaims.get(index.id) === key,
       "claim index is inconsistent");
   });
   if (verifySource) {
@@ -849,13 +887,19 @@ function assertRegularGitFiles(root, ref, directory, paths) {
   }
 }
 
-function compareParent(root, ref, candidateRoot) {
+function compareParent(root, ref, candidateRoot, objectCache, candidateTasks) {
   const parentRoot = archiveTree(root, ref);
   try {
     if (isV2(parentRoot)) {
-      validateV2Store(parentRoot, { verifyPins: false });
+      const parentTasks = new Map();
+      validateV2Store(parentRoot, {
+        verifyPins: false, objectCache,
+        onTask: ({ id, meta, record }) => parentTasks.set(id, {
+          claimHash: meta.claimHash, digests: record.history.map((event) => event.digest),
+        }),
+      });
       compareV2Metadata(parentRoot, candidateRoot);
-      forEachTask(parentRoot, (base) => compareTaskHistory(base, readTask(candidateRoot, base.id), base.id));
+      for (const [id, base] of parentTasks) compareTaskHistory(base, candidateTasks, id);
       compareObjectSets(parentRoot, candidateRoot);
     } else {
       compareLegacyParent(parentRoot, candidateRoot);
@@ -869,7 +913,7 @@ function stagedRoot(root) {
   return archiveTree(root, tree);
 }
 
-export function mergeV2Guard(root, staged = false) {
+export function mergeV2Guard(root, staged = false, { verificationCache, objectCache, onTask } = {}) {
   invariant(!existsSync(safePath(root, V2_STAGE)),
     "BLOCKED: incomplete registry migration requires recovery");
   let candidateRoot = resolve(root);
@@ -879,19 +923,21 @@ export function mergeV2Guard(root, staged = false) {
     candidateRoot = stagedRoot(root);
   }
   try {
-    const report = validateV2Store(candidateRoot, { verifyPins: !staged });
-    if (staged) forEachTask(candidateRoot, (task) => {
-      for (const event of task.record.history) pins(root, event.state.pin);
+    const candidateTasks = new Map();
+    const report = validateV2Store(candidateRoot, {
+      verifyPins: true, policyRoot: root, verifyGuardContracts: true,
+      verificationCache, objectCache,
+      onTask: (task) => {
+        candidateTasks.set(task.id, {
+          claimHash: task.meta.claimHash,
+          digests: task.record.history.map((event) => event.digest),
+        });
+        onTask?.(task);
+      },
     });
-    forEachTask(candidateRoot, (task) => {
-      for (const event of task.record.history) {
-        if (event.state.spec?.guardContract)
-          regressionContract(root, safePath, event.state.spec.guardContract);
-      }
-    });
-    compareParent(root, "HEAD", candidateRoot);
+    compareParent(root, "HEAD", candidateRoot, objectCache, candidateTasks);
     for (const parent of mergeParentCommits(root, git, invariant)) {
-      compareParent(root, parent, candidateRoot);
+      compareParent(root, parent, candidateRoot, objectCache, candidateTasks);
     }
     return report;
   } finally {

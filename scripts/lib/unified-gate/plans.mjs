@@ -186,11 +186,19 @@ export function prepareDraft(root, input) {
     plan: `${plan}\n## First execution action\nRespect ordinary approval and current scope; reuse the stable local claim with gate:new, then gate:guard before implementation or validation. Missing write capability blocks execution, not this draft.\n` };
 }
 export function guard(root, { id, tier, planFile },
-  registry = readRegistry(root, { taskId: id, taskScoped: true }), { allowUnresolvedRun = false } = {}) {
+  registry = readRegistry(root, { taskId: id, taskScoped: true }),
+  { allowUnresolvedRun = false, verificationCache } = {}) {
   invariant(UUID.test(id ?? "") && registry.tasks[id], "unknown/unprovisioned Unified task ID");
   const state = taskState(registry.tasks[id]);
-  const pin = pins(root, state.pin);
-  if (pin.revisions[state.pin]?.kind === "normative-package") admissionReady(root);
+  const pin = pins(root, state.pin, verificationCache);
+  if (pin.revisions[state.pin]?.kind === "normative-package") {
+    const readiness = verificationCache?.readiness;
+    const key = resolve(root);
+    if (!readiness?.has(key)) {
+      admissionReady(root);
+      readiness?.add(key);
+    }
+  }
   invariant(state.status === "sealed", "task is not eligible for ordinary execution");
   invariant(allowUnresolvedRun || state.runs.at(-1)?.state !== "RUNNING",
     "previous run is unresolved; use bound-tier run --recover after its bounded deadline");
