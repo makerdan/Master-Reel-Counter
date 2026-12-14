@@ -369,6 +369,26 @@ function PhotoCard({
     onError: () => toast({ title: "Failed to link photo", variant: "destructive" }),
   });
 
+  const linkEditorActiveRef = useRef(false);
+  linkEditorActiveRef.current = linkPickerOpen || linkMutation.isPending || unlinkMutation.isPending;
+
+  const closeLinkPickerAndReset = useCallback(() => {
+    setLinkPickerOpen(false);
+    setSelectedParentForLink(null);
+    setCustomReasonOpen(false);
+    setCustomReasonText("");
+    setParentId(photo.parentPhotoId ?? null);
+    setLinkReason(photo.linkReason || "");
+    setLinkedPinLabel(photo.linkedPinLabel || "");
+  }, [photo.parentPhotoId, photo.linkReason, photo.linkedPinLabel]);
+
+  useEffect(() => {
+    if (linkEditorActiveRef.current) return;
+    setParentId(photo.parentPhotoId ?? null);
+    setLinkReason(photo.linkReason || "");
+    setLinkedPinLabel(photo.linkedPinLabel || "");
+  }, [photo.parentPhotoId, photo.linkReason, photo.linkedPinLabel]);
+
   const handleLink = (params: { parentId: number; reason: string; pinLabel: string }) => {
     const photoPins = pins.filter(p => p.label);
     if (params.pinLabel && photoPins.length > 0) {
@@ -743,8 +763,12 @@ function PhotoCard({
                   <button
                     className="text-[10px] text-muted-foreground hover:text-primary transition-colors"
                     onClick={() => {
-                      setSelectedParentForLink(parentId);
-                      setLinkPickerOpen((open) => !open);
+                      if (linkPickerOpen) {
+                        closeLinkPickerAndReset();
+                      } else {
+                        setSelectedParentForLink(parentId);
+                        setLinkPickerOpen(true);
+                      }
                     }}
                     title="Edit parent photo or pin"
                     aria-label="Edit photo link"
@@ -771,7 +795,13 @@ function PhotoCard({
             {parentId === null && canEdit && (
               <button
                 className="text-muted-foreground hover:text-primary transition-colors"
-                onClick={() => setLinkPickerOpen((o) => !o)}
+                onClick={() => {
+                  if (linkPickerOpen) {
+                    closeLinkPickerAndReset();
+                  } else {
+                    setLinkPickerOpen(true);
+                  }
+                }}
                 title="Link to a parent photo"
                 aria-label="Link to a parent photo"
                 data-testid={`button-strip-link-${photo.id}`}
@@ -873,7 +903,13 @@ function PhotoCard({
               >
                 {parentId === null && canEdit && (
                   <DropdownMenuItem
-                    onClick={() => setLinkPickerOpen((o) => !o)}
+                    onClick={() => {
+                      if (linkPickerOpen) {
+                        closeLinkPickerAndReset();
+                      } else {
+                        setLinkPickerOpen(true);
+                      }
+                    }}
                     data-testid={`menu-strip-link-${photo.id}`}
                   >
                     <Link2 className="h-4 w-4 mr-2" />
@@ -1049,14 +1085,7 @@ function PhotoCard({
                 <div className="flex items-center justify-between mt-0.5">
                   <button
                     className="text-[10px] text-muted-foreground hover:text-foreground"
-                    onClick={() => {
-                      setLinkPickerOpen(false);
-                      setSelectedParentForLink(null);
-                      setCustomReasonOpen(false);
-                      setCustomReasonText("");
-                      setLinkReason(photo.linkReason || "");
-                      setLinkedPinLabel(photo.linkedPinLabel || "");
-                    }}
+                    onClick={closeLinkPickerAndReset}
                     data-testid={`button-strip-cancel-link-${photo.id}`}
                   >
                     Cancel
@@ -1076,7 +1105,7 @@ function PhotoCard({
             {!selectedParentForLink && (
               <button
                 className="text-[10px] text-muted-foreground hover:text-foreground self-end"
-                onClick={() => setLinkPickerOpen(false)}
+                onClick={closeLinkPickerAndReset}
               >
                 Cancel
               </button>

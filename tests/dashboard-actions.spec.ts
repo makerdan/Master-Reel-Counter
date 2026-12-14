@@ -521,6 +521,119 @@ test.describe("dashboard session actions", () => {
     }));
   });
 
+  test("Photos Reel syncs link badge, tooltip, and editor on live photo updates without overwriting open drafts", async ({
+    page,
+    request,
+  }) => {
+    const session = await createSessionViaApi(request, `Photos Reel live link sync ${Date.now()}`);
+    const parent = await uploadTestPhoto(request, session.id);
+    const detail = await uploadTestPhoto(request, session.id);
+    for (const label of ["035", "042"]) {
+      const pinResponse = await request.post(`/api/photos/${parent.id}/pins`, {
+        data: { xPercent: 25, yPercent: 35, label },
+      });
+      expect(pinResponse.ok(), await pinResponse.text()).toBe(true);
+    }
+    const initialLink = await request.patch(`/api/photos/${detail.id}`, {
+      data: {
+        parentPhotoId: parent.id,
+        isDetailShot: true,
+        linkReason: "Close-up",
+        linkedPinLabel: "035",
+      },
+    });
+    expect(initialLink.ok(), await initialLink.text()).toBe(true);
+
+    const joinedWs = new Promise<void>((resolve) => {
+      page.on("websocket", (ws) => {
+        ws.on("framereceived", (event) => {
+          if (typeof event.payload === "string" && event.payload.includes('"type":"joined"')) {
+            resolve();
+          }
+        });
+      });
+    });
+
+    await page.goto(`/session/${session.id}?tab=strip`);
+    const badge = page.getByTestId(`badge-link-info-${detail.id}`);
+    await expect(badge).toHaveText("Close-up of P035");
+    await expect(badge).toHaveAttribute("title", /\(Close-up\) · Pin P035$/);
+    await expect(page.getByTestId(`text-link-reason-${detail.id}`)).toHaveText("Close-up · Pin P035");
+    await joinedWs;
+
+    const firstRefresh = page.waitForResponse(
+      (res) =>
+        res.request().method() === "GET" &&
+        res.url().endsWith(`/api/sessions/${session.id}/photos`) &&
+        res.status() === 200,
+    );
+    const externalEdit = await request.patch(`/api/photos/${detail.id}`, {
+      data: {
+        linkReason: "Alternate View",
+        linkedPinLabel: "042",
+      },
+    });
+    expect(externalEdit.ok(), await externalEdit.text()).toBe(true);
+    await firstRefresh;
+
+    await expect(badge).toHaveText("Alternate View · P042");
+    await expect(badge).toHaveAttribute("title", /\(Alternate View\) · Pin P042$/);
+    await expect(page.getByTestId(`text-link-reason-${detail.id}`)).toHaveText("Alternate View · Pin P042");
+
+    await page.getByTestId(`button-strip-edit-link-${detail.id}`).click();
+    const pinSelect = page.getByTestId(`select-strip-pin-${detail.id}`);
+    const reasonSelect = page.getByTestId(`select-strip-reason-${detail.id}`);
+    await expect(pinSelect).toHaveValue("042");
+    await expect(reasonSelect).toHaveValue("Alternate View");
+
+    // External update while Edit link is open must not overwrite the local draft.
+    await reasonSelect.selectOption("Re-shoot for flag");
+    const secondRefresh = page.waitForResponse(
+      (res) =>
+        res.request().method() === "GET" &&
+        res.url().endsWith(`/api/sessions/${session.id}/photos`) &&
+        res.status() === 200,
+    );
+    const concurrentEdit = await request.patch(`/api/photos/${detail.id}`, {
+      data: {
+        linkReason: "Better tag visibility",
+        linkedPinLabel: "035",
+      },
+    });
+    expect(concurrentEdit.ok(), await concurrentEdit.text()).toBe(true);
+    await secondRefresh;
+
+    await expect(reasonSelect).toHaveValue("Re-shoot for flag");
+    await expect(pinSelect).toHaveValue("042");
+
+    // Cancelling the open draft restores the latest persisted server values.
+    await page.getByTestId(`button-strip-cancel-link-${detail.id}`).click();
+    await expect(badge).toHaveText("Tag visibility · P035");
+    await expect(badge).toHaveAttribute("title", /\(Better tag visibility\) · Pin P035$/);
+    await expect(page.getByTestId(`text-link-reason-${detail.id}`)).toHaveText("Better tag visibility · Pin P035");
+
+    // External unlink while closed removes the badge and restores the Link button without reloading.
+    const thirdRefresh = page.waitForResponse(
+      (res) =>
+        res.request().method() === "GET" &&
+        res.url().endsWith(`/api/sessions/${session.id}/photos`) &&
+        res.status() === 200,
+    );
+    const externalUnlink = await request.patch(`/api/photos/${detail.id}`, {
+      data: {
+        parentPhotoId: null,
+        isDetailShot: false,
+        linkReason: null,
+        linkedPinLabel: null,
+      },
+    });
+    expect(externalUnlink.ok(), await externalUnlink.text()).toBe(true);
+    await thirdRefresh;
+
+    await expect(badge).toBeHidden();
+    await expect(page.getByTestId(`button-strip-link-${detail.id}`)).toBeVisible();
+  });
+
   test("inline rename can be cancelled without changing the session", async ({ page, request }) => {
     const session = await createSessionViaApi(request, `Dashboard inline rename cancel ${Date.now()}`);
 
