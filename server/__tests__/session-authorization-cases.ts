@@ -169,6 +169,9 @@ export function registerSessionAuthorizationTests(buildContext: () => Promise<Ro
         assert.equal((await storage.getSessionComments(sessionId)).length, 1, "reply was removed with parent");
         assert.equal((await post("review-cohort")).status, 200);
         assert.ok((await storage.getSession(sessionId))!.reviewCohort);
+        assert.equal((await request(
+          `/sessions/${sessionId}/review-responses/${context.entryId}`, "DELETE",
+        )).status, 200, "remove the seeded flag before testing an allowed approval");
         assert.equal((await post("review-responses", { entryId: context.entryId, verdict: "approved" })).status, 200);
         assert.equal((await storage.getSessionReviewResponses(sessionId))[0].verdict, "approved");
         assert.equal((await post("review-responses/resolve", { entryId: context.entryId })).status, 200);

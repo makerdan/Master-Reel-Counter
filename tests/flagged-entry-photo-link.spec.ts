@@ -71,8 +71,11 @@ test("Flagged entries can link a session photo without changing pins", async ({
   await expect(flaggedTab).toBeVisible();
   await flaggedTab.click();
 
-  const issueCard = page.getByTestId(`issue-entry-card-${entry.id}`);
+  const noPhotoSection = page.getByTestId("section-no-photo");
+  const noPinSection = page.getByTestId("section-no-pin");
+  const issueCard = noPhotoSection.getByTestId(`issue-entry-card-${entry.id}`);
   await expect(issueCard).toBeVisible();
+  await expect(issueCard.getByTestId(`text-issue-photo-status-${entry.id}`)).toHaveText("No photo linked");
   await issueCard.getByTestId(`button-issue-link-photo-${entry.id}`).click();
   const photoSelect = issueCard.getByTestId(`select-issue-photo-${entry.id}`);
   await expect(photoSelect).toBeEnabled();
@@ -85,9 +88,11 @@ test("Flagged entries can link a session photo without changing pins", async ({
   await issueCard.getByTestId(`button-issue-save-photo-${entry.id}`).click();
   const saveResult = await savedResponse;
   expect(saveResult.status(), "Flagged photo-link PATCH status").toBe(200);
-  await expect(issueCard).toBeVisible();
-  await expect(issueCard.getByTestId(`text-issue-photo-status-${entry.id}`))
-    .toHaveText("Photo linked — missing pin marker");
+  await expect(noPhotoSection).toHaveCount(0);
+  const movedIssueCard = noPinSection.getByTestId(`issue-entry-card-${entry.id}`);
+  await expect(movedIssueCard).toBeVisible();
+  await expect(movedIssueCard.getByTestId(`text-issue-photo-status-${entry.id}`)).toHaveText("Photo linked — missing pin marker");
+  await expect(movedIssueCard.getByTestId(`button-issue-link-photo-${entry.id}`)).toHaveCount(0);
 
   const freshEntriesResponse = await request.get(`/api/sessions/${session.id}/entries`);
   expect(freshEntriesResponse.ok(), await freshEntriesResponse.text()).toBe(true);
@@ -103,8 +108,8 @@ test("Flagged entries can link a session photo without changing pins", async ({
   await dismissWelcome(page);
   await expect(page.getByTestId("tab-flagged-mode")).toBeVisible();
   await page.getByTestId("tab-flagged-mode").click();
-  const issueCardAfterReload = page.getByTestId(`issue-entry-card-${entry.id}`);
-  await expect(issueCardAfterReload).toBeVisible();
-  await expect(issueCardAfterReload.getByTestId(`text-issue-photo-status-${entry.id}`))
-    .toHaveText("Photo linked — missing pin marker");
+  await expect(noPhotoSection).toHaveCount(0);
+  await expect(noPinSection.getByTestId(`issue-entry-card-${entry.id}`)).toBeVisible();
+  await expect(noPinSection.getByTestId(`text-issue-photo-status-${entry.id}`)).toHaveText("Photo linked — missing pin marker");
+  await expect(noPinSection.getByTestId(`button-issue-link-photo-${entry.id}`)).toHaveCount(0);
 });

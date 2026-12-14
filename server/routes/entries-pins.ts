@@ -872,7 +872,17 @@ export function registerReviewRoutes(app: Express): void {
       if (!entry || entry.sessionId !== sessionId) {
         return res.status(400).json({ message: "Entry does not belong to this session" });
       }
+      const userId = (req as AuthenticatedRequest).user.claims.sub;
       if (verdict === "approved") {
+        const hasOwnReviewFlag = (await storage.getSessionReviewResponses(sessionId)).some(
+          response => response.entryId === entry.id &&
+            response.userId === userId &&
+            response.verdict === "flagged",
+        );
+        if (hasOwnReviewFlag) {
+          return res.status(409).json({ message: "Un-flag this reel before approving it" });
+        }
+
         const hasFlaggedPin = (await storage.getSessionPins(sessionId)).some(
           pin => pin.entryId === entry.id && pin.flagged,
         );
@@ -880,7 +890,6 @@ export function registerReviewRoutes(app: Express): void {
           return res.status(409).json({ message: "Un-flag the linked pin before approving this reel" });
         }
       }
-      const userId = (req as AuthenticatedRequest).user.claims.sub;
       const username = (req as AuthenticatedRequest).user.claims.first_name || (req as AuthenticatedRequest).user.claims.username || userId;
       const response = await storage.upsertReviewResponse({
         sessionId,

@@ -807,10 +807,15 @@ test.describe("Mobile Flow photo queue @mobile-photo-upload", () => {
       expect(await page.evaluate(() =>
         (window as typeof window & { mobileFlowToggleClicks: string[] }).mobileFlowToggleClicks)).toEqual([]);
 
-      // This fresh browser context still has its first-visit welcome dialog.
-      // Dismiss it through the real UI before the explicit Retry.
-      await page.getByTestId("dialog-help-onboarding")
-        .getByRole("button", { name: "Not now", exact: true }).click();
+      // Dismiss the welcome dialog if it is still shown for this account.
+      await page.addLocatorHandler(page.getByTestId("dialog-help-onboarding"), async (dialog) => {
+        await dialog.getByRole("button", { name: "Not now", exact: true }).click();
+      });
+      const welcome = page.getByTestId("dialog-help-onboarding");
+      if (await welcome.isVisible()) {
+        await welcome.getByRole("button", { name: "Not now", exact: true }).click();
+        await expect(welcome).toBeHidden();
+      }
 
       // Fail only the next session read, triggered by this explicit Retry.
       failNextSessionRead = true;
@@ -882,9 +887,14 @@ test.describe("Mobile Flow photo queue @mobile-photo-upload", () => {
     const response = await missingSessionResponse;
     expect(response.status()).toBe(404);
 
+    await page.addLocatorHandler(page.getByTestId("dialog-help-onboarding"), async (dialog) => {
+      await dialog.getByRole("button", { name: "Not now", exact: true }).click();
+    });
     const welcome = page.getByTestId("dialog-help-onboarding");
-    await expect(welcome).toBeVisible();
-    await welcome.getByRole("button", { name: "Not now", exact: true }).click();
+    if (await welcome.isVisible()) {
+      await welcome.getByRole("button", { name: "Not now", exact: true }).click();
+      await expect(welcome).toBeHidden();
+    }
 
     const toggle = page.getByTestId("button-toggle-mobile");
     const header = page.getByTestId("header-mobile-flow");

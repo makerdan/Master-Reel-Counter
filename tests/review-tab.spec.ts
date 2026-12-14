@@ -263,6 +263,51 @@ test.describe("Review linked evidence @review", () => {
     ]));
   });
 
+  test("review-flagged reels reject approval until the reviewer un-flags", async ({ page, request }) => {
+    const session = await createSessionViaApi(request, `Review approval guard ${Date.now()}`);
+    const entry = await createEntryViaApi(request, session.id, { reelTag: "REVIEW-APPROVAL-GUARD" });
+    const endpoint = `/api/sessions/${session.id}/review-responses`;
+    const flagReason = "Review before approving";
+    const flag = await request.post(endpoint, {
+      data: { entryId: entry.id, verdict: "flagged", flagReason },
+    });
+    expect(flag.ok(), await flag.text()).toBe(true);
+
+    const rejectedApproval = await request.post(endpoint, {
+      data: { entryId: entry.id, verdict: "approved" },
+    });
+    expect(rejectedApproval.status()).toBe(409);
+    expect(await rejectedApproval.json()).toMatchObject({
+      message: "Un-flag this reel before approving it",
+    });
+    const afterRejectedApproval = await request.get(endpoint);
+    expect(await afterRejectedApproval.json()).toEqual(expect.arrayContaining([
+      expect.objectContaining({
+        entryId: entry.id,
+        verdict: "flagged",
+        flagReason,
+      }),
+    ]));
+
+    await page.clock.install();
+    await openReview(page, session.id);
+    await page.clock.fastForward(61_000);
+    const approve = page.getByTestId("button-approve");
+    await expect(page.getByTestId("text-existing-verdict")).toContainText("Flagged");
+    await expect(approve).toBeDisabled();
+    await expect(page.getByTestId("text-approve-review-blocked"))
+      .toHaveText("Un-flag this reel before approving it.");
+
+    await page.getByTestId("button-unflag").click();
+    await expect(approve).toBeEnabled();
+    await approve.click();
+    await expect(page.getByTestId("text-existing-verdict")).toContainText("Approved");
+    const persistedApproval = await request.get(endpoint);
+    expect(await persistedApproval.json()).toEqual(expect.arrayContaining([
+      expect.objectContaining({ entryId: entry.id, verdict: "approved", flagReason: null }),
+    ]));
+  });
+
   test("review-flagged photos preview in place with bounded zoom and pan", async ({ page, request }) => {
     const fixture = await createReviewEvidence(request);
     await page.setViewportSize({ width: 402, height: 874 });

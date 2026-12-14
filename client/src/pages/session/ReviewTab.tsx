@@ -1210,6 +1210,7 @@ export default function ReviewTab({
                         <ReviewApprovalButton
                           pending={submitReview.isPending}
                           blockedByFlaggedPin={currentEntryHasFlaggedPin}
+                          blockedByFlaggedReview={existingResponse?.verdict === "flagged"}
                           onApprove={() => submitReview.mutate({ entryId: currentEntry.id, verdict: "approved" })}
                         />
                       )}
@@ -1235,7 +1236,10 @@ export default function ReviewTab({
                         </Button>
                       )}
                     </div>
-                    <ReviewApprovalNotice blockedByFlaggedPin={currentEntryHasFlaggedPin} />
+                    <ReviewApprovalNotice
+                      blockedByFlaggedPin={currentEntryHasFlaggedPin}
+                      blockedByFlaggedReview={existingResponse?.verdict === "flagged"}
+                    />
                     {!existingResponse && (
                       <Button
                         variant="ghost"
