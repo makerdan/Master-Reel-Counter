@@ -33,6 +33,7 @@ import { apiRequest, queryClient, parseApiErrorPayload } from "@/lib/queryClient
 import { useToast } from "@/hooks/use-toast";
 import { useWireCatalogs } from "@/hooks/use-wire-catalogs";
 import { backfillProgress, type BackfillBatchResult } from "@shared/backfill-progress";
+import { PHOTO_STORAGE_QUOTA_BYTES } from "@shared/storage-limits";
 import type { UserWireCatalog } from "@shared/schema";
 import type { UnitType } from "@/lib/unit-conversion";
 
@@ -791,8 +792,7 @@ export default function SettingsTab(props: SettingsTabProps) {
                     <Loader2 className="h-4 w-4 animate-spin" /> Loading storage info...
                   </div>
                 ) : storageUsage ? (() => {
-                  const STORAGE_LIMIT = 10 * 1024 * 1024 * 1024;
-                  const pct = Math.min((storageUsage.userBytes / STORAGE_LIMIT) * 100, 100);
+                  const pct = Math.min((storageUsage.userBytes / PHOTO_STORAGE_QUOTA_BYTES) * 100, 100);
                   const formatBytes = (b: number) => {
                     if (b === 0) return "0 B";
                     if (b < 1024) return `${b} B`;
@@ -809,7 +809,7 @@ export default function SettingsTab(props: SettingsTabProps) {
                             {formatBytes(storageUsage.userBytes)} used
                           </span>
                           <span className="text-muted-foreground" data-testid="text-storage-limit">
-                            {formatBytes(STORAGE_LIMIT)} limit
+                            {formatBytes(PHOTO_STORAGE_QUOTA_BYTES)} limit
                           </span>
                         </div>
                         <Progress value={pct} className="h-2.5" data-testid="progress-storage" />

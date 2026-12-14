@@ -1,8 +1,13 @@
 import type { Request, RequestHandler } from "express";
 import multer from "multer";
 import sharp from "sharp";
+import { Transform } from "node:stream";
 
 export const IMAGE_UPLOAD_MAX_BYTES = 50 * 1024 * 1024;
+export const IMAGE_MULTIPART_FIELD_MAX_BYTES = 8 * 1024;
+export const IMAGE_MULTIPART_FIELDS_MAX = 4;
+export const IMAGE_MULTIPART_PARTS_MAX = IMAGE_MULTIPART_FIELDS_MAX + 1;
+export const IMAGE_MULTIPART_MAX_BODY_BYTES = IMAGE_UPLOAD_MAX_BYTES + 256 * 1024;
 export const IMAGE_DECODE_MAX_PIXELS = 20_000_000;
 export const IMAGE_DECODE_TIMEOUT_SECONDS = 10;
 export const IMAGE_STORAGE_WRITE_TIMEOUT_MS = 10_000;
@@ -52,7 +57,10 @@ function acquireImageUploadAdmission(): (() => void) | undefined {
  * through the route's response, preventing bursts from multiplying decode
  * memory or memoryStorage buffers.
  */
-export function withImageUploadAdmission(uploadParser: RequestHandler): RequestHandler {
+export function withImageUploadAdmission(
+  uploadParser: RequestHandler,
+  maxBodyBytes = IMAGE_MULTIPART_MAX_BODY_BYTES,
+): RequestHandler {
   return (req, res, next) => {
     const releaseSlot = acquireImageUploadAdmission();
     if (!releaseSlot) {
@@ -60,12 +68,14 @@ export function withImageUploadAdmission(uploadParser: RequestHandler): RequestH
     }
 
     const admittedReq = req as ImageUploadAdmissionRequest;
+    const originalPipe = req.pipe;
     const controller = new AbortController();
     let released = false;
     const release = () => {
       if (released) return;
       released = true;
       releaseSlot();
+      req.pipe = originalPipe;
       req.off("aborted", abortRequest);
       res.off("close", abortResponse);
     };
@@ -82,7 +92,49 @@ export function withImageUploadAdmission(uploadParser: RequestHandler): RequestH
     req.once("aborted", abortRequest);
     res.once("close", abortResponse);
 
+    let bodyLimitExceeded = false;
+    if (req.is("multipart/form-data")) {
+      const contentLength = Number(req.headers["content-length"]);
+      if (Number.isFinite(contentLength) && contentLength > maxBodyBytes) {
+        releaseImageUploadAdmission(req);
+        res.status(413).json({ message: "Multipart request body is too large." });
+        res.once("finish", () => req.destroy());
+        return;
+      }
+
+      let receivedBytes = 0;
+      req.pipe = function (destination: NodeJS.WritableStream, options?: { end?: boolean }) {
+        const limiter = new Transform({
+          transform(chunk: Buffer, _encoding, callback) {
+            receivedBytes += chunk.length;
+            if (receivedBytes > maxBodyBytes) {
+              bodyLimitExceeded = true;
+              req.unpipe(limiter);
+              req.pause();
+              const error = Object.assign(new Error("Multipart request body is too large."), {
+                type: "entity.too.large",
+              });
+              (destination as any).destroy(error);
+              res.status(413).json({ message: "Multipart request body is too large." });
+              res.once("finish", () => req.destroy());
+              callback();
+              return;
+            }
+            callback(null, chunk);
+          },
+        });
+        limiter.on("error", () => {});
+        originalPipe.call(req, limiter);
+        limiter.pipe(destination, options);
+        return destination as any;
+      } as typeof req.pipe;
+    }
+
     uploadParser(req, res, (error?: unknown) => {
+      if (bodyLimitExceeded || res.headersSent) {
+        releaseImageUploadAdmission(req);
+        return;
+      }
       if (error) {
         releaseImageUploadAdmission(req);
         return next(error);
@@ -291,7 +343,15 @@ export function createImageUpload(maxBytes = IMAGE_UPLOAD_MAX_BYTES) {
   };
   return multer({
     storage: multer.memoryStorage(),
-    limits: { fileSize: maxBytes },
+    limits: {
+      fileSize: maxBytes,
+      fieldNameSize: 100,
+      fieldSize: IMAGE_MULTIPART_FIELD_MAX_BYTES,
+      fields: IMAGE_MULTIPART_FIELDS_MAX,
+      files: 1,
+      parts: IMAGE_MULTIPART_PARTS_MAX,
+      headerPairs: 16,
+    },
     fileFilter: imageFileFilter,
   });
 }

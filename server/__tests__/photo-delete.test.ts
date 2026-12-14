@@ -34,7 +34,12 @@ import {
   resolveLocalUploadPath,
   type PhotoDeletionDeps,
 } from "../routes.js";
-import { PhotoRegistrationAccessError, physicalObjectKeyAliases, storage } from "../storage.js";
+import {
+  PhotoRegistrationAccessError,
+  PhotoStorageQuotaExceededError,
+  physicalObjectKeyAliases,
+  storage,
+} from "../storage.js";
 import { db, pool } from "../db.js";
 import { countingSessions, photos, uploadIntents, storageCleanupRetries, users, sessionCollaborators } from "@shared/schema";
 import { eq } from "drizzle-orm";
@@ -42,6 +47,8 @@ import { canonicalPhysicalObjectKey } from "../replit_integrations/object_storag
 import { authStorage } from "../replit_integrations/auth/storage.js";
 import { objectStorageClient } from "../replit_integrations/object_storage/objectStorageClient.mjs";
 import { createIsolatedTestSchema } from "./helpers/isolated-test-schema.js";
+import { IMAGE_UPLOAD_MAX_BYTES } from "../lib/imageUpload.js";
+import { PHOTO_STORAGE_QUOTA_BYTES } from "@shared/storage-limits";
 
 // ---------------------------------------------------------------------------
 // Scenario 1: DB failure — storage must NOT be called
@@ -140,6 +147,73 @@ describe("safe local upload paths", () => {
 });
 
 describe("photo upload intent ownership", () => {
+  test("photo quota atomically reserves pending bytes and rejects over-cap registration", async () => {
+    const userId = `photo-quota-${randomUUID()}`;
+    const otherUserId = `photo-quota-other-${randomUUID()}`;
+    const reservationKeys = [`/uploads/${randomUUID()}.jpg`, `/uploads/${randomUUID()}.jpg`];
+    const legacyKey = `/uploads/${randomUUID()}.jpg`;
+    let sessionId: number | undefined;
+    try {
+      const [session] = await db.insert(countingSessions).values({
+        userId,
+        name: `__photo-quota-${userId}__`,
+      }).returning();
+      sessionId = session.id;
+      await db.insert(photos).values(Array.from({ length: 5 }, (_, index) => ({
+        sessionId: session.id,
+        userId,
+        objectStorageKey: `/uploads/${userId}-${index}.jpg`,
+        fileSize: 2_147_483_647,
+      })));
+      assert.equal(5 * 2_147_483_647, PHOTO_STORAGE_QUOTA_BYTES - 5);
+
+      const outcomes = await Promise.allSettled(reservationKeys.map((objectPath) =>
+        storage.reservePhotoUploadIntent(objectPath, userId, 3),
+      ));
+      assert.equal(outcomes.filter(result => result.status === "fulfilled").length, 1);
+      const rejected = outcomes.find(result => result.status === "rejected");
+      assert.ok(rejected?.status === "rejected");
+      assert.ok(rejected.reason instanceof PhotoStorageQuotaExceededError);
+
+      let copiedPhoto = false;
+      await assert.rejects(
+        storage.duplicateSession(session.id, userId, null, undefined, async () => {
+          copiedPhoto = true;
+          return `/uploads/${randomUUID()}.jpg`;
+        }),
+        (error: unknown) => error instanceof PhotoStorageQuotaExceededError,
+      );
+      assert.equal(copiedPhoto, false, "session copies reserve their full quota before copying any object");
+      assert.equal((await db.select().from(countingSessions).where(eq(countingSessions.userId, userId))).length, 1);
+
+      await storage.reservePhotoUploadIntent(`/uploads/${randomUUID()}.jpg`, otherUserId, IMAGE_UPLOAD_MAX_BYTES);
+      await db.insert(uploadIntents).values({ objectPath: legacyKey, userId });
+      await assert.rejects(
+        storage.atomicCreatePhoto({
+          sessionId: session.id,
+          userId,
+          objectStorageKey: legacyKey,
+          originalFilename: "over-quota.jpg",
+        }, ".jpg"),
+        (error: unknown) => error instanceof PhotoStorageQuotaExceededError,
+      );
+      assert.equal(
+        (await db.select().from(photos).where(eq(photos.sessionId, session.id))).length,
+        5,
+        "quota failure rolls back the attempted photo row",
+      );
+      assert.equal(
+        (await db.select().from(uploadIntents).where(eq(uploadIntents.objectPath, legacyKey))).length,
+        1,
+        "quota failure does not consume the upload intent",
+      );
+    } finally {
+      await db.delete(uploadIntents).where(eq(uploadIntents.userId, userId)).catch(() => {});
+      await db.delete(uploadIntents).where(eq(uploadIntents.userId, otherUserId)).catch(() => {});
+      if (sessionId) await db.delete(countingSessions).where(eq(countingSessions.id, sessionId)).catch(() => {});
+    }
+  });
+
   test("only the intent owner can register the upload, and retries remain idempotent", async () => {
     const ownerUserId = `photo-upload-owner-${randomUUID()}`;
     const otherUserId = `photo-upload-other-${randomUUID()}`;

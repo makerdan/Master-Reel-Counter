@@ -13,6 +13,7 @@ import {
 } from "../replit_integrations/object_storage";
 import {
   InvalidPhotoUploadIntentError,
+  PhotoStorageQuotaExceededError,
   PhotoRegistrationAccessError,
   consumePhotoUploadIntent,
   storage,
@@ -32,6 +33,7 @@ import {
 import {
   createImageUpload,
   getImageUploadSignal,
+  IMAGE_UPLOAD_MAX_BYTES,
   INVALID_IMAGE_CONTENT_MESSAGE,
   InvalidImageContentError,
   releaseImageUploadAdmission,
@@ -53,6 +55,7 @@ import {
   resolveUserId,
   verifySessionAccess,
 } from "./context";
+import { photoUploadRateLimiter } from "./rate-limiters";
 import { broadcastToSession } from "./realtime";
 import { patchPhotoSchema, typed } from "./schemas";
 import type {
@@ -139,7 +142,11 @@ export function createPhotoRestoreHandler(
         }
         await acquireSharedEncodingLock(tx, lk1, lk2);
         const consumedIntent = await consumePhotoUploadIntent(tx, body.objectStorageKey, userId, access.session.id);
-        if (consumedIntent.reservedBytes !== undefined) safePhotoData.fileSize = consumedIntent.reservedBytes;
+        const reservedBytes = consumedIntent.reservedBytes && consumedIntent.reservedBytes > 0
+          ? consumedIntent.reservedBytes
+          : IMAGE_UPLOAD_MAX_BYTES;
+        safePhotoData.fileSize = reservedBytes;
+        await storage.assertPhotoStorageQuota(tx, access.session.userId, reservedBytes);
         const encKey = await getEncryptionKey(access.session.userId);
         const [insertedPhoto] = await tx.insert(photos).values(safePhotoData).returning();
         const restoreMetadata = consumedIntent.restoreMetadata;
@@ -191,6 +198,9 @@ export function createPhotoRestoreHandler(
       if (error instanceof InvalidPhotoUploadIntentError) {
         return res.status(400).json({ message: "Photo upload is invalid or has already been registered" });
       }
+      if (error instanceof PhotoStorageQuotaExceededError) {
+        return res.status(413).json({ message: error.message });
+      }
       if (error instanceof Error && error.message === "ENCODING_TOGGLE_IN_PROGRESS") {
         return res.status(503).json({ message: "Encryption is being reconfigured — please retry in a moment." });
       }
@@ -209,7 +219,7 @@ export function registerUploadRoutes(app: Express, context: PhotoUploadRouteCont
     upload,
   } = context;
 
-  app.post("/api/uploads/direct", isAuthenticated, withImageUploadAdmission(async (req: any, res, next) => {
+  app.post("/api/uploads/direct", isAuthenticated, photoUploadRateLimiter, withImageUploadAdmission(async (req: any, res, next) => {
     try {
       if (req.guest) {
         req.guestUploadPath = await reserveGuestUpload(req.guest);
@@ -250,10 +260,15 @@ export function registerUploadRoutes(app: Express, context: PhotoUploadRouteCont
             AND expires_at > now() RETURNING id`);
         if (!reserved.rows.length) throw new GuestAccessError("guest_upload_expired");
         req.guestUploadPath = objectPath;
+      } else {
+        const uploadUserId = resolveUserId(authedReq);
+        await storage.reservePhotoUploadIntent(objectPath, uploadUserId, authedReq.file.size);
+        req.photoUploadIntentPath = objectPath;
       }
       const objectName = toStorageObjectName(objectPath);
       const localFallback = path.join(UPLOADS_DIR, objectId);
       req.guestUploadWriteStarted = !!req.guest;
+      req.photoUploadWriteStarted = !req.guest;
       await putToObjectStorage(
         BUCKET_NAME,
         objectName,
@@ -264,30 +279,17 @@ export function registerUploadRoutes(app: Express, context: PhotoUploadRouteCont
       );
       console.log(`Upload success: file="${objectId}", size=${authedReq.file.size}, type=${verifiedImage.contentType}`);
 
-      // Track the pending upload so orphan cleanup can delete the file if the
-      // client never completes the photo-registration step.
-      // We await this so that a DB failure causes step-1 to surface an error
-      // rather than silently leaving an untracked orphan. On failure, we make
-      // a best-effort attempt to delete the already-uploaded file.
-      const uploadUserId = resolveUserId(authedReq);
-      try {
-        if (req.guest) {
-          const live = await findLiveGuest({ id: req.guest.id });
-          const intent = await db.execute(sql`SELECT id FROM upload_intents
-            WHERE object_path=${objectPath} AND guest_id=${req.guest.id} AND expires_at > now()`);
-          if (!live || live.role !== "editor" || !intent.rows.length) throw new GuestAccessError();
-        } else await storage.createUploadIntent(objectPath, uploadUserId);
-      } catch (intentErr: unknown) {
-        if (req.guest) throw intentErr;
-        console.error("createUploadIntent failed; rolling back object storage write:", (intentErr as Error)?.message);
-        if (!useLocalBrowserTestImageStorage) {
-          objectStorageClient.bucket(BUCKET_NAME).file(objectName).delete({ ignoreNotFound: true }).catch(() => {});
-        }
-        fs.unlink(localFallback).catch(() => {});
-        return res.status(500).json({ error: "Failed to record upload intent; upload rolled back" });
+      // Guest uploads use a pre-existing, session-scoped reservation. Recheck
+      // it before returning the object key; account uploads reserved bytes
+      // before the storage write above.
+      if (req.guest) {
+        const live = await findLiveGuest({ id: req.guest.id });
+        const intent = await db.execute(sql`SELECT id FROM upload_intents
+          WHERE object_path=${objectPath} AND guest_id=${req.guest.id} AND expires_at > now()`);
+        if (!live || live.role !== "editor" || !intent.rows.length) throw new GuestAccessError();
+        req.guestUploadComplete = true;
       }
 
-      req.guestUploadComplete = true;
       res.json({
         objectPath,
         metadata: {
@@ -301,6 +303,9 @@ export function registerUploadRoutes(app: Express, context: PhotoUploadRouteCont
       if (error instanceof InvalidImageContentError) {
         return res.status(400).json({ error: INVALID_IMAGE_CONTENT_MESSAGE });
       }
+      if (error instanceof PhotoStorageQuotaExceededError) {
+        return res.status(413).json({ error: error.message });
+      }
       console.error("Error uploading file:", error?.message || error, error?.stack);
       res.status(500).json({ error: "Failed to upload file" });
     } finally {
@@ -311,6 +316,9 @@ export function registerUploadRoutes(app: Express, context: PhotoUploadRouteCont
         if (!req.guestUploadWriteStarted) {
           await storage.resolveUploadIntent(req.guestUploadPath).catch(() => {});
         }
+      }
+      if (req.photoUploadIntentPath && !req.photoUploadWriteStarted) {
+        await storage.resolveUploadIntent(req.photoUploadIntentPath).catch(() => {});
       }
       releaseImageUploadAdmission(authedReq);
       taskTracker.decrement();
@@ -492,6 +500,9 @@ export function registerPhotoRoutes(app: Express, context: PhotoRouteContext): v
       if (error instanceof InvalidPhotoUploadIntentError) {
         return res.status(400).json({ message: "Photo upload is invalid or has already been registered" });
       }
+      if (error instanceof PhotoStorageQuotaExceededError) {
+        return res.status(413).json({ message: error.message });
+      }
       console.error("Error creating photo:", error);
       res.status(500).json({ message: "Failed to create photo" });
     }
@@ -640,7 +651,11 @@ export function registerPhotoRoutes(app: Express, context: PhotoRouteContext): v
       const destObjectName = toStorageObjectName(newObjectPath);
       const localSrcPath = safeLocalSource.path;
       const localDestPath = path.join(UPLOADS_DIR, newId);
+      const reservedBytes = original.fileSize && original.fileSize > 0
+        ? original.fileSize
+        : IMAGE_UPLOAD_MAX_BYTES;
 
+      await storage.reservePhotoUploadIntent(newObjectPath, userId, reservedBytes);
       try {
         // Server-side GCS copy — no bandwidth cost, works even for large files
         await objectStorageClient.bucket(BUCKET_NAME).file(srcObjectName)
@@ -664,7 +679,7 @@ export function registerPhotoRoutes(app: Express, context: PhotoRouteContext): v
         }
       }
 
-      const [newPhoto] = await db.insert(photos).values({
+      const newPhoto = await storage.atomicCreatePhoto({
         sessionId:        original.sessionId,
         userId:           userId,
         uploadedBy:       original.uploadedBy,
@@ -683,13 +698,18 @@ export function registerPhotoRoutes(app: Express, context: PhotoRouteContext): v
         parentPhotoId:    original.parentPhotoId,
         intentionalUnassigned: false,
         pinScale:         original.pinScale ?? 1,
-        fileSize:         original.fileSize,
-        createdAt:        original.createdAt,
-      }).returning();
+        fileSize:         reservedBytes,
+      }, ext, undefined, {
+        preserveOriginalFilename: true,
+        preserveCreatedAt: original.createdAt,
+      });
       res.json(newPhoto);
       broadcastToSession(original.sessionId, { type: "sync", entity: "photos", sessionId: original.sessionId });
       logActivity(original.sessionId, userId, displayName, "photo_duplicated", "photo", newPhoto.id, original.originalFilename || undefined);
     } catch (error) {
+      if (error instanceof PhotoStorageQuotaExceededError) {
+        return res.status(413).json({ message: error.message });
+      }
       res.status(500).json({ message: "Failed to duplicate photo" });
     }
   });

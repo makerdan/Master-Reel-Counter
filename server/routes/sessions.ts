@@ -1,11 +1,10 @@
-import { randomUUID } from "node:crypto";
 import fs from "node:fs/promises";
 import path from "node:path";
 import type { Express, RequestHandler } from "express";
 import { z } from "zod";
 import { insertSessionSchema, SESSION_VALIDATION_ERROR_CODE, type InsertSession, type Session } from "@shared/schema";
 import { objectStorageClient, canonicalPhysicalObjectKey } from "../replit_integrations/object_storage";
-import { storage } from "../storage";
+import { PhotoStorageQuotaExceededError, storage } from "../storage";
 import {
   canEdit,
   getTesterOwner,
@@ -518,13 +517,12 @@ export function registerSessionRoutes(app: Express, deps: SessionRouteDependenci
         const folder = await storage.getFolder(targetFolderId);
         if (!folder || folder.userId !== userId || folder.deletedAt !== null) return res.status(403).json({ message: "Target folder not found or access denied" });
       }
-      const copyFileCallback = async (srcKey: string): Promise<string> => {
+      const copyFileCallback = async (srcKey: string, destinationKey: string): Promise<string> => {
         const safeLocalSource = resolveLocalUploadPath(deps.uploadsDir, srcKey);
         if (!safeLocalSource) throw new Error("Photo storage key is invalid");
         const sourceKey = canonicalPhysicalObjectKey(srcKey);
-        const ext = path.extname(safeLocalSource.filename);
-        const newId = `${randomUUID()}${ext}`;
-        const newObjectPath = `/uploads/${newId}`;
+        const newObjectPath = canonicalPhysicalObjectKey(destinationKey);
+        const newId = path.basename(newObjectPath);
         const srcObjectName = deps.toStorageObjectName(sourceKey);
         const destObjectName = deps.toStorageObjectName(newObjectPath);
         const localSrcPath = safeLocalSource.path;
@@ -551,6 +549,9 @@ export function registerSessionRoutes(app: Express, deps: SessionRouteDependenci
       const newSession = await storage.duplicateSession(access.session.id, userId, targetFolderId, name, copyFileCallback);
       res.json(newSession);
     } catch (error) {
+      if (error instanceof PhotoStorageQuotaExceededError) {
+        return res.status(413).json({ message: error.message });
+      }
       res.status(500).json({ message: "Failed to duplicate session" });
     }
   });

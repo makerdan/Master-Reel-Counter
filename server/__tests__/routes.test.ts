@@ -751,6 +751,7 @@ import * as databaseSchema from "@shared/schema";
 import express from "express"
 ;
 import multer from "multer";
+import { photoUploadRateLimiter } from "../routes/rate-limiters.js";
 import { createApiErrorHandler } from "../middlewares/apiErrorHandler.js";
 
 describe("patched Express parser HTTP compatibility", () => {
@@ -1033,7 +1034,7 @@ import
  from "../db.js"
 ;
 import { eq } from "drizzle-orm";
-import { permanentlyDeleteFolderData, storage } from "../storage.js";
+import { permanentlyDeleteFolderData, PhotoStorageQuotaExceededError, storage } from "../storage.js";
 import { PdfPhotoError } from "../lib/pdfPhoto.js";
 import { cleanupSupersededProfileImage, retryProfileImageCleanup } from "../lib/profileImageCleanup.js";
 import { getPoeProvider } from "../providers/poe.js";
@@ -4394,7 +4395,7 @@ test("production upload routes validate image content before all persistence and
   const mutableAuthStorage = authStorage as any;
   const mutableObjectStorage = objectStorageClient as any;
   const originals = {
-    createUploadIntent: mutableStorage.createUploadIntent,
+    reservePhotoUploadIntent: mutableStorage.reservePhotoUploadIntent,
     beginProfileImageReplacement: mutableStorage.beginProfileImageReplacement,
     completeProfileImageReplacement: mutableStorage.completeProfileImageReplacement,
     enqueueProfileImageCleanup: mutableStorage.enqueueProfileImageCleanup,
@@ -4437,7 +4438,7 @@ test("production upload routes validate image content before all persistence and
   const originalSharpToBuffer = sharpPrototype.toBuffer;
 
   try {
-    mutableStorage.createUploadIntent = async (key: string, userId: string) => {
+    mutableStorage.reservePhotoUploadIntent = async (key: string, userId: string) => {
       intents.push({ key, userId });
     };
     mutableStorage.beginProfileImageReplacement = async (userId: string, imageType: "avatar" | "logo") => {
@@ -4894,7 +4895,7 @@ test("production upload routes validate image content before all persistence and
     globalThis.fetch = originals.fetch;
     (fsPromises as any).writeFile = originals.writeFile;
     sharpPrototype.toBuffer = originalSharpToBuffer;
-    mutableStorage.createUploadIntent = originals.createUploadIntent;
+    mutableStorage.reservePhotoUploadIntent = originals.reservePhotoUploadIntent;
     mutableStorage.beginProfileImageReplacement = originals.beginProfileImageReplacement;
     mutableStorage.completeProfileImageReplacement = originals.completeProfileImageReplacement;
     mutableStorage.enqueueProfileImageCleanup = originals.enqueueProfileImageCleanup;
@@ -4912,14 +4913,15 @@ test("production upload routes validate image content before all persistence and
   }
 });
 
-test("direct photo uploads are not rate limited while PDF export keeps its per-IP limit", { timeout: 90_000 }, async () => {
+test("direct photo uploads enforce a per-account rate limit while PDF export keeps its per-IP limit", { timeout: 90_000 }, async () => {
   const context = await buildProductionPatchRouteContext();
   const mutableStorage = storage as any;
-  const originalCreateUploadIntent = mutableStorage.createUploadIntent;
+  const originalReservePhotoUploadIntent = mutableStorage.reservePhotoUploadIntent;
   const originalFetch = globalThis.fetch;
   const intents: string[] = [];
+  let storageWrites = 0;
   try {
-    mutableStorage.createUploadIntent = async (key: string) => { intents.push(key); };
+    mutableStorage.reservePhotoUploadIntent = async (key: string) => { intents.push(key); };
     globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = String(input);
       if (url === "http://127.0.0.1:1106/object-storage/signed-object-url") {
@@ -4929,6 +4931,7 @@ test("direct photo uploads are not rate limited while PDF export keeps its per-I
         });
       }
       if (url === "https://upload-rate-fixture.invalid/object" && init?.method === "PUT") {
+        storageWrites++;
         return new Response(null, { status: 200 });
       }
       return originalFetch(input, init);
@@ -4938,7 +4941,6 @@ test("direct photo uploads are not rate limited while PDF export keeps its per-I
     const uploadCount = 35;
     const statuses: number[] = [];
     for (let i = 0; i < uploadCount; i++) {
-      // Deliberately no x-replit-e2e header: the production limiter path applies.
       const response = await originalFetch(`${context.baseUrl}/api/uploads/direct`, {
         method: "POST",
         headers: { "Content-Type": "multipart/form-data; boundary=upload-route-fixture" },
@@ -4947,9 +4949,9 @@ test("direct photo uploads are not rate limited while PDF export keeps its per-I
       statuses.push(response.status);
       await response.arrayBuffer();
     }
-    assert.ok(!statuses.includes(429), `no direct upload is rate limited: ${statuses.join(",")}`);
-    assert.deepEqual(statuses, Array(uploadCount).fill(200), "every sequential direct upload succeeds");
-    assert.equal(intents.length, uploadCount, "each upload records exactly one intent");
+    assert.deepEqual(statuses, [...Array(30).fill(200), ...Array(5).fill(429)]);
+    assert.equal(intents.length, 30, "rate-limited requests never reserve storage");
+    assert.equal(storageWrites, 30, "rate-limited requests never write object storage");
 
     const pdfStatuses: number[] = [];
     for (let i = 0; i < 31; i++) {
@@ -4964,8 +4966,73 @@ test("direct photo uploads are not rate limited while PDF export keeps its per-I
     assert.ok(pdfStatuses.filter(status => status === 200).length <= 30, "PDF export allows at most 30 requests per window");
   } finally {
     globalThis.fetch = originalFetch;
-    mutableStorage.createUploadIntent = originalCreateUploadIntent;
+    mutableStorage.reservePhotoUploadIntent = originalReservePhotoUploadIntent;
     await context.cleanup();
+  }
+});
+
+test("direct photo upload quota rejection happens before any object-storage request", { timeout: 30_000 }, async () => {
+  const context = await buildProductionPatchRouteContext();
+  const mutableStorage = storage as any;
+  const originalReservePhotoUploadIntent = mutableStorage.reservePhotoUploadIntent;
+  const originalFetch = globalThis.fetch;
+  const storageRequests: string[] = [];
+  try {
+    mutableStorage.reservePhotoUploadIntent = async () => {
+      throw new PhotoStorageQuotaExceededError();
+    };
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      storageRequests.push(`${String(input)} ${init?.method ?? "GET"}`);
+      return originalFetch(input, init);
+    }) as typeof fetch;
+    const image = await sharp({ create: { width: 8, height: 6, channels: 3, background: "#336699" } })
+      .jpeg().toBuffer();
+    const response = await originalFetch(`${context.baseUrl}/api/uploads/direct`, {
+      method: "POST",
+      headers: { "Content-Type": "multipart/form-data; boundary=upload-route-fixture" },
+      body: uploadMultipart(image, "image/jpeg", "over-quota.jpg"),
+    });
+    assert.equal(response.status, 413);
+    assert.match((await response.json() as { error: string }).error, /10 GiB/);
+    assert.deepEqual(storageRequests, [], "quota denial precedes signed URL lookup and object writes");
+  } finally {
+    globalThis.fetch = originalFetch;
+    mutableStorage.reservePhotoUploadIntent = originalReservePhotoUploadIntent;
+    await context.cleanup();
+  }
+});
+
+test("photo upload rate limits are independent for separate accounts", { timeout: 15_000 }, async () => {
+  const app = express();
+  app.use((req: any, _res, next) => {
+    req.user = { claims: { sub: req.header("x-test-account") } };
+    next();
+  });
+  app.post("/", photoUploadRateLimiter, (_req, res) => res.sendStatus(204));
+  const server = http.createServer(app);
+  await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
+  const url = `http://127.0.0.1:${(server.address() as { port: number }).port}/`;
+  const firstAccount = `upload-limit-${randomUUID()}`;
+  const secondAccount = `upload-limit-${randomUUID()}`;
+  const post = async (account: string) => fetch(url, {
+    method: "POST",
+    headers: { "x-test-account": account },
+  });
+  try {
+    for (let index = 0; index < 30; index++) {
+      const response = await post(firstAccount);
+      assert.equal(response.status, 204);
+      await response.arrayBuffer();
+    }
+    const limited = await post(firstAccount);
+    assert.equal(limited.status, 429);
+    await limited.arrayBuffer();
+    const independent = await post(secondAccount);
+    assert.equal(independent.status, 204, "another account retains its own upload allowance");
+    await independent.arrayBuffer();
+  } finally {
+    server.closeAllConnections();
+    await new Promise<void>(resolve => server.close(() => resolve()));
   }
 });
 

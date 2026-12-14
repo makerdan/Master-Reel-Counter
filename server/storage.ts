@@ -1,4 +1,5 @@
 import { db } from "./db";
+import { randomUUID } from "node:crypto";
 import { findLiveGuest } from "./guest-sessions";
 import { IMAGE_UPLOAD_MAX_BYTES } from "./lib/imageUpload";
 import { calculateActivityStreaks, dateKeyInTimezone, localActivityDate, localActivityTimestamp } from "./activity-statistics";
@@ -66,6 +67,7 @@ import {
   type AiModelSettings,
 } from "@shared/schema";
 import { getDefaultAiModelSelections } from "./providers/approved-models";
+import { PHOTO_STORAGE_QUOTA_BYTES } from "@shared/storage-limits";
 
 export function physicalObjectKeyAliases(objectPath: string): [string, string] {
   const physicalKey = canonicalPhysicalObjectKey(objectPath);
@@ -73,6 +75,57 @@ export function physicalObjectKeyAliases(objectPath: string): [string, string] {
 }
 
 const SESSION_INVENTORY_LOCK_NAMESPACE = 5_452_102;
+const PHOTO_STORAGE_QUOTA_LOCK_NAMESPACE = 5_452_103;
+type PhotoQuotaTransaction = Parameters<Parameters<typeof db.transaction>[0]>[0];
+
+export class PhotoStorageQuotaExceededError extends Error {
+  constructor() {
+    super("Your account has reached its 10 GiB photo storage limit.");
+    this.name = "PhotoStorageQuotaExceededError";
+  }
+}
+
+export type PhotoUploadReservation = {
+  objectPath: string;
+  userId: string;
+  reservedBytes: number;
+};
+
+async function getPhotoStorageBytesForAccount(
+  tx: PhotoQuotaTransaction,
+  userId: string,
+  excludePhotoId?: number,
+): Promise<number> {
+  const photoScope = excludePhotoId === undefined
+    ? eq(countingSessions.userId, userId)
+    : and(eq(countingSessions.userId, userId), sql`${photos.id} <> ${excludePhotoId}`);
+  const [photoUsage] = await tx.select({
+    bytes: sql<string>`coalesce(sum(CASE WHEN ${photos.fileSize} > 0 THEN ${photos.fileSize} ELSE ${IMAGE_UPLOAD_MAX_BYTES} END), 0)`,
+  }).from(photos)
+    .innerJoin(countingSessions, eq(photos.sessionId, countingSessions.id))
+    .where(photoScope);
+  const [intentUsage] = await tx.select({
+    bytes: sql<string>`coalesce(sum(CASE WHEN ${uploadIntents.reservedBytes} > 0 THEN ${uploadIntents.reservedBytes} ELSE ${IMAGE_UPLOAD_MAX_BYTES} END), 0)`,
+  }).from(uploadIntents)
+    .where(eq(uploadIntents.userId, userId));
+  return Number(photoUsage?.bytes ?? 0) + Number(intentUsage?.bytes ?? 0);
+}
+
+export async function assertPhotoStorageQuota(
+  tx: PhotoQuotaTransaction,
+  userId: string,
+  additionalBytes: number,
+  excludePhotoId?: number,
+): Promise<void> {
+  await tx.execute(sql`SELECT pg_advisory_xact_lock(
+    ${PHOTO_STORAGE_QUOTA_LOCK_NAMESPACE}, hashtext(${userId})
+  )`);
+  const usedBytes = await getPhotoStorageBytesForAccount(tx, userId, excludePhotoId);
+  if (!Number.isSafeInteger(additionalBytes) || additionalBytes < 0 ||
+      usedBytes + additionalBytes > PHOTO_STORAGE_QUOTA_BYTES) {
+    throw new PhotoStorageQuotaExceededError();
+  }
+}
 
 export type ProfileImageType = "avatar" | "logo";
 export const PROFILE_IMAGE_CLEANUP_MAX_RETRIES = 6;
@@ -106,7 +159,7 @@ export async function consumePhotoUploadIntent(
     guestId: guestUpload ? uploadIntents.guestId : sql<string | null>`NULL`,
     sessionId: guestUpload ? uploadIntents.sessionId : sql<number | null>`NULL`,
     expiresAt: guestUpload ? uploadIntents.expiresAt : sql<Date | null>`NULL`,
-    reservedBytes: guestUpload ? uploadIntents.reservedBytes : sql<number | null>`NULL`,
+    reservedBytes: uploadIntents.reservedBytes,
     restoreMetadata: uploadIntents.restoreMetadata,
   }).from(uploadIntents)
     .where(and(
@@ -123,7 +176,7 @@ export async function consumePhotoUploadIntent(
   }
   await tx.delete(uploadIntents).where(eq(uploadIntents.id, intent.id));
   return {
-    reservedBytes: guestUpload ? intent.reservedBytes! : undefined,
+    reservedBytes: intent.reservedBytes ?? undefined,
     restoreMetadata: intent.restoreMetadata ?? undefined,
   };
 }
@@ -250,6 +303,7 @@ export interface IStorage {
     photo: InsertPhoto,
     ext: string,
     autoSection?: { autoSection?: boolean; autoSectionStep?: number },
+    options?: { preserveOriginalFilename?: boolean; preserveCreatedAt?: Date },
   ): Promise<Photo>;
   getPhoto(id: number): Promise<Photo | undefined>;
   getPhotoByStorageKey(key: string): Promise<Photo | undefined>;
@@ -404,7 +458,7 @@ export interface IStorage {
    * the originals (shallow copy of storage objects).
    * The duplicate is placed in `targetFolderId` (null = no folder).
    */
-  duplicateSession(sessionId: number, userId: string, targetFolderId: number | null, name?: string, copyFileCallback?: (srcKey: string) => Promise<string>): Promise<Session>;
+  duplicateSession(sessionId: number, userId: string, targetFolderId: number | null, name?: string, copyFileCallback?: (srcKey: string, destinationKey: string) => Promise<string>): Promise<Session>;
   resetSessionToPhotos(sessionId: number): Promise<void>;
   /**
    * Full-text + structured filter search across sessions the user owns or
@@ -483,6 +537,14 @@ export interface IStorage {
    * objectPath column.
    */
   createUploadIntent(objectPath: string, userId: string): Promise<void>;
+  reservePhotoUploadIntent(objectPath: string, userId: string, reservedBytes: number): Promise<void>;
+  reservePhotoUploadIntents(reservations: PhotoUploadReservation[]): Promise<void>;
+  assertPhotoStorageQuota(
+    tx: PhotoQuotaTransaction,
+    userId: string,
+    additionalBytes: number,
+    excludePhotoId?: number,
+  ): Promise<void>;
   /**
    * Removes the upload intent for the given objectPath. Called inside
    * atomicCreatePhoto once the photos row is successfully committed so the
@@ -819,6 +881,7 @@ export class DatabaseStorage implements IStorage {
     photo: InsertPhoto,
     ext: string,
     autoSection?: { autoSection?: boolean; autoSectionStep?: number },
+    options?: { preserveOriginalFilename?: boolean; preserveCreatedAt?: Date },
   ): Promise<Photo> {
     return db.transaction(async (tx) => {
       // Serialize with membership reductions and session lock/trash updates.
@@ -911,12 +974,17 @@ export class DatabaseStorage implements IStorage {
       const consumedIntent = await consumePhotoUploadIntent(
         tx, photoToInsert.objectStorageKey, photoToInsert.userId, photoToInsert.sessionId,
       );
+      const reservedBytes = consumedIntent.reservedBytes && consumedIntent.reservedBytes > 0
+        ? consumedIntent.reservedBytes
+        : IMAGE_UPLOAD_MAX_BYTES;
+      await assertPhotoStorageQuota(tx, session.userId, reservedBytes, inserted.id);
 
       const uniqueFilename = `S${inserted.sessionId}_P${String(inserted.id).padStart(4, "0")}${ext}`;
       const [updated] = await tx.update(photos)
         .set({
-          originalFilename: uniqueFilename,
-          ...(consumedIntent.reservedBytes === undefined ? {} : { fileSize: consumedIntent.reservedBytes }),
+          originalFilename: options?.preserveOriginalFilename ? photo.originalFilename : uniqueFilename,
+          fileSize: reservedBytes,
+          ...(options?.preserveCreatedAt ? { createdAt: options.preserveCreatedAt } : {}),
         })
         .where(eq(photos.id, inserted.id))
         .returning();
@@ -1094,8 +1162,8 @@ export class DatabaseStorage implements IStorage {
         await tx.insert(uploadIntents).values({
           objectPath: canonicalPhysicalObjectKey(photo.objectStorageKey),
           userId: restoreUserId,
+          reservedBytes: photo.fileSize || IMAGE_UPLOAD_MAX_BYTES,
           ...(guest ? { guestId: guest.id, sessionId: photo.sessionId,
-            reservedBytes: photo.fileSize || IMAGE_UPLOAD_MAX_BYTES,
             expiresAt: new Date(Math.min(guest.expiresAt.getTime(), Date.now() + 15 * 60_000)) } : {}),
           restoreMetadata: {
             version: 1,
@@ -2017,9 +2085,26 @@ export class DatabaseStorage implements IStorage {
     await permanentlyDeleteFolderData(db, id);
   }
 
-  async duplicateSession(sessionId: number, userId: string, targetFolderId: number | null, name?: string, copyFileCallback?: (srcKey: string) => Promise<string>): Promise<Session> {
+  async duplicateSession(sessionId: number, userId: string, targetFolderId: number | null, name?: string, copyFileCallback?: (srcKey: string, destinationKey: string) => Promise<string>): Promise<Session> {
     const original = await this.getSession(sessionId);
     if (!original) throw new Error("Session not found");
+
+    const originalPhotos = await this.getSessionPhotos(sessionId);
+    const copyPlans = originalPhotos.map((photo) => {
+      const extension = photo.objectStorageKey.match(/\.[A-Za-z0-9]{1,10}$/)?.[0] ?? ".jpg";
+      return {
+        photo,
+        destinationKey: `/uploads/${randomUUID()}${extension}`,
+        reservedBytes: photo.fileSize && photo.fileSize > 0 ? photo.fileSize : IMAGE_UPLOAD_MAX_BYTES,
+      };
+    });
+    if (copyFileCallback && copyPlans.length > 0) {
+      await this.reservePhotoUploadIntents(copyPlans.map(({ destinationKey, reservedBytes }) => ({
+        objectPath: destinationKey,
+        userId,
+        reservedBytes,
+      })));
+    }
 
     const [newSession] = await db.insert(countingSessions).values({
       userId,
@@ -2029,26 +2114,30 @@ export class DatabaseStorage implements IStorage {
       status: "active",
     }).returning();
 
-    const originalPhotos = await this.getSessionPhotos(sessionId);
     const photoIdMap = new Map<number, number>();
 
-    for (const photo of originalPhotos) {
+    for (const { photo, destinationKey } of copyPlans) {
       let newKey = photo.objectStorageKey;
       if (copyFileCallback) {
         try {
-          newKey = await copyFileCallback(photo.objectStorageKey);
-        } catch {
+          newKey = await copyFileCallback(photo.objectStorageKey, destinationKey);
+        } catch (error) {
+          if (error instanceof PhotoStorageQuotaExceededError) throw error;
           newKey = photo.objectStorageKey;
         }
       }
       const { id: oldPhotoId, createdAt, ...photoRest } = photo;
-      const [newPhoto] = await db.insert(photos).values({
+      const newPhotoData = {
         ...photoRest,
         sessionId: newSession.id,
         userId,
         objectStorageKey: newKey,
         intentionalUnassigned: false,
-      }).returning();
+      };
+      const newPhoto = copyFileCallback &&
+        canonicalPhysicalObjectKey(newKey) === canonicalPhysicalObjectKey(destinationKey)
+        ? await this.atomicCreatePhoto(newPhotoData, "", undefined, { preserveOriginalFilename: true })
+        : (await db.insert(photos).values(newPhotoData).returning())[0];
       photoIdMap.set(oldPhotoId, newPhoto.id);
     }
 
@@ -3637,6 +3726,46 @@ export class DatabaseStorage implements IStorage {
     await db.insert(uploadIntents)
       .values({ objectPath: canonicalPhysicalObjectKey(objectPath), userId })
       .onConflictDoNothing();
+  }
+
+  async reservePhotoUploadIntent(objectPath: string, userId: string, reservedBytes: number): Promise<void> {
+    await this.reservePhotoUploadIntents([{ objectPath, userId, reservedBytes }]);
+  }
+
+  async reservePhotoUploadIntents(reservations: PhotoUploadReservation[]): Promise<void> {
+    if (reservations.length === 0) return;
+    const userId = reservations[0].userId;
+    if (reservations.some((item) =>
+      item.userId !== userId ||
+      !Number.isSafeInteger(item.reservedBytes) ||
+      item.reservedBytes <= 0 ||
+      item.reservedBytes > PHOTO_STORAGE_QUOTA_BYTES
+    )) throw new Error("Invalid photo upload reservation");
+    await db.transaction(async (tx) => {
+      await assertPhotoStorageQuota(
+        tx,
+        userId,
+        reservations.reduce((total, item) => total + item.reservedBytes, 0),
+      );
+      const intents = await tx.insert(uploadIntents)
+        .values(reservations.map((item) => ({
+          objectPath: canonicalPhysicalObjectKey(item.objectPath),
+          userId,
+          reservedBytes: item.reservedBytes,
+        })))
+        .onConflictDoNothing()
+        .returning({ id: uploadIntents.id });
+      if (intents.length !== reservations.length) throw new Error("Photo upload intent already exists");
+    });
+  }
+
+  async assertPhotoStorageQuota(
+    tx: PhotoQuotaTransaction,
+    userId: string,
+    additionalBytes: number,
+    excludePhotoId?: number,
+  ): Promise<void> {
+    return assertPhotoStorageQuota(tx, userId, additionalBytes, excludePhotoId);
   }
 
   async resolveUploadIntent(objectPath: string): Promise<void> {

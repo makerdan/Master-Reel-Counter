@@ -15,11 +15,17 @@ import sharp from "sharp";
 import { cropPhoto } from "../lib/cropPhoto";
 import {
   createImageUpload,
+  IMAGE_MULTIPART_FIELD_MAX_BYTES,
+  IMAGE_MULTIPART_FIELDS_MAX,
+  IMAGE_MULTIPART_MAX_BODY_BYTES,
+  IMAGE_MULTIPART_PARTS_MAX,
   IMAGE_DECODE_MAX_PIXELS,
   IMAGE_UPLOAD_MAX_BYTES,
   INVALID_IMAGE_CONTENT_MESSAGE,
   InvalidImageContentError,
+  releaseImageUploadAdmission,
   validateImageContent,
+  withImageUploadAdmission,
 } from "../lib/imageUpload";
 import { createApiErrorHandler } from "../middlewares/apiErrorHandler";
 
@@ -175,7 +181,7 @@ async function withUploadFixture(run: (fixture: {
   releaseFilter: () => void;
   filterStarted: Promise<void>;
   parserClosed: Promise<void>;
-}) => Promise<void>, pendingFilter = false) {
+}) => Promise<void>, pendingFilter = false, maxBodyBytes = IMAGE_MULTIPART_MAX_BODY_BYTES) {
   const app = express();
   const upload = createImageUpload(1_024);
   let callbacks = 0;
@@ -222,10 +228,10 @@ async function withUploadFixture(run: (fixture: {
       res.status(401).json({ message: "Unauthorized" });
     } else next();
   });
-  app.post("/", upload.single("file"), async (req: any, res) => {
+  app.post("/", withImageUploadAdmission(upload.single("file"), maxBodyBytes), async (req: any, res) => {
     callbacks++;
-    if (!req.file) return res.status(400).json({ rejected: req._rejectedMimetype ?? "missing" });
     try {
+      if (!req.file) return res.status(400).json({ rejected: req._rejectedMimetype ?? "missing" });
       const verified = await validateImageContent(req.file.buffer, req.file.mimetype);
       // Same rotate/resize/encode order as the avatar handler. Direct upload
       // stores its original bytes only after the production content gate passes.
@@ -242,6 +248,8 @@ async function withUploadFixture(run: (fixture: {
       });
     } catch {
       res.status(400).json({ message: INVALID_IMAGE_CONTENT_MESSAGE });
+    } finally {
+      releaseImageUploadAdmission(req);
     }
   });
   app.use(createApiErrorHandler(() => {}));
@@ -310,7 +318,70 @@ describe("image dependency security and compatibility", { timeout: 20_000 }, () 
   test("production memory-storage and byte-limit defaults remain unchanged", () => {
     assert.equal(IMAGE_UPLOAD_MAX_BYTES, 50 * 1024 * 1024);
     assert.equal((createImageUpload() as any).limits.fileSize, IMAGE_UPLOAD_MAX_BYTES);
+    assert.equal((createImageUpload() as any).limits.fields, IMAGE_MULTIPART_FIELDS_MAX);
+    assert.equal((createImageUpload() as any).limits.parts, IMAGE_MULTIPART_PARTS_MAX);
+    assert.equal((createImageUpload() as any).limits.fieldSize, IMAGE_MULTIPART_FIELD_MAX_BYTES);
     assert.equal((createImageUpload() as any).storage.constructor.name, "MemoryStorage");
+    assert.equal(IMAGE_MULTIPART_FIELDS_MAX, 4);
+    assert.equal(IMAGE_MULTIPART_PARTS_MAX, 5);
+    assert.equal(IMAGE_MULTIPART_MAX_BODY_BYTES, IMAGE_UPLOAD_MAX_BYTES + 256 * 1024);
+  });
+
+  test("multipart parser bounds field counts and chunked aggregate request bytes", async () => {
+    await withUploadFixture(async ({ url, callbacks }) => {
+      const fields = Array.from({ length: IMAGE_MULTIPART_FIELDS_MAX + 1 }, (_, index) =>
+        `--fixture\r\nContent-Disposition: form-data; name="field${index}"\r\n\r\nvalue\r\n`,
+      ).join("") + "--fixture--\r\n";
+      const tooManyFields = await fetch(url, {
+        method: "POST",
+        headers: {
+          Authorization: "Bearer isolated-test-user",
+          "Content-Type": "multipart/form-data; boundary=fixture",
+        },
+        body: fields,
+      });
+      assert.equal(tooManyFields.status, 400);
+      await tooManyFields.arrayBuffer();
+      assert.equal(callbacks(), 0, "field-count overflow never reaches upload work");
+
+      const largeField = Buffer.from(
+        `--fixture\r\nContent-Disposition: form-data; name="notes"\r\n\r\n${"x".repeat(3_000)}\r\n--fixture--\r\n`,
+      );
+      const streamedResponse = new Promise<{ status: number; body: Buffer }>((resolve, reject) => {
+        const request = http.request(url, {
+          method: "POST",
+          headers: {
+            Authorization: "Bearer isolated-test-user",
+            "Content-Type": "multipart/form-data; boundary=fixture",
+          },
+        }, response => {
+          const chunks: Buffer[] = [];
+          response.on("data", chunk => chunks.push(Buffer.from(chunk)));
+          response.on("end", () => resolve({
+            status: response.statusCode ?? 0,
+            body: Buffer.concat(chunks),
+          }));
+        });
+        request.on("error", reject);
+        request.end(largeField);
+      });
+      const streamed = await streamedResponse;
+      assert.equal(streamed.status, 413);
+      assert.match(streamed.body.toString("utf8"), /Multipart request body is too large/);
+      assert.equal(callbacks(), 0, "streamed aggregate overflow never reaches upload work");
+
+      const png = await sharp({ create: { width: 3, height: 2, channels: 3, background: "green" } }).png().toBuffer();
+      const valid = await fetch(url, {
+        method: "POST",
+        headers: {
+          Authorization: "Bearer isolated-test-user",
+          "Content-Type": "multipart/form-data; boundary=fixture",
+        },
+        body: multipart(png),
+      });
+      assert.equal(valid.status, 200, "the admission slot recovers after both parser limits reject");
+      assert.equal(callbacks(), 1);
+    }, false, 2_048);
   });
 
   test("pending asynchronous filter resumed after teardown cannot emit an unhandled parser error", async () => {

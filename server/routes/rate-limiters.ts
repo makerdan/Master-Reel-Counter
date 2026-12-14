@@ -3,14 +3,26 @@ import { createResourceProtection } from "../lib/boundedResourceWork";
 import { resolveUserId } from "./context";
 import type { AuthenticatedRequest } from "./request-types";
 
-// Per-IP limit for expensive PDF export work. Direct photo uploads are
-// intentionally not limited here; their memory is bounded by image admission.
+// Per-IP limit for expensive PDF export work.
 export const resourceRateLimiter = rateLimit({
   windowMs: 15 * 60 * 1000,
   max: 30,
   standardHeaders: true,
   legacyHeaders: false,
   message: { message: "Too many requests, please try again later." },
+  skip: (req) =>
+    process.env.NODE_ENV !== "production"
+    && req.get("x-replit-e2e") === "1",
+});
+
+export const PHOTO_UPLOAD_RATE_LIMIT = 30;
+export const photoUploadRateLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000,
+  limit: PHOTO_UPLOAD_RATE_LIMIT,
+  standardHeaders: true,
+  legacyHeaders: false,
+  keyGenerator: (req: any) => req.guest?.id ?? resolveUserId(req as AuthenticatedRequest),
+  message: { message: "Too many photo uploads. Please try again later." },
   skip: (req) =>
     process.env.NODE_ENV !== "production"
     && req.get("x-replit-e2e") === "1",

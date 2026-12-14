@@ -1,0 +1,37 @@
+{
+  "claim": "native-1645-resource-exhaustion",
+  "title": "Bound Photo Storage and Multipart Upload Resources",
+  "scope": "Enforce the existing 10 GiB per-account photo storage limit atomically across owned photos and pending upload intents. Reserve actual validated photo bytes before object-storage writes, recheck the session owner's quota during photo registration, and reject over-quota writes without creating untracked objects. Apply a per-account rate limit to POST /api/uploads/direct without sharing buckets across accounts. Bound multipart file, field, part, and aggregate request bytes on photo, avatar, and logo upload routes. Preserve authentication, image validation, the existing upload flow, and the Settings limit. Do not introduce a new upload protocol, change the quota value, modify production data, or deploy.",
+  "tier": "test-standard",
+  "why": "The backend transaction, route and parser regressions are in the test-standard typecheck and unit-test workload.",
+  "coverage": "docs/validation/manifest.json test-standard includes typecheck and unit-tests; npm run test:unit runs server/__tests__/routes.test.ts, server/__tests__/photo-delete.test.ts and server/__tests__/dependency-media-security.test.ts.",
+  "approval": {
+    "reference": "Assigned native task 1645 in the active conversation",
+    "direction": "Fix both authenticated upload resource-exhaustion vulnerabilities within the supplied scope",
+    "applicability": "The assigned task explicitly requires atomic account quota enforcement, direct-upload rate limiting, and bounded multipart fields, parts and request bytes; no separate review was selected."
+  },
+  "ignoredBaselines": [],
+  "ownedBaselines": [],
+  "assertions": [
+    {
+      "requirement": "R1 storage quota covers registered photos and pending intents atomically",
+      "check": "Seed a disposable account at the 10 GiB boundary using photo rows and pending reservations; assert a reservation or registration that would exceed the cap is rejected with no object write, photo insertion or consumed intent. Race two reservations against the remaining capacity and assert at most one succeeds."
+    },
+    {
+      "requirement": "R2 direct uploads are rate-limited per account",
+      "check": "Send requests beyond the configured window limit for one authenticated account and assert later requests receive 429 before multipart parsing or storage writes; assert a second account has an independent allowance and PDF export retains its existing limit."
+    },
+    {
+      "requirement": "R3 multipart parser bounds fields, parts and total request bytes",
+      "check": "Exercise production upload middleware with too many fields, too many parts and a declared or streamed aggregate body above its cap; assert rejection before route persistence and successful admission of a subsequent valid image."
+    }
+  ],
+  "regression": {
+    "form": "normal",
+    "material": true,
+    "rationale": "The changes enforce persistent-storage quotas, upload admission and parser memory bounds on existing authenticated endpoints.",
+    "covers": "Repeated uploads exceeding 10 GiB through pending intents or photo registration; one account exhausting upload capacity for others; and multipart fields or body data growing without an aggregate bound.",
+    "testLocation": "server/__tests__/photo-delete.test.ts — atomic photo quota reservation and registration; server/__tests__/routes.test.ts — per-account direct-upload limit and request-bound rejection; server/__tests__/dependency-media-security.test.ts — multipart fields and parts limits.",
+    "assertion": "Boundary and concurrent quota tests assert stored bytes never exceed 10 GiB and denied operations leave the intent intact; route tests assert 429 occurs before storage and does not block another account; multipart cases assert oversized requests never reach storage or photo registration."
+  }
+}
