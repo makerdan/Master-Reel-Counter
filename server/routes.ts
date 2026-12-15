@@ -29,8 +29,12 @@ import {
   deleteSessionAndCleanInventory,
 } from "./lib/sessionInventoryFiles";
 import {
+  compareCatalogVendorAlphabetically,
+  isNonZeroComparisonRow,
   loadSessionInventoryComparison,
-  renderPdfInventoryComparison,
+  renderPdfSessionCountTally,
+  type PdfSessionTallyRow,
+  type PdfTallyLocation,
 } from "./lib/inventoryComparisonExport";
 import { registerAudioRoutes } from "./replit_integrations/audio";
 import { registerImageRoutes } from "./replit_integrations/image";
@@ -3168,22 +3172,7 @@ export async function registerRoutes(
         }
       }
 
-      // --- Summary Totals Page ---
-      doc.addPage({ size: "LETTER", layout: "landscape", margin: 36 });
-      currentY = 36;
-
-      doc.fontSize(18).fillColor(accentHex).text("Summary Totals", 36, currentY);
-      currentY += 24;
-      doc.fontSize(9).fillColor("#666666").text(`${session.name}  |  ${session.location || "N/A"}  |  ${activeEntries.length} entries  |  ${fmtFootage(activeTotalFootage)} ${pdfULabel} total`, 36, currentY);
-      currentY += 14;
-      if (flaggedPdfItems.length > 0) {
-        const flaggedSummaryNote = `Note: ${flaggedPdfReelCount} flagged reel(s) with ${fmtFootage(flaggedPdfFootage)} ${pdfULabel} excluded from this summary — see Flagged Reels section.`;
-        doc.fontSize(8).fillColor("#cc4400").text(flaggedSummaryNote, 36, currentY);
-        doc.goTo(36, currentY, doc.widthOfString(flaggedSummaryNote), 14, flaggedReelsPdfDestination);
-        currentY += 14;
-      }
-      currentY += 6;
-
+      // --- Unified Session Count Tally Page (matches Final Results tab) ---
       const entryPinLabelMap = new Map<number, string>();
       for (const [, pins] of allPinsMap) {
         for (const pin of pins) {
@@ -3202,278 +3191,109 @@ export async function registerRoutes(
         if (color) entryBlueShadeMap.set(pin.entryId, color);
       }
 
-      const catalogMap = new Map<string, {
-        vendorCode: string;
-        totalFootage: number;
-        reelCount: number;
-        locations: { text: string; color?: string; entryId: number; aisle: string; section: string }[];
-      }>();
+      const catalogMap = new Map<string, PdfSessionTallyRow>();
       for (const e of activeEntries) {
         const rawCat = e.reelTag || e.wireType;
-        const cat = rawCat && !isSentinel(rawCat) ? rawCat : (isSentinel(rawCat) ? CORRUPT_DISPLAY : "Uncataloged");
-        const vendor = isSentinel(e.manufacturer) ? CORRUPT_DISPLAY : (e.manufacturer || "");
+        const trimmedCat = rawCat ? rawCat.trim() : "";
+        const cat = isSentinel(rawCat) ? CORRUPT_DISPLAY : (trimmedCat || "(uncataloged)");
+        const vendor = isSentinel(e.manufacturer) ? CORRUPT_DISPLAY : (e.manufacturer || "").trim();
         const groupKey = `${cat}|||${vendor}`;
-        const existing = catalogMap.get(groupKey);
         const pinLabel = entryPinLabelMap.get(e.id);
         const locParts = [e.aisle, e.section, pinLabel].filter(Boolean);
-        const loc = locParts.join("-");
-        const locColor = entryBlueShadeMap.get(e.id);
-        if (existing) {
-          existing.totalFootage += (e.footage || 0);
-          existing.reelCount += (e.reelCount || 1);
-          if (loc) existing.locations.push({
-            text: loc,
-            color: locColor,
-            entryId: e.id,
+        const locText = locParts.join("-");
+        let locationItem: PdfTallyLocation | null = null;
+        if (locText) {
+          const destination = (pinnedEntryIds.has(e.id)
+            ? entryPdfDestinations.get(e.id)
+            : undefined)
+            || sectionDestinations.get(pdfLocationSectionKey(e.aisle || "", e.section || ""));
+          if (!destination) {
+            throw new Error(`Missing PDF location destination for entry ${e.id}`);
+          }
+          locationItem = {
+            text: locText,
+            color: entryBlueShadeMap.get(e.id),
             aisle: e.aisle || "",
             section: e.section || "",
-          });
+            destination,
+          };
+        }
+
+        const existing = catalogMap.get(groupKey);
+        if (existing) {
+          existing.totalFootage += (e.footage || 0);
+          existing.totalReels += (e.reelCount || 1);
+          if (locationItem) existing.locations.push(locationItem);
         } else {
           catalogMap.set(groupKey, {
+            catalog: cat,
             vendorCode: vendor,
             totalFootage: e.footage || 0,
-            reelCount: e.reelCount || 1,
-            locations: loc ? [{
-              text: loc,
-              color: locColor,
-              entryId: e.id,
-              aisle: e.aisle || "",
-              section: e.section || "",
-            }] : [],
+            totalReels: e.reelCount || 1,
+            locations: locationItem ? [locationItem] : [],
           });
         }
       }
 
-      const reelSizeOrder = [500, 1000, 2000, 2500, 5000];
-      const extractReelSize = (cat: string): number => {
-        const match = cat.match(/(\d+)$/);
-        if (!match) return 999999;
-        const num = parseInt(match[1]);
-        const idx = reelSizeOrder.indexOf(num);
-        return idx >= 0 ? idx : reelSizeOrder.length;
-      };
-      const extractWireType = (cat: string): string => {
-        return cat.replace(/\d+$/, "").trim();
-      };
+      const sessionTallyRows = Array.from(catalogMap.values()).sort(compareCatalogVendorAlphabetically);
+      const sessionTotalReels = sessionTallyRows.reduce((s, row) => s + row.totalReels, 0);
 
-      const allCatalogs = Array.from(catalogMap.entries())
-        .map(([groupKey, data]) => {
-          const catalog = groupKey.split("|||")[0];
-          const wireTypeGroup = extractWireType(catalog);
-          const wtu = wireTypeGroup.toUpperCase().trim();
-          const vendor = data.vendorCode.toUpperCase().trim() || "?";
-          const displayGroup =
-            wtu === "SER"         ? `SER--${vendor}` :
-            wtu.startsWith("RX")  ? `RX--${vendor}`  :
-            wtu.startsWith("TC")  ? `TC--${vendor}`  :
-            wireTypeGroup;
-          return { catalog, wireTypeGroup, displayGroup, reelSizeIdx: extractReelSize(catalog), ...data };
-        });
-
-      const displayGroupPriority = (dg: string): number => {
-        const g = dg.toUpperCase().trim();
-        if (g === "THHN") return 0;
-        if (g === "XHHW") return 1;
-        return 2;
-      };
-      allCatalogs.sort((a, b) => {
-        const pa = displayGroupPriority(a.displayGroup);
-        const pb = displayGroupPriority(b.displayGroup);
-        if (pa !== pb) return pa - pb;
-        if (a.displayGroup < b.displayGroup) return -1;
-        if (a.displayGroup > b.displayGroup) return 1;
-        return a.reelSizeIdx - b.reelSizeIdx;
-      });
-
-      const sortedCatalogs = allCatalogs;
-
-      const groupReelCounts = new Map<string, number>();
-      for (const cat of sortedCatalogs) {
-        await checkpoint();
-        const g = cat.displayGroup;
-        groupReelCounts.set(g, (groupReelCounts.get(g) || 0) + cat.reelCount);
-      }
-
-      const sumCols = [
-        { header: "Catalog:", width: 140, align: "left" as const },
-        { header: "Vendor Code:", width: 100, align: "center" as const },
-        { header: "# of Reels:", width: 50, align: "center" as const },
-        { header: `Total (${pdfULabel}):`, width: 80, align: "center" as const },
-        { header: "Reel Location(s):", width: 330, align: "left" as const },
-      ];
-      const sumTotalW = sumCols.reduce((s, c) => s + c.width, 0);
-      const sumScaleF = pageWidth / sumTotalW;
-      const sumScaled = sumCols.map(c => ({ ...c, width: Math.floor(c.width * sumScaleF) }));
-
-      const drawSumHeader = (y: number) => {
-        doc.rect(tableLeft, y, pageWidth, headerHeight).fill(headerBg);
-        doc.font('Helvetica-Bold').fontSize(7.5).fillColor("#333333");
-        let x = tableLeft;
-        for (const col of sumScaled) {
-          doc.text(col.header, x + 3, y + 4, { width: col.width - 6, lineBreak: false, align: col.align });
-          const tw = doc.widthOfString(col.header);
-          let ulX = x + 3;
-          if (col.align === "center") ulX = x + 3 + (col.width - 6 - tw) / 2;
-          doc.save().moveTo(ulX, y + 13).lineTo(ulX + tw, y + 13).lineWidth(0.4).strokeColor("#333333").stroke().restore();
-          x += col.width;
-        }
-        doc.font('Helvetica');
-        doc.rect(tableLeft, y, pageWidth, headerHeight).stroke(borderColor);
-        return y + headerHeight;
-      };
-
-      currentY = drawSumHeader(currentY);
-
-      let lastWireTypeGroup = "";
-      let altIdx = 0;
-      for (let i = 0; i < sortedCatalogs.length; i++) {
-        const rowH = 16;
-        const cat = sortedCatalogs[i];
-
-        if (cat.displayGroup !== lastWireTypeGroup) {
-          const groupH = 18;
-          if (currentY + groupH + rowH > maxY) {
-            doc.addPage({ size: "LETTER", layout: "landscape", margin: 36 });
-            currentY = drawSumHeader(36);
-          }
-          doc.rect(tableLeft, currentY, pageWidth, groupH).fill("#e8e0d8");
-          const isRxGrp = cat.displayGroup.startsWith("RX--");
-          const isTcGrp = cat.displayGroup.startsWith("TC--");
-          const headerLabel = isRxGrp ? "RX" : isTcGrp ? "TC" : (cat.displayGroup || "Other");
-          doc.font('Helvetica-Bold').fontSize(7.5).fillColor(accentHex).text(headerLabel, tableLeft + 6, currentY + 5, { width: pageWidth - 160, lineBreak: false });
-          const groupCount = groupReelCounts.get(cat.displayGroup) || 0;
-          doc.fontSize(7.5).fillColor(accentHex).text(
-            `${groupCount} reels`,
-            tableLeft + pageWidth - 150, currentY + 5, { width: 140, align: "right", lineBreak: false }
-          );
-          doc.font('Helvetica');
-          doc.rect(tableLeft, currentY, pageWidth, groupH).stroke(borderColor);
-          currentY += groupH;
-          lastWireTypeGroup = cat.displayGroup;
-          altIdx = 0;
-        }
-
-        const locText = cat.locations.map((l: { text: string }) => l.text).join(", ");
-        doc.font('Helvetica').fontSize(6.5);
-        const locH = locText ? doc.heightOfString(locText, { width: sumScaled[4].width - 6 }) : 0;
-        const actualRowH = Math.max(rowH, locH + 8);
-
-        if (currentY + actualRowH > maxY) {
-          doc.addPage({ size: "LETTER", layout: "landscape", margin: 36 });
-          currentY = drawSumHeader(36);
-        }
-        if (altIdx % 2 === 1) doc.rect(tableLeft, currentY, pageWidth, actualRowH).fill("#fafaf8");
-        doc.fontSize(6.5).fillColor("#333333");
-        let x = tableLeft;
-        const vals = [
-          `    ${cat.catalog}`,
-          cat.vendorCode,
-          String(cat.reelCount),
-          `${fmtFootage(cat.totalFootage)} ${pdfULabel}`,
-          "",
-        ];
-        const aligns: ("left" | "center")[] = ["left", "center", "center", "center", "left"];
-        for (let j = 0; j < sumScaled.length; j++) {
-          const cellY = j < 4
-            ? currentY + Math.max(1, (actualRowH - 6.5) / 2)
-            : currentY + 4;
-          if (j === 3) doc.font('Helvetica-Bold');
-          if (j === 4) {
-            const locCellX = x + 3;
-            const locCellW = sumScaled[j].width - 6;
-            const locCellY = cellY;
-            let locDrawX = locCellX;
-            let locDrawY = locCellY;
-            const locLineH = 7.5;
-            doc.font('Helvetica').fontSize(6.5);
-            for (let li = 0; li < cat.locations.length; li++) {
-              const locItem = cat.locations[li];
-              const segment = li < cat.locations.length - 1 ? `${locItem.text}, ` : locItem.text;
-              doc.fillColor(locItem.color || "#333333");
-              const segW = doc.widthOfString(segment);
-              if (locDrawX + segW > locCellX + locCellW && locDrawX > locCellX) {
-                locDrawX = locCellX;
-                locDrawY += locLineH;
-              }
-              doc.text(segment, locDrawX, locDrawY, { lineBreak: false, continued: false });
-              const destination = (pinnedEntryIds.has(locItem.entryId)
-                ? entryPdfDestinations.get(locItem.entryId)
-                : undefined)
-                || sectionDestinations.get(pdfLocationSectionKey(locItem.aisle, locItem.section));
-              if (!destination) {
-                throw new Error(`Missing PDF location destination for entry ${locItem.entryId}`);
-              }
-              doc.goTo(locDrawX, locDrawY, segW, locLineH, destination);
-              doc.save()
-                .moveTo(locDrawX, locDrawY + locLineH - 1)
-                .lineTo(locDrawX + segW, locDrawY + locLineH - 1)
-                .lineWidth(0.35)
-                .strokeColor(locItem.color || "#333333")
-                .stroke()
-                .restore();
-              locDrawX += segW;
-            }
-          } else {
-            doc.text(vals[j], x + 3, cellY, { width: sumScaled[j].width - 6, lineBreak: false, align: aligns[j] });
-          }
-          if (j === 3) doc.font('Helvetica');
-          x += sumScaled[j].width;
-        }
-        doc.rect(tableLeft, currentY, pageWidth, actualRowH).stroke(borderColor);
-        currentY += actualRowH;
-        altIdx++;
-      }
-
-      if (layout === "exploded" && currentY + rowHeight + 6 > maxY) {
-        doc.addPage({ size: "LETTER", layout: "landscape", margin: 36 });
-        currentY = drawSumHeader(36);
-      }
-      currentY += 6;
-      doc.rect(tableLeft, currentY, pageWidth, rowHeight).fill(headerBg);
-      doc.font('Helvetica-Bold').fontSize(7).fillColor("#333333");
-      let tx = tableLeft;
-      const totalVals = ["GRAND TOTAL", "", `${sortedCatalogs.reduce((s, c) => s + c.reelCount, 0)} reels`, `${fmtFootage(activeTotalFootage)} total ${pdfULabel}`, `${sortedCatalogs.length} total catalogs`];
-      const totalAligns: ("left" | "center")[] = ["left", "center", "center", "center", "left"];
-      for (let j = 0; j < sumScaled.length; j++) {
-        doc.text(totalVals[j], tx + 3, currentY + 4, { width: sumScaled[j].width - 6, lineBreak: false, align: totalAligns[j] });
-        tx += sumScaled[j].width;
-      }
-      doc.font('Helvetica');
-      doc.rect(tableLeft, currentY, pageWidth, rowHeight).strokeColor("#000000").lineWidth(1.5).stroke();
-      currentY += rowHeight;
-
-      // --- Inventory Comparison (when an inventory file is uploaded for the session) ---
-      const pdfInventoryComparison = await loadSessionInventoryComparison(
+      const pdfInventoryComparison = await loadSessionInventoryComparison<PdfSessionTallyRow>(
         session.id,
-        sortedCatalogs.map((c) => ({
-          catalog: c.catalog,
-          vendorCode: c.vendorCode,
-          totalReels: c.reelCount,
-          totalFootage: c.totalFootage,
-        })),
+        sessionTallyRows,
         {
           getFile: (sid) => storage.getSessionInventoryFile(sid),
           readBytes: readPrivateInventoryFile,
           signal: controller.signal,
           logError: (message, error) => console.warn(`[pdf-inventory-comparison] ${message}`, error),
         },
+        {
+          filterZeroRows: true,
+          sortAlphabetically: true,
+          makeUnmatchedRow: (inv) => ({
+            catalog: inv.catalog,
+            vendorCode: inv.vendorCode,
+            totalReels: 0,
+            totalFootage: 0,
+            locations: [],
+          }),
+        },
       );
-      if (pdfInventoryComparison) {
-        currentY = await renderPdfInventoryComparison({
-          doc,
-          comparison: pdfInventoryComparison,
-          tableLeft,
-          pageWidth,
-          maxY,
-          headerHeight,
-          accentHex,
-          headerBg,
-          borderColor,
-          unitLabel: pdfULabel,
-          formatFootage: fmtFootage,
-          checkpoint,
-        });
-      }
+
+      const unifiedPdfRows = pdfInventoryComparison
+        ? pdfInventoryComparison.rows
+        : sessionTallyRows.filter(isNonZeroComparisonRow);
+
+      currentY = await renderPdfSessionCountTally({
+        doc,
+        sessionName: session.name,
+        sessionLocation: session.location,
+        activeEntryCount: activeEntries.length,
+        totalReels: sessionTotalReels,
+        totalFootage: activeTotalFootage,
+        catalogVendorRows: sessionTallyRows.length,
+        flaggedNote: flaggedPdfItems.length > 0
+          ? {
+              reelCount: flaggedPdfReelCount,
+              footage: flaggedPdfFootage,
+              destination: flaggedReelsPdfDestination,
+            }
+          : null,
+        rows: unifiedPdfRows,
+        comparison: pdfInventoryComparison,
+        tableLeft,
+        pageWidth,
+        maxY,
+        headerHeight,
+        rowHeight,
+        accentHex,
+        headerBg,
+        borderColor,
+        unit: pdfUnit,
+        unitLabel: pdfULabel,
+        formatFootage: fmtFootage,
+        checkpoint,
+      });
 
       // --- Audit Trail ---
       currentY += 20;
@@ -3508,7 +3328,7 @@ export async function registerRoutes(
         auditLabel("Elapsed Time:", "N/A");
       }
       if (session.completedAt) { auditLabel("Completed:", formatCT(new Date(session.completedAt))); }
-      auditLabel("Total Number of Reels:", String(sortedCatalogs.reduce((s, c) => s + c.reelCount, 0)));
+      auditLabel("Total Number of Reels:", String(sessionTotalReels));
       auditLabel("Data Encoding:", key ? "Active (entries decrypted for export)" : "Off");
       if (hasCorruptedEntries) {
         doc.font('Helvetica-Oblique').fontSize(7).fillColor("#cc4400");

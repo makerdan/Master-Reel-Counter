@@ -2,23 +2,31 @@ import type ExcelJS from "exceljs";
 import type PDFDocument from "pdfkit";
 import {
   compareInventoryRows,
+  getInventoryVarianceDelta,
+  getInventoryVarianceDirection,
   MAX_INVENTORY_FILE_BYTES,
   parseInventoryBytes,
   summarizeInventoryComparison,
+  summarizeInventoryVariances,
   type ComparedRow,
   type InventoryComparisonSummary,
+  type InventoryRow,
+  type InventoryVarianceSummary,
   type MatchStatus,
   type TallyRowLike,
+  type VarianceDirection,
 } from "@shared/inventoryComparison";
+import { toDisplayUnit, type UnitType } from "../unit-conversion";
 import type { SessionInventoryFileInfo } from "./sessionInventoryFiles";
 
-export interface ExportInventoryComparison {
+export interface ExportInventoryComparison<T extends TallyRowLike = TallyRowLike> {
   filename: string;
   uploadedRowCount: number;
   hasReelCountColumn: boolean;
   hasFootageColumn: boolean;
   summary: InventoryComparisonSummary;
-  rows: ComparedRow<TallyRowLike>[];
+  varianceSummary: InventoryVarianceSummary;
+  rows: ComparedRow<T>[];
 }
 
 export interface LoadSessionInventoryComparisonDeps {
@@ -28,11 +36,35 @@ export interface LoadSessionInventoryComparisonDeps {
   logError?: (message: string, error?: unknown) => void;
 }
 
-export async function loadSessionInventoryComparison(
+export interface LoadSessionInventoryComparisonOptions<T extends TallyRowLike = TallyRowLike> {
+  makeUnmatchedRow?: (inv: InventoryRow) => T;
+  filterZeroRows?: boolean;
+  sortAlphabetically?: boolean;
+}
+
+export function isNonZeroComparisonRow(
+  row: Pick<ComparedRow, "totalReels" | "totalFootage" | "invReelCount" | "invFootage">,
+): boolean {
+  return (
+    row.totalReels !== 0 ||
+    row.totalFootage !== 0 ||
+    (row.invReelCount != null && row.invReelCount !== 0) ||
+    (row.invFootage != null && row.invFootage !== 0)
+  );
+}
+
+export function compareCatalogVendorAlphabetically(a: TallyRowLike, b: TallyRowLike): number {
+  const catalogCmp = a.catalog.localeCompare(b.catalog);
+  if (catalogCmp !== 0) return catalogCmp;
+  return a.vendorCode.localeCompare(b.vendorCode);
+}
+
+export async function loadSessionInventoryComparison<T extends TallyRowLike = TallyRowLike>(
   sessionId: number,
-  tallyRows: TallyRowLike[],
+  tallyRows: T[],
   deps: LoadSessionInventoryComparisonDeps,
-): Promise<ExportInventoryComparison | null> {
+  options?: LoadSessionInventoryComparisonOptions<T>,
+): Promise<ExportInventoryComparison<T> | null> {
   deps.signal?.throwIfAborted();
   let file: SessionInventoryFileInfo | undefined;
   try {
@@ -75,12 +107,23 @@ export async function loadSessionInventoryComparison(
       return null;
     }
 
-    const rows = compareInventoryRows(tallyRows, parsed, (inv) => ({
-      catalog: inv.catalog,
-      vendorCode: inv.vendorCode,
-      totalReels: 0,
-      totalFootage: 0,
-    }));
+    const makeUnmatchedRow =
+      options?.makeUnmatchedRow ??
+      ((inv: InventoryRow) =>
+        ({
+          catalog: inv.catalog,
+          vendorCode: inv.vendorCode,
+          totalReels: 0,
+          totalFootage: 0,
+        }) as T);
+
+    let rows = compareInventoryRows(tallyRows, parsed, makeUnmatchedRow);
+    if (options?.filterZeroRows) {
+      rows = rows.filter(isNonZeroComparisonRow);
+    }
+    if (options?.sortAlphabetically) {
+      rows = [...rows].sort(compareCatalogVendorAlphabetically);
+    }
 
     return {
       filename: file.originalFilename,
@@ -88,6 +131,7 @@ export async function loadSessionInventoryComparison(
       hasReelCountColumn: parsed.hasReelCountColumn,
       hasFootageColumn: parsed.hasFootageColumn,
       summary: summarizeInventoryComparison(rows),
+      varianceSummary: summarizeInventoryVariances(rows),
       rows,
     };
   } catch (error) {
@@ -103,42 +147,276 @@ export function formatComparisonStatus(status: MatchStatus): string {
   return "Unmatched";
 }
 
-// ─── PDF Inventory Comparison Section ────────────────────────────────────────
+// ─── Unified PDF Final Results / Session Count Tally Section ─────────────────
 
-export interface RenderPdfInventoryComparisonOptions {
+export interface PdfTallyLocation {
+  text: string;
+  color?: string;
+  aisle: string;
+  section: string;
+  destination: string;
+}
+
+export interface PdfSessionTallyRow extends TallyRowLike {
+  locations: PdfTallyLocation[];
+}
+
+export interface PdfUnifiedTallyRow extends PdfSessionTallyRow {
+  status?: MatchStatus;
+  invReelCount?: number | null;
+  invFootage?: number | null;
+}
+
+export interface RenderPdfSessionCountTallyOptions {
   doc: InstanceType<typeof PDFDocument>;
-  comparison: ExportInventoryComparison;
+  sessionName: string;
+  sessionLocation: string | null | undefined;
+  activeEntryCount: number;
+  totalReels: number;
+  totalFootage: number;
+  catalogVendorRows: number;
+  flaggedNote?: {
+    reelCount: number;
+    footage: number;
+    destination: string;
+  } | null;
+  rows: PdfUnifiedTallyRow[];
+  comparison: ExportInventoryComparison<PdfSessionTallyRow> | null;
   tableLeft: number;
   pageWidth: number;
   maxY: number;
   headerHeight: number;
+  rowHeight: number;
   accentHex: string;
   headerBg: string;
   borderColor: string;
+  unit: UnitType;
   unitLabel: string;
   formatFootage: (feet: number) => string;
   checkpoint: () => Promise<void>;
 }
 
-const PDF_STATUS_STYLES: Record<MatchStatus, { rowBg: string; text: string }> = {
-  match: { rowBg: "#f0fdf4", text: "#15803d" },
-  discrepancy: { rowBg: "#fffbeb", text: "#b45309" },
-  unmatched: { rowBg: "#fef2f2", text: "#b91c1c" },
-};
+const pdfLocationCollator = new Intl.Collator("en", { numeric: true, sensitivity: "base" });
 
-export async function renderPdfInventoryComparison(
-  opts: RenderPdfInventoryComparisonOptions,
+export function sortPdfTallyLocations(locations: readonly PdfTallyLocation[]): PdfTallyLocation[] {
+  return [...locations].sort((a, b) => {
+    const aisleCmp = pdfLocationCollator.compare(a.aisle.trim(), b.aisle.trim());
+    if (aisleCmp !== 0) return aisleCmp;
+    const secCmp = pdfLocationCollator.compare(a.section.trim(), b.section.trim());
+    if (secCmp !== 0) return secCmp;
+    return pdfLocationCollator.compare(a.text, b.text);
+  });
+}
+
+function toSignedDisplayUnit(feetDelta: number, unit: UnitType): number {
+  if (feetDelta === 0) return 0;
+  const converted = toDisplayUnit(Math.abs(feetDelta), unit);
+  return feetDelta < 0 ? -converted : converted;
+}
+
+function formatSignedNumber(value: number, suffix: string): string {
+  const abs = Math.abs(value).toLocaleString();
+  if (value > 0) return `+${abs} ${suffix}`;
+  if (value < 0) return `-${abs} ${suffix}`;
+  return `0 ${suffix}`;
+}
+
+function formatSignedReelDelta(reelDelta: number): string {
+  const abs = Math.abs(reelDelta);
+  const label = abs === 1 ? "reel" : "reels";
+  return formatSignedNumber(reelDelta, label);
+}
+
+interface VarianceVisualStyle {
+  rowBg: string;
+  badgeBg: string;
+  badgeBorder: string;
+  badgeText: string;
+  badgeLabel: string;
+  deltaText: string | null;
+}
+
+function getVarianceVisualStyle(
+  row: PdfUnifiedTallyRow,
+  hasReelCountColumn: boolean,
+  unit: UnitType,
+  unitLabel: string,
+): VarianceVisualStyle {
+  const status: MatchStatus = row.status ?? "unmatched";
+  const direction: VarianceDirection = getInventoryVarianceDirection({
+    status,
+    totalFootage: row.totalFootage,
+    totalReels: row.totalReels,
+    invFootage: row.invFootage,
+    invReelCount: row.invReelCount,
+  });
+
+  if (status === "match") {
+    return {
+      rowBg: "#f4f4f5",
+      badgeBg: "#e5e7eb",
+      badgeBorder: "#d1d5db",
+      badgeText: "#4b5563",
+      badgeLabel: "Match",
+      deltaText: null,
+    };
+  }
+
+  if (status === "unmatched") {
+    return {
+      rowBg: "#fef2f2",
+      badgeBg: "#ede9fe",
+      badgeBorder: "#c4b5fd",
+      badgeText: "#5b21b6",
+      badgeLabel: "Unmatched",
+      deltaText: null,
+    };
+  }
+
+  const delta = getInventoryVarianceDelta({
+    status,
+    totalFootage: row.totalFootage,
+    totalReels: row.totalReels,
+    invFootage: row.invFootage,
+    invReelCount: row.invReelCount,
+  });
+  const displayFootageDelta =
+    delta.footageDelta != null ? toSignedDisplayUnit(delta.footageDelta, unit) : null;
+  const showReelDelta = hasReelCountColumn && delta.reelDelta != null && delta.reelDelta !== 0;
+  const primaryDeltaText =
+    displayFootageDelta != null && (displayFootageDelta !== 0 || !showReelDelta)
+      ? formatSignedNumber(displayFootageDelta, unitLabel)
+      : showReelDelta && delta.reelDelta != null
+        ? formatSignedReelDelta(delta.reelDelta)
+        : null;
+  const secondaryReelDeltaText =
+    displayFootageDelta != null && displayFootageDelta !== 0 && showReelDelta && delta.reelDelta != null
+      ? formatSignedReelDelta(delta.reelDelta)
+      : null;
+  const deltaText = primaryDeltaText
+    ? secondaryReelDeltaText
+      ? `${primaryDeltaText} (${secondaryReelDeltaText})`
+      : primaryDeltaText
+    : null;
+
+  if (direction === "over") {
+    return {
+      rowBg: "#f0fdf4",
+      badgeBg: "#dcfce7",
+      badgeBorder: "#86efac",
+      badgeText: "#15803d",
+      badgeLabel: "Over",
+      deltaText,
+    };
+  }
+
+  if (direction === "under") {
+    return {
+      rowBg: "#fef2f2",
+      badgeBg: "#fee2e2",
+      badgeBorder: "#fca5a5",
+      badgeText: "#b91c1c",
+      badgeLabel: "Under",
+      deltaText,
+    };
+  }
+
+  return {
+    rowBg: "#f4f4f5",
+    badgeBg: "#e5e7eb",
+    badgeBorder: "#d1d5db",
+    badgeText: "#4b5563",
+    badgeLabel: "Differs",
+    deltaText,
+  };
+}
+
+function drawPillRow(
+  doc: InstanceType<typeof PDFDocument>,
+  startX: number,
+  y: number,
+  pills: readonly { label: string; bg: string; border: string; text: string }[],
+  height = 17,
+): number {
+  let x = startX;
+  doc.font("Helvetica-Bold").fontSize(7.5);
+  for (const pill of pills) {
+    const labelW = doc.widthOfString(pill.label);
+    const pillW = labelW + 14;
+    doc.save()
+      .roundedRect(x, y, pillW, height, 3)
+      .fillAndStroke(pill.bg, pill.border)
+      .restore();
+    doc.font("Helvetica-Bold").fontSize(7.5).fillColor(pill.text)
+      .text(pill.label, x + 7, y + 4.5, { lineBreak: false });
+    x += pillW + 7;
+  }
+  doc.font("Helvetica");
+  return y + height;
+}
+
+type TallyColKey =
+  | "catalog"
+  | "vendor"
+  | "reels"
+  | "footage"
+  | "invReels"
+  | "invFootage"
+  | "variance"
+  | "location";
+
+interface TallyColDef {
+  key: TallyColKey;
+  header: string;
+  width: number;
+  align: "left" | "center";
+}
+
+function measureLocationLines(
+  doc: InstanceType<typeof PDFDocument>,
+  locations: readonly PdfTallyLocation[],
+  maxWidth: number,
+): number {
+  if (locations.length === 0) return 1;
+  doc.font("Helvetica").fontSize(6.5);
+  let lines = 1;
+  let lineX = 0;
+  for (let i = 0; i < locations.length; i++) {
+    const segment = i < locations.length - 1 ? `${locations[i].text}, ` : locations[i].text;
+    const segW = doc.widthOfString(segment);
+    if (lineX + segW > maxWidth && lineX > 0) {
+      lines++;
+      lineX = segW;
+    } else {
+      lineX += segW;
+    }
+  }
+  return lines;
+}
+
+export async function renderPdfSessionCountTally(
+  opts: RenderPdfSessionCountTallyOptions,
 ): Promise<number> {
   const {
     doc,
+    sessionName,
+    sessionLocation,
+    activeEntryCount,
+    totalReels,
+    totalFootage,
+    catalogVendorRows,
+    flaggedNote,
+    rows,
     comparison,
     tableLeft,
     pageWidth,
     maxY,
     headerHeight,
+    rowHeight,
     accentHex,
     headerBg,
     borderColor,
+    unit,
     unitLabel,
     formatFootage,
     checkpoint,
@@ -147,92 +425,172 @@ export async function renderPdfInventoryComparison(
   doc.addPage({ size: "LETTER", layout: "landscape", margin: 36 });
   let currentY = 36;
 
+  // Section heading
   doc.font("Helvetica-Bold").fontSize(18).fillColor(accentHex)
-    .text("Inventory Comparison", tableLeft, currentY);
-  currentY += 24;
+    .text("Session Count Tally", tableLeft, currentY);
+  currentY += 22;
 
-  doc.font("Helvetica").fontSize(9).fillColor("#666666")
-    .text(
-      `Source File: ${comparison.filename}  |  ${comparison.uploadedRowCount} inventory rows`,
+  // Subtitle
+  doc.font("Helvetica").fontSize(9).fillColor("#666666").text(
+    `${sessionName}  |  ${sessionLocation || "N/A"}  |  ${activeEntryCount} entries  |  ${formatFootage(totalFootage)} ${unitLabel} total`,
+    tableLeft,
+    currentY,
+    { width: pageWidth, lineBreak: false, ellipsis: true },
+  );
+  currentY += 13;
+
+  // Clickable orange flagged-reels exclusion note
+  if (flaggedNote) {
+    const flaggedSummaryNote = `Note: ${flaggedNote.reelCount} flagged reel(s) with ${formatFootage(flaggedNote.footage)} ${unitLabel} excluded from this summary — see Flagged Reels section.`;
+    doc.font("Helvetica").fontSize(8).fillColor("#cc4400").text(flaggedSummaryNote, tableLeft, currentY);
+    doc.goTo(tableLeft, currentY, doc.widthOfString(flaggedSummaryNote), 14, flaggedNote.destination);
+    currentY += 14;
+  }
+  currentY += 4;
+
+  // Top 3 summary cards
+  const cardGap = 8;
+  const cardW = (pageWidth - cardGap * 2) / 3;
+  const cardH = 32;
+  const summaryCards = [
+    { label: "Total reels", value: totalReels.toLocaleString() },
+    { label: `Total footage (${unitLabel})`, value: formatFootage(totalFootage) },
+    { label: "Catalog/vendor rows", value: catalogVendorRows.toLocaleString() },
+  ];
+  for (let i = 0; i < summaryCards.length; i++) {
+    const cardX = tableLeft + i * (cardW + cardGap);
+    const card = summaryCards[i];
+    doc.save()
+      .roundedRect(cardX, currentY, cardW, cardH, 3)
+      .fillAndStroke("#f4f4f5", "#d4d4d8")
+      .restore();
+    doc.font("Helvetica").fontSize(7.5).fillColor("#666666")
+      .text(card.label, cardX + 8, currentY + 5, { width: cardW - 16, lineBreak: false, ellipsis: true });
+    doc.font("Helvetica-Bold").fontSize(11).fillColor("#111827")
+      .text(card.value, cardX + 8, currentY + 15, { width: cardW - 16, lineBreak: false, ellipsis: true });
+  }
+  doc.font("Helvetica");
+  currentY += cardH + 8;
+
+  // Conditional variance stat pills + inventory comparison metadata & summary pills
+  if (comparison) {
+    currentY = drawPillRow(doc, tableLeft, currentY, [
+      {
+        label: `Positive Variances: ${comparison.varianceSummary.positiveVariances.toLocaleString()}`,
+        bg: "#dcfce7",
+        border: "#86efac",
+        text: "#15803d",
+      },
+      {
+        label: `Negative Variances: ${comparison.varianceSummary.negativeVariances.toLocaleString()}`,
+        bg: "#fee2e2",
+        border: "#fca5a5",
+        text: "#b91c1c",
+      },
+      {
+        label: `Matched: ${comparison.varianceSummary.matched.toLocaleString()}`,
+        bg: "#f3f4f6",
+        border: "#d1d5db",
+        text: "#4b5563",
+      },
+    ]);
+    currentY += 6;
+
+    doc.font("Helvetica").fontSize(8).fillColor("#555555").text(
+      `Inventory Comparison: ${comparison.filename}  ·  ${comparison.uploadedRowCount} rows`,
       tableLeft,
       currentY,
       { width: pageWidth, lineBreak: false, ellipsis: true },
     );
-  currentY += 16;
+    currentY += 12;
 
-  // Summary count badges
-  const badges: { label: string; bg: string; border: string; text: string }[] = [
-    { label: `${comparison.summary.matched} Matched`, bg: "#ecfdf5", border: "#86efac", text: "#15803d" },
-    { label: `${comparison.summary.discrepancies} Discrepancies`, bg: "#fffbeb", border: "#fcd34d", text: "#b45309" },
-    { label: `${comparison.summary.unmatched} Unmatched`, bg: "#fef2f2", border: "#fca5a5", text: "#b91c1c" },
-  ];
-
-  let badgeX = tableLeft;
-  const badgeH = 18;
-  doc.font("Helvetica-Bold").fontSize(8);
-  for (const badge of badges) {
-    const labelW = doc.widthOfString(badge.label);
-    const badgeW = labelW + 16;
-    doc.save()
-      .roundedRect(badgeX, currentY, badgeW, badgeH, 3)
-      .fillAndStroke(badge.bg, badge.border)
-      .restore();
-    doc.font("Helvetica-Bold").fontSize(8).fillColor(badge.text)
-      .text(badge.label, badgeX + 8, currentY + 5, { lineBreak: false });
-    badgeX += badgeW + 8;
+    currentY = drawPillRow(doc, tableLeft, currentY, [
+      {
+        label: `${comparison.summary.matched} matched`,
+        bg: "#ecfdf5",
+        border: "#86efac",
+        text: "#15803d",
+      },
+      {
+        label: `${comparison.summary.discrepancies} discrepancies`,
+        bg: "#fffbeb",
+        border: "#fcd34d",
+        text: "#b45309",
+      },
+      {
+        label: `${comparison.summary.unmatched} unmatched`,
+        bg: "#ede9fe",
+        border: "#c4b5fd",
+        text: "#5b21b6",
+      },
+    ]);
+    currentY += 8;
   }
-  doc.font("Helvetica");
-  currentY += badgeH + 10;
 
-  type ColDef = { header: string; width: number; align: "left" | "center" };
-  const rawCols: ColDef[] = comparison.hasReelCountColumn
-    ? [
-        { header: "Catalog", width: 180, align: "left" },
-        { header: "Vendor Code", width: 100, align: "center" },
-        { header: "Session Reels", width: 75, align: "center" },
-        { header: `Session Footage (${unitLabel})`, width: 95, align: "center" },
-        { header: "Inv. Reels", width: 75, align: "center" },
-        { header: `Inv. Footage (${unitLabel})`, width: 95, align: "center" },
-        { header: "Status", width: 80, align: "center" },
-      ]
+  // Unified table column definitions
+  const rawCols: TallyColDef[] = comparison
+    ? comparison.hasReelCountColumn
+      ? [
+          { key: "catalog", header: "Catalog", width: 112, align: "left" },
+          { key: "vendor", header: "Vendor", width: 58, align: "left" },
+          { key: "reels", header: "# of Reels", width: 46, align: "center" },
+          { key: "footage", header: `Total Footage Found (${unitLabel})`, width: 102, align: "center" },
+          { key: "invReels", header: "Inv. Reels", width: 48, align: "center" },
+          { key: "invFootage", header: `Inv. Footage (${unitLabel})`, width: 78, align: "center" },
+          { key: "variance", header: "Variance", width: 112, align: "center" },
+          { key: "location", header: "Location", width: 164, align: "left" },
+        ]
+      : [
+          { key: "catalog", header: "Catalog", width: 122, align: "left" },
+          { key: "vendor", header: "Vendor", width: 64, align: "left" },
+          { key: "reels", header: "# of Reels", width: 50, align: "center" },
+          { key: "footage", header: `Total Footage Found (${unitLabel})`, width: 104, align: "center" },
+          { key: "invFootage", header: `Inv. Footage (${unitLabel})`, width: 84, align: "center" },
+          { key: "variance", header: "Variance", width: 116, align: "center" },
+          { key: "location", header: "Location", width: 180, align: "left" },
+        ]
     : [
-        { header: "Catalog", width: 210, align: "left" },
-        { header: "Vendor Code", width: 110, align: "center" },
-        { header: "Session Reels", width: 85, align: "center" },
-        { header: `Session Footage (${unitLabel})`, width: 105, align: "center" },
-        { header: `Inv. Footage (${unitLabel})`, width: 105, align: "center" },
-        { header: "Status", width: 85, align: "center" },
+        { key: "catalog", header: "Catalog", width: 160, align: "left" },
+        { key: "vendor", header: "Vendor", width: 95, align: "left" },
+        { key: "reels", header: "# of Reels", width: 65, align: "center" },
+        { key: "footage", header: `Total Footage Found (${unitLabel})`, width: 125, align: "center" },
+        { key: "location", header: "Location", width: 275, align: "left" },
       ];
 
   const rawTotalW = rawCols.reduce((sum, col) => sum + col.width, 0);
   const scale = pageWidth / rawTotalW;
   let usedW = 0;
   const cols = rawCols.map((col, idx) => {
-    const width = idx === rawCols.length - 1
-      ? Math.max(40, pageWidth - usedW)
-      : Math.floor(col.width * scale);
+    const width =
+      idx === rawCols.length - 1
+        ? Math.max(40, pageWidth - usedW)
+        : Math.floor(col.width * scale);
     usedW += width;
     return { ...col, width };
   });
 
+  const locationCol = cols.find((col) => col.key === "location")!;
+  const varianceCol = cols.find((col) => col.key === "variance");
+
   const drawHeader = (y: number): number => {
     doc.rect(tableLeft, y, pageWidth, headerHeight).fill(headerBg);
-    doc.font("Helvetica-Bold").fontSize(7.5).fillColor("#333333");
+    doc.font("Helvetica-Bold").fontSize(7).fillColor("#333333");
     let x = tableLeft;
     for (const col of cols) {
-      doc.text(col.header, x + 3, y + 4, {
+      doc.text(col.header, x + 3, y + 5, {
         width: col.width - 6,
         lineBreak: false,
         align: col.align,
         ellipsis: true,
       });
       const tw = Math.min(doc.widthOfString(col.header), col.width - 6);
-      const ulX = col.align === "center"
-        ? x + 3 + (col.width - 6 - tw) / 2
-        : x + 3;
+      const ulX =
+        col.align === "center"
+          ? x + 3 + (col.width - 6 - tw) / 2
+          : x + 3;
       doc.save()
-        .moveTo(ulX, y + 13)
-        .lineTo(ulX + tw, y + 13)
+        .moveTo(ulX, y + 13.5)
+        .lineTo(ulX + tw, y + 13.5)
         .lineWidth(0.4)
         .strokeColor("#333333")
         .stroke()
@@ -246,63 +604,234 @@ export async function renderPdfInventoryComparison(
 
   currentY = drawHeader(currentY);
 
-  const compRowH = 16;
-  for (const row of comparison.rows) {
+  const locLineH = 7.5;
+  const badgeH = 11;
+
+  for (let i = 0; i < rows.length; i++) {
     await checkpoint();
-    if (currentY + compRowH > maxY) {
+    const row = rows[i];
+    const sortedLocations = sortPdfTallyLocations(row.locations);
+    const locLines = measureLocationLines(doc, sortedLocations, locationCol.width - 6);
+
+    const varianceStyle = comparison
+      ? getVarianceVisualStyle(row, comparison.hasReelCountColumn, unit, unitLabel)
+      : null;
+
+    let varianceStacked = false;
+    let varianceMinH = rowHeight;
+    if (varianceStyle && varianceCol) {
+      doc.font("Helvetica-Bold").fontSize(6);
+      const badgeW = doc.widthOfString(varianceStyle.badgeLabel) + 8;
+      if (varianceStyle.deltaText) {
+        const deltaW = doc.widthOfString(varianceStyle.deltaText);
+        if (badgeW + 4 + deltaW > varianceCol.width - 6) {
+          varianceStacked = true;
+          varianceMinH = Math.max(rowHeight, badgeH + 11);
+        }
+      }
+    }
+
+    const actualRowH = Math.max(rowHeight, locLines * locLineH + 7, varianceMinH);
+
+    if (currentY + actualRowH > maxY) {
       doc.addPage({ size: "LETTER", layout: "landscape", margin: 36 });
       currentY = drawHeader(36);
     }
 
-    const style = PDF_STATUS_STYLES[row.status];
-    doc.rect(tableLeft, currentY, pageWidth, compRowH).fill(style.rowBg);
+    // Row background tint
+    if (varianceStyle) {
+      doc.rect(tableLeft, currentY, pageWidth, actualRowH).fill(varianceStyle.rowBg);
+    } else if (i % 2 === 1) {
+      doc.rect(tableLeft, currentY, pageWidth, actualRowH).fill("#fafaf8");
+    }
 
-    const sessionReelsText = row.totalReels > 0 ? String(row.totalReels) : "—";
-    const sessionFootageText = row.totalFootage > 0 ? `${formatFootage(row.totalFootage)} ${unitLabel}` : "—";
-    const invFootageText = row.invFootage != null ? `${formatFootage(row.invFootage)} ${unitLabel}` : "—";
-    const statusText = formatComparisonStatus(row.status);
-
-    const vals = comparison.hasReelCountColumn
-      ? [
-          row.catalog,
-          row.vendorCode || "—",
-          sessionReelsText,
-          sessionFootageText,
-          row.invReelCount != null ? String(row.invReelCount) : "—",
-          invFootageText,
-          statusText,
-        ]
-      : [
-          row.catalog,
-          row.vendorCode || "—",
-          sessionReelsText,
-          sessionFootageText,
-          invFootageText,
-          statusText,
-        ];
-
-    const statusColIdx = vals.length - 1;
-    const textY = currentY + Math.max(1, (compRowH - 6.5) / 2);
+    const singleLineY = currentY + Math.max(1, (actualRowH - 6.5) / 2);
     let x = tableLeft;
-    for (let j = 0; j < cols.length; j++) {
-      if (j === statusColIdx) {
-        doc.font("Helvetica-Bold").fontSize(6.5).fillColor(style.text);
-      } else {
+
+    for (const col of cols) {
+      const cellInnerW = col.width - 6;
+      if (col.key === "catalog") {
+        if (row.catalog === "(uncataloged)") {
+          doc.font("Helvetica-Oblique").fontSize(6.5).fillColor("#6b7280");
+        } else {
+          doc.font("Helvetica").fontSize(6.5).fillColor("#333333");
+        }
+        doc.text(row.catalog, x + 3, singleLineY, {
+          width: cellInnerW,
+          lineBreak: false,
+          align: col.align,
+          ellipsis: true,
+        });
+      } else if (col.key === "vendor") {
+        doc.font("Helvetica").fontSize(6.5).fillColor("#555555");
+        doc.text(row.vendorCode || "—", x + 3, singleLineY, {
+          width: cellInnerW,
+          lineBreak: false,
+          align: col.align,
+          ellipsis: true,
+        });
+      } else if (col.key === "reels") {
         doc.font("Helvetica").fontSize(6.5).fillColor("#333333");
+        doc.text(row.totalReels > 0 ? String(row.totalReels) : "—", x + 3, singleLineY, {
+          width: cellInnerW,
+          lineBreak: false,
+          align: col.align,
+          ellipsis: true,
+        });
+      } else if (col.key === "footage") {
+        doc.font("Helvetica-Bold").fontSize(6.5).fillColor("#333333");
+        doc.text(
+          row.totalFootage > 0 ? `${formatFootage(row.totalFootage)} ${unitLabel}` : "—",
+          x + 3,
+          singleLineY,
+          {
+            width: cellInnerW,
+            lineBreak: false,
+            align: col.align,
+            ellipsis: true,
+          },
+        );
+      } else if (col.key === "invReels") {
+        doc.font("Helvetica").fontSize(6.5).fillColor("#555555");
+        doc.text(row.invReelCount != null ? String(row.invReelCount) : "—", x + 3, singleLineY, {
+          width: cellInnerW,
+          lineBreak: false,
+          align: col.align,
+          ellipsis: true,
+        });
+      } else if (col.key === "invFootage") {
+        doc.font("Helvetica").fontSize(6.5).fillColor("#555555");
+        doc.text(
+          row.invFootage != null ? `${formatFootage(row.invFootage)} ${unitLabel}` : "—",
+          x + 3,
+          singleLineY,
+          {
+            width: cellInnerW,
+            lineBreak: false,
+            align: col.align,
+            ellipsis: true,
+          },
+        );
+      } else if (col.key === "variance" && varianceStyle) {
+        doc.font("Helvetica-Bold").fontSize(6);
+        const badgeLabelW = doc.widthOfString(varianceStyle.badgeLabel);
+        const badgeW = Math.min(cellInnerW, badgeLabelW + 8);
+        if (varianceStyle.deltaText && !varianceStacked) {
+          const deltaW = doc.widthOfString(varianceStyle.deltaText);
+          const combinedW = badgeW + 4 + deltaW;
+          const startX = x + 3 + Math.max(0, (cellInnerW - combinedW) / 2);
+          const badgeY = currentY + Math.max(1.5, (actualRowH - badgeH) / 2);
+          doc.save()
+            .roundedRect(startX, badgeY, badgeW, badgeH, 2.5)
+            .fillAndStroke(varianceStyle.badgeBg, varianceStyle.badgeBorder)
+            .restore();
+          doc.font("Helvetica-Bold").fontSize(6).fillColor(varianceStyle.badgeText)
+            .text(varianceStyle.badgeLabel, startX + 4, badgeY + 2.5, { lineBreak: false });
+          doc.font("Helvetica-Bold").fontSize(6).fillColor(varianceStyle.badgeText)
+            .text(varianceStyle.deltaText, startX + badgeW + 4, badgeY + 2.5, {
+              width: Math.max(10, x + col.width - 3 - (startX + badgeW + 4)),
+              lineBreak: false,
+              ellipsis: true,
+            });
+        } else if (varianceStyle.deltaText && varianceStacked) {
+          const badgeX = x + 3 + Math.max(0, (cellInnerW - badgeW) / 2);
+          const badgeY = currentY + 2;
+          doc.save()
+            .roundedRect(badgeX, badgeY, badgeW, badgeH, 2.5)
+            .fillAndStroke(varianceStyle.badgeBg, varianceStyle.badgeBorder)
+            .restore();
+          doc.font("Helvetica-Bold").fontSize(6).fillColor(varianceStyle.badgeText)
+            .text(varianceStyle.badgeLabel, badgeX + 4, badgeY + 2.5, { lineBreak: false });
+          doc.font("Helvetica-Bold").fontSize(5.8).fillColor(varianceStyle.badgeText)
+            .text(varianceStyle.deltaText, x + 3, badgeY + badgeH + 2, {
+              width: cellInnerW,
+              align: "center",
+              lineBreak: false,
+              ellipsis: true,
+            });
+        } else {
+          const badgeX = x + 3 + Math.max(0, (cellInnerW - badgeW) / 2);
+          const badgeY = currentY + Math.max(1.5, (actualRowH - badgeH) / 2);
+          doc.save()
+            .roundedRect(badgeX, badgeY, badgeW, badgeH, 2.5)
+            .fillAndStroke(varianceStyle.badgeBg, varianceStyle.badgeBorder)
+            .restore();
+          doc.font("Helvetica-Bold").fontSize(6).fillColor(varianceStyle.badgeText)
+            .text(varianceStyle.badgeLabel, badgeX + 4, badgeY + 2.5, { lineBreak: false });
+        }
+      } else if (col.key === "location") {
+        if (sortedLocations.length === 0) {
+          doc.font("Helvetica").fontSize(6.5).fillColor("#6b7280");
+          doc.text("—", x + 3, singleLineY, {
+            width: cellInnerW,
+            lineBreak: false,
+            align: "left",
+          });
+        } else {
+          const locCellX = x + 3;
+          const locCellW = cellInnerW;
+          let locDrawX = locCellX;
+          let locDrawY = currentY + 4;
+          doc.font("Helvetica").fontSize(6.5);
+          for (let li = 0; li < sortedLocations.length; li++) {
+            const locItem = sortedLocations[li];
+            const segment = li < sortedLocations.length - 1 ? `${locItem.text}, ` : locItem.text;
+            doc.fillColor(locItem.color || "#333333");
+            const segW = doc.widthOfString(segment);
+            if (locDrawX + segW > locCellX + locCellW && locDrawX > locCellX) {
+              locDrawX = locCellX;
+              locDrawY += locLineH;
+            }
+            doc.text(segment, locDrawX, locDrawY, { lineBreak: false, continued: false });
+            doc.goTo(locDrawX, locDrawY, segW, locLineH, locItem.destination);
+            doc.save()
+              .moveTo(locDrawX, locDrawY + locLineH - 1)
+              .lineTo(locDrawX + segW, locDrawY + locLineH - 1)
+              .lineWidth(0.35)
+              .strokeColor(locItem.color || "#333333")
+              .stroke()
+              .restore();
+            locDrawX += segW;
+          }
+        }
       }
-      doc.text(vals[j], x + 3, textY, {
-        width: cols[j].width - 6,
-        lineBreak: false,
-        align: cols[j].align,
-        ellipsis: true,
-      });
-      x += cols[j].width;
+
+      x += col.width;
     }
 
     doc.font("Helvetica").fillColor("#333333");
-    doc.rect(tableLeft, currentY, pageWidth, compRowH).strokeColor(borderColor).lineWidth(0.5).stroke();
-    currentY += compRowH;
+    doc.rect(tableLeft, currentY, pageWidth, actualRowH).strokeColor(borderColor).lineWidth(0.5).stroke();
+    currentY += actualRowH;
   }
+
+  // GRAND TOTAL row
+  if (currentY + rowHeight + 6 > maxY) {
+    doc.addPage({ size: "LETTER", layout: "landscape", margin: 36 });
+    currentY = drawHeader(36);
+  }
+  currentY += 6;
+  doc.rect(tableLeft, currentY, pageWidth, rowHeight).fill(headerBg);
+  doc.font("Helvetica-Bold").fontSize(7).fillColor("#333333");
+  let tx = tableLeft;
+  for (const col of cols) {
+    let val = "";
+    if (col.key === "catalog") val = "GRAND TOTAL";
+    else if (col.key === "reels") val = `${totalReels} reels`;
+    else if (col.key === "footage") val = `${formatFootage(totalFootage)} total ${unitLabel}`;
+    else if (col.key === "location") val = `${catalogVendorRows} total catalogs`;
+    if (val) {
+      doc.text(val, tx + 3, currentY + 4, {
+        width: col.width - 6,
+        lineBreak: false,
+        align: col.align,
+        ellipsis: true,
+      });
+    }
+    tx += col.width;
+  }
+  doc.font("Helvetica");
+  doc.rect(tableLeft, currentY, pageWidth, rowHeight).strokeColor("#000000").lineWidth(1.5).stroke();
+  currentY += rowHeight;
 
   return currentY;
 }

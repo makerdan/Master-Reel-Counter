@@ -603,7 +603,7 @@ test.describe("export checks @export", () => {
       .map(([pageId]) => pageId);
     expect(flaggedNotePages.length).toBeGreaterThan(0);
     expect(flaggedNotePages.some((pageId) =>
-      pdf.pageTextById.get(pageId)?.includes("Summary Totals"),
+      pdf.pageTextById.get(pageId)?.includes("Session Count Tally"),
     )).toBe(true);
 
     const flaggedContentPages = [...pdf.pageTextById.entries()]

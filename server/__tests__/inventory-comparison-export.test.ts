@@ -21,7 +21,10 @@ import {
   userSettings,
 } from "../../shared/schema";
 import { users } from "../../shared/models/auth";
-import { loadSessionInventoryComparison } from "../lib/inventoryComparisonExport";
+import {
+  loadSessionInventoryComparison,
+  sortPdfTallyLocations,
+} from "../lib/inventoryComparisonExport";
 import type { SessionInventoryFileInfo } from "../lib/sessionInventoryFiles";
 
 const E2E_HEADERS = { "x-replit-e2e": "1" };
@@ -239,6 +242,64 @@ describe("loadSessionInventoryComparison unit behavior", () => {
     assert.equal(comparison.rows[1].status, "discrepancy");
     assert.equal(comparison.rows[1].invFootage, 1000);
     assert.deepEqual(comparison.summary, { matched: 1, discrepancies: 1, unmatched: 0 });
+  });
+
+  it("filters out all-zero rows and sorts flat alphabetically when PDF options are enabled", async () => {
+    const csv = Buffer.from(
+      [
+        "Catalog,Vendor Code,Reel Count,Footage",
+        "ZETA-500,SW,1,500",
+        "ZERO-ONLY,SW,0,0",
+        "ALPHA-100,ENC,2,1000",
+        "THHN-12,SW,2,1000",
+        "THHN-10,ENC,1,1000",
+      ].join("\n"),
+    );
+    const comparison = await loadSessionInventoryComparison(
+      1,
+      tally,
+      {
+        getFile: async () => ({
+          sessionId: 1,
+          objectPath: "/inventory-comparison/pdf-options",
+          originalFilename: "zero-filter.csv",
+          fileSize: csv.length,
+          updatedByUserId: "user-1",
+          createdAt: new Date(),
+          updatedAt: new Date(),
+        }),
+        readBytes: async () => csv,
+      },
+      { filterZeroRows: true, sortAlphabetically: true },
+    );
+
+    assert.ok(comparison);
+    assert.equal(comparison.uploadedRowCount, 5);
+    assert.ok(!comparison.rows.some((r) => r.catalog === "ZERO-ONLY"), "all-zero inventory row is omitted");
+    assert.deepEqual(
+      comparison.rows.map((r) => r.catalog),
+      ["ALPHA-100", "ONLY-SESSION", "THHN-10", "THHN-12", "ZETA-500"],
+    );
+    assert.deepEqual(comparison.summary, { matched: 1, discrepancies: 1, unmatched: 3 });
+    assert.deepEqual(comparison.varianceSummary, {
+      positiveVariances: 1,
+      negativeVariances: 0,
+      matched: 1,
+    });
+  });
+
+  it("sorts PDF tally locations numerically-aware by aisle and section", () => {
+    const sorted = sortPdfTallyLocations([
+      { text: "10-2", aisle: "10", section: "2", destination: "d1" },
+      { text: "2-10", aisle: "2", section: "10", destination: "d2" },
+      { text: "2-2", aisle: "2", section: "2", destination: "d3" },
+      { text: "A-10", aisle: "A", section: "10", destination: "d4" },
+      { text: "A-2", aisle: "A", section: "2", destination: "d5" },
+    ]);
+    assert.deepEqual(
+      sorted.map((l) => l.text),
+      ["2-2", "2-10", "10-2", "A-2", "A-10"],
+    );
   });
 });
 
@@ -493,39 +554,53 @@ test("PDF (standard & exploded) and Excel exports include Inventory Comparison w
   );
   await fixture.saveInventory("warehouse-master.csv", csvBytes);
 
-  // 1. Standard PDF
+  // 1. Standard PDF (unified Session Count Tally)
   const pdfRes = await fetch(`${fixture.baseUrl}/api/sessions/${fixture.sessionId}/export/pdf`, {
     headers: E2E_HEADERS,
   });
   assert.equal(pdfRes.status, 200);
   const standardPdf = extractPdfText(Buffer.from(await pdfRes.arrayBuffer()));
-  const summaryIdx = standardPdf.fullText.indexOf("Summary Totals");
-  const compIdx = standardPdf.fullText.indexOf("Inventory Comparison");
+  const tallyIdx = standardPdf.fullText.indexOf("Session Count Tally");
   const auditIdx = standardPdf.fullText.indexOf("Audit Trail:");
-  assert.ok(summaryIdx >= 0, "standard PDF has Summary Totals");
-  assert.ok(compIdx > summaryIdx, "Inventory Comparison appears after Summary Totals");
-  assert.ok(auditIdx > compIdx, "Inventory Comparison appears before Audit Trail");
-  assert.ok(standardPdf.fullText.includes("Source File: warehouse-master.csv"));
-  assert.ok(standardPdf.fullText.includes("1 Matched"));
-  assert.ok(standardPdf.fullText.includes("1 Discrepancies"));
-  assert.ok(standardPdf.fullText.includes("2 Unmatched"));
-  assert.ok(standardPdf.fullText.includes("Inv. Reels"));
-  assert.ok(standardPdf.fullText.includes("Match"));
-  assert.ok(standardPdf.fullText.includes("Discrepancy"));
-  assert.ok(standardPdf.fullText.includes("Unmatched"));
-  assert.ok(standardPdf.fullText.includes("750 ft"));
+  assert.ok(tallyIdx >= 0, "standard PDF has unified Session Count Tally section");
+  assert.ok(auditIdx > tallyIdx, "Session Count Tally appears before Audit Trail");
+  assert.ok(!standardPdf.fullText.includes("Summary Totals"), "legacy Summary Totals section is replaced");
 
-  // 2. Exploded PDF
+  const tallySection = standardPdf.fullText.slice(tallyIdx, auditIdx);
+  assert.ok(tallySection.includes("Total reels"));
+  assert.ok(tallySection.includes("Total footage (ft)"));
+  assert.ok(tallySection.includes("Catalog/vendor rows"));
+  assert.ok(tallySection.includes("Positive Variances: 0"));
+  assert.ok(tallySection.includes("Negative Variances: 1"));
+  assert.ok(tallySection.includes("Matched: 1"));
+  assert.ok(tallySection.includes("Inventory Comparison: warehouse-master.csv"));
+  assert.ok(tallySection.includes("3 rows"));
+  assert.ok(tallySection.includes("1 matched"));
+  assert.ok(tallySection.includes("1 discrepancies"));
+  assert.ok(tallySection.includes("2 unmatched"));
+  assert.ok(tallySection.includes("Total Footage Found (ft)"));
+  assert.ok(tallySection.includes("Inv. Reels"));
+  assert.ok(tallySection.includes("Inv. Footage (ft)"));
+  assert.ok(tallySection.includes("Variance"));
+  assert.ok(tallySection.includes("Location"));
+  assert.ok(tallySection.includes("Match"));
+  assert.ok(tallySection.includes("Under"));
+  assert.ok(tallySection.includes("-2 reels"));
+  assert.ok(tallySection.includes("Unmatched"));
+  assert.ok(tallySection.includes("750 ft"));
+  assert.ok(tallySection.includes("GRAND TOTAL"));
+
+  // 2. Exploded PDF (unified Session Count Tally)
   const explodedBuf = await fetchExplodedPdf(fixture.baseUrl, fixture.sessionId);
   const explodedPdf = extractPdfText(explodedBuf);
-  const expSummaryIdx = explodedPdf.fullText.indexOf("Summary Totals");
-  const expCompIdx = explodedPdf.fullText.indexOf("Inventory Comparison");
+  const expTallyIdx = explodedPdf.fullText.indexOf("Session Count Tally");
   const expAuditIdx = explodedPdf.fullText.indexOf("Audit Trail:");
-  assert.ok(expCompIdx > expSummaryIdx && expAuditIdx > expCompIdx, "exploded PDF places Inventory Comparison between Catalog Summary and Audit Trail");
-  assert.ok(explodedPdf.fullText.includes("Source File: warehouse-master.csv"));
+  assert.ok(expTallyIdx >= 0 && expAuditIdx > expTallyIdx, "exploded PDF places unified Session Count Tally before Audit Trail");
+  assert.ok(explodedPdf.fullText.includes("Inventory Comparison: warehouse-master.csv"));
   assert.ok(explodedPdf.fullText.includes("Inv. Reels"));
+  assert.ok(explodedPdf.fullText.includes("Negative Variances: 1"));
 
-  // 3. Excel export
+  // 3. Excel export (unaffected)
   const xlRes = await fetch(`${fixture.baseUrl}/api/sessions/${fixture.sessionId}/export/excel`, {
     headers: E2E_HEADERS,
   });
@@ -594,14 +669,19 @@ test("PDF and Excel exports omit Inv. Reels column when spreadsheet has no reel-
   });
   assert.equal(pdfRes.status, 200);
   const pdf = extractPdfText(Buffer.from(await pdfRes.arrayBuffer()));
-  assert.ok(pdf.fullText.includes("Inventory Comparison"));
-  assert.ok(pdf.fullText.includes("Source File: stock-only.xlsx"));
+  assert.ok(pdf.fullText.includes("Session Count Tally"));
+  assert.ok(pdf.fullText.includes("Inventory Comparison: stock-only.xlsx"));
   assert.ok(!pdf.fullText.includes("Inv. Reels"), "Inv. Reels column must be omitted when spreadsheet has no reel-count column");
-  assert.ok(pdf.fullText.includes("Session Footage (m)"));
+  assert.ok(pdf.fullText.includes("Total Footage Found (m)"));
   assert.ok(pdf.fullText.includes("Inv. Footage (m)"));
-  assert.ok(pdf.fullText.includes("1 Matched"));
-  assert.ok(pdf.fullText.includes("1 Discrepancies"));
-  assert.ok(pdf.fullText.includes("2 Unmatched"));
+  assert.ok(pdf.fullText.includes("Positive Variances: 1"));
+  assert.ok(pdf.fullText.includes("Negative Variances: 0"));
+  assert.ok(pdf.fullText.includes("Matched: 1"));
+  assert.ok(pdf.fullText.includes("1 matched"));
+  assert.ok(pdf.fullText.includes("1 discrepancies"));
+  assert.ok(pdf.fullText.includes("2 unmatched"));
+  assert.ok(pdf.fullText.includes("Over"));
+  assert.ok(pdf.fullText.includes("+91 m"));
 
   const xlRes = await fetch(`${fixture.baseUrl}/api/sessions/${fixture.sessionId}/export/excel`, {
     headers: E2E_HEADERS,
@@ -647,9 +727,9 @@ for (const displayUnit of ["feet", "meters"] as const) {
     });
     assert.equal(pdfRes.status, 200);
     const pdf = extractPdfText(Buffer.from(await pdfRes.arrayBuffer()));
-    assert.ok(pdf.fullText.includes(`Session Footage (${unitLabel})`));
+    assert.ok(pdf.fullText.includes(`Total Footage Found (${unitLabel})`));
     assert.ok(pdf.fullText.includes(`Inv. Footage (${unitLabel})`));
-    assert.ok(pdf.fullText.includes("1 Matched"));
+    assert.ok(pdf.fullText.includes("1 matched"));
     assert.ok(pdf.fullText.includes("THHN12"));
     assert.ok(pdf.fullText.includes(`${displayedFootage.toLocaleString()} ${unitLabel}`));
     assert.ok(pdf.fullText.includes("Match"));
@@ -690,7 +770,13 @@ test("PDF and Excel exports omit Inventory Comparison when no file is uploaded o
   });
   assert.equal(pdfNoFileRes.status, 200);
   const pdfNoFile = extractPdfText(Buffer.from(await pdfNoFileRes.arrayBuffer()));
-  assert.ok(!pdfNoFile.fullText.includes("Inventory Comparison"));
+  assert.ok(pdfNoFile.fullText.includes("Session Count Tally"));
+  assert.ok(pdfNoFile.fullText.includes("Total Footage Found (ft)"));
+  assert.ok(pdfNoFile.fullText.includes("Location"));
+  assert.ok(!pdfNoFile.fullText.includes("Inventory Comparison:"));
+  assert.ok(!pdfNoFile.fullText.includes("Positive Variances:"));
+  assert.ok(!pdfNoFile.fullText.includes("Inv. Footage"));
+  assert.ok(!pdfNoFile.fullText.includes("Variance"));
 
   const xlNoFileRes = await fetch(`${fixture.baseUrl}/api/sessions/${fixture.sessionId}/export/excel`, {
     headers: E2E_HEADERS,
@@ -708,7 +794,9 @@ test("PDF and Excel exports omit Inventory Comparison when no file is uploaded o
   });
   assert.equal(pdfMissingRes.status, 200);
   const pdfMissing = extractPdfText(Buffer.from(await pdfMissingRes.arrayBuffer()));
-  assert.ok(!pdfMissing.fullText.includes("Inventory Comparison"));
+  assert.ok(pdfMissing.fullText.includes("Session Count Tally"));
+  assert.ok(!pdfMissing.fullText.includes("Inventory Comparison:"));
+  assert.ok(!pdfMissing.fullText.includes("Inv. Footage"));
 
   const xlMissingRes = await fetch(`${fixture.baseUrl}/api/sessions/${fixture.sessionId}/export/excel`, {
     headers: E2E_HEADERS,
@@ -726,7 +814,9 @@ test("PDF and Excel exports omit Inventory Comparison when no file is uploaded o
   });
   assert.equal(pdfCorruptRes.status, 200);
   const pdfCorrupt = extractPdfText(Buffer.from(await pdfCorruptRes.arrayBuffer()));
-  assert.ok(!pdfCorrupt.fullText.includes("Inventory Comparison"));
+  assert.ok(pdfCorrupt.fullText.includes("Session Count Tally"));
+  assert.ok(!pdfCorrupt.fullText.includes("Inventory Comparison:"));
+  assert.ok(!pdfCorrupt.fullText.includes("Inv. Footage"));
 
   const xlCorruptRes = await fetch(`${fixture.baseUrl}/api/sessions/${fixture.sessionId}/export/excel`, {
     headers: E2E_HEADERS,
@@ -737,7 +827,111 @@ test("PDF and Excel exports omit Inventory Comparison when no file is uploaded o
   assert.equal(wbCorrupt.getWorksheet("Inventory Comparison"), undefined);
 });
 
-test("PDF Inventory Comparison paginates cleanly with repeated column headers across pages", { timeout: 30_000 }, async (t) => {
+test("PDF Session Count Tally sorts flat alphabetically, omits zero rows, renders (uncataloged), and preserves sorted clickable links", { timeout: 30_000 }, async (t) => {
+  const fixture = await buildExportFixture(t);
+  // Add an uncataloged entry and multiple locations in reverse numeric order for THHN12
+  await db.insert(entries).values([
+    {
+      sessionId: fixture.sessionId,
+      userId: fixture.userId,
+      aisle: "A",
+      section: "10",
+      reelTag: "THHN12",
+      manufacturer: "SW",
+      reelCount: 1,
+      footage: 250,
+    },
+    {
+      sessionId: fixture.sessionId,
+      userId: fixture.userId,
+      aisle: "A",
+      section: "2",
+      reelTag: "THHN12",
+      manufacturer: "SW",
+      reelCount: 1,
+      footage: 250,
+    },
+    {
+      sessionId: fixture.sessionId,
+      userId: fixture.userId,
+      aisle: "B",
+      section: "1",
+      reelTag: "",
+      wireType: "",
+      manufacturer: "SW",
+      reelCount: 1,
+      footage: 100,
+    },
+  ]);
+
+  // Inventory has an Over row (THHN12: found 1500 vs inv 1000 -> +500 ft),
+  // an Under row (THHN10: found 1500 vs inv 2000 -> -500 ft),
+  // an all-zero row (ZERO-CAT: 0, 0 -> must be omitted),
+  // and an alphabetical early/late catalog (AAA-FIRST, ZZZ-LAST).
+  const csvBytes = Buffer.from(
+    [
+      "Catalog,Vendor Code,Reel Count,Footage",
+      "ZZZ-LAST,SW,1,400",
+      "ZERO-CAT,SW,0,0",
+      "AAA-FIRST,SW,1,300",
+      "THHN12,SW,4,1000",
+      "THHN10,ENC,3,2000",
+    ].join("\n"),
+  );
+  await fixture.saveInventory("full-alignment.csv", csvBytes);
+
+  const pdfRes = await fetch(`${fixture.baseUrl}/api/sessions/${fixture.sessionId}/export/pdf`, {
+    headers: E2E_HEADERS,
+  });
+  assert.equal(pdfRes.status, 200);
+  const pdfBuf = Buffer.from(await pdfRes.arrayBuffer());
+  const pdf = extractPdfText(pdfBuf);
+  const tallyStart = pdf.fullText.indexOf("Session Count Tally");
+  const auditStart = pdf.fullText.indexOf("Audit Trail:");
+  assert.ok(tallyStart >= 0 && auditStart > tallyStart);
+  const tallySection = pdf.fullText.slice(tallyStart, auditStart);
+
+  // Zero row is omitted from both table and counts
+  assert.ok(!tallySection.includes("ZERO-CAT"), "all-zero inventory row must be omitted from PDF");
+  assert.ok(tallySection.includes("Positive Variances: 1"));
+  assert.ok(tallySection.includes("Negative Variances: 1"));
+  assert.ok(tallySection.includes("Matched: 0"));
+  assert.ok(tallySection.includes("0 matched"));
+  assert.ok(tallySection.includes("2 discrepancies"));
+  assert.ok(tallySection.includes("4 unmatched"));
+
+  // Directional badges and signed deltas
+  assert.ok(tallySection.includes("Over"));
+  assert.ok(tallySection.includes("+500 ft"));
+  assert.ok(tallySection.includes("Under"));
+  assert.ok(tallySection.includes("-500 ft"));
+  assert.ok(tallySection.includes("Unmatched"));
+
+  // (uncataloged) rendered for blank catalog
+  assert.ok(tallySection.includes("(uncataloged)"));
+
+  // Flat alphabetical ordering: (uncataloged) -> AAA-FIRST -> ONLY-SESSION -> THHN10 -> THHN12 -> ZZZ-LAST
+  const orderedCatalogs = ["(uncataloged)", "AAA-FIRST", "ONLY-SESSION", "THHN10", "THHN12", "ZZZ-LAST"];
+  let prevIdx = -1;
+  for (const cat of orderedCatalogs) {
+    const idx = tallySection.indexOf(cat);
+    assert.ok(idx > prevIdx, `expected ${cat} to appear alphabetically after previous row in Session Count Tally`);
+    prevIdx = idx;
+  }
+
+  // Numerically-aware location ordering for THHN12: 1-A, A-2, A-10
+  const loc1A = tallySection.indexOf("1-A");
+  const locA2 = tallySection.indexOf("A-2");
+  const locA10 = tallySection.indexOf("A-10");
+  assert.ok(loc1A >= 0 && locA2 > loc1A && locA10 > locA2, "locations sorted numerically-aware (1-A, A-2, A-10)");
+
+  // Internal PDF link destinations exist for A-2 and A-10
+  const rawPdf = pdfBuf.toString("latin1");
+  assert.ok(rawPdf.includes(`location-section-${encodeURIComponent(JSON.stringify(["A", "2"]))}`));
+  assert.ok(rawPdf.includes(`location-section-${encodeURIComponent(JSON.stringify(["A", "10"]))}`));
+});
+
+test("PDF Session Count Tally paginates cleanly with repeated column headers across pages", { timeout: 30_000 }, async (t) => {
   const fixture = await buildExportFixture(t);
   const lines = ["Catalog,Vendor Code,Reel Count,Footage"];
   for (let i = 1; i <= 55; i++) {
@@ -751,10 +945,11 @@ test("PDF Inventory Comparison paginates cleanly with repeated column headers ac
   assert.equal(pdfRes.status, 200);
   const pdf = extractPdfText(Buffer.from(await pdfRes.arrayBuffer()));
   const compPages = pdf.pageTexts.filter(
-    (pageText) => pageText.includes("Session Reels") && pageText.includes("Inv. Reels"),
+    (pageText) => pageText.includes("Total Footage Found (ft)") && pageText.includes("Inv. Reels") && pageText.includes("Variance"),
   );
-  assert.ok(compPages.length >= 2, `expected multi-page Inventory Comparison with repeated headers, got ${compPages.length}`);
+  assert.ok(compPages.length >= 2, `expected multi-page Session Count Tally with repeated headers, got ${compPages.length}`);
   assert.ok(pdf.fullText.includes("BULK-CAT-001"));
   assert.ok(pdf.fullText.includes("BULK-CAT-055"));
-  assert.ok(pdf.fullText.indexOf("BULK-CAT-055") < pdf.fullText.indexOf("Audit Trail:"));
+  assert.ok(pdf.fullText.indexOf("BULK-CAT-055") < pdf.fullText.indexOf("GRAND TOTAL"));
+  assert.ok(pdf.fullText.indexOf("GRAND TOTAL") < pdf.fullText.indexOf("Audit Trail:"));
 });

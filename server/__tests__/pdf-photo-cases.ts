@@ -345,7 +345,7 @@ export function registerPdfPhotoTests(build: () => Promise<Context>) {
       const exploded = drawnImages(bytes);
       assert.equal(exploded.pages.length, progress.total);
       assert.equal(progress.done, progress.total);
-      const beforeSummary = exploded.text.slice(0, exploded.text.indexOf("Summary Totals"));
+      const beforeSummary = exploded.text.slice(0, exploded.text.indexOf("Session Count Tally"));
       for (const catalog of ["PARENT-CATALOG", "CHILD-CATALOG", "MANUAL-CATALOG", "UNPINNED-CATALOG", "COMMITTED-CATALOG"]) {
         assert.equal(beforeSummary.split(catalog).length - 1, 1, `${catalog} has exactly one inventory row`);
       }
@@ -357,11 +357,11 @@ export function registerPdfPhotoTests(build: () => Promise<Context>) {
       assert.ok(!beforeSummary.slice(0, foundEnd).includes("FLAGGED-SINGLE-CATALOG"),
         "single-reel control is excluded from Found Reels");
       const withoutLabels = (text: string) => text.replace(/PAGE \d+ OF \d+/g, "");
-      const summary = (pdf: ParsedPdf) => withoutLabels(pdf.text.slice(pdf.text.indexOf("Summary Totals"), pdf.text.indexOf("Audit Trail:")));
-      const summaryPage = exploded.textRuns.find(run => run.text === "Summary Totals")!.page;
+      const summary = (pdf: ParsedPdf) => withoutLabels(pdf.text.slice(pdf.text.indexOf("Session Count Tally"), pdf.text.indexOf("Audit Trail:")));
+      const summaryPage = exploded.textRuns.find(run => run.text === "Session Count Tally")!.page;
       const summaryRuns = exploded.textRuns.filter(run => run.page === summaryPage);
       const flaggedSummaryNote = summaryRuns.find(run => run.text.startsWith("Note:"));
-      assert.ok(flaggedSummaryNote, "Summary Totals includes the flagged-footage note");
+      assert.ok(flaggedSummaryNote, "Session Count Tally includes the flagged-footage note");
       assert.ok(flaggedSummaryNote.text.includes(encoded
         ? "5 flagged reel(s) with 343 m"
         : "5 flagged reel(s) with 1,125 ft"),
@@ -408,7 +408,7 @@ export function registerPdfPhotoTests(build: () => Promise<Context>) {
       const withoutTables = { ...exploded, text: exploded.text.replace("MANUAL-CATALOG", "") };
       assert.notEqual(summary({ ...exploded, text: exploded.text.replace(/3,800/g, "5,800").replace(/1,158/g, "1,768") }), summary(normal),
         "counting flagged footage would change the exact parity assertion");
-      assert.equal(withoutTables.text.slice(0, withoutTables.text.indexOf("Summary Totals")).includes("MANUAL-CATALOG"), false,
+      assert.equal(withoutTables.text.slice(0, withoutTables.text.indexOf("Session Count Tally")).includes("MANUAL-CATALOG"), false,
         "omitting a manual row changes the asserted inventory evidence");
     });
   }
@@ -430,7 +430,7 @@ export function registerPdfPhotoTests(build: () => Promise<Context>) {
       return Readable.from([bytes]);
     });
     const pdf = await explodedReport(`${f.baseUrl}/api/sessions/${f.sessionId}/export/pdf`);
-    const summaryStart = pdf.text.indexOf("Summary Totals");
+    const summaryStart = pdf.text.indexOf("Session Count Tally");
     const body = pdf.text.slice(0, summaryStart);
     assert.ok(body.includes(tail), "the end of an oversized note is rendered, not clipped");
     const noteWords = pdf.textRuns.filter(run => /^\s*word\d/.test(run.text) || run.text === tail)
@@ -459,7 +459,7 @@ export function registerPdfPhotoTests(build: () => Promise<Context>) {
         `contents destination ${index} lands on ${sectionLabel} with ${row.reelTag}`);
     }
     const tableStart = pdf.textRuns.find(run => run.text === "Found Reels")!.page;
-    const summaryPage = pdf.textRuns.find(run => run.text === "Summary Totals")!.page;
+    const summaryPage = pdf.textRuns.find(run => run.text === "Session Count Tally")!.page;
     for (const run of pdf.textRuns.filter(run => run.page >= tableStart && run.page < summaryPage
       && !run.text.startsWith("PAGE ") && !run.text.startsWith("Field inspection"))) {
       assert.ok(run.y + 2 <= 562, `table text stays above footer: ${run.text.slice(0, 30)} at ${run.y}`);
@@ -591,7 +591,7 @@ export function registerPdfPhotoTests(build: () => Promise<Context>) {
     assert.equal(download.status, 200);
     assert.match(download.headers.get("content-disposition") ?? "", /Exploded_Photo_Report\.pdf/);
     const pdf = drawnImages(Buffer.from(await download.arrayBuffer()));
-    assert.equal(pdf.text.slice(0, pdf.text.indexOf("Summary Totals")).split("CONTINUATION-CATALOG").length - 1, 1,
+    assert.equal(pdf.text.slice(0, pdf.text.indexOf("Session Count Tally")).split("CONTINUATION-CATALOG").length - 1, 1,
       "repeating a parent on a detail continuation never repeats its inventory row");
     assert.equal(pdf.drawn.filter(image => image.width === 41 && image.height === 73).length, 2,
       "the parent overview is repeated on its continuation page");
@@ -616,7 +616,7 @@ export function registerPdfPhotoTests(build: () => Promise<Context>) {
       "Master Reel Counter",
       "Table of Contents",
       "Found Reels",
-      "Summary Totals",
+      "Session Count Tally",
       "Audit Trail:",
     ]) assert.ok(pdf.text.includes(label), `report should contain ${label}`);
     for (const removed of ["No linked detail photos", "This parent photo is included without child photos."]) {
