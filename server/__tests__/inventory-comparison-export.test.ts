@@ -30,6 +30,32 @@ import type { SessionInventoryFileInfo } from "../lib/sessionInventoryFiles";
 const E2E_HEADERS = { "x-replit-e2e": "1" };
 
 function extractPdfText(pdf: Buffer): { fullText: string; pageTexts: string[] } {
+  const pages = extractPdfPageGeometry(pdf);
+  const pageTexts = pages.map((p) => p.text);
+  return { fullText: pageTexts.join("\n"), pageTexts };
+}
+
+interface PdfLinkRect {
+  destination: string;
+  rect: [number, number, number, number];
+}
+
+interface PdfUnderlineStroke {
+  x1: number;
+  x2: number;
+  y: number;
+  lineWidth: number;
+}
+
+interface PdfPageGeometry {
+  pageId: number;
+  pageHeight: number;
+  text: string;
+  links: PdfLinkRect[];
+  underlines: PdfUnderlineStroke[];
+}
+
+function extractPdfPageGeometry(pdf: Buffer): PdfPageGeometry[] {
   const objects = new Map<number, string>();
   for (const match of pdf.toString("latin1").matchAll(/(?:^|\n)(\d+) 0 obj\r?\n([\s\S]*?)\r?\nendobj/g)) {
     objects.set(Number(match[1]), match[2]);
@@ -43,25 +69,62 @@ function extractPdfText(pdf: Buffer): { fullText: string; pageTexts: string[] } 
     .filter(([, page]) => /\/Type\s*\/Page\b/.test(page))
     .sort(([a], [b]) => a - b);
 
-  const pageTexts: string[] = [];
-  for (const [, page] of pages) {
+  const result: PdfPageGeometry[] = [];
+  for (const [pageId, page] of pages) {
+    const mediaBox = page.match(/\/MediaBox\s*\[\s*[0-9.-]+\s+[0-9.-]+\s+[0-9.-]+\s+([0-9.-]+)\s*\]/);
+    const pageHeight = mediaBox ? Number(mediaBox[1]) : 612;
     const contents = /\/Contents\s+(\[[^\]]+\]|\d+ 0 R)/.exec(page)?.[1];
-    if (!contents) {
-      pageTexts.push("");
-      continue;
+    let text = "";
+    const underlines: PdfUnderlineStroke[] = [];
+    if (contents) {
+      const ops = [...contents.matchAll(/(\d+) 0 R/g)]
+        .map((ref) => {
+          const content = objects.get(Number(ref[1]))!;
+          return (/\/FlateDecode/.test(content) ? inflateSync(stream(content)) : stream(content)).toString("latin1");
+        })
+        .join("\n");
+      text = [...ops.matchAll(/<([0-9a-f]+)>/gi)]
+        .map((m) => Buffer.from(m[1], "hex").toString("latin1"))
+        .join("");
+
+      // Parse horizontal strokes emitted as: q ... x1 y1 m x2 y2 l ... <w> w ... S Q
+      const strokePattern = /([0-9.-]+)\s+([0-9.-]+)\s+m\s+([0-9.-]+)\s+([0-9.-]+)\s+l\s+([0-9.-]+)\s+w[\s\S]*?\bS\b/g;
+      for (const m of ops.matchAll(strokePattern)) {
+        const x1 = Number(m[1]);
+        const y1 = Number(m[2]);
+        const x2 = Number(m[3]);
+        const y2 = Number(m[4]);
+        const lineWidth = Number(m[5]);
+        if (Math.abs(y1 - y2) < 0.01 && Math.abs(lineWidth - 0.35) < 0.01 && x2 > x1) {
+          underlines.push({ x1, x2, y: y1, lineWidth });
+        }
+      }
     }
-    const ops = [...contents.matchAll(/(\d+) 0 R/g)]
-      .map((ref) => {
-        const content = objects.get(Number(ref[1]))!;
-        return (/\/FlateDecode/.test(content) ? inflateSync(stream(content)) : stream(content)).toString("latin1");
-      })
-      .join("\n");
-    const text = [...ops.matchAll(/<([0-9a-f]+)>/gi)]
-      .map((m) => Buffer.from(m[1], "hex").toString("latin1"))
-      .join("");
-    pageTexts.push(text);
+
+    const links: PdfLinkRect[] = [];
+    const annots = page.match(/\/Annots\s*\[([\s\S]*?)\]/)?.[1] || "";
+    for (const annotMatch of annots.matchAll(/(\d+)\s+0\s+R/g)) {
+      const annotation = objects.get(Number(annotMatch[1])) || "";
+      if (!/\/Subtype\s*\/Link\b/.test(annotation)) continue;
+      const actionId = Number(annotation.match(/\/A\s+(\d+)\s+0\s+R/)?.[1]);
+      const action = objects.get(actionId) || "";
+      const destination = action.match(/\/D\s*\(([^)]*)\)/)?.[1];
+      if (!destination) continue;
+      const rectParts = (annotation.match(/\/Rect\s*\[([^\]]+)\]/)?.[1] || "")
+        .trim()
+        .split(/\s+/)
+        .map(Number);
+      if (rectParts.length === 4 && rectParts.every(Number.isFinite)) {
+        links.push({
+          destination,
+          rect: [rectParts[0], rectParts[1], rectParts[2], rectParts[3]],
+        });
+      }
+    }
+
+    result.push({ pageId, pageHeight, text, links, underlines });
   }
-  return { fullText: pageTexts.join("\n"), pageTexts };
+  return result;
 }
 
 describe("loadSessionInventoryComparison unit behavior", () => {
@@ -554,17 +617,18 @@ test("PDF (standard & exploded) and Excel exports include Inventory Comparison w
   );
   await fixture.saveInventory("warehouse-master.csv", csvBytes);
 
-  // 1. Standard PDF (unified Session Count Tally)
+  // 1. Standard PDF (unified Final Results)
   const pdfRes = await fetch(`${fixture.baseUrl}/api/sessions/${fixture.sessionId}/export/pdf`, {
     headers: E2E_HEADERS,
   });
   assert.equal(pdfRes.status, 200);
   const standardPdf = extractPdfText(Buffer.from(await pdfRes.arrayBuffer()));
-  const tallyIdx = standardPdf.fullText.indexOf("Session Count Tally");
+  const tallyIdx = standardPdf.fullText.indexOf("Final Results");
   const auditIdx = standardPdf.fullText.indexOf("Audit Trail:");
-  assert.ok(tallyIdx >= 0, "standard PDF has unified Session Count Tally section");
-  assert.ok(auditIdx > tallyIdx, "Session Count Tally appears before Audit Trail");
+  assert.ok(tallyIdx >= 0, "standard PDF has unified Final Results section");
+  assert.ok(auditIdx > tallyIdx, "Final Results appears before Audit Trail");
   assert.ok(!standardPdf.fullText.includes("Summary Totals"), "legacy Summary Totals section is replaced");
+  assert.ok(!standardPdf.fullText.includes("Session Count Tally"), "legacy Session Count Tally heading is replaced");
 
   const tallySection = standardPdf.fullText.slice(tallyIdx, auditIdx);
   assert.ok(tallySection.includes("Total reels"));
@@ -590,12 +654,14 @@ test("PDF (standard & exploded) and Excel exports include Inventory Comparison w
   assert.ok(tallySection.includes("750 ft"));
   assert.ok(tallySection.includes("GRAND TOTAL"));
 
-  // 2. Exploded PDF (unified Session Count Tally)
+  // 2. Exploded PDF (unified Final Results)
   const explodedBuf = await fetchExplodedPdf(fixture.baseUrl, fixture.sessionId);
   const explodedPdf = extractPdfText(explodedBuf);
-  const expTallyIdx = explodedPdf.fullText.indexOf("Session Count Tally");
+  const expTallyIdx = explodedPdf.fullText.indexOf("Final Results");
   const expAuditIdx = explodedPdf.fullText.indexOf("Audit Trail:");
-  assert.ok(expTallyIdx >= 0 && expAuditIdx > expTallyIdx, "exploded PDF places unified Session Count Tally before Audit Trail");
+  assert.ok(expTallyIdx >= 0 && expAuditIdx > expTallyIdx, "exploded PDF places unified Final Results before Audit Trail");
+  assert.ok(!explodedPdf.fullText.includes("Summary Totals"), "exploded PDF replaces legacy Summary Totals heading");
+  assert.ok(!explodedPdf.fullText.includes("Session Count Tally"), "exploded PDF replaces legacy Session Count Tally heading");
   assert.ok(explodedPdf.fullText.includes("Inventory Comparison: warehouse-master.csv"));
   assert.ok(explodedPdf.fullText.includes("Inv. Reels"));
   assert.ok(explodedPdf.fullText.includes("Negative Variances: 1"));
@@ -669,7 +735,7 @@ test("PDF and Excel exports omit Inv. Reels column when spreadsheet has no reel-
   });
   assert.equal(pdfRes.status, 200);
   const pdf = extractPdfText(Buffer.from(await pdfRes.arrayBuffer()));
-  assert.ok(pdf.fullText.includes("Session Count Tally"));
+  assert.ok(pdf.fullText.includes("Final Results"));
   assert.ok(pdf.fullText.includes("Inventory Comparison: stock-only.xlsx"));
   assert.ok(!pdf.fullText.includes("Inv. Reels"), "Inv. Reels column must be omitted when spreadsheet has no reel-count column");
   assert.ok(pdf.fullText.includes("Total Footage Found (m)"));
@@ -770,7 +836,7 @@ test("PDF and Excel exports omit Inventory Comparison when no file is uploaded o
   });
   assert.equal(pdfNoFileRes.status, 200);
   const pdfNoFile = extractPdfText(Buffer.from(await pdfNoFileRes.arrayBuffer()));
-  assert.ok(pdfNoFile.fullText.includes("Session Count Tally"));
+  assert.ok(pdfNoFile.fullText.includes("Final Results"));
   assert.ok(pdfNoFile.fullText.includes("Total Footage Found (ft)"));
   assert.ok(pdfNoFile.fullText.includes("Location"));
   assert.ok(!pdfNoFile.fullText.includes("Inventory Comparison:"));
@@ -794,7 +860,7 @@ test("PDF and Excel exports omit Inventory Comparison when no file is uploaded o
   });
   assert.equal(pdfMissingRes.status, 200);
   const pdfMissing = extractPdfText(Buffer.from(await pdfMissingRes.arrayBuffer()));
-  assert.ok(pdfMissing.fullText.includes("Session Count Tally"));
+  assert.ok(pdfMissing.fullText.includes("Final Results"));
   assert.ok(!pdfMissing.fullText.includes("Inventory Comparison:"));
   assert.ok(!pdfMissing.fullText.includes("Inv. Footage"));
 
@@ -814,7 +880,7 @@ test("PDF and Excel exports omit Inventory Comparison when no file is uploaded o
   });
   assert.equal(pdfCorruptRes.status, 200);
   const pdfCorrupt = extractPdfText(Buffer.from(await pdfCorruptRes.arrayBuffer()));
-  assert.ok(pdfCorrupt.fullText.includes("Session Count Tally"));
+  assert.ok(pdfCorrupt.fullText.includes("Final Results"));
   assert.ok(!pdfCorrupt.fullText.includes("Inventory Comparison:"));
   assert.ok(!pdfCorrupt.fullText.includes("Inv. Footage"));
 
@@ -827,7 +893,7 @@ test("PDF and Excel exports omit Inventory Comparison when no file is uploaded o
   assert.equal(wbCorrupt.getWorksheet("Inventory Comparison"), undefined);
 });
 
-test("PDF Session Count Tally sorts flat alphabetically, omits zero rows, renders (uncataloged), and preserves sorted clickable links", { timeout: 30_000 }, async (t) => {
+test("PDF Final Results sorts flat alphabetically, omits zero rows, renders (uncataloged), and separates clickable location links and underlines", { timeout: 30_000 }, async (t) => {
   const fixture = await buildExportFixture(t);
   // Add an uncataloged entry and multiple locations in reverse numeric order for THHN12
   await db.insert(entries).values([
@@ -886,7 +952,7 @@ test("PDF Session Count Tally sorts flat alphabetically, omits zero rows, render
   assert.equal(pdfRes.status, 200);
   const pdfBuf = Buffer.from(await pdfRes.arrayBuffer());
   const pdf = extractPdfText(pdfBuf);
-  const tallyStart = pdf.fullText.indexOf("Session Count Tally");
+  const tallyStart = pdf.fullText.indexOf("Final Results");
   const auditStart = pdf.fullText.indexOf("Audit Trail:");
   assert.ok(tallyStart >= 0 && auditStart > tallyStart);
   const tallySection = pdf.fullText.slice(tallyStart, auditStart);
@@ -915,7 +981,7 @@ test("PDF Session Count Tally sorts flat alphabetically, omits zero rows, render
   let prevIdx = -1;
   for (const cat of orderedCatalogs) {
     const idx = tallySection.indexOf(cat);
-    assert.ok(idx > prevIdx, `expected ${cat} to appear alphabetically after previous row in Session Count Tally`);
+    assert.ok(idx > prevIdx, `expected ${cat} to appear alphabetically after previous row in Final Results`);
     prevIdx = idx;
   }
 
@@ -925,13 +991,131 @@ test("PDF Session Count Tally sorts flat alphabetically, omits zero rows, render
   const locA10 = tallySection.indexOf("A-10");
   assert.ok(loc1A >= 0 && locA2 > loc1A && locA10 > locA2, "locations sorted numerically-aware (1-A, A-2, A-10)");
 
-  // Internal PDF link destinations exist for A-2 and A-10
+  // Internal PDF link destinations exist for 1-A, A-2, and A-10 with separated link rects & per-location underlines
+  const dest1A = `location-section-${encodeURIComponent(JSON.stringify(["1", "A"]))}`;
+  const destA2 = `location-section-${encodeURIComponent(JSON.stringify(["A", "2"]))}`;
+  const destA10 = `location-section-${encodeURIComponent(JSON.stringify(["A", "10"]))}`;
   const rawPdf = pdfBuf.toString("latin1");
-  assert.ok(rawPdf.includes(`location-section-${encodeURIComponent(JSON.stringify(["A", "2"]))}`));
-  assert.ok(rawPdf.includes(`location-section-${encodeURIComponent(JSON.stringify(["A", "10"]))}`));
+  assert.ok(rawPdf.includes(dest1A));
+  assert.ok(rawPdf.includes(destA2));
+  assert.ok(rawPdf.includes(destA10));
+
+  const finalResultsPage = extractPdfPageGeometry(pdfBuf).find((page) => page.text.includes("Final Results"));
+  assert.ok(finalResultsPage, "expected Final Results page geometry");
+  const thhn12Links = [dest1A, destA2, destA10].map((dest) => {
+    const found = finalResultsPage.links.find((link) => link.destination === dest);
+    assert.ok(found, `expected link annotation for ${dest} on Final Results page`);
+    return found;
+  });
+
+  // All three THHN12 location links sit on the same horizontal line
+  for (let i = 1; i < thhn12Links.length; i++) {
+    assert.ok(
+      Math.abs(thhn12Links[i].rect[1] - thhn12Links[0].rect[1]) < 0.1
+        && Math.abs(thhn12Links[i].rect[3] - thhn12Links[0].rect[3]) < 0.1,
+      "THHN12 location links should share the same line",
+    );
+    const gap = thhn12Links[i].rect[0] - thhn12Links[i - 1].rect[2];
+    assert.ok(
+      gap > 3,
+      `expected visible horizontal gap (> 3pt) between consecutive link rectangles, got ${gap.toFixed(2)}pt`,
+    );
+  }
+
+  // Each location link has its own matching 0.35pt underline stroke and no stroke bridges across adjacent links
+  const expectedLineY = finalResultsPage.pageHeight - thhn12Links[0].rect[1] - 1;
+  const matchingUnderlines = thhn12Links.map((link) => {
+    const stroke = finalResultsPage.underlines.find(
+      (u) => Math.abs(u.y - expectedLineY) < 0.2
+        && Math.abs(u.x1 - link.rect[0]) < 0.2
+        && Math.abs(u.x2 - link.rect[2]) < 0.2,
+    );
+    assert.ok(
+      stroke,
+      `expected per-location underline stroke matching [${link.rect[0].toFixed(2)}, ${link.rect[2].toFixed(2)}] at y=${expectedLineY.toFixed(2)} for ${link.destination}`,
+    );
+    return stroke;
+  });
+
+  const lineY = matchingUnderlines[0].y;
+  for (let i = 1; i < matchingUnderlines.length; i++) {
+    assert.ok(Math.abs(matchingUnderlines[i].y - lineY) < 0.1, "same-line location underlines should share a y coordinate");
+    const underlineGap = matchingUnderlines[i].x1 - matchingUnderlines[i - 1].x2;
+    assert.ok(
+      underlineGap > 3,
+      `expected visible gap (> 3pt) between consecutive location underlines, got ${underlineGap.toFixed(2)}pt`,
+    );
+  }
+
+  const sameLineStrokes = finalResultsPage.underlines.filter((u) => Math.abs(u.y - lineY) < 0.1);
+  assert.equal(sameLineStrokes.length, 3, "expected exactly 3 separate underline strokes on the THHN12 location line");
 });
 
-test("PDF Session Count Tally paginates cleanly with repeated column headers across pages", { timeout: 30_000 }, async (t) => {
+test("PDF Final Results wraps multi-line locations with separated link rectangles and underlines on each line", { timeout: 30_000 }, async (t) => {
+  const fixture = await buildExportFixture(t);
+  const wrappedLocs = Array.from({ length: 12 }, (_, idx) => ({
+    aisle: `WRAP-AISLE-${String(idx + 1).padStart(2, "0")}`,
+    section: String(idx + 1),
+  }));
+  await db.insert(entries).values(
+    wrappedLocs.map((loc) => ({
+      sessionId: fixture.sessionId,
+      userId: fixture.userId,
+      aisle: loc.aisle,
+      section: loc.section,
+      reelTag: "WRAPPED-LOC-CAT",
+      manufacturer: "SW",
+      reelCount: 1,
+      footage: 100,
+    })),
+  );
+
+  const pdfRes = await fetch(`${fixture.baseUrl}/api/sessions/${fixture.sessionId}/export/pdf`, {
+    headers: E2E_HEADERS,
+  });
+  assert.equal(pdfRes.status, 200);
+  const pdfBuf = Buffer.from(await pdfRes.arrayBuffer());
+  const finalResultsPage = extractPdfPageGeometry(pdfBuf).find((page) => page.text.includes("Final Results"));
+  assert.ok(finalResultsPage, "expected Final Results page");
+
+  const expectedDestinations = wrappedLocs.map(
+    (loc) => `location-section-${encodeURIComponent(JSON.stringify([loc.aisle, loc.section]))}`,
+  );
+  const wrappedLinks = expectedDestinations.map((dest) => {
+    const link = finalResultsPage.links.find((l) => l.destination === dest);
+    assert.ok(link, `expected link annotation for ${dest}`);
+    return link;
+  });
+
+  const linksByRow = new Map<number, PdfLinkRect[]>();
+  for (const link of wrappedLinks) {
+    const rowKey = Math.round(link.rect[1] * 10);
+    const list = linksByRow.get(rowKey) ?? [];
+    list.push(link);
+    linksByRow.set(rowKey, list);
+  }
+  assert.ok(linksByRow.size >= 2, `expected wrapped locations across at least 2 lines, got ${linksByRow.size}`);
+
+  for (const rowLinks of linksByRow.values()) {
+    const sorted = [...rowLinks].sort((a, b) => a.rect[0] - b.rect[0]);
+    const expectedLineY = finalResultsPage.pageHeight - sorted[0].rect[1] - 1;
+    const rowUnderlines = sorted.map((link) => {
+      const stroke = finalResultsPage.underlines.find(
+        (u) => Math.abs(u.y - expectedLineY) < 0.2
+          && Math.abs(u.x1 - link.rect[0]) < 0.2
+          && Math.abs(u.x2 - link.rect[2]) < 0.2,
+      );
+      assert.ok(stroke, `expected matching underline for ${link.destination}`);
+      return stroke;
+    });
+    for (let i = 1; i < sorted.length; i++) {
+      assert.ok(sorted[i].rect[0] - sorted[i - 1].rect[2] > 3, "wrapped line links must be horizontally separated");
+      assert.ok(rowUnderlines[i].x1 - rowUnderlines[i - 1].x2 > 3, "wrapped line underlines must be horizontally separated");
+    }
+  }
+});
+
+test("PDF Final Results paginates cleanly with repeated column headers across pages", { timeout: 30_000 }, async (t) => {
   const fixture = await buildExportFixture(t);
   const lines = ["Catalog,Vendor Code,Reel Count,Footage"];
   for (let i = 1; i <= 55; i++) {
@@ -947,7 +1131,7 @@ test("PDF Session Count Tally paginates cleanly with repeated column headers acr
   const compPages = pdf.pageTexts.filter(
     (pageText) => pageText.includes("Total Footage Found (ft)") && pageText.includes("Inv. Reels") && pageText.includes("Variance"),
   );
-  assert.ok(compPages.length >= 2, `expected multi-page Session Count Tally with repeated headers, got ${compPages.length}`);
+  assert.ok(compPages.length >= 2, `expected multi-page Final Results with repeated headers, got ${compPages.length}`);
   assert.ok(pdf.fullText.includes("BULK-CAT-001"));
   assert.ok(pdf.fullText.includes("BULK-CAT-055"));
   assert.ok(pdf.fullText.indexOf("BULK-CAT-055") < pdf.fullText.indexOf("GRAND TOTAL"));

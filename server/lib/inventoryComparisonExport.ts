@@ -372,26 +372,57 @@ interface TallyColDef {
   align: "left" | "center";
 }
 
-function measureLocationLines(
+const PDF_TALLY_LOCATION_FONT_SIZE = 6.5;
+const PDF_TALLY_LOCATION_SEPARATOR = ", ";
+const PDF_TALLY_LOCATION_GAP = 2;
+
+interface LaidOutPdfTallyLocation {
+  item: PdfTallyLocation;
+  line: number;
+  xOffset: number;
+  labelWidth: number;
+  separatorText: string | null;
+  separatorXOffset: number;
+}
+
+function layoutPdfTallyLocations(
   doc: InstanceType<typeof PDFDocument>,
   locations: readonly PdfTallyLocation[],
   maxWidth: number,
-): number {
-  if (locations.length === 0) return 1;
-  doc.font("Helvetica").fontSize(6.5);
-  let lines = 1;
-  let lineX = 0;
-  for (let i = 0; i < locations.length; i++) {
-    const segment = i < locations.length - 1 ? `${locations[i].text}, ` : locations[i].text;
-    const segW = doc.widthOfString(segment);
-    if (lineX + segW > maxWidth && lineX > 0) {
-      lines++;
-      lineX = segW;
-    } else {
-      lineX += segW;
-    }
+): { items: LaidOutPdfTallyLocation[]; lineCount: number } {
+  if (locations.length === 0) {
+    return { items: [], lineCount: 1 };
   }
-  return lines;
+  doc.font("Helvetica").fontSize(PDF_TALLY_LOCATION_FONT_SIZE);
+  const sepW = doc.widthOfString(PDF_TALLY_LOCATION_SEPARATOR);
+  const items: LaidOutPdfTallyLocation[] = [];
+  let line = 0;
+  let lineX = 0;
+
+  for (let i = 0; i < locations.length; i++) {
+    const item = locations[i];
+    const hasNext = i < locations.length - 1;
+    const labelWidth = doc.widthOfString(item.text);
+    const fitWidth = hasNext ? labelWidth + sepW : labelWidth;
+
+    if (lineX > 0 && lineX + fitWidth > maxWidth) {
+      line++;
+      lineX = 0;
+    }
+
+    items.push({
+      item,
+      line,
+      xOffset: lineX,
+      labelWidth,
+      separatorText: hasNext ? PDF_TALLY_LOCATION_SEPARATOR : null,
+      separatorXOffset: lineX + labelWidth,
+    });
+
+    lineX += hasNext ? labelWidth + sepW + PDF_TALLY_LOCATION_GAP : labelWidth;
+  }
+
+  return { items, lineCount: line + 1 };
 }
 
 export async function renderPdfSessionCountTally(
@@ -427,7 +458,7 @@ export async function renderPdfSessionCountTally(
 
   // Section heading
   doc.font("Helvetica-Bold").fontSize(18).fillColor(accentHex)
-    .text("Session Count Tally", tableLeft, currentY);
+    .text("Final Results", tableLeft, currentY);
   currentY += 22;
 
   // Subtitle
@@ -611,7 +642,8 @@ export async function renderPdfSessionCountTally(
     await checkpoint();
     const row = rows[i];
     const sortedLocations = sortPdfTallyLocations(row.locations);
-    const locLines = measureLocationLines(doc, sortedLocations, locationCol.width - 6);
+    const locationLayout = layoutPdfTallyLocations(doc, sortedLocations, locationCol.width - 6);
+    const locLines = locationLayout.lineCount;
 
     const varianceStyle = comparison
       ? getVarianceVisualStyle(row, comparison.hasReelCountColumn, unit, unitLabel)
@@ -760,8 +792,8 @@ export async function renderPdfSessionCountTally(
             .text(varianceStyle.badgeLabel, badgeX + 4, badgeY + 2.5, { lineBreak: false });
         }
       } else if (col.key === "location") {
-        if (sortedLocations.length === 0) {
-          doc.font("Helvetica").fontSize(6.5).fillColor("#6b7280");
+        if (locationLayout.items.length === 0) {
+          doc.font("Helvetica").fontSize(PDF_TALLY_LOCATION_FONT_SIZE).fillColor("#6b7280");
           doc.text("—", x + 3, singleLineY, {
             width: cellInnerW,
             lineBreak: false,
@@ -769,29 +801,31 @@ export async function renderPdfSessionCountTally(
           });
         } else {
           const locCellX = x + 3;
-          const locCellW = cellInnerW;
-          let locDrawX = locCellX;
-          let locDrawY = currentY + 4;
-          doc.font("Helvetica").fontSize(6.5);
-          for (let li = 0; li < sortedLocations.length; li++) {
-            const locItem = sortedLocations[li];
-            const segment = li < sortedLocations.length - 1 ? `${locItem.text}, ` : locItem.text;
-            doc.fillColor(locItem.color || "#333333");
-            const segW = doc.widthOfString(segment);
-            if (locDrawX + segW > locCellX + locCellW && locDrawX > locCellX) {
-              locDrawX = locCellX;
-              locDrawY += locLineH;
-            }
-            doc.text(segment, locDrawX, locDrawY, { lineBreak: false, continued: false });
-            doc.goTo(locDrawX, locDrawY, segW, locLineH, locItem.destination);
+          const locCellY = currentY + 4;
+          doc.font("Helvetica").fontSize(PDF_TALLY_LOCATION_FONT_SIZE);
+          for (const laidOut of locationLayout.items) {
+            const drawX = locCellX + laidOut.xOffset;
+            const drawY = locCellY + laidOut.line * locLineH;
+            const linkColor = laidOut.item.color || "#333333";
+
+            doc.fillColor(linkColor);
+            doc.text(laidOut.item.text, drawX, drawY, { lineBreak: false, continued: false });
+            doc.goTo(drawX, drawY, laidOut.labelWidth, locLineH, laidOut.item.destination);
             doc.save()
-              .moveTo(locDrawX, locDrawY + locLineH - 1)
-              .lineTo(locDrawX + segW, locDrawY + locLineH - 1)
+              .moveTo(drawX, drawY + locLineH - 1)
+              .lineTo(drawX + laidOut.labelWidth, drawY + locLineH - 1)
               .lineWidth(0.35)
-              .strokeColor(locItem.color || "#333333")
+              .strokeColor(linkColor)
               .stroke()
               .restore();
-            locDrawX += segW;
+
+            if (laidOut.separatorText) {
+              doc.fillColor("#555555");
+              doc.text(laidOut.separatorText, locCellX + laidOut.separatorXOffset, drawY, {
+                lineBreak: false,
+                continued: false,
+              });
+            }
           }
         }
       }

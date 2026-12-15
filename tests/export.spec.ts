@@ -603,7 +603,7 @@ test.describe("export checks @export", () => {
       .map(([pageId]) => pageId);
     expect(flaggedNotePages.length).toBeGreaterThan(0);
     expect(flaggedNotePages.some((pageId) =>
-      pdf.pageTextById.get(pageId)?.includes("Session Count Tally"),
+      pdf.pageTextById.get(pageId)?.includes("Final Results"),
     )).toBe(true);
 
     const flaggedContentPages = [...pdf.pageTextById.entries()]
@@ -676,11 +676,28 @@ test.describe("export checks @export", () => {
     const wrappedTargets = fallbackEntries
       .slice(0, 8)
       .map(({ aisle, section }) => sectionDestination(aisle, section));
-    const wrappedLinkRows = [...pdf.linkAnnotationsByPage.values()]
+    const wrappedLinkAnnotations = [...pdf.linkAnnotationsByPage.values()]
       .flat()
-      .filter(({ destination }) => wrappedTargets.includes(destination))
-      .map(({ rect }) => rect[1]);
+      .filter(({ destination }) => wrappedTargets.includes(destination));
+    const wrappedLinkRows = wrappedLinkAnnotations.map(({ rect }) => rect[1]);
     expect(new Set(wrappedLinkRows).size, "Wrapped location labels should have clickable areas on each line").toBeGreaterThan(1);
+
+    const wrappedByRow = new Map<number, typeof wrappedLinkAnnotations>();
+    for (const annot of wrappedLinkAnnotations) {
+      const rowKey = Math.round(annot.rect[1] * 10);
+      const list = wrappedByRow.get(rowKey) || [];
+      list.push(annot);
+      wrappedByRow.set(rowKey, list);
+    }
+    const multiLinkRow = [...wrappedByRow.values()].find((row) => row.length >= 2);
+    expect(multiLinkRow, "Expected at least one wrapped line with multiple location links").toBeDefined();
+    const sortedRow = [...multiLinkRow!].sort((a, b) => a.rect[0] - b.rect[0]);
+    for (let i = 1; i < sortedRow.length; i++) {
+      expect(
+        sortedRow[i].rect[0] - sortedRow[i - 1].rect[2],
+        "Consecutive location link rectangles on the same line should have clear horizontal spacing",
+      ).toBeGreaterThan(3);
+    }
 
     const pageIds = new Set(
       [...pdf.objects.entries()]
