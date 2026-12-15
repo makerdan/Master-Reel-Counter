@@ -178,6 +178,14 @@ export const REVIEWED_AUTO_LINK_CHILD_PINS_PUBLICATION_TRANSITION = Object.freez
   candidateFingerprint: "f67ae934a8e0cd224cb2014d75fa868b1132ecd128068bf4c38a4ffce51da0e1",
 });
 
+// Add the is_alternate_viewpoint boolean flag (default false) to photos on top
+// of the exact reviewed auto-link child-pins candidate.
+export const REVIEWED_ALTERNATE_VIEWPOINT_PUBLICATION_TRANSITION = Object.freeze({
+  schemaName: "public",
+  legacyFingerprint: "f67ae934a8e0cd224cb2014d75fa868b1132ecd128068bf4c38a4ffce51da0e1",
+  candidateFingerprint: "a037255545cf5ac4130c7d607d1c75a0765a8b81065c6eedc44126515ec4a98d",
+});
+
 export class ReleaseSchemaPreflightError extends Error {
   constructor(classification, message, options = {}) {
     super(`${message} [classification: ${classification}]`, options);
@@ -537,6 +545,7 @@ export async function assertPublicationSchema(
         REVIEWED_PHOTO_UNDO_RELATIONSHIPS_PUBLICATION_TRANSITION,
         REVIEWED_PARENT_PIN_PUBLICATION_TRANSITION,
         REVIEWED_AUTO_LINK_CHILD_PINS_PUBLICATION_TRANSITION,
+        REVIEWED_ALTERNATE_VIEWPOINT_PUBLICATION_TRANSITION,
       ]
     : [transition];
   if (
@@ -595,6 +604,7 @@ export async function assertPublicationSchema(
           || pair === REVIEWED_PHOTO_UNDO_RELATIONSHIPS_PUBLICATION_TRANSITION
           || pair === REVIEWED_PARENT_PIN_PUBLICATION_TRANSITION
           || pair === REVIEWED_AUTO_LINK_CHILD_PINS_PUBLICATION_TRANSITION
+          || pair === REVIEWED_ALTERNATE_VIEWPOINT_PUBLICATION_TRANSITION
           ? "reviewed-additive" : "reviewed-legacy",
         schema: actual,
       };

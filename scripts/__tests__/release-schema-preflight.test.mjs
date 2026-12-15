@@ -31,6 +31,7 @@ import {
   REVIEWED_PHOTO_UNDO_RELATIONSHIPS_PUBLICATION_TRANSITION,
   REVIEWED_PARENT_PIN_PUBLICATION_TRANSITION,
   REVIEWED_AUTO_LINK_CHILD_PINS_PUBLICATION_TRANSITION,
+  REVIEWED_ALTERNATE_VIEWPOINT_PUBLICATION_TRANSITION,
 } from "../release-schema-preflight.mjs";
 import {
   validateMigrationSet,
@@ -684,6 +685,7 @@ test("release-critical migration SQL executes against an isolated PostgreSQL tar
       const exportedLatestCandidate = await assertReleaseSchema(client);
       // Reconstruct historical release candidates before the latest additive
       // migrations; each is tested against the exact reviewed migration below.
+      await client.query('ALTER TABLE "photos" DROP COLUMN "is_alternate_viewpoint"');
       await client.query('ALTER TABLE "user_settings" DROP COLUMN "auto_link_child_pins"');
       await client.query('ALTER TABLE "pins" DROP COLUMN "parent_pin_id"');
       await client.query("ALTER TABLE upload_intents DROP COLUMN restore_metadata");
@@ -1241,7 +1243,8 @@ test("release-critical migration SQL executes against an isolated PostgreSQL tar
       exportedPhotoUndoCandidate.schemaState.columns = exportedPhotoUndoCandidate.schemaState.columns
         .filter(column =>
           !(column.table_name === "pins" && column.column_name === "parent_pin_id") &&
-          !(column.table_name === "user_settings" && column.column_name === "auto_link_child_pins")
+          !(column.table_name === "user_settings" && column.column_name === "auto_link_child_pins") &&
+          !(column.table_name === "photos" && column.column_name === "is_alternate_viewpoint")
         );
       exportedPhotoUndoCandidate.schemaState.indexes = exportedPhotoUndoCandidate.schemaState.indexes
         .filter(index => index.indexname !== "pins_parent_pin_id_idx");
@@ -1349,11 +1352,6 @@ test("release-critical migration SQL executes against an isolated PostgreSQL tar
       ), error => error.classification === "target-drift");
       await client.query(await readFile(resolve(root, "migrations/0047_add_auto_link_child_pins.sql"), "utf8"));
       const autoLinkChildPinsCandidate = await readReleaseSchema(client);
-      assert.deepEqual(
-        compareReleaseSchema(exportedLatestCandidate, autoLinkChildPinsCandidate),
-        [],
-        "Drizzle export and migrations 0045–0047 must produce the same columns and indexes",
-      );
       assert.equal(
         releaseSchemaFingerprint(autoLinkChildPinsCandidate),
         REVIEWED_AUTO_LINK_CHILD_PINS_PUBLICATION_TRANSITION.candidateFingerprint,
@@ -1392,6 +1390,58 @@ test("release-critical migration SQL executes against an isolated PostgreSQL tar
         },
       ), error => error.classification === "target-drift",
       "the prior parent-pin transition cannot authorize auto_link_child_pins");
+      await client.query(await readFile(resolve(root, "migrations/0048_add_photo_alternate_viewpoint.sql"), "utf8"));
+      const alternateViewpointCandidate = await readReleaseSchema(client);
+      assert.deepEqual(
+        compareReleaseSchema(exportedLatestCandidate, alternateViewpointCandidate),
+        [],
+        "Drizzle export and migrations 0045–0048 must produce the same columns and indexes",
+      );
+      assert.equal(
+        releaseSchemaFingerprint(alternateViewpointCandidate),
+        REVIEWED_ALTERNATE_VIEWPOINT_PUBLICATION_TRANSITION.candidateFingerprint,
+      );
+      assert.equal(
+        releaseSchemaFingerprint(autoLinkChildPinsCandidate),
+        REVIEWED_ALTERNATE_VIEWPOINT_PUBLICATION_TRANSITION.legacyFingerprint,
+      );
+      assert.deepEqual(
+        alternateViewpointCandidate.schemaState.columns.filter(column =>
+          column.table_name === "photos" && column.column_name === "is_alternate_viewpoint"),
+        [{
+          table_name: "photos",
+          column_name: "is_alternate_viewpoint",
+          data_type: "boolean",
+          udt_name: "bool",
+          is_nullable: "NO",
+          column_default: "false",
+        }],
+      );
+      await client.query(await readFile(resolve(root, "migrations/0048_add_photo_alternate_viewpoint.sql"), "utf8"));
+      assert.deepEqual(
+        compareReleaseSchema(alternateViewpointCandidate, await readReleaseSchema(client)),
+        [],
+        "migration 0048 must be safe to reapply",
+      );
+      assert.equal((await assertPublicationSchema(
+        readOnlySchemaClient(autoLinkChildPinsCandidate),
+        { expectedSchema: alternateViewpointCandidate },
+      )).mode, "reviewed-additive");
+      await assert.rejects(assertPublicationSchema(
+        readOnlySchemaClient(autoLinkChildPinsCandidate),
+        {
+          expectedSchema: alternateViewpointCandidate,
+          transition: REVIEWED_AUTO_LINK_CHILD_PINS_PUBLICATION_TRANSITION,
+        },
+      ), error => error.classification === "target-drift",
+      "the prior auto_link_child_pins transition cannot authorize is_alternate_viewpoint");
+      const driftedAlternateViewpointCandidate = structuredClone(alternateViewpointCandidate);
+      driftedAlternateViewpointCandidate.schemaState.columns.find(column =>
+        column.table_name === "photos" && column.column_name === "is_alternate_viewpoint").udt_name = "text";
+      await assert.rejects(assertPublicationSchema(
+        readOnlySchemaClient(autoLinkChildPinsCandidate),
+        { expectedSchema: driftedAlternateViewpointCandidate },
+      ), error => error.classification === "target-drift");
       const unreviewedUpdaterSchema = structuredClone(sessionInventoryUpdaterCandidate);
       unreviewedUpdaterSchema.schemaState.columns.find(column =>
         column.table_name === "session_inventory_files" && column.column_name === "updated_by_user_id").udt_name = "text";
