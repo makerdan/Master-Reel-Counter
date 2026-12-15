@@ -14,10 +14,17 @@ tests/.auth/
 /.local/failure-gate-unified/
 /.local/fgu-migration/
 /.local/tasks/
+/uploads/
+/screenshots/
+/backups/
+*.[zZ][iI][pP]
+.[eE][nN][vV]
+.[eE][nN][vV].*
+*.[eE][nN][vV]
+*.[eE][nN][vV].*
 # Keep requested historical records even when their original directory names
 # are globally ignored runtime paths.
 !docs/validation/archive/legacy-failure-gate/.local/
 !docs/validation/archive/legacy-failure-gate/.local/**
 !docs/validation/archive/legacy-failure-gate/test-results/
 !docs/validation/archive/legacy-failure-gate/test-results/**
-.crash_log.json
