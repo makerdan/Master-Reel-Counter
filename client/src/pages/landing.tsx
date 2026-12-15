@@ -2,10 +2,11 @@ import { useState } from "react";
 const reelIconPath = "/favicon.png";
 import {
   Camera, Search, FileText, Users, Link2, Shield,
-  ImagePlus, Download, Flag, ScanLine, GalleryHorizontalEnd, FileSpreadsheet,
-  Layers, AlertTriangle, Mail, Send, Globe, WifiOff, Smartphone,
-  FolderOpen, Trash2, BarChart3, Lock, MessageSquare, Undo2,
-  Zap, ArrowRight, ChevronDown
+  Download, ScanLine, GalleryHorizontalEnd, FileSpreadsheet,
+  Layers, AlertTriangle, Send, WifiOff, Smartphone,
+  FolderOpen, Trash2, BarChart3, Lock, Undo2,
+  Zap, ArrowRight, ChevronDown, ClipboardCheck, CopyCheck,
+  HelpCircle, Scale
 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent } from "@/components/ui/card";
@@ -17,144 +18,142 @@ const basePath = import.meta.env.BASE_URL.replace(/\/$/, "");
 const coreFeatures = [
   {
     icon: Camera,
-    title: "Photo Annotation",
-    description: "Upload pallet photos, place color-coded pins directly on reels, and annotate sections visually with zoom, pan, and rotate controls.",
+    title: "Photo Annotation & Detail Linking",
+    description: "Upload rack and pallet photos, place color-coded pins on each reel with zoom, pan, and rotate controls, and link close-up detail shots directly to parent overview photos.",
   },
   {
     icon: ScanLine,
-    title: "AI Label Scanner",
-    description: "Scan reel labels with AI-powered OCR. Automatically read catalog codes, footage, and tag numbers from photos with one tap.",
+    title: "AI-Assisted Label Scanning",
+    description: "Draft catalog codes, footage, and tag numbers from reel label photos while online, then review and confirm every extracted field before saving.",
     badge: "AI",
   },
   {
     icon: Search,
-    title: "Catalog Autocomplete",
-    description: "Type a few characters and auto-fill vendor, footage, wire type, and size from a built-in 180+ entry wire catalog with custom catalog entry support.",
+    title: "1,100+ Built-In & Shared Catalogs",
+    description: "Auto-fill vendor, footage, wire type, gauge, and color from 1,100+ built-in wire entries plus shared custom catalog entries your team maintains.",
   },
   {
-    icon: Flag,
-    title: "Flagged Reels & Review",
-    description: "Flag reels that need attention, capture close-up detail photos, and resolve flags with a streamlined save-and-resolve workflow.",
+    icon: Layers,
+    title: "Green-Sticker Receiving Workflow",
+    description: "Move quickly through receiving dock counts with a compact single-photo layout, auto-incrementing sections, and AI-assisted green-sticker label drafting.",
+  },
+  {
+    icon: CopyCheck,
+    title: "Heuristic Duplicate Detection",
+    description: "Surface potential overlapping pins and same-reel duplicates automatically so your team can verify, merge, or dismiss them before finalizing counts.",
   },
   {
     icon: GalleryHorizontalEnd,
-    title: "Photos Reel",
-    description: "Browse every photo in a session organized by aisle and section. Tap any header to jump straight to that section's annotation view.",
+    title: "Photos Reel Navigation",
+    description: "Browse every photo in a session grouped by aisle and section, and tap any section heading to jump straight into its annotation view.",
+  },
+];
+
+const mobileFeatures = [
+  {
+    icon: Zap,
+    title: "Background Upload Queue",
+    description: "Set your aisle in Mobile Flow and keep photographing sections at floor pace while a background queue uploads images without blocking your next shot.",
   },
   {
-    icon: ImagePlus,
-    title: "Detail Shot Linking",
-    description: "Mark photos as close-up detail shots and link them to parent overview photos. Auto-labeled detail pins keep everything organized.",
+    icon: WifiOff,
+    title: "IndexedDB Offline-Queued Capture",
+    description: "Capture photos and draft entries when warehouse signal drops. Items queue locally in IndexedDB and sync automatically on reconnect; AI scanning and exports run online.",
+  },
+  {
+    icon: Smartphone,
+    title: "Installable Web App (PWA)",
+    description: "Add Master Reel Counter to phone or tablet home screens straight from the browser for full-screen floor capture with no app store required.",
+  },
+  {
+    icon: HelpCircle,
+    title: "Documentation-Grounded AI Help",
+    description: "Ask workflow questions inside the app using a documentation-grounded AI assistant that answers directly from Master Reel Counter's guides.",
+    badge: "AI",
   },
 ];
 
 const collaborationFeatures = [
   {
     icon: Users,
-    title: "Team Collaboration",
-    description: "Share sessions with your team. Assign owner, editor, or viewer roles so everyone sees the same data in real time.",
+    title: "Real-Time WebSocket Sync & Presence",
+    description: "See entry edits, photo uploads, and live teammate presence across the session over WebSockets so floor counters and reviewers stay in sync.",
   },
   {
     icon: Link2,
-    title: "Easy Invites",
-    description: "Add teammates by username, send a shareable link, or invite by email — three simple ways to bring your crew onboard.",
+    title: "Role-Based Invites & Guest Links",
+    description: "Assign owner, editor, or viewer roles by username, email, or shareable link — or issue scoped guest session links for temporary collaborators.",
   },
   {
-    icon: MessageSquare,
-    title: "Comments & Activity",
-    description: "Leave threaded comments on entries and photos. A full activity log tracks every change across the session with timestamps.",
+    icon: ClipboardCheck,
+    title: "Structured Team Review & Flags",
+    description: "Flag questionable reels, attach close-up detail shots, and record approve or flag verdicts across your team until every discrepancy is resolved.",
   },
   {
     icon: Lock,
-    title: "Session Locking",
-    description: "Lock a session when the count is finalized to prevent accidental edits. Unlock anytime if you need to make corrections.",
+    title: "Comments, Activity & Session Locking",
+    description: "Leave threaded comments on entries and photos, trace changes in a timestamped activity log, and lock finalized sessions against accidental edits.",
   },
 ];
 
 const exportFeatures = [
   {
     icon: FileText,
-    title: "PDF Audit Reports",
-    description: "Generate professional PDF reports with annotated photos, pin markers, flagged reel indicators, and footage summaries. Choose Full or Standard quality.",
+    title: "Background PDF Audit Jobs",
+    description: "Generate Standard or Exploded annotated PDF audit reports in Full or Standard quality via background jobs, complete with pin markers, flags, and footage totals.",
+  },
+  {
+    icon: Scale,
+    title: "Inventory Comparison",
+    description: "Upload expected inventory spreadsheets in Final Results to reconcile counted footage against book stock and pinpoint positive or negative variances.",
   },
   {
     icon: FileSpreadsheet,
-    title: "Excel Export",
-    description: "Download formatted .xlsx workbooks with session metadata, entries grouped by aisle/section, and grand totals. Export from inside a session or directly from the dashboard.",
-  },
-  {
-    icon: Mail,
-    title: "Email Summaries",
-    description: "Share a text summary of any session via email — name, location, entry count, footage totals, and a grouped breakdown by aisle/section.",
+    title: "Excel Workbooks & Email Summaries",
+    description: "Download formatted .xlsx workbooks grouped by aisle and section with grand totals, or send structured session summaries by email.",
   },
   {
     icon: BarChart3,
     title: "Statistics Dashboard",
-    description: "View comprehensive counting statistics across all sessions — total reels, footage, photos, entries by vendor, time trends, and more.",
+    description: "Track counting volume and data quality across sessions — total reels, footage, photos, vendor breakdowns, review outcomes, and activity trends.",
   },
 ];
 
 const managementFeatures = [
   {
+    icon: Shield,
+    title: "Optional AES-256-GCM Field Encryption",
+    description: "Enable optional AES-256-GCM encryption at rest on sensitive fields such as reel tags and manufacturer details when your workflow requires extra protection.",
+  },
+  {
     icon: FolderOpen,
-    title: "Folders & Organization",
-    description: "Group sessions into folders for easy organization. Drag sessions between folders, rename, and nest them however you like.",
+    title: "Folders & Workspace Organization",
+    description: "Group sessions into nested folders by warehouse, project, or cycle count, and drag sessions between folders as counts progress.",
   },
   {
     icon: Trash2,
-    title: "Trash & Recovery",
-    description: "Deleted sessions go to a 30-day Trash instead of being permanently removed. Restore any trashed session or permanently delete when ready.",
-    badge: "New",
-  },
-  {
-    icon: Shield,
-    title: "Data Encryption",
-    description: "Toggle AES-256 encryption on sensitive fields like reel tags and manufacturer info for added data security at rest.",
+    title: "30-Day Trash & Recovery",
+    description: "Deleted sessions move to a 30-day Trash instead of disappearing immediately, letting you restore accidental deletions or purge them when ready.",
   },
   {
     icon: Undo2,
-    title: "Undo & Redo",
-    description: "Every entry create, edit, and delete can be undone. The undo/redo stack tracks your action history throughout each session.",
-  },
-];
-
-const mobileFeatures = [
-  {
-    icon: Smartphone,
-    title: "Install as App (PWA)",
-    description: "Install Master Reel Counter on your phone or tablet — no app store needed. It launches like a native app from your home screen.",
-    badge: "New",
-  },
-  {
-    icon: WifiOff,
-    title: "Offline Mode",
-    description: "Capture photos and create entries in areas with no signal. Everything queues locally and syncs automatically when connectivity returns.",
-    badge: "New",
-  },
-  {
-    icon: Layers,
-    title: "Receiving Mode",
-    description: "Compact single-photo layout for receiving dock counts. Sections auto-increment so you can focus on snapping photos without typing.",
-  },
-  {
-    icon: Zap,
-    title: "Rapid Capture",
-    description: "Mobile Flow is optimized for speed. Set your aisle, then rapidly photograph sections — the upload queue handles everything in the background.",
+    title: "Session Undo & Redo",
+    description: "Step backward or forward through entry creations, edits, and deletions with a session-level undo/redo stack.",
   },
 ];
 
 const steps = [
-  { step: "1", title: "Create a Session", detail: "Name your counting session and set the warehouse location. Organize sessions into folders for easy management." },
-  { step: "2", title: "Photograph & Pin", detail: "Snap photos of rack sections, place pins on each reel, and enter catalog codes — or let AI scan them for you." },
-  { step: "3", title: "Review & Flag", detail: "Flag questionable reels, capture detail shots, resolve flags with wire data, and have your team review entries." },
-  { step: "4", title: "Export & Report", detail: "Download Excel spreadsheets, generate annotated PDF audit reports, or email summaries when the count is complete." },
+  { step: "1", title: "Set Up Session & Access", detail: "Create a counting session, organize it into folders, and invite your crew with role-based access or scoped guest session links." },
+  { step: "2", title: "Capture, Pin & Scan", detail: "Snap aisles in Mobile Flow or Receiving Mode, pin each reel, and fill wire specs from 1,100+ catalog entries or AI-assisted label scanning with human confirmation." },
+  { step: "3", title: "Detect Duplicates & Review", detail: "Catch overlapping pins with heuristic duplicate detection, flag issues with linked detail shots, and verify counts through structured team review." },
+  { step: "4", title: "Reconcile & Export", detail: "Run Inventory Comparison against expected stock, then generate background Standard or Exploded PDF audit reports, Excel workbooks, or email summaries." },
 ];
 
 const stats = [
-  { value: "180+", label: "Wire Catalog Entries" },
-  { value: "5", label: "Workflow Tabs" },
-  { value: "3", label: "Export Formats" },
-  { value: "100%", label: "Offline Capable" },
+  { value: "1,100+", label: "Built-In Wire Catalog Entries" },
+  { value: "5", label: "Workflow Views" },
+  { value: "PDF & Excel", label: "Annotated Audit Exports" },
+  { value: "AES-256-GCM", label: "Optional Field Encryption" },
 ];
 
 function FeatureSection({
@@ -217,7 +216,7 @@ function ContactSection() {
     <section id="contact" className="bg-muted/50 py-16 px-4 border-t">
       <div className="max-w-xl mx-auto text-center space-y-6">
         <h2 className="text-2xl font-bold text-foreground">Get In Touch</h2>
-        <p className="text-sm text-muted-foreground">Have questions or want to learn more? Drop us a line.</p>
+        <p className="text-sm text-muted-foreground">Questions about workflows, testing access, or warehouse deployment? Send us a message.</p>
 
         <form onSubmit={handleSubmit} className="space-y-4 text-left">
           <div>
@@ -309,7 +308,7 @@ export default function Landing({ signInHref = `${basePath}/sign-in` }: { signIn
             </h1>
 
             <p className="text-lg md:text-xl text-amber-100/70 max-w-2xl mx-auto leading-relaxed">
-              The warehouse wire reel counting tool built for teams. Annotate photos, scan labels with AI, flag issues, collaborate in real time, and export professional audit reports — even offline.
+              Count warehouse wire reels faster with visual photo annotation, AI-assisted label scanning, live team sync, Inventory Comparison, and audit-ready PDF and Excel reports — backed by offline-queued local capture when signal drops.
             </p>
 
             <div className="flex items-center justify-center gap-3 flex-wrap pt-4">
@@ -322,10 +321,10 @@ export default function Landing({ signInHref = `${basePath}/sign-in` }: { signIn
             </div>
 
             <div className="flex items-center justify-center gap-8 flex-wrap pt-6 text-sm text-amber-200/50">
-              <span className="flex items-center gap-1.5"><ScanLine className="h-3.5 w-3.5" /> AI label scanning</span>
-              <span className="flex items-center gap-1.5"><Users className="h-3.5 w-3.5" /> Team sharing</span>
-              <span className="flex items-center gap-1.5"><Download className="h-3.5 w-3.5" /> PDF & Excel export</span>
-              <span className="flex items-center gap-1.5"><Globe className="h-3.5 w-3.5" /> Works offline</span>
+              <span className="flex items-center gap-1.5"><ScanLine className="h-3.5 w-3.5" /> AI-assisted label scanning</span>
+              <span className="flex items-center gap-1.5"><Users className="h-3.5 w-3.5" /> Live WebSocket team sync</span>
+              <span className="flex items-center gap-1.5"><Download className="h-3.5 w-3.5" /> PDF & Excel audit exports</span>
+              <span className="flex items-center gap-1.5"><WifiOff className="h-3.5 w-3.5" /> Offline-queued capture</span>
             </div>
 
             <a href="#how-it-works" className="inline-flex items-center gap-1 text-amber-200/40 hover:text-amber-200/60 transition-colors pt-4" data-testid="link-scroll-down">
@@ -340,7 +339,7 @@ export default function Landing({ signInHref = `${basePath}/sign-in` }: { signIn
           <div className="grid grid-cols-2 md:grid-cols-4 gap-6">
             {stats.map((stat) => (
               <div key={stat.label} className="text-center" data-testid={`stat-${stat.label.toLowerCase().replace(/\s+/g, "-")}`}>
-                <div className="text-3xl font-bold text-amber-600 dark:text-amber-400">{stat.value}</div>
+                <div className="text-xl sm:text-2xl md:text-3xl font-bold text-amber-600 dark:text-amber-400 whitespace-nowrap">{stat.value}</div>
                 <div className="text-xs text-muted-foreground mt-1">{stat.label}</div>
               </div>
             ))}
@@ -351,7 +350,7 @@ export default function Landing({ signInHref = `${basePath}/sign-in` }: { signIn
       <section id="how-it-works" className="bg-muted/50 py-16 px-4 border-b">
         <div className="max-w-5xl mx-auto">
           <h2 className="text-2xl font-bold text-center mb-2 text-foreground">How It Works</h2>
-          <p className="text-sm text-muted-foreground text-center mb-10 max-w-md mx-auto">Four simple steps from warehouse floor to finished report.</p>
+          <p className="text-sm text-muted-foreground text-center mb-10 max-w-md mx-auto">From warehouse floor capture to reconciled audit reports in four structured steps.</p>
           <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-6">
             {steps.map((s, i) => (
               <div key={s.step} className="relative flex flex-col items-center text-center space-y-3 p-6 rounded-lg border border-border/50 bg-background" data-testid={`step-${s.step}`}>
@@ -371,56 +370,56 @@ export default function Landing({ signInHref = `${basePath}/sign-in` }: { signIn
 
       <FeatureSection
         id="features"
-        title="Core Counting Tools"
-        subtitle="Everything you need to photograph, annotate, and catalog wire reels across your warehouse."
+        title="Capture & Identification"
+        subtitle="Photograph rack sections, pin reels accurately, and speed up data entry with catalog lookup and AI-assisted drafting."
         features={coreFeatures}
         className="bg-background"
       />
 
       <FeatureSection
-        title="Mobile & Offline"
-        subtitle="Built for field workers in warehouses where connectivity is unreliable."
+        title="Mobile Floor & Offline Queue"
+        subtitle="Engineered for warehouse aisles where speed matters and signal drops between racks."
         features={mobileFeatures}
         className="bg-muted/50 border-y"
       />
 
       <FeatureSection
-        title="Collaboration & Security"
-        subtitle="Work together with your team while keeping your data safe."
+        title="Live Collaboration & Review"
+        subtitle="Keep floor counters, reviewers, and guests aligned in real time with clear audit trails."
         features={collaborationFeatures}
         className="bg-background"
       />
 
       <FeatureSection
-        title="Export & Reporting"
-        subtitle="Turn your counts into professional reports ready for auditing and procurement."
+        title="Reconciliation & Audit Exports"
+        subtitle="Reconcile physical counts against expected stock and deliver audit-ready documentation."
         features={exportFeatures}
         className="bg-muted/50 border-y"
       />
 
       <FeatureSection
-        title="Session Management"
-        subtitle="Organize, protect, and track your counting sessions with powerful tools."
+        title="Organization, Recovery & Security"
+        subtitle="Manage sessions cleanly across warehouses with built-in safeguards and optional field encryption."
         features={managementFeatures}
         className="bg-background"
       />
 
       <section className="bg-gradient-to-br from-neutral-900 via-stone-900 to-amber-950 py-16 px-4">
         <div className="max-w-2xl mx-auto text-center space-y-6">
-          <h2 className="text-2xl font-bold text-white">Ready to Start Counting?</h2>
+          <h2 className="text-2xl font-bold text-white">Ready to Streamline Your Next Wire Count?</h2>
           <p className="text-amber-100/60 max-w-md mx-auto">
-            Sign in to create your first session and see how Master Reel Counter streamlines your warehouse wire inventory process.
+            Create an account to launch your first counting session, invite your crew, and turn floor photos into reconciled PDF and Excel audit reports.
           </p>
           <div className="flex items-center justify-center gap-3 flex-wrap">
             <a href={`${basePath}/sign-up`}>
               <Button size="lg" className="bg-amber-600 border-amber-700 text-white h-12 px-8 text-base" data-testid="button-login-cta">
-                Get Started
+                Create Account
                 <ArrowRight className="h-4 w-4 ml-2" />
               </Button>
             </a>
             <a href="#features">
               <Button size="lg" variant="outline" className="border-amber-500/40 text-amber-100 backdrop-blur-sm bg-white/5 h-12 px-8 text-base" data-testid="button-features-cta">
-                Explore Features
+                Explore Capabilities
               </Button>
             </a>
           </div>
