@@ -29,6 +29,7 @@ import {
   REVIEWED_SESSION_INVENTORY_FILES_PUBLICATION_TRANSITION,
   REVIEWED_SESSION_INVENTORY_UPDATER_PUBLICATION_TRANSITION,
   REVIEWED_PHOTO_UNDO_RELATIONSHIPS_PUBLICATION_TRANSITION,
+  REVIEWED_PARENT_PIN_PUBLICATION_TRANSITION,
 } from "../release-schema-preflight.mjs";
 import {
   validateMigrationSet,
@@ -680,8 +681,9 @@ test("release-critical migration SQL executes against an isolated PostgreSQL tar
       await client.connect();
       await client.query(bootstrap.stdout);
       const exportedLatestCandidate = await assertReleaseSchema(client);
-      // Reconstruct historical release candidates from before the new photo
-      // Undo metadata column; its own additive migration is tested at the end.
+      // Reconstruct historical release candidates before the latest additive
+      // migrations; each is tested against the exact reviewed migration below.
+      await client.query('ALTER TABLE "pins" DROP COLUMN "parent_pin_id"');
       await client.query("ALTER TABLE upload_intents DROP COLUMN restore_metadata");
       // Reconstruct the reviewed 0043 candidate before testing the updater
       // migration; the complete Drizzle export already contains the latest shape.
@@ -1238,6 +1240,16 @@ test("release-critical migration SQL executes against an isolated PostgreSQL tar
           column_default: null,
         }],
       );
+      const exportedPhotoUndoCandidate = structuredClone(exportedLatestCandidate);
+      exportedPhotoUndoCandidate.schemaState.columns = exportedPhotoUndoCandidate.schemaState.columns
+        .filter(column => !(column.table_name === "pins" && column.column_name === "parent_pin_id"));
+      exportedPhotoUndoCandidate.schemaState.indexes = exportedPhotoUndoCandidate.schemaState.indexes
+        .filter(index => index.indexname !== "pins_parent_pin_id_idx");
+      assert.deepEqual(
+        compareReleaseSchema(exportedPhotoUndoCandidate, photoUndoCandidate),
+        [],
+        "Drizzle export without parent-pin metadata and migration 0045 must match",
+      );
       assert.deepEqual(photoUndoCandidate.missingColumns, []);
       assert.deepEqual(photoUndoCandidate.missingRoleValues, []);
       assert.deepEqual(photoUndoCandidate.legacyObjects, []);
@@ -1267,6 +1279,78 @@ test("release-critical migration SQL executes against an isolated PostgreSQL tar
       await assert.rejects(assertPublicationSchema(
         readOnlySchemaClient(sessionInventoryUpdaterCandidate),
         { expectedSchema: driftedPhotoUndoCandidate },
+      ), error => error.classification === "target-drift");
+      await client.query(await readFile(resolve(root, "migrations/0046_add_pins_parent_pin_id.sql"), "utf8"));
+      const parentPinCandidate = await readReleaseSchema(client);
+      assert.deepEqual(
+        compareReleaseSchema(exportedLatestCandidate, parentPinCandidate),
+        [],
+        "Drizzle export and migrations 0045–0046 must produce the same columns and indexes",
+      );
+      assert.equal(
+        releaseSchemaFingerprint(parentPinCandidate),
+        REVIEWED_PARENT_PIN_PUBLICATION_TRANSITION.candidateFingerprint,
+      );
+      assert.equal(
+        releaseSchemaFingerprint(photoUndoCandidate),
+        REVIEWED_PARENT_PIN_PUBLICATION_TRANSITION.legacyFingerprint,
+      );
+      assert.deepEqual(
+        parentPinCandidate.schemaState.columns.filter(column =>
+          column.table_name === "pins" && column.column_name === "parent_pin_id"),
+        [{
+          table_name: "pins",
+          column_name: "parent_pin_id",
+          data_type: "integer",
+          udt_name: "int4",
+          is_nullable: "YES",
+          column_default: null,
+        }],
+      );
+      assert.deepEqual(
+        parentPinCandidate.schemaState.indexes.filter(index =>
+          index.indexname === "pins_parent_pin_id_idx"),
+        [{
+          indexname: "pins_parent_pin_id_idx",
+          indexdef: "CREATE INDEX pins_parent_pin_id_idx ON public.pins USING btree (parent_pin_id)",
+        }],
+      );
+      const parentPinForeignKey = await client.query(`
+        SELECT conname, contype, confdeltype, pg_get_constraintdef(oid) AS definition
+        FROM pg_constraint
+        WHERE conrelid = 'pins'::regclass
+          AND conname = 'pins_parent_pin_id_pins_id_fk'
+      `);
+      assert.deepEqual(parentPinForeignKey.rows, [{
+        conname: "pins_parent_pin_id_pins_id_fk",
+        contype: "f",
+        confdeltype: "n",
+        definition: "FOREIGN KEY (parent_pin_id) REFERENCES pins(id) ON DELETE SET NULL",
+      }]);
+      await client.query(await readFile(resolve(root, "migrations/0046_add_pins_parent_pin_id.sql"), "utf8"));
+      assert.deepEqual(
+        compareReleaseSchema(parentPinCandidate, await readReleaseSchema(client)),
+        [],
+        "migration 0046 must be safe to reapply",
+      );
+      assert.equal((await assertPublicationSchema(
+        readOnlySchemaClient(photoUndoCandidate),
+        { expectedSchema: parentPinCandidate },
+      )).mode, "reviewed-additive");
+      await assert.rejects(assertPublicationSchema(
+        readOnlySchemaClient(photoUndoCandidate),
+        {
+          expectedSchema: parentPinCandidate,
+          transition: REVIEWED_PHOTO_UNDO_RELATIONSHIPS_PUBLICATION_TRANSITION,
+        },
+      ), error => error.classification === "target-drift",
+      "the prior photo Undo transition cannot authorize parent-pin metadata");
+      const driftedParentPinCandidate = structuredClone(parentPinCandidate);
+      driftedParentPinCandidate.schemaState.columns.find(column =>
+        column.table_name === "pins" && column.column_name === "parent_pin_id").udt_name = "text";
+      await assert.rejects(assertPublicationSchema(
+        readOnlySchemaClient(photoUndoCandidate),
+        { expectedSchema: driftedParentPinCandidate },
       ), error => error.classification === "target-drift");
       const unreviewedUpdaterSchema = structuredClone(sessionInventoryUpdaterCandidate);
       unreviewedUpdaterSchema.schemaState.columns.find(column =>

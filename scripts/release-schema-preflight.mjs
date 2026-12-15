@@ -161,6 +161,15 @@ export const REVIEWED_PHOTO_UNDO_RELATIONSHIPS_PUBLICATION_TRANSITION = Object.f
   candidateFingerprint: "b2c8d756bed07beb9c284f37b283013ea3ff4aabd1769d57111f23ea02ae4044",
 });
 
+// Add the self-referencing parent-photo relationship to the exact reviewed
+// photo Undo candidate. Both fingerprints are reconstructed by the isolated
+// migration test; older accepted sources compose only through exact pairs.
+export const REVIEWED_PARENT_PIN_PUBLICATION_TRANSITION = Object.freeze({
+  schemaName: "public",
+  legacyFingerprint: "b2c8d756bed07beb9c284f37b283013ea3ff4aabd1769d57111f23ea02ae4044",
+  candidateFingerprint: "589530cfbecf67de594e3d464f7cf0c8337e92527bf547292d9064a6c3023cf4",
+});
+
 export class ReleaseSchemaPreflightError extends Error {
   constructor(classification, message, options = {}) {
     super(`${message} [classification: ${classification}]`, options);
@@ -518,6 +527,7 @@ export async function assertPublicationSchema(
         REVIEWED_SESSION_INVENTORY_FILES_PUBLICATION_TRANSITION,
         REVIEWED_SESSION_INVENTORY_UPDATER_PUBLICATION_TRANSITION,
         REVIEWED_PHOTO_UNDO_RELATIONSHIPS_PUBLICATION_TRANSITION,
+        REVIEWED_PARENT_PIN_PUBLICATION_TRANSITION,
       ]
     : [transition];
   if (
@@ -574,6 +584,7 @@ export async function assertPublicationSchema(
           || pair === REVIEWED_SESSION_INVENTORY_FILES_PUBLICATION_TRANSITION
           || pair === REVIEWED_SESSION_INVENTORY_UPDATER_PUBLICATION_TRANSITION
           || pair === REVIEWED_PHOTO_UNDO_RELATIONSHIPS_PUBLICATION_TRANSITION
+          || pair === REVIEWED_PARENT_PIN_PUBLICATION_TRANSITION
           ? "reviewed-additive" : "reviewed-legacy",
         schema: actual,
       };
