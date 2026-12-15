@@ -134,7 +134,7 @@ const hexToStroke = (hex: string) => {
   return `${[r, g, b].join(" ")} SCN`;
 };
 const ORANGE_STROKE = hexToStroke("#ea580c");
-const LINKED_BLUE_STROKE_0 = hexToStroke("#3B82F6");
+const LINKED_PIN_BLUE_STROKE = hexToStroke("#3B82F6");
 
 function assertPinAt(
   pdf: ParsedPdf,
@@ -146,16 +146,18 @@ function assertPinAt(
 ) {
   const centerX = image.x + x * image.widthPoints;
   const centerY = image.y + y * image.heightPoints;
+  const measure = new PDFDocument({ autoFirstPage: false });
+  measure.font("Helvetica").fontSize(7);
+  const labelWidth = measure.widthOfString(label);
   const marker = pdf.paths.find(p => p.page === image.page && p.paint === "S" && p.stroke === expectedStroke
     && p.ops.length === 1 && p.ops[0].command === "re"
+    && Math.abs(p.ops[0].values[2] - Math.max(18, labelWidth + 6)) < 0.01
+    && Math.abs(p.ops[0].values[3] - 14) < 0.01
     && Math.abs(p.ops[0].values[0] + p.ops[0].values[2] / 2 - centerX) < 0.01
     && Math.abs(p.ops[0].values[1] + p.ops[0].values[3] / 2 - centerY) < 0.01);
   assert.ok(marker, `${label} marker must be centered on its displayed photo (${centerX}, ${centerY})`);
   const markerColor = marker.stroke.replace(/ SCN$/, "");
   assert.ok(markerColor && marker.stroke.endsWith(" SCN"), `${label} marker must have an explicit stroke color`);
-  const measure = new PDFDocument({ autoFirstPage: false });
-  measure.font("Helvetica").fontSize(7);
-  const labelWidth = measure.widthOfString(label);
   assert.ok(pdf.textRuns.some(run => run.page === image.page && run.text === label && run.fontSize === 7
     && run.font === "Helvetica" && run.fill === markerColor && `${run.fill} SCN` === expectedStroke
     && Math.abs(run.x + labelWidth / 2 - centerX) < 0.02
@@ -647,12 +649,12 @@ export function registerPdfPhotoTests(build: () => Promise<Context>) {
     }
     const parentImages = pdf.drawn.filter(image => image.width === 41);
     for (const image of parentImages) {
-      assertPinAt(pdf, image, "P0001", 0.7, 0.2, LINKED_BLUE_STROKE_0); // parent rotation 90, linked to details -> matching blue shade
-      assertPinAt(pdf, image, "P007", 0.4, 0.7); // unreferenced, repeated on continuation -> default orange
+      assertPinAt(pdf, image, "P0001", 0.7, 0.2, LINKED_PIN_BLUE_STROKE); // linked parent, rotation 90
+      assertPinAt(pdf, image, "P007", 0.4, 0.7); // unreferenced, repeated on continuation
     }
-    assertPinAt(pdf, pdf.drawn.find(image => image.width === 67)!, "P0001d2", 0.75, 0.65, LINKED_BLUE_STROKE_0); // 180, linked to P0001
+    assertPinAt(pdf, pdf.drawn.find(image => image.width === 67)!, "P0001d2", 0.75, 0.65, LINKED_PIN_BLUE_STROKE); // 180
     assertPinAt(pdf, pdf.drawn.find(image => image.width === 59)!, "P008d", 0.4, 0.6); // 0, unlinked detail
-    assertPinAt(pdf, pdf.drawn.find(image => image.width === 29)!, "P0001d3", 0.4, 0.8, LINKED_BLUE_STROKE_0); // 270, linked to P0001
+    assertPinAt(pdf, pdf.drawn.find(image => image.width === 29)!, "P0001d3", 0.4, 0.8, LINKED_PIN_BLUE_STROKE); // 270
     const standalone = pdf.drawn.find(image => image.width === 61)!;
     assertPinAt(pdf, standalone, "P002", 0.5, 0.5);
     assertPinAt(pdf, standalone, "P0001", 0.8, 0.2); // same label on another parent, unlinked -> default orange
@@ -667,7 +669,7 @@ export function registerPdfPhotoTests(build: () => Promise<Context>) {
     // Isolated old-behavior controls: omission, wrong photo origin, wrong link color, segmented or dashed paths must fail.
     assert.throws(() => assertPinAt(pdf, parentImages[0], "P0001", 0.7, 0.2, ORANGE_STROKE), /marker/,
       "linked parent pin must render in its matching blue shade, not default orange");
-    assert.throws(() => assertPinAt(pdf, standalone, "P0001", 0.8, 0.2, LINKED_BLUE_STROKE_0), /marker/,
+    assert.throws(() => assertPinAt(pdf, standalone, "P0001", 0.8, 0.2, LINKED_PIN_BLUE_STROKE), /marker/,
       "same-label pin on an unlinked photo must keep default orange");
     assert.throws(() => assertPinAt({ ...pdf, paths: [] }, standalone, "P0001", 0.8, 0.2), /marker/);
     assert.throws(() => assertPinAt({ ...pdf, textRuns: [] }, standalone, "P0001", 0.8, 0.2), /legible/);

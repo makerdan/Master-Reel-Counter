@@ -30,6 +30,13 @@ export const AUTO_PIN_VISION_MAX_DIMENSION = 1200;
 const STICKER_DEDUPE_PROXIMITY_PERCENT = 3;
 const REEL_DEDUPE_PROXIMITY_PERCENT = 2;
 
+const CROSS_PHOTO_DIRECT_MATCH_RADIUS_PERCENT = 8;
+const CROSS_PHOTO_TRANSLATION_RESIDUAL_PERCENT = 5;
+const CROSS_PHOTO_MAX_SHIFT_X_PERCENT = 28;
+const CROSS_PHOTO_MAX_SHIFT_Y_PERCENT = 20;
+const CROSS_PHOTO_MIN_CONSENSUS_INLIERS = 2;
+const CROSS_PHOTO_MAX_REFERENCES_PER_PHOTO = 100;
+
 export interface GreenStickerBlobCandidate {
   xPercent: number;
   yPercent: number;
@@ -75,6 +82,7 @@ export interface HybridAutoPinSummary {
   rejectedLowConfidence: number;
   guardrailExcluded: number;
   duplicateSkipped: number;
+  crossPhotoDuplicateSkipped: number;
   overflowCount: number;
 }
 
@@ -559,6 +567,7 @@ export function mergeHybridAutoPinResults(args: {
       rejectedLowConfidence,
       guardrailExcluded,
       duplicateSkipped,
+      crossPhotoDuplicateSkipped: 0,
       overflowCount,
     },
   };
@@ -823,4 +832,382 @@ export async function extractAutoPinComparisonCrop(
     .toBuffer();
 
   return cropped.toString("base64");
+}
+
+export interface AutoPinSectionPhotoTarget extends GuardrailPhotoTarget {
+  id: number;
+  parentPhotoId?: number | null;
+}
+
+export interface SiblingSectionPin {
+  xPercent: number;
+  yPercent: number;
+}
+
+export interface SiblingSectionPhotoPins {
+  photo: AutoPinSectionPhotoTarget;
+  pins: readonly SiblingSectionPin[];
+}
+
+export interface MultiAngleSectionAutoPinInput {
+  photo: AutoPinSectionPhotoTarget;
+  response: HybridAutoPinResponse;
+}
+
+export interface MultiAngleSectionDedupeSummary {
+  totalKept: number;
+  totalCrossPhotoDuplicatesSkipped: number;
+  sectionsDeduplicated: number;
+}
+
+/**
+ * Returns a canonical grouping key for non-detail photos that share both a
+ * non-empty aisle and section. Detail shots and photos missing aisle/section
+ * return null so they are never cross-photo deduplicated against unrelated shots.
+ */
+export function getAutoPinSectionKey(
+  photo: Pick<AutoPinSectionPhotoTarget, "aisle" | "section" | "isDetailShot" | "parentPhotoId"> | null | undefined,
+): string | null {
+  if (!photo || photo.isDetailShot || photo.parentPhotoId != null) return null;
+  const aisle = typeof photo.aisle === "string" ? photo.aisle.trim().toLowerCase() : "";
+  const section = typeof photo.section === "string" ? photo.section.trim().toLowerCase() : "";
+  if (!aisle || !section) return null;
+  return JSON.stringify([aisle, section]);
+}
+
+interface DisplayPoint {
+  xPercent: number;
+  yPercent: number;
+}
+
+interface PointMatchPair {
+  candidateIndex: number;
+  referenceIndex: number;
+  distance: number;
+}
+
+function greedyOneToOneMatch(
+  candidates: readonly DisplayPoint[],
+  references: readonly DisplayPoint[],
+  dx: number,
+  dy: number,
+  maxRadius: number,
+): { pairs: PointMatchPair[]; meanDistance: number } {
+  const edges: PointMatchPair[] = [];
+  for (let cIdx = 0; cIdx < candidates.length; cIdx++) {
+    const cand = candidates[cIdx];
+    for (let rIdx = 0; rIdx < references.length; rIdx++) {
+      const ref = references[rIdx];
+      const dist = Math.hypot(
+        cand.xPercent - (ref.xPercent + dx),
+        cand.yPercent - (ref.yPercent + dy),
+      );
+      if (dist <= maxRadius) {
+        edges.push({ candidateIndex: cIdx, referenceIndex: rIdx, distance: dist });
+      }
+    }
+  }
+  edges.sort((a, b) =>
+    a.distance - b.distance ||
+    a.candidateIndex - b.candidateIndex ||
+    a.referenceIndex - b.referenceIndex,
+  );
+
+  const usedCandidates = new Set<number>();
+  const usedReferences = new Set<number>();
+  const pairs: PointMatchPair[] = [];
+  let totalDistance = 0;
+
+  for (const edge of edges) {
+    if (usedCandidates.has(edge.candidateIndex) || usedReferences.has(edge.referenceIndex)) {
+      continue;
+    }
+    usedCandidates.add(edge.candidateIndex);
+    usedReferences.add(edge.referenceIndex);
+    pairs.push(edge);
+    totalDistance += edge.distance;
+  }
+
+  return {
+    pairs,
+    meanDistance: pairs.length > 0 ? totalDistance / pairs.length : Number.POSITIVE_INFINITY,
+  };
+}
+
+/**
+ * Matches upright display-frame reel points across two photos of the same aisle
+ * section. Evaluates direct proximity (zero-shift) as well as consensus 2D
+ * translation shifts supported by at least 2 inlier correspondences so camera
+ * angle shifts are deduplicated without falsely colliding single distinct reels.
+ */
+function matchMultiAngleDisplayPoints(
+  candidates: readonly DisplayPoint[],
+  references: readonly DisplayPoint[],
+): PointMatchPair[] {
+  if (candidates.length === 0 || references.length === 0) return [];
+  const boundedReferences = references.length > CROSS_PHOTO_MAX_REFERENCES_PER_PHOTO
+    ? references.slice(0, CROSS_PHOTO_MAX_REFERENCES_PER_PHOTO)
+    : references;
+
+  let best = greedyOneToOneMatch(
+    candidates,
+    boundedReferences,
+    0,
+    0,
+    CROSS_PHOTO_DIRECT_MATCH_RADIUS_PERCENT,
+  );
+
+  if (
+    candidates.length >= CROSS_PHOTO_MIN_CONSENSUS_INLIERS &&
+    boundedReferences.length >= CROSS_PHOTO_MIN_CONSENSUS_INLIERS
+  ) {
+    for (const cand of candidates) {
+      for (const ref of boundedReferences) {
+        const dx = cand.xPercent - ref.xPercent;
+        const dy = cand.yPercent - ref.yPercent;
+        if (
+          Math.abs(dx) > CROSS_PHOTO_MAX_SHIFT_X_PERCENT ||
+          Math.abs(dy) > CROSS_PHOTO_MAX_SHIFT_Y_PERCENT
+        ) {
+          continue;
+        }
+        const initial = greedyOneToOneMatch(
+          candidates,
+          boundedReferences,
+          dx,
+          dy,
+          CROSS_PHOTO_TRANSLATION_RESIDUAL_PERCENT,
+        );
+        if (initial.pairs.length < CROSS_PHOTO_MIN_CONSENSUS_INLIERS) continue;
+
+        const refinedDx = initial.pairs.reduce(
+          (sum, p) => sum + (candidates[p.candidateIndex].xPercent - boundedReferences[p.referenceIndex].xPercent),
+          0,
+        ) / initial.pairs.length;
+        const refinedDy = initial.pairs.reduce(
+          (sum, p) => sum + (candidates[p.candidateIndex].yPercent - boundedReferences[p.referenceIndex].yPercent),
+          0,
+        ) / initial.pairs.length;
+        if (
+          Math.abs(refinedDx) > CROSS_PHOTO_MAX_SHIFT_X_PERCENT ||
+          Math.abs(refinedDy) > CROSS_PHOTO_MAX_SHIFT_Y_PERCENT
+        ) {
+          continue;
+        }
+
+        const refined = greedyOneToOneMatch(
+          candidates,
+          boundedReferences,
+          refinedDx,
+          refinedDy,
+          CROSS_PHOTO_TRANSLATION_RESIDUAL_PERCENT,
+        );
+        if (refined.pairs.length < CROSS_PHOTO_MIN_CONSENSUS_INLIERS) continue;
+
+        if (
+          refined.pairs.length > best.pairs.length ||
+          (refined.pairs.length === best.pairs.length && refined.meanDistance + 1e-6 < best.meanDistance)
+        ) {
+          best = refined;
+        }
+      }
+    }
+  }
+
+  return best.pairs;
+}
+
+function rebuildResponseWithSuppressedDetections(
+  response: HybridAutoPinResponse,
+  suppressedIndices: ReadonlySet<number>,
+): HybridAutoPinResponse {
+  if (suppressedIndices.size === 0) return response;
+  const keptDetections = response.detections.filter((_, idx) => !suppressedIndices.has(idx));
+  const foregroundStickersKept = keptDetections.filter((d) => d.source === "green_sticker").length;
+  const unstickeredReelsKept = keptDetections.length - foregroundStickersKept;
+  const crossPhotoSkipped = suppressedIndices.size;
+
+  return {
+    ...response,
+    detections: keptDetections,
+    summary: {
+      ...response.summary,
+      totalKept: keptDetections.length,
+      foregroundStickersKept,
+      unstickeredReelsKept,
+      duplicateSkipped: response.summary.duplicateSkipped + crossPhotoSkipped,
+      crossPhotoDuplicateSkipped:
+        (response.summary.crossPhotoDuplicateSkipped ?? 0) + crossPhotoSkipped,
+    },
+  };
+}
+
+/**
+ * Suppresses hybrid auto-pin detections on `targetPhoto` that correspond to
+ * reels already pinned on sibling photos sharing the same session aisle and
+ * section. Operates in upright display coordinates so rotated photos align.
+ */
+export function deduplicateDetectionsAgainstSiblingSectionPins(args: {
+  targetPhoto: AutoPinSectionPhotoTarget;
+  response: HybridAutoPinResponse;
+  siblingPhotos: readonly SiblingSectionPhotoPins[];
+}): HybridAutoPinResponse {
+  const sectionKey = getAutoPinSectionKey(args.targetPhoto);
+  if (!sectionKey || args.response.detections.length === 0 || args.siblingPhotos.length === 0) {
+    return args.response;
+  }
+
+  const targetRotation = normalizeQuarterTurnRotation(args.targetPhoto.rotation);
+  const suppressedIndices = new Set<number>();
+
+  for (const sibling of args.siblingPhotos) {
+    if (sibling.photo.id === args.targetPhoto.id) continue;
+    if (getAutoPinSectionKey(sibling.photo) !== sectionKey) continue;
+    if (sibling.pins.length === 0) continue;
+
+    const activeIndices: number[] = [];
+    const activeDisplayPoints: DisplayPoint[] = [];
+    for (let idx = 0; idx < args.response.detections.length; idx++) {
+      if (suppressedIndices.has(idx)) continue;
+      const det = args.response.detections[idx];
+      activeIndices.push(idx);
+      activeDisplayPoints.push(
+        projectPhotoPointToDisplayPercent(det.xPercent, det.yPercent, targetRotation),
+      );
+    }
+    if (activeDisplayPoints.length === 0) break;
+
+    const siblingRotation = normalizeQuarterTurnRotation(sibling.photo.rotation);
+    const siblingDisplayPoints = sibling.pins.map((pin) =>
+      projectPhotoPointToDisplayPercent(pin.xPercent, pin.yPercent, siblingRotation),
+    );
+
+    const matches = matchMultiAngleDisplayPoints(activeDisplayPoints, siblingDisplayPoints);
+    for (const match of matches) {
+      suppressedIndices.add(activeIndices[match.candidateIndex]);
+    }
+  }
+
+  return rebuildResponseWithSuppressedDetections(args.response, suppressedIndices);
+}
+
+function preferFirstDetection(
+  first: HybridAutoPinDetection,
+  second: HybridAutoPinDetection,
+): boolean {
+  if (first.source !== second.source) {
+    return first.source === "green_sticker";
+  }
+  if (Math.abs(first.confidence - second.confidence) > 1e-9) {
+    return first.confidence > second.confidence;
+  }
+  return true;
+}
+
+/**
+ * Batch-level multi-angle deduplication across multiple photos' hybrid auto-pin
+ * responses. Photos sharing a normalized non-detail (aisle, section) key are
+ * matched in upright display coordinates; when two photos detect the same
+ * physical reel, the higher-quality detection (foreground green sticker over
+ * vision reel, then higher confidence, then earlier photo) is kept and the
+ * duplicate is suppressed with updated cross-photo deduplication counts.
+ */
+export function deduplicateMultiAngleSectionDetections(
+  items: readonly MultiAngleSectionAutoPinInput[],
+): {
+  results: MultiAngleSectionAutoPinInput[];
+  summary: MultiAngleSectionDedupeSummary;
+} {
+  const suppressedByItem = items.map(() => new Set<number>());
+  const groups = new Map<string, number[]>();
+
+  for (let i = 0; i < items.length; i++) {
+    const key = getAutoPinSectionKey(items[i].photo);
+    if (!key) continue;
+    const list = groups.get(key);
+    if (list) list.push(i);
+    else groups.set(key, [i]);
+  }
+
+  let sectionsDeduplicated = 0;
+
+  for (const itemIndices of groups.values()) {
+    if (itemIndices.length < 2) continue;
+    let sectionHadDuplicate = false;
+
+    for (let aPos = 0; aPos < itemIndices.length; aPos++) {
+      const idxA = itemIndices[aPos];
+      const itemA = items[idxA];
+      const rotA = normalizeQuarterTurnRotation(itemA.photo.rotation);
+
+      for (let bPos = aPos + 1; bPos < itemIndices.length; bPos++) {
+        const idxB = itemIndices[bPos];
+        const itemB = items[idxB];
+        const rotB = normalizeQuarterTurnRotation(itemB.photo.rotation);
+
+        const activeAIndices: number[] = [];
+        const activeADisplay: DisplayPoint[] = [];
+        for (let dIdx = 0; dIdx < itemA.response.detections.length; dIdx++) {
+          if (suppressedByItem[idxA].has(dIdx)) continue;
+          const det = itemA.response.detections[dIdx];
+          activeAIndices.push(dIdx);
+          activeADisplay.push(projectPhotoPointToDisplayPercent(det.xPercent, det.yPercent, rotA));
+        }
+
+        const activeBIndices: number[] = [];
+        const activeBDisplay: DisplayPoint[] = [];
+        for (let dIdx = 0; dIdx < itemB.response.detections.length; dIdx++) {
+          if (suppressedByItem[idxB].has(dIdx)) continue;
+          const det = itemB.response.detections[dIdx];
+          activeBIndices.push(dIdx);
+          activeBDisplay.push(projectPhotoPointToDisplayPercent(det.xPercent, det.yPercent, rotB));
+        }
+
+        if (activeADisplay.length === 0 || activeBDisplay.length === 0) continue;
+
+        const matches = matchMultiAngleDisplayPoints(activeBDisplay, activeADisplay);
+        for (const match of matches) {
+          const detIdxA = activeAIndices[match.referenceIndex];
+          const detIdxB = activeBIndices[match.candidateIndex];
+          const detA = itemA.response.detections[detIdxA];
+          const detB = itemB.response.detections[detIdxB];
+          if (preferFirstDetection(detA, detB)) {
+            suppressedByItem[idxB].add(detIdxB);
+          } else {
+            suppressedByItem[idxA].add(detIdxA);
+          }
+          sectionHadDuplicate = true;
+        }
+      }
+    }
+
+    if (sectionHadDuplicate) {
+      sectionsDeduplicated++;
+    }
+  }
+
+  let totalKept = 0;
+  let totalCrossPhotoDuplicatesSkipped = 0;
+
+  const results = items.map((item, idx) => {
+    const updatedResponse = rebuildResponseWithSuppressedDetections(
+      item.response,
+      suppressedByItem[idx],
+    );
+    totalKept += updatedResponse.detections.length;
+    totalCrossPhotoDuplicatesSkipped += suppressedByItem[idx].size;
+    return {
+      photo: item.photo,
+      response: updatedResponse,
+    };
+  });
+
+  return {
+    results,
+    summary: {
+      totalKept,
+      totalCrossPhotoDuplicatesSkipped,
+      sectionsDeduplicated,
+    },
+  };
 }

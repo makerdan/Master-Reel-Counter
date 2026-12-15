@@ -80,6 +80,8 @@ import {
   prepareOrientedAutoPinImage,
   scoreDetectionsLabelClarity,
   selectStickerCandidatesForVision,
+  deduplicateDetectionsAgainstSiblingSectionPins,
+  getAutoPinSectionKey,
 } from "../lib/hybridAutoPin";
 import {
   buildPlausibleCrossAnglePairs,
@@ -970,7 +972,7 @@ export function registerScannerRoutes(app: Express, context: ScannerRouteContext
         userId: (req as AuthenticatedRequest).user?.claims?.sub ?? null,
       });
 
-      const merged = mergeHybridAutoPinResults({
+      let merged = mergeHybridAutoPinResults({
         photo,
         sourceWidth,
         sourceHeight,
@@ -981,6 +983,40 @@ export function registerScannerRoutes(app: Express, context: ScannerRouteContext
         confidenceThreshold,
         model: visionResponse.model,
       });
+
+      const sectionKey = getAutoPinSectionKey(photo);
+      if (sectionKey && merged.detections.length > 0) {
+        const sessionPhotos = await storage.getSessionPhotos(photo.sessionId);
+        const siblingSectionPhotos = sessionPhotos.filter(
+          (candidatePhoto) =>
+            candidatePhoto.id !== photo.id &&
+            getAutoPinSectionKey(candidatePhoto) === sectionKey,
+        );
+        if (siblingSectionPhotos.length > 0) {
+          const siblingIdSet = new Set(siblingSectionPhotos.map((p) => p.id));
+          const sessionPins = await storage.getSessionPins(photo.sessionId);
+          const pinsByPhotoId = new Map<number, Array<{ xPercent: number; yPercent: number }>>();
+          for (const pin of sessionPins) {
+            if (!siblingIdSet.has(pin.photoId)) continue;
+            const list = pinsByPhotoId.get(pin.photoId);
+            if (list) list.push({ xPercent: pin.xPercent, yPercent: pin.yPercent });
+            else pinsByPhotoId.set(pin.photoId, [{ xPercent: pin.xPercent, yPercent: pin.yPercent }]);
+          }
+          const siblingPhotosWithPins = siblingSectionPhotos
+            .map((siblingPhoto) => ({
+              photo: siblingPhoto,
+              pins: pinsByPhotoId.get(siblingPhoto.id) ?? [],
+            }))
+            .filter((entry) => entry.pins.length > 0);
+          if (siblingPhotosWithPins.length > 0) {
+            merged = deduplicateDetectionsAgainstSiblingSectionPins({
+              targetPhoto: photo,
+              response: merged,
+              siblingPhotos: siblingPhotosWithPins,
+            });
+          }
+        }
+      }
 
       const scoredDetections = await scoreDetectionsLabelClarity(
         photoBuffer,

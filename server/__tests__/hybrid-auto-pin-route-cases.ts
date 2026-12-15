@@ -4,6 +4,7 @@ import { Readable } from "node:stream";
 import sharp from "sharp";
 import { objectStorageClient } from "../replit_integrations/object_storage";
 import { getPoeProvider, PoeProviderError } from "../providers/poe";
+import { storage } from "../storage";
 import {
   IMAGE_DECODE_MAX_PIXELS,
   IMAGE_UPLOAD_MAX_BYTES,
@@ -448,5 +449,107 @@ export function registerHybridAutoPinTests(buildContext: () => Promise<Context>)
     assert.equal(decisions.get(`${secondPhoto.id}:0`)?.status, "keep");
     assert.equal(decisions.get(`${primaryPhoto.id}:1`)?.status, "keep");
     assert.equal(decisions.get(`${secondPhoto.id}:1`)?.status, "keep");
+  });
+
+  test("auto-pin deduplicates overlapping reels against sibling photos in the same session aisle and section", async (t) => {
+    const context = await buildContext();
+    t.after(context.cleanup);
+
+    const seedPhoto = await storage.getPhoto(context.photoId);
+    assert.ok(seedPhoto);
+
+    const sectionPhoto1 = await storage.createPhoto({
+      sessionId: seedPhoto.sessionId,
+      userId: seedPhoto.userId,
+      objectStorageKey: "/uploads/section-angle-1.png",
+      originalFilename: "section-angle-1.png",
+      mimeType: "image/png",
+      aisle: "D",
+      section: "42",
+      isDetailShot: false,
+      rotation: 0,
+    });
+    const sectionPhoto2 = await storage.createPhoto({
+      sessionId: seedPhoto.sessionId,
+      userId: seedPhoto.userId,
+      objectStorageKey: "/uploads/section-angle-2.png",
+      originalFilename: "section-angle-2.png",
+      mimeType: "image/png",
+      aisle: "d",
+      section: "42",
+      isDetailShot: false,
+      rotation: 0,
+    });
+    const differentSectionPhoto = await storage.createPhoto({
+      sessionId: seedPhoto.sessionId,
+      userId: seedPhoto.userId,
+      objectStorageKey: "/uploads/section-other.png",
+      originalFilename: "section-other.png",
+      mimeType: "image/png",
+      aisle: "D",
+      section: "43",
+      isDetailShot: false,
+      rotation: 0,
+    });
+
+    // Save 2 existing pins on sectionPhoto1 at (25, 40) and (55, 40)
+    const draftRes = await fetch(`${context.baseUrl}/api/photos/${sectionPhoto1.id}/draft-pins`, {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        pins: [
+          { xPercent: 25, yPercent: 40, label: "001", reelCount: 1, draftClientId: "angle1-p1" },
+          { xPercent: 55, yPercent: 40, label: "002", reelCount: 1, draftClientId: "angle1-p2" },
+        ],
+      }),
+    });
+    assert.equal(draftRes.status, 200);
+
+    const image = await buildGreenBlobImage([]);
+    t.mock.method(objectStorageClient, "bucket", (() => ({
+      file: () => ({
+        exists: async () => [true],
+        createReadStream: () => Readable.from([image]),
+      }),
+    })) as any);
+
+    // Vision detects the same 2 reels shifted by (+8%, +2%) plus 1 distinct reel at (30, 78)
+    t.mock.method(getPoeProvider(), "completeVisionAutoPin", (async () => ({
+      model: "Claude-Sonnet-4.6",
+      retries: 0,
+      result: {
+        stickerVerdicts: [],
+        additionalReels: [
+          { xPercent: 33, yPercent: 42, confidence: 0.92 }, // duplicate of (25, 40) shifted (+8, +2)
+          { xPercent: 63, yPercent: 42, confidence: 0.90 }, // duplicate of (55, 40) shifted (+8, +2)
+          { xPercent: 30, yPercent: 78, confidence: 0.88 }, // distinct reel
+        ],
+      },
+    })) as any);
+
+    const sameSectionRes = await fetch(`${context.baseUrl}/api/photos/${sectionPhoto2.id}/auto-pin`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({}),
+    });
+    assert.equal(sameSectionRes.status, 200);
+    const sameSectionBody = await sameSectionRes.json();
+    assert.equal(sameSectionBody.detections.length, 1);
+    assert.equal(sameSectionBody.detections[0].xPercent, 30);
+    assert.equal(sameSectionBody.detections[0].yPercent, 78);
+    assert.equal(sameSectionBody.summary.crossPhotoDuplicateSkipped, 2);
+    assert.equal(sameSectionBody.summary.duplicateSkipped, 2);
+    assert.equal(sameSectionBody.summary.totalKept, 1);
+
+    // Different section photo with identical detections should keep all 3 reels
+    const otherSectionRes = await fetch(`${context.baseUrl}/api/photos/${differentSectionPhoto.id}/auto-pin`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({}),
+    });
+    assert.equal(otherSectionRes.status, 200);
+    const otherSectionBody = await otherSectionRes.json();
+    assert.equal(otherSectionBody.detections.length, 3);
+    assert.equal(otherSectionBody.summary.crossPhotoDuplicateSkipped, 0);
   });
 }

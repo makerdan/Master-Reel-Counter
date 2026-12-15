@@ -8,8 +8,11 @@ import {
 import { validateGreenStickerGeometry } from "../../shared/greenStickerGeometry.js";
 import {
   buildHybridAutoPinPrompt,
+  deduplicateDetectionsAgainstSiblingSectionPins,
+  deduplicateMultiAngleSectionDetections,
   DEFAULT_AUTO_PIN_CONFIDENCE_THRESHOLD,
   detectGreenStickerBlobs,
+  getAutoPinSectionKey,
   MAX_AUTO_PIN_DETECTIONS,
   mergeHybridAutoPinResults,
   parseAutoPinConfidenceThreshold,
@@ -134,6 +137,7 @@ describe("hybrid auto-pin helpers", () => {
       rejectedLowConfidence: 2,
       guardrailExcluded: 2,
       duplicateSkipped: 1,
+      crossPhotoDuplicateSkipped: 0,
       overflowCount: 0,
     });
   });
@@ -246,5 +250,167 @@ describe("hybrid auto-pin helpers", () => {
     );
     assert.match(prompt, /S1:\(/);
     assert.match(prompt, /Active zone guardrail/);
+  });
+
+  test("multi-angle section deduplication suppresses overlapping reels across same-section photos and preserves distinct reels", () => {
+    const photo1 = { id: 101, aisle: "A", section: "12", isDetailShot: false, parentPhotoId: null, rotation: 0 };
+    const photo2 = { id: 102, aisle: " a ", section: "12", isDetailShot: false, parentPhotoId: null, rotation: 0 };
+    const otherSectionPhoto = { id: 103, aisle: "A", section: "13", isDetailShot: false, parentPhotoId: null, rotation: 0 };
+    const detailPhoto = { id: 104, aisle: "A", section: "12", isDetailShot: true, parentPhotoId: 101, rotation: 0 };
+
+    assert.equal(getAutoPinSectionKey(photo1), getAutoPinSectionKey(photo2));
+    assert.notEqual(getAutoPinSectionKey(photo1), getAutoPinSectionKey(otherSectionPhoto));
+    assert.equal(getAutoPinSectionKey(detailPhoto), null);
+    assert.equal(getAutoPinSectionKey({ aisle: "A", section: null, isDetailShot: false, parentPhotoId: null }), null);
+
+    // Photo 1 sees 3 reels at (20, 35) [green_sticker 0.94], (50, 35) [vision_reel 0.78], (78, 35) [vision_reel 0.85]
+    const response1 = mergeHybridAutoPinResults({
+      photo: photo1,
+      sourceWidth: 1000,
+      sourceHeight: 1000,
+      stickerCandidates: [makeCandidate("S1", 170, 300, 60, 100)], // center (20, 35)
+      initialGuardrailExcluded: 0,
+      stickerOverflowCount: 0,
+      visionResult: {
+        stickerVerdicts: [{ candidateId: "S1", verdict: "foreground", confidence: 0.94 }],
+        additionalReels: [
+          { xPercent: 50, yPercent: 35, confidence: 0.78 },
+          { xPercent: 78, yPercent: 35, confidence: 0.85 },
+        ],
+      },
+      confidenceThreshold: 0.65,
+      model: "Claude-Sonnet-4.6",
+    });
+
+    // Photo 2 captures the same section shifted by (+10%, +2%):
+    // - Reel 1 at (30, 37) as vision_reel (0.88) -> loses to Photo 1's green_sticker
+    // - Reel 2 at (60, 37) as green_sticker (0.93) -> beats Photo 1's vision_reel
+    // - Reel 3 at (88, 37) as vision_reel (0.72) -> loses to Photo 1's higher-confidence vision_reel
+    // - Distinct Reel 4 at (22, 78) as vision_reel (0.89) -> preserved!
+    const response2 = mergeHybridAutoPinResults({
+      photo: photo2,
+      sourceWidth: 1000,
+      sourceHeight: 1000,
+      stickerCandidates: [makeCandidate("S1", 570, 320, 60, 100)], // center (60, 37)
+      initialGuardrailExcluded: 0,
+      stickerOverflowCount: 0,
+      visionResult: {
+        stickerVerdicts: [{ candidateId: "S1", verdict: "foreground", confidence: 0.93 }],
+        additionalReels: [
+          { xPercent: 30, yPercent: 37, confidence: 0.88 },
+          { xPercent: 88, yPercent: 37, confidence: 0.72 },
+          { xPercent: 22, yPercent: 78, confidence: 0.89 },
+        ],
+      },
+      confidenceThreshold: 0.65,
+      model: "Claude-Sonnet-4.6",
+    });
+
+    // Different section and detail shot at identical coordinates must NOT be deduplicated
+    const responseOther = mergeHybridAutoPinResults({
+      photo: otherSectionPhoto,
+      sourceWidth: 1000,
+      sourceHeight: 1000,
+      stickerCandidates: [],
+      initialGuardrailExcluded: 0,
+      stickerOverflowCount: 0,
+      visionResult: {
+        stickerVerdicts: [],
+        additionalReels: [{ xPercent: 20, yPercent: 35, confidence: 0.9 }],
+      },
+      confidenceThreshold: 0.65,
+      model: "Claude-Sonnet-4.6",
+    });
+
+    const responseDetail = mergeHybridAutoPinResults({
+      photo: detailPhoto,
+      sourceWidth: 1000,
+      sourceHeight: 1000,
+      stickerCandidates: [],
+      initialGuardrailExcluded: 0,
+      stickerOverflowCount: 0,
+      visionResult: {
+        stickerVerdicts: [],
+        additionalReels: [{ xPercent: 20, yPercent: 35, confidence: 0.9 }],
+      },
+      confidenceThreshold: 0.65,
+      model: "Claude-Sonnet-4.6",
+    });
+
+    const deduped = deduplicateMultiAngleSectionDetections([
+      { photo: photo1, response: response1 },
+      { photo: photo2, response: response2 },
+      { photo: otherSectionPhoto, response: responseOther },
+      { photo: detailPhoto, response: responseDetail },
+    ]);
+
+    assert.equal(deduped.summary.sectionsDeduplicated, 1);
+    assert.equal(deduped.summary.totalCrossPhotoDuplicatesSkipped, 3);
+    assert.equal(deduped.summary.totalKept, 6); // 2 on photo1 + 2 on photo2 + 1 other + 1 detail
+
+    // Photo 1 keeps green_sticker at (20,35) and vision_reel at (78,35); loses (50,35) to Photo 2's sticker
+    const out1 = deduped.results[0].response;
+    assert.equal(out1.detections.length, 2);
+    assert.equal(out1.summary.crossPhotoDuplicateSkipped, 1);
+    assert.equal(out1.summary.duplicateSkipped, 1);
+    assert.equal(out1.summary.foregroundStickersKept, 1);
+    assert.equal(out1.summary.unstickeredReelsKept, 1);
+    assert.ok(out1.detections.some((d) => d.source === "green_sticker" && d.xPercent === 20));
+    assert.ok(out1.detections.some((d) => d.source === "vision_reel" && d.xPercent === 78));
+
+    // Photo 2 keeps green_sticker at (60,37) and distinct vision_reel at (22,78); loses 2 duplicates
+    const out2 = deduped.results[1].response;
+    assert.equal(out2.detections.length, 2);
+    assert.equal(out2.summary.crossPhotoDuplicateSkipped, 2);
+    assert.equal(out2.summary.duplicateSkipped, 2);
+    assert.equal(out2.summary.foregroundStickersKept, 1);
+    assert.equal(out2.summary.unstickeredReelsKept, 1);
+    assert.ok(out2.detections.some((d) => d.source === "green_sticker" && d.xPercent === 60));
+    assert.ok(out2.detections.some((d) => d.source === "vision_reel" && d.xPercent === 22 && d.yPercent === 78));
+
+    // Other section and detail shot are untouched
+    assert.equal(deduped.results[2].response.detections.length, 1);
+    assert.equal(deduped.results[2].response.summary.crossPhotoDuplicateSkipped, 0);
+    assert.equal(deduped.results[3].response.detections.length, 1);
+    assert.equal(deduped.results[3].response.summary.crossPhotoDuplicateSkipped, 0);
+  });
+
+  test("deduplicateDetectionsAgainstSiblingSectionPins aligns rotated frames and avoids false single-reel collisions", () => {
+    // Sibling photo is rotated 90° CW: EXIF pin at (30, 75) projects to display (25, 30)
+    const siblingPhoto = { id: 201, aisle: "B", section: "4", isDetailShot: false, parentPhotoId: null, rotation: 90 };
+    const targetPhoto = { id: 202, aisle: "B", section: "4", isDetailShot: false, parentPhotoId: null, rotation: 0 };
+
+    const targetResponse = mergeHybridAutoPinResults({
+      photo: targetPhoto,
+      sourceWidth: 1000,
+      sourceHeight: 1000,
+      stickerCandidates: [],
+      initialGuardrailExcluded: 0,
+      stickerOverflowCount: 0,
+      visionResult: {
+        stickerVerdicts: [],
+        additionalReels: [
+          { xPercent: 27, yPercent: 32, confidence: 0.91 }, // within direct radius of rotated sibling pin (25, 30)
+          { xPercent: 50, yPercent: 30, confidence: 0.88 }, // distinct reel (25% away, single pin -> no false shift)
+        ],
+      },
+      confidenceThreshold: 0.65,
+      model: "Claude-Sonnet-4.6",
+    });
+
+    const deduped = deduplicateDetectionsAgainstSiblingSectionPins({
+      targetPhoto,
+      response: targetResponse,
+      siblingPhotos: [
+        { photo: siblingPhoto, pins: [{ xPercent: 30, yPercent: 75 }] },
+      ],
+    });
+
+    assert.equal(deduped.detections.length, 1);
+    assert.equal(deduped.detections[0].xPercent, 50);
+    assert.equal(deduped.detections[0].yPercent, 30);
+    assert.equal(deduped.summary.crossPhotoDuplicateSkipped, 1);
+    assert.equal(deduped.summary.duplicateSkipped, 1);
+    assert.equal(deduped.summary.totalKept, 1);
   });
 });
