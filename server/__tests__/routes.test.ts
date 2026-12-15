@@ -225,18 +225,24 @@ test("upload limiter investigation records shared IP budget and retry headers", 
   }));
 });
 
-test("committed pin metadata/count-only edits omit rounded footage; explicit edits retain null and zero", () => {
+test("committed pin metadata-only edits omit footage; reel-count and explicit edits recalculate integer total while retaining null and zero", () => {
   for (const total of [101, 100, null, 0]) {
     for (const count of [1, 2, 3]) {
-      const patch = committedPinFootagePatch(undefined, count);
+      const perReel = total === null ? null : total / count;
+      const patch = committedPinFootagePatch(undefined, count, perReel, count);
       assert.deepEqual(patch, {});
       assert.equal(({ footage: total, ...patch }).footage, total);
     }
   }
-  assert.deepEqual(committedPinFootagePatch(50.5, 2), { footage: 101 });
-  assert.deepEqual(committedPinFootagePatch(49, 2), { footage: 98 });
-  assert.deepEqual(committedPinFootagePatch(null, 2), { footage: null });
-  assert.deepEqual(committedPinFootagePatch(0, 2), { footage: 0 });
+  assert.deepEqual(committedPinFootagePatch(undefined, 3, 500, 2), { footage: 1500 });
+  assert.deepEqual(committedPinFootagePatch(undefined, 3, 50.5, 2), { footage: 152 });
+  assert.deepEqual(committedPinFootagePatch(undefined, 3, null, 2), { footage: null });
+  assert.deepEqual(committedPinFootagePatch(undefined, 3, 0, 2), { footage: 0 });
+  assert.deepEqual(committedPinFootagePatch(50.5, 2, 50, 2), { footage: 101 });
+  assert.deepEqual(committedPinFootagePatch(50.5, 3, 50, 2), { footage: 152 });
+  assert.deepEqual(committedPinFootagePatch(49, 2, 50, 2), { footage: 98 });
+  assert.deepEqual(committedPinFootagePatch(null, 2, 50, 2), { footage: null });
+  assert.deepEqual(committedPinFootagePatch(0, 2, 50, 2), { footage: 0 });
 });
 import { Readable } from "node:stream";
 import {

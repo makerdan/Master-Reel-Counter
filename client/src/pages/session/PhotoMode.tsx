@@ -288,7 +288,8 @@ export default function PhotoMode({ sessionId, photos, navigateToPhotoId, naviga
   const [relabelIsCommitted, setRelabelIsCommitted] = useState(false);
   const [editingCommittedPinId, setEditingCommittedPinId] = useState<string | null>(null);
   const [committedEditState, setCommittedEditState] = useState<{ label: string; wireDetails: string; vendorCode: string; footage: string; reelCount: string }>({ label: "", wireDetails: "", vendorCode: "", footage: "", reelCount: "1" });
-  const committedOriginalTotal = useRef<number | null>(null);
+  const committedOriginalPerReelFeet = useRef<number | null>(null);
+  const committedOriginalReelCount = useRef<number>(1);
   const committedEditedFeet = useRef<number | null | undefined>(undefined);
   const [committedCatalogSuggestions, setCommittedCatalogSuggestions] = useState<ParsedCatalogEntry[]>([]);
   const [showCommittedCatalogSuggestions, setShowCommittedCatalogSuggestions] = useState(false);
@@ -2053,7 +2054,8 @@ export default function PhotoMode({ sessionId, photos, navigateToPhotoId, naviga
       const rc = matchedEntry?.reelCount && matchedEntry.reelCount > 0 ? matchedEntry.reelCount : (committed.reelCount || 1);
       const totalFt = matchedEntry?.footage != null ? Number(matchedEntry.footage) : null;
       const perReelFt = totalFt !== null ? totalFt / rc : null;
-      committedOriginalTotal.current = totalFt;
+      committedOriginalPerReelFeet.current = perReelFt;
+      committedOriginalReelCount.current = rc;
       committedEditedFeet.current = undefined;
       setEditingCommittedPinId(pinId);
       setCommittedEditState({
@@ -2070,12 +2072,11 @@ export default function PhotoMode({ sessionId, photos, navigateToPhotoId, naviga
 
   useEffect(() => {
     if (!editingCommittedPinId) return;
-    const count = Math.max(1, parseInt(committedEditState.reelCount) || 1);
     const feet = committedEditedFeet.current !== undefined
       ? committedEditedFeet.current
-      : committedOriginalTotal.current === null ? null : committedOriginalTotal.current / count;
+      : committedOriginalPerReelFeet.current;
     setCommittedEditState(s => ({ ...s, footage: feet === null ? "" : String(toDisplayUnit(feet, currentUnit)) }));
-  }, [currentUnit, committedEditState.reelCount, editingCommittedPinId]);
+  }, [currentUnit, editingCommittedPinId]);
 
   const applyRelabel = useCallback(async () => {
     if (!relabelPinId || !relabelValue.trim()) return;
@@ -2129,11 +2130,17 @@ export default function PhotoMode({ sessionId, photos, navigateToPhotoId, naviga
         setCommittedPins(prev => prev.map(p => p.id === editingCommittedPinId ? { ...p, label: newLabel } : p));
       }
       if (pin.entryId) {
+        const safeReelCount = parsedReelCount > 0 ? parsedReelCount : 1;
         await apiRequest("PATCH", `/api/entries/${pin.entryId}`, {
           reelTag: committedEditState.wireDetails || undefined,
           manufacturer: committedEditState.vendorCode || undefined,
-          ...committedPinFootagePatch(committedEditedFeet.current, parsedReelCount > 0 ? parsedReelCount : 1),
-          reelCount: parsedReelCount > 0 ? parsedReelCount : 1,
+          ...committedPinFootagePatch(
+            committedEditedFeet.current,
+            safeReelCount,
+            committedOriginalPerReelFeet.current,
+            committedOriginalReelCount.current,
+          ),
+          reelCount: safeReelCount,
         });
       }
       queryClient.invalidateQueries({ queryKey: ["/api/sessions", sessionId.toString(), "pins"] });
@@ -4706,7 +4713,7 @@ export default function PhotoMode({ sessionId, photos, navigateToPhotoId, naviga
                 />
               </div>
             </div>
-            <p className="text-xs text-muted-foreground">Changing only the reel count preserves total footage. Editing per-reel footage sets a new total across all reels.</p>
+            <p className="text-xs text-muted-foreground">Per-reel footage stays fixed when # Reels changes. Saving updates total footage across all reels.</p>
             <div className="flex gap-2 pt-1">
               <Button
                 variant="outline"

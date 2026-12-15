@@ -1,7 +1,7 @@
 import { test, expect, createSessionViaApi, createEntryViaApi } from "./fixtures";
 import { createLinkedFootageEntry, readFootagePair, openFootageEdit, dismissWelcome } from "./footage-helpers";
 
-test("committed Photos metadata and count edits preserve an odd total in meters", async ({ page, request }) => {
+test("committed Photos edit keeps per-reel footage when reel count changes and preserves odd totals on metadata-only edits", async ({ page, request }) => {
   test.setTimeout(90_000);
   const settings = await (await request.get("/api/settings")).json();
   const session = await createSessionViaApi(request);
@@ -13,27 +13,75 @@ test("committed Photos metadata and count edits preserve an odd total in meters"
     contentType: "image/png",
     body: Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==", "base64"),
   }));
+  const openCommittedSheet = async () => {
+    await page.goto(`/session/${session.id}?tab=photo`);
+    await dismissWelcome(page);
+    await page.getByTestId(`button-relabel-committed-committed-${initial.pin.id}`).click();
+    const sheet = page.getByTestId("committed-pin-edit-sheet");
+    await expect(sheet).toBeVisible();
+    return sheet;
+  };
   try {
     expect((await request.patch("/api/settings", { data: { defaultUnit: "meters" } })).ok()).toBe(true);
-    for (const count of [2, 2, 3]) {
-      await page.goto(`/session/${session.id}?tab=photo`);
-      await dismissWelcome(page);
-      await page.getByTestId(`button-relabel-committed-committed-${initial.pin.id}`).click();
-      const sheet = page.getByTestId("committed-pin-edit-sheet");
-      await expect(sheet).toBeVisible();
-      await sheet.getByTestId("input-committed-vendor").fill("ABC");
-      if (count === 3) await sheet.getByTestId("input-committed-reel-count").fill("3");
-      const saved = page.waitForResponse(r => r.url().endsWith(`/api/entries/${entry.id}`) && r.request().method() === "PATCH");
-      await sheet.getByTestId("button-save-committed-edit").click();
-      expect((await saved).ok()).toBe(true);
-      await expect(sheet).not.toBeVisible();
-      const pair = await readFootagePair(request, session.id, entry.id);
-      expect(pair.entry).toMatchObject({ footage: 101, reelCount: count, manufacturer: "ABC" });
-      expect(pair.pin.footage).toBeCloseTo(101 / count, 10);
-      await page.goto(`/session/${session.id}?tab=results`);
-      await dismissWelcome(page);
-      await expect(page.getByTestId("text-footage-0")).toHaveText("31");
-    }
+
+    // 1. Metadata-only edit in meters preserves odd total (101 ft) without rounding drift.
+    let sheet = await openCommittedSheet();
+    await expect(sheet.getByTestId("input-committed-footage")).toHaveValue("15");
+    await sheet.getByTestId("input-committed-vendor").fill("ABC");
+    let saved = page.waitForResponse(r => r.url().endsWith(`/api/entries/${entry.id}`) && r.request().method() === "PATCH");
+    await sheet.getByTestId("button-save-committed-edit").click();
+    expect((await saved).ok()).toBe(true);
+    await expect(sheet).not.toBeVisible();
+    let pair = await readFootagePair(request, session.id, entry.id);
+    expect(pair.entry).toMatchObject({ footage: 101, reelCount: 2, manufacturer: "ABC" });
+    expect(pair.pin.footage).toBeCloseTo(50.5, 10);
+    await page.goto(`/session/${session.id}?tab=results`);
+    await dismissWelcome(page);
+    await expect(page.getByTestId("text-footage-0")).toHaveText("31");
+
+    // 2. Changing # Reels in meters leaves Per-reel footage unchanged and recalculates total footage.
+    sheet = await openCommittedSheet();
+    await expect(sheet.getByTestId("input-committed-footage")).toHaveValue("15");
+    await sheet.getByTestId("input-committed-reel-count").fill("3");
+    await expect(sheet.getByTestId("input-committed-footage")).toHaveValue("15");
+    saved = page.waitForResponse(r => r.url().endsWith(`/api/entries/${entry.id}`) && r.request().method() === "PATCH");
+    await sheet.getByTestId("button-save-committed-edit").click();
+    expect((await saved).ok()).toBe(true);
+    await expect(sheet).not.toBeVisible();
+    pair = await readFootagePair(request, session.id, entry.id);
+    expect(pair.entry).toMatchObject({ footage: 152, reelCount: 3, manufacturer: "ABC" });
+    expect(pair.pin.footage).toBeCloseTo(152 / 3, 10);
+    await page.goto(`/session/${session.id}?tab=results`);
+    await dismissWelcome(page);
+    await expect(page.getByTestId("text-footage-0")).toHaveText("46");
+
+    // Reloaded edit sheet retains per-reel footage and updated reel count in meters.
+    sheet = await openCommittedSheet();
+    await expect(sheet.getByTestId("input-committed-footage")).toHaveValue("15");
+    await expect(sheet.getByTestId("input-committed-reel-count")).toHaveValue("3");
+    await sheet.getByTestId("button-cancel-committed-edit").click();
+
+    // 3. Changing # Reels in feet leaves Per-reel footage unchanged and recalculates exact total.
+    expect((await request.patch("/api/settings", { data: { defaultUnit: "feet" } })).ok()).toBe(true);
+    expect((await request.patch(`/api/entries/${entry.id}`, { data: { footage: 100, reelCount: 2 } })).ok()).toBe(true);
+    sheet = await openCommittedSheet();
+    await expect(sheet.getByTestId("input-committed-footage")).toHaveValue("50");
+    await sheet.getByTestId("input-committed-reel-count").fill("4");
+    await expect(sheet.getByTestId("input-committed-footage")).toHaveValue("50");
+    saved = page.waitForResponse(r => r.url().endsWith(`/api/entries/${entry.id}`) && r.request().method() === "PATCH");
+    await sheet.getByTestId("button-save-committed-edit").click();
+    expect((await saved).ok()).toBe(true);
+    await expect(sheet).not.toBeVisible();
+    pair = await readFootagePair(request, session.id, entry.id);
+    expect(pair.entry).toMatchObject({ footage: 200, reelCount: 4 });
+    expect(pair.pin.footage).toBeCloseTo(50, 10);
+    sheet = await openCommittedSheet();
+    await expect(sheet.getByTestId("input-committed-footage")).toHaveValue("50");
+    await expect(sheet.getByTestId("input-committed-reel-count")).toHaveValue("4");
+    await sheet.getByTestId("button-cancel-committed-edit").click();
+    await page.goto(`/session/${session.id}?tab=results`);
+    await dismissWelcome(page);
+    await expect(page.getByTestId("text-footage-0")).toHaveText("200");
   } finally {
     expect((await request.patch("/api/settings", { data: { defaultUnit: settings.defaultUnit } })).ok()).toBe(true);
   }
