@@ -509,4 +509,80 @@ export function registerGreenStickerRouteTests(buildContext: () => Promise<Conte
     assert.equal(response.status, 400);
     assert.equal(provider.mock.callCount(), 0);
   });
+
+  test("legacy persisted 30-inch sticker geometry validates on draft save and scans cleanly", async (t) => {
+    const context = await buildContext();
+    t.after(context.cleanup);
+    const photo = (await storage.getPhoto(context.photoId))!;
+    const svg = `<svg width="800" height="600" xmlns="http://www.w3.org/2000/svg">
+      <rect width="800" height="600" fill="#ffffff"/>
+      <rect x="350" y="270" width="100" height="60" fill="#20a050"/>
+    </svg>`;
+    const image = await sharp(Buffer.from(svg)).png().toBuffer();
+    // Legacy 30-inch calibration: scale = 20 px/in -> 600x600 reading square centered at (400, 300).
+    const legacyGeometry = {
+      version: 1 as const,
+      regionId: "legacy-30in-region",
+      revision: "legacy-30in-revision",
+      coordinateFrame: "exif-oriented-photo-pixels" as const,
+      sourceWidth: 800,
+      sourceHeight: 600,
+      rotationDegrees: 0,
+      sticker: { left: 350, top: 270, width: 100, height: 60 },
+      scalePixelsPerInch: 20,
+      calibrationConfidence: "high" as const,
+      needsCorrection: false,
+      reading: { left: 100, top: 0, width: 600, height: 600 },
+      clippedEdges: { top: false, right: false, bottom: false, left: false },
+    };
+
+    const saveResponse = await fetch(`${context.baseUrl}/api/photos/${photo.id}/draft-pins`, {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        pins: [{
+          pinId: context.pinId,
+          xPercent: 50,
+          yPercent: 50,
+          stickerGeometry: legacyGeometry,
+        }],
+      }),
+    });
+    assert.equal(saveResponse.status, 200, await saveResponse.text());
+    const savedPin = (await storage.getPin(context.pinId))!;
+    assert.deepEqual(savedPin.stickerGeometry, legacyGeometry);
+
+    t.mock.method(objectStorageClient, "bucket", (() => ({
+      file: () => ({
+        exists: async () => [true],
+        createReadStream: () => Readable.from([image]),
+      }),
+    })) as any);
+    const provider = t.mock.method(getPoeProvider(), "completeVision", (async (args: { expectedLabels: number }) => ({
+      labels: Array.from({ length: args.expectedLabels }, () => "COP THHN 500 BK 1000 FT"),
+    })) as any);
+
+    const scanResponse = await fetch(`${context.baseUrl}/api/photos/${photo.id}/analyze-labels`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        pins: [{
+          pinId: context.pinId,
+          pinLabel: "001",
+          x: 50,
+          y: 50,
+          geometryRevision: legacyGeometry.revision,
+        }],
+      }),
+    });
+    const scanText = await scanResponse.text();
+    assert.equal(scanResponse.status, 200, scanText);
+    const payload = JSON.parse(scanText) as {
+      results: Array<{ pinId: number; rawText: string | null; readable: boolean; geometryRevision: string }>;
+    };
+    assert.equal(payload.results.length, 1);
+    assert.equal(payload.results[0].rawText, "COP THHN 500 BK 1000 FT");
+    assert.equal(payload.results[0].geometryRevision, "legacy-30in-revision");
+    assert.equal(provider.mock.callCount(), 1);
+  });
 }

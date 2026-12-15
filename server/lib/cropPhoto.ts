@@ -58,11 +58,22 @@ export async function cropPhoto(
       const height = bottom - top;
       if (width < 1 || height < 1) throw new Error("Calibrated reading region does not intersect the photo.");
       let pipeline = sharp(photoBuffer, { limitInputPixels: MAX_INPUT_PIXELS })
-        .extract({ left, top, width, height });
+        .extract({ left, top, width, height })
+        .resize(MAX_CROP_PX, MAX_CROP_PX, { fit: "inside", withoutEnlargement: true });
       const rotation = ((Math.round((pin.rotationDegrees ?? 0) / 90) * 90) % 360 + 360) % 360;
-      if (rotation) pipeline = pipeline.rotate(rotation);
+      if (rotation) {
+        // Sharp runs rotate() before extract() in a single pipeline; materialize
+        // the extracted crop before applying the manual photo rotation.
+        const { data, info } = await pipeline
+          .raw()
+          .timeout({ seconds: 10 })
+          .toBuffer({ resolveWithObject: true });
+        pipeline = sharp(data, {
+          raw: { width: info.width, height: info.height, channels: info.channels },
+          limitInputPixels: MAX_INPUT_PIXELS,
+        }).rotate(rotation);
+      }
       const croppedBuffer = await pipeline
-        .resize(MAX_CROP_PX, MAX_CROP_PX, { fit: "inside", withoutEnlargement: true })
         .jpeg({ quality: 85 })
         .timeout({ seconds: 10 })
         .toBuffer();

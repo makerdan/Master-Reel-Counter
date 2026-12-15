@@ -148,8 +148,8 @@ test.describe("calibrated green sticker scanning", () => {
     await scanButton.click();
     await expect.poll(() => savedPin?.stickerGeometry?.scalePixelsPerInch).toBe(20);
     await expect(page.getByTestId("green-sticker-scan-summary")).toContainText("1 completed");
-    expect(savedPin.stickerGeometry.reading.width).toBe(600);
-    expect(savedPin.stickerGeometry.reading.height).toBe(600);
+    expect(savedPin.stickerGeometry.reading.width).toBe(900);
+    expect(savedPin.stickerGeometry.reading.height).toBe(900);
     expect(detectorAttempts).toBe(2);
     expect(readerAttempts).toBe(2);
     const persistedPinsResponse = await request.get(`/api/photos/${photo.id}/pins`);

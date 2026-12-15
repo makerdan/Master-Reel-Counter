@@ -23,14 +23,18 @@ export interface GreenStickerGeometry {
 
 const MAX_DIMENSION = 20_000;
 const MAX_PIXELS = 20_000_000;
+export const READING_BOX_INCHES = 45;
+const LEGACY_READING_BOX_INCHES = 30;
+const VALID_READING_BOX_INCHES = [READING_BOX_INCHES, LEGACY_READING_BOX_INCHES] as const;
 
-export function createGreenStickerGeometry(
+function buildGreenStickerGeometry(
   sticker: StickerRect,
   sourceWidth: number,
   sourceHeight: number,
   regionId: string,
   revision: string,
-  rotationDegrees = 0,
+  rotationDegrees: number,
+  readingBoxInches: number,
 ): GreenStickerGeometry {
   const normalizedRotation = ((Math.round(rotationDegrees / 90) * 90) % 360 + 360) % 360;
   const checked = validateStickerRect(sticker, sourceWidth, sourceHeight);
@@ -49,7 +53,7 @@ export function createGreenStickerGeometry(
   const relativeDifference = Math.abs(shortEstimate - longEstimate) /
     Math.max(shortEstimate, longEstimate);
   const needsCorrection = relativeDifference > 0.3 || shortSide < 12 || longSide < 20;
-  const readingSide = scalePixelsPerInch * 30;
+  const readingSide = scalePixelsPerInch * readingBoxInches;
   const centerX = checked.left + checked.width / 2;
   const centerY = checked.top + checked.height / 2;
   const reading = {
@@ -81,6 +85,25 @@ export function createGreenStickerGeometry(
   };
 }
 
+export function createGreenStickerGeometry(
+  sticker: StickerRect,
+  sourceWidth: number,
+  sourceHeight: number,
+  regionId: string,
+  revision: string,
+  rotationDegrees = 0,
+): GreenStickerGeometry {
+  return buildGreenStickerGeometry(
+    sticker,
+    sourceWidth,
+    sourceHeight,
+    regionId,
+    revision,
+    rotationDegrees,
+    READING_BOX_INCHES,
+  );
+}
+
 export function validateGreenStickerGeometry(value: unknown): GreenStickerGeometry {
   if (!value || typeof value !== "object" || Array.isArray(value)) {
     throw new Error("Sticker geometry must be an object.");
@@ -92,30 +115,33 @@ export function validateGreenStickerGeometry(value: unknown): GreenStickerGeomet
       !Number.isFinite(input.rotationDegrees)) {
     throw new Error("Sticker geometry header is invalid.");
   }
-  const rebuilt = createGreenStickerGeometry(
-    input.sticker as StickerRect,
-    input.sourceWidth!,
-    input.sourceHeight!,
-    input.regionId,
-    input.revision,
-    input.rotationDegrees,
-  );
   const clipped = input.clippedEdges as GreenStickerGeometry["clippedEdges"] | undefined;
-  const scaleTolerance = Math.max(0.01, rebuilt.scalePixelsPerInch * 0.002);
-  if (!Number.isFinite(input.scalePixelsPerInch) ||
-      input.rotationDegrees !== rebuilt.rotationDegrees ||
-      Math.abs(input.scalePixelsPerInch! - rebuilt.scalePixelsPerInch) > scaleTolerance ||
-      !sameRect(input.reading, rebuilt.reading, 0.02) ||
-      input.needsCorrection !== rebuilt.needsCorrection ||
-      input.calibrationConfidence !== rebuilt.calibrationConfidence ||
-      !clipped ||
-      clipped.top !== rebuilt.clippedEdges.top ||
-      clipped.right !== rebuilt.clippedEdges.right ||
-      clipped.bottom !== rebuilt.clippedEdges.bottom ||
-      clipped.left !== rebuilt.clippedEdges.left) {
-    throw new Error("Sticker geometry calibration is inconsistent.");
+  for (const readingBoxInches of VALID_READING_BOX_INCHES) {
+    const rebuilt = buildGreenStickerGeometry(
+      input.sticker as StickerRect,
+      input.sourceWidth!,
+      input.sourceHeight!,
+      input.regionId,
+      input.revision,
+      input.rotationDegrees!,
+      readingBoxInches,
+    );
+    const scaleTolerance = Math.max(0.01, rebuilt.scalePixelsPerInch * 0.002);
+    if (Number.isFinite(input.scalePixelsPerInch) &&
+        input.rotationDegrees === rebuilt.rotationDegrees &&
+        Math.abs(input.scalePixelsPerInch! - rebuilt.scalePixelsPerInch) <= scaleTolerance &&
+        sameRect(input.reading, rebuilt.reading, 0.02) &&
+        input.needsCorrection === rebuilt.needsCorrection &&
+        input.calibrationConfidence === rebuilt.calibrationConfidence &&
+        !!clipped &&
+        clipped.top === rebuilt.clippedEdges.top &&
+        clipped.right === rebuilt.clippedEdges.right &&
+        clipped.bottom === rebuilt.clippedEdges.bottom &&
+        clipped.left === rebuilt.clippedEdges.left) {
+      return rebuilt;
+    }
   }
-  return rebuilt;
+  throw new Error("Sticker geometry calibration is inconsistent.");
 }
 
 export function validateStickerRect(
