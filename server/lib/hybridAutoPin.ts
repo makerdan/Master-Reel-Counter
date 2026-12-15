@@ -14,6 +14,7 @@ import {
   createGreenStickerGeometry,
   type GreenStickerGeometry,
 } from "../../shared/greenStickerGeometry";
+import type { LabelClarityMetrics } from "../../shared/multiAngleAutoPin";
 import {
   IMAGE_DECODE_MAX_PIXELS,
   IMAGE_DECODE_TIMEOUT_SECONDS,
@@ -51,6 +52,9 @@ export interface HybridAutoPinDetection {
   xPercent: number;
   yPercent: number;
   confidence: number;
+  clarityScore?: number;
+  clarityMetrics?: LabelClarityMetrics;
+  labelHint?: string;
   x1Percent?: number;
   y1Percent?: number;
   x2Percent?: number;
@@ -356,9 +360,10 @@ export function buildHybridAutoPinPrompt(
     '- "background": green sticker visible through rack gaps from an opposite aisle or a rack behind the target section.',
     '- "false_positive": non-reel green object (sign, tape, reflection, floor marking, etc.).',
     "Include a confidence score from 0.0 to 1.0 for each verdict.",
+    "For foreground stickers, also include labelClarity (0.0 to 1.0 rating crop sharpness, straight-on viewing angle, absence of glare, and label text legibility) and labelHint (short readable wire/reel code on the label, or empty string if unreadable).",
     "Task 2: In additionalReels, list any UNSTICKERED foreground wire reels (or clearly labeled foreground reels not already covered by a listed candidate) on the target foreground rack/section within the active zone.",
-    `Return at most ${MAX_AUTO_PIN_DETECTIONS} entries in additionalReels, each with xPercent (0..100), yPercent (0..100), and confidence (0.0..1.0).`,
-    'Respond with ONLY raw JSON matching {"stickerVerdicts":[{"candidateId":"S1","verdict":"foreground","confidence":0.95}],"additionalReels":[{"xPercent":42.5,"yPercent":61.0,"confidence":0.88}]}. No markdown fences, prose, or extra keys.',
+    `Return at most ${MAX_AUTO_PIN_DETECTIONS} entries in additionalReels, each with xPercent (0..100), yPercent (0..100), confidence (0.0..1.0), labelClarity (0.0..1.0), and labelHint (short readable code or empty string).`,
+    'Respond with ONLY raw JSON matching {"stickerVerdicts":[{"candidateId":"S1","verdict":"foreground","confidence":0.95,"labelClarity":0.9,"labelHint":"THHN-12"}],"additionalReels":[{"xPercent":42.5,"yPercent":61.0,"confidence":0.88,"labelClarity":0.82,"labelHint":""}]}. No markdown fences, prose, or extra keys.',
   ].join("\n");
 }
 
@@ -456,11 +461,14 @@ export function mergeHybridAutoPinResults(args: {
       rotation,
     );
     keptStickerBlobs.push(candidate);
+    const trimmedHint = verdict.labelHint?.trim();
     keptStickers.push({
       source: "green_sticker",
       xPercent: candidate.xPercent,
       yPercent: candidate.yPercent,
       confidence: verdict.confidence,
+      ...(typeof verdict.labelClarity === "number" ? { clarityScore: verdict.labelClarity } : {}),
+      ...(trimmedHint ? { labelHint: trimmedHint } : {}),
       x1Percent: candidate.x1Percent,
       y1Percent: candidate.y1Percent,
       x2Percent: candidate.x2Percent,
@@ -514,11 +522,14 @@ export function mergeHybridAutoPinResults(args: {
       duplicateSkipped++;
       continue;
     }
+    const trimmedHint = reel.labelHint?.trim();
     keptVisionReels.push({
       source: "vision_reel",
       xPercent: normalized.xPercent,
       yPercent: normalized.yPercent,
       confidence: reel.confidence,
+      ...(typeof reel.labelClarity === "number" ? { clarityScore: reel.labelClarity } : {}),
+      ...(trimmedHint ? { labelHint: trimmedHint } : {}),
     });
   }
 
@@ -576,4 +587,240 @@ export function selectStickerCandidatesForVision(
     guardrailExcludedCount: excludedCount,
     overflowCount: Math.max(0, kept.length - capped.length),
   };
+}
+
+function clamp01(value: number): number {
+  if (!Number.isFinite(value)) return 0;
+  return Math.max(0, Math.min(1, value));
+}
+
+function round3(value: number): number {
+  return Math.round(value * 1000) / 1000;
+}
+
+/**
+ * Computes deterministic pixel-level label clarity metrics (crop sharpness,
+ * glare-free ratio, contrast, and viewing-angle geometry) for each kept
+ * detection and combines them with any vision-supplied `labelClarity`.
+ */
+export async function scoreDetectionsLabelClarity(
+  photoBuffer: Buffer,
+  detections: readonly HybridAutoPinDetection[],
+  sourceWidth: number,
+  sourceHeight: number,
+): Promise<HybridAutoPinDetection[]> {
+  if (detections.length === 0) return [];
+
+  const { data, info } = await sharp(photoBuffer, {
+    limitInputPixels: IMAGE_DECODE_MAX_PIXELS,
+  })
+    .rotate()
+    .resize(AUTO_PIN_VISION_MAX_DIMENSION, AUTO_PIN_VISION_MAX_DIMENSION, {
+      fit: "inside",
+      withoutEnlargement: true,
+    })
+    .removeAlpha()
+    .raw()
+    .timeout({ seconds: IMAGE_DECODE_TIMEOUT_SECONDS })
+    .toBuffer({ resolveWithObject: true });
+
+  const { width, height, channels } = info;
+  const scaleX = width / Math.max(1, sourceWidth);
+  const scaleY = height / Math.max(1, sourceHeight);
+
+  return detections.map((detection) => {
+    const hasBox =
+      typeof detection.leftPx === "number" &&
+      typeof detection.topPx === "number" &&
+      typeof detection.widthPx === "number" &&
+      typeof detection.heightPx === "number" &&
+      detection.widthPx > 0 &&
+      detection.heightPx > 0;
+
+    let x0: number;
+    let y0: number;
+    let x1: number;
+    let y1: number;
+    if (hasBox) {
+      x0 = Math.max(0, Math.floor(detection.leftPx! * scaleX));
+      y0 = Math.max(0, Math.floor(detection.topPx! * scaleY));
+      x1 = Math.min(width, Math.ceil((detection.leftPx! + detection.widthPx!) * scaleX));
+      y1 = Math.min(height, Math.ceil((detection.topPx! + detection.heightPx!) * scaleY));
+    } else {
+      const halfW = Math.max(4, Math.round(width * 0.05));
+      const halfH = Math.max(4, Math.round(height * 0.05));
+      const cx = Math.round((detection.xPercent / 100) * width);
+      const cy = Math.round((detection.yPercent / 100) * height);
+      x0 = Math.max(0, cx - halfW);
+      y0 = Math.max(0, cy - halfH);
+      x1 = Math.min(width, cx + halfW);
+      y1 = Math.min(height, cy + halfH);
+    }
+
+    const cropW = Math.max(1, x1 - x0);
+    const cropH = Math.max(1, y1 - y0);
+    const pixelCount = cropW * cropH;
+    const lum = new Float32Array(pixelCount);
+
+    let sumY = 0;
+    let sumY2 = 0;
+    let glarePixels = 0;
+
+    for (let py = 0; py < cropH; py++) {
+      const imgY = y0 + py;
+      for (let px = 0; px < cropW; px++) {
+        const imgX = x0 + px;
+        const offset = (imgY * width + imgX) * channels;
+        const r = data[offset];
+        const g = channels >= 2 ? data[offset + 1] : r;
+        const b = channels >= 3 ? data[offset + 2] : r;
+        const y = 0.299 * r + 0.587 * g + 0.114 * b;
+        lum[py * cropW + px] = y;
+        sumY += y;
+        sumY2 += y * y;
+
+        const cmax = Math.max(r, g, b);
+        const cmin = Math.min(r, g, b);
+        const sat = cmax === 0 ? 0 : (cmax - cmin) / cmax;
+        if (y >= 242 && sat <= 0.12) {
+          glarePixels++;
+        }
+      }
+    }
+
+    const meanY = sumY / pixelCount;
+    const varianceY = Math.max(0, sumY2 / pixelCount - meanY * meanY);
+    const stdY = Math.sqrt(varianceY);
+
+    let lapSqSum = 0;
+    let lapCount = 0;
+    if (cropW >= 3 && cropH >= 3) {
+      for (let py = 1; py < cropH - 1; py++) {
+        for (let px = 1; px < cropW - 1; px++) {
+          const idx = py * cropW + px;
+          const lap =
+            4 * lum[idx] -
+            lum[idx - 1] -
+            lum[idx + 1] -
+            lum[idx - cropW] -
+            lum[idx + cropW];
+          lapSqSum += lap * lap;
+          lapCount++;
+        }
+      }
+    }
+    const meanLapSq = lapCount > 0 ? lapSqSum / lapCount : 0;
+
+    const sharpness = clamp01(1 - Math.exp(-meanLapSq / 900));
+    const glareFraction = glarePixels / pixelCount;
+    const glareFree = clamp01(1 - glareFraction * 2.4);
+    const contrast = clamp01(stdY / 55);
+
+    let angleScore = 0.75;
+    if (hasBox) {
+      const aspect = detection.widthPx! / Math.max(1, detection.heightPx!);
+      // Ideal 3"x5" or 5"x3" sticker aspect ratios are 0.6 and 1.667.
+      const distPortrait = Math.abs(Math.log(Math.max(0.1, aspect) / 0.6));
+      const distLandscape = Math.abs(Math.log(Math.max(0.1, aspect) / (5 / 3)));
+      const bestDist = Math.min(distPortrait, distLandscape);
+      angleScore = clamp01(1 - bestDist / 1.4);
+    }
+
+    const pixelClarity = clamp01(
+      0.35 * sharpness +
+      0.35 * glareFree +
+      0.20 * contrast +
+      0.10 * angleScore,
+    );
+    const visionClarity = typeof detection.clarityScore === "number"
+      ? clamp01(detection.clarityScore)
+      : undefined;
+    const combinedClarity = visionClarity !== undefined
+      ? clamp01(0.55 * visionClarity + 0.45 * pixelClarity)
+      : pixelClarity;
+
+    const clarityMetrics: LabelClarityMetrics = {
+      sharpness: round3(sharpness),
+      glareFree: round3(glareFree),
+      contrast: round3(contrast),
+      angleScore: round3(angleScore),
+      ...(visionClarity !== undefined ? { visionClarity: round3(visionClarity) } : {}),
+    };
+
+    return {
+      ...detection,
+      clarityScore: round3(combinedClarity),
+      clarityMetrics,
+    };
+  });
+}
+
+/**
+ * Extracts a bounded upright JPEG crop around a reel candidate for cross-angle
+ * visual comparison.
+ */
+export async function extractAutoPinComparisonCrop(
+  photoBuffer: Buffer,
+  candidate: {
+    xPercent: number;
+    yPercent: number;
+    leftPx?: number;
+    topPx?: number;
+    widthPx?: number;
+    heightPx?: number;
+  },
+  sourceWidth: number,
+  sourceHeight: number,
+  manualRotation?: number | null,
+): Promise<string> {
+  const hasBox =
+    typeof candidate.leftPx === "number" &&
+    typeof candidate.topPx === "number" &&
+    typeof candidate.widthPx === "number" &&
+    typeof candidate.heightPx === "number" &&
+    candidate.widthPx > 0 &&
+    candidate.heightPx > 0;
+
+  let left: number;
+  let top: number;
+  let width: number;
+  let height: number;
+  if (hasBox) {
+    const padX = Math.round(candidate.widthPx! * 0.4);
+    const padY = Math.round(candidate.heightPx! * 0.4);
+    left = Math.max(0, Math.floor(candidate.leftPx! - padX));
+    top = Math.max(0, Math.floor(candidate.topPx! - padY));
+    const right = Math.min(sourceWidth, Math.ceil(candidate.leftPx! + candidate.widthPx! + padX));
+    const bottom = Math.min(sourceHeight, Math.ceil(candidate.topPx! + candidate.heightPx! + padY));
+    width = Math.max(1, right - left);
+    height = Math.max(1, bottom - top);
+  } else {
+    const boxW = Math.max(16, Math.round(sourceWidth * 0.16));
+    const boxH = Math.max(16, Math.round(sourceHeight * 0.16));
+    const cx = Math.round((candidate.xPercent / 100) * sourceWidth);
+    const cy = Math.round((candidate.yPercent / 100) * sourceHeight);
+    left = Math.max(0, Math.min(sourceWidth - 1, cx - Math.floor(boxW / 2)));
+    top = Math.max(0, Math.min(sourceHeight - 1, cy - Math.floor(boxH / 2)));
+    width = Math.max(1, Math.min(sourceWidth - left, boxW));
+    height = Math.max(1, Math.min(sourceHeight - top, boxH));
+  }
+
+  let pipeline = sharp(photoBuffer, {
+    limitInputPixels: IMAGE_DECODE_MAX_PIXELS,
+  })
+    .rotate()
+    .extract({ left, top, width, height });
+
+  const rotation = normalizeQuarterTurnRotation(manualRotation);
+  if (rotation !== 0) {
+    pipeline = pipeline.rotate(rotation);
+  }
+
+  const cropped = await pipeline
+    .resize(320, 320, { fit: "inside", withoutEnlargement: true })
+    .jpeg({ quality: 80 })
+    .timeout({ seconds: IMAGE_DECODE_TIMEOUT_SECONDS })
+    .toBuffer();
+
+  return cropped.toString("base64");
 }

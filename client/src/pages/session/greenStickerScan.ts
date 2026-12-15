@@ -4,6 +4,12 @@ import {
   createGreenStickerGeometry,
   type GreenStickerGeometry,
 } from "@shared/greenStickerGeometry";
+import {
+  MAX_MULTI_ANGLE_GROUP_PHOTOS,
+  partitionAutoPinPhotoGroups,
+  type LabelClarityMetrics,
+  type MultiAngleDecision,
+} from "@shared/multiAngleAutoPin";
 import type { LocalPin } from "./types";
 
 export const DEFAULT_AUTO_PIN_CONFIDENCE_THRESHOLD = 0.65;
@@ -25,6 +31,9 @@ export interface HybridAutoPinDetection {
   xPercent: number;
   yPercent: number;
   confidence: number;
+  clarityScore?: number;
+  clarityMetrics?: LabelClarityMetrics;
+  labelHint?: string;
   x1Percent?: number;
   y1Percent?: number;
   x2Percent?: number;
@@ -67,13 +76,14 @@ export type HybridAutoPinSummary = {
   backgroundExcluded: number;
   falsePositiveExcluded: number;
   guardrailExcluded: number;
+  multiAngleConsolidated: number;
   failed: number;
   labelsScanned: number;
   needsReview: number;
 };
 
 export type HybridAutoPinProgress = {
-  scope: "photo" | "all";
+  scope: "photo" | "section" | "all";
   status: "running" | "complete" | "cancelled";
   done: number;
   total: number;
@@ -111,7 +121,7 @@ export interface StickerPhotoSnapshot {
 }
 
 export type StickerPhotoTarget = Pick<Photo, "id" | "rotation" | "originalFilename"> &
-  Partial<Pick<Photo, "aisle" | "section" | "isDetailShot">>;
+  Partial<Pick<Photo, "aisle" | "section" | "isDetailShot" | "isAlternateViewpoint">>;
 
 interface StickerDetection {
   xPercent: number;
@@ -844,7 +854,7 @@ function hasNearbyExistingPin(
 export interface RunHybridAutoPinOptions {
   sessionId: number;
   photos: StickerPhotoTarget[];
-  scope: "photo" | "all";
+  scope: "photo" | "section" | "all";
   run: StickerScanRun;
   confidenceThreshold?: number;
   autoScanLabels?: boolean;
@@ -854,6 +864,20 @@ export interface RunHybridAutoPinOptions {
   onResultsSaved?: (photoId: number) => void;
   catalogSuggestionCount?: (rawText: string) => number;
   onProgress: (progress: HybridAutoPinProgress) => void;
+}
+
+interface ConsolidateAutoPinResponse {
+  decisions: MultiAngleDecision[];
+  consolidatedCount: number;
+  committedPrecedenceCount: number;
+}
+
+interface PreparedPhotoDetections {
+  photo: StickerPhotoTarget;
+  photoName: string;
+  sourceWidth: number;
+  sourceHeight: number;
+  detections: HybridAutoPinDetection[];
 }
 
 export async function runHybridAutoPinScan(
@@ -872,6 +896,7 @@ export async function runHybridAutoPinScan(
     backgroundExcluded: 0,
     falsePositiveExcluded: 0,
     guardrailExcluded: 0,
+    multiAngleConsolidated: 0,
     failed: 0,
     labelsScanned: 0,
     needsReview: 0,
@@ -892,397 +917,516 @@ export async function runHybridAutoPinScan(
   });
   publish();
 
-  for (const photo of photos) {
-    if (run.cancelled || run.abortController?.signal.aborted) break;
+  const detectPhoto = async (photo: StickerPhotoTarget): Promise<PreparedPhotoDetections | null> => {
     const photoId = photo.id;
     const photoName = photo.originalFilename || `Photo ${photoId}`;
     publish(photoName);
 
-    try {
-      const response = await requestJson<HybridAutoPinResponse>(
-        "POST",
-        `/api/photos/${photoId}/auto-pin`,
-        { confidenceThreshold },
-        run,
-        "detection",
-      );
-      if (run.cancelled || run.abortController?.signal.aborted) break;
+    const response = await requestJson<HybridAutoPinResponse>(
+      "POST",
+      `/api/photos/${photoId}/auto-pin`,
+      { confidenceThreshold },
+      run,
+      "detection",
+    );
+    if (run.cancelled || run.abortController?.signal.aborted) return null;
 
-      if (!Array.isArray(response.detections)) {
-        throw new Error("Auto-pin endpoint returned invalid detections.");
-      }
-      const { sourceWidth, sourceHeight } = response;
-      if (!Number.isInteger(sourceWidth) || !Number.isInteger(sourceHeight) ||
-          sourceWidth <= 0 || sourceHeight <= 0) {
-        throw new Error("Auto-pin endpoint returned invalid image dimensions.");
-      }
-      options.onSourceDimensions?.(photoId, sourceWidth, sourceHeight);
+    if (!Array.isArray(response.detections)) {
+      throw new Error("Auto-pin endpoint returned invalid detections.");
+    }
+    const { sourceWidth, sourceHeight } = response;
+    if (!Number.isInteger(sourceWidth) || !Number.isInteger(sourceHeight) ||
+        sourceWidth <= 0 || sourceHeight <= 0) {
+      throw new Error("Auto-pin endpoint returned invalid image dimensions.");
+    }
+    options.onSourceDimensions?.(photoId, sourceWidth, sourceHeight);
 
-      const serverSummary = response.summary;
-      if (serverSummary) {
-        if (typeof serverSummary.rejectedLowConfidence === "number" && serverSummary.rejectedLowConfidence > 0) {
-          summary.lowConfidenceSkipped += serverSummary.rejectedLowConfidence;
-        }
-        if (typeof serverSummary.rejectedBackgroundStickers === "number" && serverSummary.rejectedBackgroundStickers > 0) {
-          summary.backgroundExcluded += serverSummary.rejectedBackgroundStickers;
-        }
-        if (typeof serverSummary.rejectedFalsePositiveStickers === "number" && serverSummary.rejectedFalsePositiveStickers > 0) {
-          summary.falsePositiveExcluded += serverSummary.rejectedFalsePositiveStickers;
-        }
-        if (typeof serverSummary.guardrailExcluded === "number" && serverSummary.guardrailExcluded > 0) {
-          summary.guardrailExcluded += serverSummary.guardrailExcluded;
-        }
-        if (typeof serverSummary.duplicateSkipped === "number" && serverSummary.duplicateSkipped > 0) {
-          summary.skippedExisting += serverSummary.duplicateSkipped;
-        }
-        if (typeof serverSummary.overflowCount === "number" && serverSummary.overflowCount > 0) {
-          warnings.push(
-            `${photoName}: ${serverSummary.overflowCount} additional candidate(s) exceeded the per-photo cap.`,
-          );
-        }
+    const serverSummary = response.summary;
+    if (serverSummary) {
+      if (typeof serverSummary.rejectedLowConfidence === "number" && serverSummary.rejectedLowConfidence > 0) {
+        summary.lowConfidenceSkipped += serverSummary.rejectedLowConfidence;
       }
-
-      const {
-        kept: guardrailKept,
-        excludedCount: clientGuardrailExcluded,
-      } = filterDetectionsByAisleSectionGuardrails(photo, response.detections, {
-        coordinatesAlreadyRotated: false,
-      });
-      if (clientGuardrailExcluded > 0) {
-        summary.guardrailExcluded += clientGuardrailExcluded;
+      if (typeof serverSummary.rejectedBackgroundStickers === "number" && serverSummary.rejectedBackgroundStickers > 0) {
+        summary.backgroundExcluded += serverSummary.rejectedBackgroundStickers;
       }
+      if (typeof serverSummary.rejectedFalsePositiveStickers === "number" && serverSummary.rejectedFalsePositiveStickers > 0) {
+        summary.falsePositiveExcluded += serverSummary.rejectedFalsePositiveStickers;
+      }
+      if (typeof serverSummary.guardrailExcluded === "number" && serverSummary.guardrailExcluded > 0) {
+        summary.guardrailExcluded += serverSummary.guardrailExcluded;
+      }
+      if (typeof serverSummary.duplicateSkipped === "number" && serverSummary.duplicateSkipped > 0) {
+        summary.skippedExisting += serverSummary.duplicateSkipped;
+      }
+      if (typeof serverSummary.overflowCount === "number" && serverSummary.overflowCount > 0) {
+        warnings.push(
+          `${photoName}: ${serverSummary.overflowCount} additional candidate(s) exceeded the per-photo cap.`,
+        );
+      }
+    }
 
-      if (guardrailKept.length === 0) {
-        done++;
-        publish();
+    const {
+      kept: guardrailKept,
+      excludedCount: clientGuardrailExcluded,
+    } = filterDetectionsByAisleSectionGuardrails(photo, response.detections, {
+      coordinatesAlreadyRotated: false,
+    });
+    if (clientGuardrailExcluded > 0) {
+      summary.guardrailExcluded += clientGuardrailExcluded;
+    }
+
+    const confidentDetections: HybridAutoPinDetection[] = [];
+    for (const detection of guardrailKept) {
+      if (detection.confidence < confidenceThreshold) {
+        summary.lowConfidenceSkipped++;
         continue;
       }
+      confidentDetections.push(detection);
+    }
 
-      const [serverPins, previousResults] = autoScanLabels
-        ? await Promise.all([
-            requestJson<Pin[]>("GET", `/api/photos/${photoId}/pins`, undefined, run, "read"),
-            requestJson<Array<{
-              pinId: number;
-              geometryRevision: string | null;
-              rawText: string | null;
-              readable: boolean | null;
-            }>>("GET", `/api/photos/${photoId}/scan-results`, undefined, run, "read"),
-          ])
-        : [
-            await requestJson<Pin[]>("GET", `/api/photos/${photoId}/pins`, undefined, run, "read"),
-            [],
-          ];
+    return {
+      photo,
+      photoName,
+      sourceWidth,
+      sourceHeight,
+      detections: confidentDetections,
+    };
+  };
+
+  const saveDetectionsForPhoto = async (prepared: PreparedPhotoDetections): Promise<void> => {
+    const { photo, photoName, sourceWidth, sourceHeight, detections } = prepared;
+    const photoId = photo.id;
+    if (detections.length === 0) return;
+
+    const [serverPins, previousResults] = autoScanLabels
+      ? await Promise.all([
+          requestJson<Pin[]>("GET", `/api/photos/${photoId}/pins`, undefined, run, "read"),
+          requestJson<Array<{
+            pinId: number;
+            geometryRevision: string | null;
+            rawText: string | null;
+            readable: boolean | null;
+          }>>("GET", `/api/photos/${photoId}/scan-results`, undefined, run, "read"),
+        ])
+      : [
+          await requestJson<Pin[]>("GET", `/api/photos/${photoId}/pins`, undefined, run, "read"),
+          [],
+        ];
+    if (run.cancelled || run.abortController?.signal.aborted) return;
+    if (!Array.isArray(serverPins)) {
+      throw new Error("Could not load existing pins for photo.");
+    }
+
+    const localPins = options.getLocalPins(photoId);
+    const existingPoints: ExistingPinPoint[] = [];
+    const existingClientIds = new Set<string>();
+    const serverPinIds = new Set<number>();
+
+    let nextLabel = 0;
+    const trackLabel = (label: string | null | undefined) => {
+      const value = Number.parseInt(label || "", 10);
+      if (Number.isFinite(value) && value > nextLabel) nextLabel = value;
+    };
+
+    for (const pin of serverPins) {
+      serverPinIds.add(pin.id);
+      trackLabel(pin.label);
+      if (pin.draftClientId) existingClientIds.add(pin.draftClientId);
+      existingPoints.push({
+        key: `pin:${pin.id}`,
+        xPercent: pin.xPercent,
+        yPercent: pin.yPercent,
+        draftClientId: pin.draftClientId ?? null,
+        stickerGeometry: pin.stickerGeometry ?? undefined,
+        isCommitted: pin.entryId != null,
+      });
+    }
+
+    for (const local of localPins) {
+      trackLabel(local.label);
+      const clientId = local.draftClientId || local.id;
+      if (existingClientIds.has(clientId) || (local.pinId && serverPinIds.has(local.pinId))) {
+        const match = existingPoints.find((pt) =>
+          (local.pinId && pt.key === `pin:${local.pinId}`) || pt.draftClientId === clientId);
+        if (match && !match.isCommitted) {
+          match.xPercent = local.x;
+          match.yPercent = local.y;
+          if (local.stickerGeometry) match.stickerGeometry = local.stickerGeometry;
+        }
+        continue;
+      }
+      existingClientIds.add(clientId);
+      existingPoints.push({
+        key: `local:${clientId}`,
+        xPercent: local.x,
+        yPercent: local.y,
+        draftClientId: clientId,
+        stickerGeometry: local.stickerGeometry,
+        isCommitted: false,
+      });
+    }
+
+    const newDrafts: Array<{ draft: DraftPin; source: "green_sticker" | "vision_reel" }> = [];
+
+    for (const detection of detections) {
       if (run.cancelled || run.abortController?.signal.aborted) break;
-      if (!Array.isArray(serverPins)) {
-        throw new Error("Could not load existing pins for photo.");
-      }
 
-      const localPins = options.getLocalPins(photoId);
-      const existingPoints: ExistingPinPoint[] = [];
-      const existingClientIds = new Set<string>();
-      const serverPinIds = new Set<number>();
+      if (detection.source === "green_sticker") {
+        let geometry = detection.stickerGeometry;
+        if (!geometry &&
+            typeof detection.leftPx === "number" &&
+            typeof detection.topPx === "number" &&
+            typeof detection.widthPx === "number" &&
+            typeof detection.heightPx === "number") {
+          geometry = createGreenStickerGeometry(
+            {
+              left: detection.leftPx,
+              top: detection.topPx,
+              width: detection.widthPx,
+              height: detection.heightPx,
+            },
+            sourceWidth,
+            sourceHeight,
+            crypto.randomUUID(),
+            crypto.randomUUID(),
+            photo.rotation ?? 0,
+          );
+        }
 
-      let nextLabel = 0;
-      const trackLabel = (label: string | null | undefined) => {
-        const value = Number.parseInt(label || "", 10);
-        if (Number.isFinite(value) && value > nextLabel) nextLabel = value;
-      };
+        const centerX = geometry
+          ? ((geometry.sticker.left + geometry.sticker.width / 2) / geometry.sourceWidth) * 100
+          : detection.xPercent;
+        const centerY = geometry
+          ? ((geometry.sticker.top + geometry.sticker.height / 2) / geometry.sourceHeight) * 100
+          : detection.yPercent;
 
-      for (const pin of serverPins) {
-        serverPinIds.add(pin.id);
-        trackLabel(pin.label);
-        if (pin.draftClientId) existingClientIds.add(pin.draftClientId);
-        existingPoints.push({
-          key: `pin:${pin.id}`,
-          xPercent: pin.xPercent,
-          yPercent: pin.yPercent,
-          draftClientId: pin.draftClientId ?? null,
-          stickerGeometry: pin.stickerGeometry ?? undefined,
-          isCommitted: pin.entryId != null,
-        });
-      }
+        const clientId = geometry
+          ? detectedDraftClientId(photoId, geometry.sourceWidth, geometry.sourceHeight, geometry.sticker)
+          : visionDraftClientId(photoId, sourceWidth, sourceHeight, centerX, centerY);
 
-      for (const local of localPins) {
-        trackLabel(local.label);
-        const clientId = local.draftClientId || local.id;
-        if (existingClientIds.has(clientId) || (local.pinId && serverPinIds.has(local.pinId))) {
-          // If the local copy has user-edited stickerGeometry or coordinates, reflect it
-          // in the comparison set so we never duplicate against an unsaved local edit.
-          const match = existingPoints.find((pt) =>
-            (local.pinId && pt.key === `pin:${local.pinId}`) || pt.draftClientId === clientId);
-          if (match && !match.isCommitted) {
-            match.xPercent = local.x;
-            match.yPercent = local.y;
-            if (local.stickerGeometry) match.stickerGeometry = local.stickerGeometry;
-          }
+        if (
+          existingClientIds.has(clientId) ||
+          hasNearbyExistingPin(existingPoints, centerX, centerY, geometry, sourceWidth, sourceHeight)
+        ) {
+          summary.skippedExisting++;
           continue;
         }
+
+        nextLabel++;
+        const draft: DraftPin = {
+          pinId: undefined,
+          xPercent: centerX,
+          yPercent: centerY,
+          label: String(nextLabel).padStart(3, "0"),
+          reelCount: 1,
+          wireDetails: null,
+          vendorCode: null,
+          footage: null,
+          flagged: false,
+          flagReason: null,
+          draftClientId: clientId,
+          stickerGeometry: geometry,
+        };
+        newDrafts.push({ draft, source: "green_sticker" });
         existingClientIds.add(clientId);
         existingPoints.push({
-          key: `local:${clientId}`,
-          xPercent: local.x,
-          yPercent: local.y,
+          key: `new:${clientId}`,
+          xPercent: centerX,
+          yPercent: centerY,
           draftClientId: clientId,
-          stickerGeometry: local.stickerGeometry,
+          stickerGeometry: geometry,
+          isCommitted: false,
+        });
+      } else {
+        const clientId = visionDraftClientId(
+          photoId,
+          sourceWidth,
+          sourceHeight,
+          detection.xPercent,
+          detection.yPercent,
+        );
+        if (
+          existingClientIds.has(clientId) ||
+          hasNearbyExistingPin(
+            existingPoints,
+            detection.xPercent,
+            detection.yPercent,
+            undefined,
+            sourceWidth,
+            sourceHeight,
+          )
+        ) {
+          summary.skippedExisting++;
+          continue;
+        }
+
+        nextLabel++;
+        const draft: DraftPin = {
+          pinId: undefined,
+          xPercent: detection.xPercent,
+          yPercent: detection.yPercent,
+          label: String(nextLabel).padStart(3, "0"),
+          reelCount: 1,
+          wireDetails: null,
+          vendorCode: null,
+          footage: null,
+          flagged: false,
+          flagReason: null,
+          draftClientId: clientId,
+          stickerGeometry: undefined,
+        };
+        newDrafts.push({ draft, source: "vision_reel" });
+        existingClientIds.add(clientId);
+        existingPoints.push({
+          key: `new:${clientId}`,
+          xPercent: detection.xPercent,
+          yPercent: detection.yPercent,
+          draftClientId: clientId,
+          stickerGeometry: undefined,
           isCommitted: false,
         });
       }
+    }
 
-      const newDrafts: Array<{ draft: DraftPin; source: "green_sticker" | "vision_reel" }> = [];
+    if (run.cancelled || run.abortController?.signal.aborted) return;
+    if (newDrafts.length === 0) return;
 
-      for (const detection of guardrailKept) {
-        if (run.cancelled || run.abortController?.signal.aborted) break;
+    const savedRows = await requestJson<Pin[]>(
+      "PUT",
+      `/api/photos/${photoId}/draft-pins`,
+      {
+        pins: newDrafts.map(({ draft }) => ({
+          xPercent: draft.xPercent,
+          yPercent: draft.yPercent,
+          label: draft.label,
+          reelCount: draft.reelCount,
+          wireDetails: draft.wireDetails,
+          vendorCode: draft.vendorCode,
+          footage: draft.footage,
+          flagged: draft.flagged,
+          flagReason: draft.flagReason,
+          draftClientId: draft.draftClientId,
+          stickerGeometry: draft.stickerGeometry ?? null,
+        })),
+      },
+      run,
+      "never",
+    );
+    if (run.cancelled || run.abortController?.signal.aborted) return;
+    if (!Array.isArray(savedRows)) {
+      throw new Error("Auto-pin draft save returned invalid rows.");
+    }
 
-        if (detection.confidence < confidenceThreshold) {
-          summary.lowConfidenceSkipped++;
-          continue;
-        }
+    options.onPinsSaved(photoId, savedRows);
 
-        if (detection.source === "green_sticker") {
-          let geometry = detection.stickerGeometry;
-          if (!geometry &&
-              typeof detection.leftPx === "number" &&
-              typeof detection.topPx === "number" &&
-              typeof detection.widthPx === "number" &&
-              typeof detection.heightPx === "number") {
-            geometry = createGreenStickerGeometry(
-              {
-                left: detection.leftPx,
-                top: detection.topPx,
-                width: detection.widthPx,
-                height: detection.heightPx,
-              },
-              sourceWidth,
-              sourceHeight,
-              crypto.randomUUID(),
-              crypto.randomUUID(),
-              photo.rotation ?? 0,
-            );
-          }
+    const savedByClientId = new Map(savedRows.map((pin) => [pin.draftClientId, pin]));
+    const savedByLabel = new Map(savedRows.filter((pin) => pin.label).map((pin) => [pin.label!, pin]));
+    const eligibleForLabelScan: Pin[] = [];
 
-          const centerX = geometry
-            ? ((geometry.sticker.left + geometry.sticker.width / 2) / geometry.sourceWidth) * 100
-            : detection.xPercent;
-          const centerY = geometry
-            ? ((geometry.sticker.top + geometry.sticker.height / 2) / geometry.sourceHeight) * 100
-            : detection.yPercent;
-
-          const clientId = geometry
-            ? detectedDraftClientId(photoId, geometry.sourceWidth, geometry.sourceHeight, geometry.sticker)
-            : visionDraftClientId(photoId, sourceWidth, sourceHeight, centerX, centerY);
-
-          if (
-            existingClientIds.has(clientId) ||
-            hasNearbyExistingPin(existingPoints, centerX, centerY, geometry, sourceWidth, sourceHeight)
-          ) {
-            summary.skippedExisting++;
-            continue;
-          }
-
-          nextLabel++;
-          const draft: DraftPin = {
-            pinId: undefined,
-            xPercent: centerX,
-            yPercent: centerY,
-            label: String(nextLabel).padStart(3, "0"),
-            reelCount: 1,
-            wireDetails: null,
-            vendorCode: null,
-            footage: null,
-            flagged: false,
-            flagReason: null,
-            draftClientId: clientId,
-            stickerGeometry: geometry,
-          };
-          newDrafts.push({ draft, source: "green_sticker" });
-          existingClientIds.add(clientId);
-          existingPoints.push({
-            key: `new:${clientId}`,
-            xPercent: centerX,
-            yPercent: centerY,
-            draftClientId: clientId,
-            stickerGeometry: geometry,
-            isCommitted: false,
-          });
-        } else {
-          const clientId = visionDraftClientId(
-            photoId,
-            sourceWidth,
-            sourceHeight,
-            detection.xPercent,
-            detection.yPercent,
-          );
-          if (
-            existingClientIds.has(clientId) ||
-            hasNearbyExistingPin(
-              existingPoints,
-              detection.xPercent,
-              detection.yPercent,
-              undefined,
-              sourceWidth,
-              sourceHeight,
-            )
-          ) {
-            summary.skippedExisting++;
-            continue;
-          }
-
-          nextLabel++;
-          const draft: DraftPin = {
-            pinId: undefined,
-            xPercent: detection.xPercent,
-            yPercent: detection.yPercent,
-            label: String(nextLabel).padStart(3, "0"),
-            reelCount: 1,
-            wireDetails: null,
-            vendorCode: null,
-            footage: null,
-            flagged: false,
-            flagReason: null,
-            draftClientId: clientId,
-            stickerGeometry: undefined,
-          };
-          newDrafts.push({ draft, source: "vision_reel" });
-          existingClientIds.add(clientId);
-          existingPoints.push({
-            key: `new:${clientId}`,
-            xPercent: detection.xPercent,
-            yPercent: detection.yPercent,
-            draftClientId: clientId,
-            stickerGeometry: undefined,
-            isCommitted: false,
-          });
-        }
-      }
-
-      if (run.cancelled || run.abortController?.signal.aborted) break;
-
-      if (newDrafts.length === 0) {
-        done++;
-        publish();
+    for (const { draft, source } of newDrafts) {
+      const savedPin = (draft.draftClientId ? savedByClientId.get(draft.draftClientId) : undefined) ??
+        (draft.label ? savedByLabel.get(draft.label) : undefined);
+      if (!savedPin) {
+        summary.failed++;
         continue;
       }
-
-      const savedRows = await requestJson<Pin[]>(
-        "PUT",
-        `/api/photos/${photoId}/draft-pins`,
-        {
-          pins: newDrafts.map(({ draft }) => ({
-            xPercent: draft.xPercent,
-            yPercent: draft.yPercent,
-            label: draft.label,
-            reelCount: draft.reelCount,
-            wireDetails: draft.wireDetails,
-            vendorCode: draft.vendorCode,
-            footage: draft.footage,
-            flagged: draft.flagged,
-            flagReason: draft.flagReason,
-            draftClientId: draft.draftClientId,
-            stickerGeometry: draft.stickerGeometry ?? null,
-          })),
-        },
-        run,
-        "never",
-      );
-      if (run.cancelled || run.abortController?.signal.aborted) break;
-      if (!Array.isArray(savedRows)) {
-        throw new Error("Auto-pin draft save returned invalid rows.");
+      summary.placed++;
+      if (source === "green_sticker") {
+        summary.placedForegroundStickers++;
+      } else {
+        summary.placedVisionReels++;
       }
 
-      options.onPinsSaved(photoId, savedRows);
-
-      const savedByClientId = new Map(savedRows.map((pin) => [pin.draftClientId, pin]));
-      const savedByLabel = new Map(savedRows.filter((pin) => pin.label).map((pin) => [pin.label!, pin]));
-      const eligibleForLabelScan: Pin[] = [];
-
-      for (const { draft, source } of newDrafts) {
-        const savedPin = (draft.draftClientId ? savedByClientId.get(draft.draftClientId) : undefined) ??
-          (draft.label ? savedByLabel.get(draft.label) : undefined);
-        if (!savedPin) {
-          summary.failed++;
+      if (autoScanLabels) {
+        if (savedPin.stickerGeometry?.needsCorrection) {
+          summary.needsReview++;
           continue;
         }
-        summary.placed++;
-        if (source === "green_sticker") {
-          summary.placedForegroundStickers++;
-        } else {
-          summary.placedVisionReels++;
+        const prior = previousResults.find((result) => result.pinId === savedPin.id);
+        if (
+          prior &&
+          savedPin.stickerGeometry &&
+          prior.geometryRevision === savedPin.stickerGeometry.revision
+        ) {
+          continue;
         }
-
-        if (autoScanLabels) {
-          if (savedPin.stickerGeometry?.needsCorrection) {
-            summary.needsReview++;
-            continue;
-          }
-          const prior = previousResults.find((result) => result.pinId === savedPin.id);
-          if (
-            prior &&
-            savedPin.stickerGeometry &&
-            prior.geometryRevision === savedPin.stickerGeometry.revision
-          ) {
-            continue;
-          }
-          eligibleForLabelScan.push(savedPin);
-        }
+        eligibleForLabelScan.push(savedPin);
       }
+    }
 
-      if (autoScanLabels && eligibleForLabelScan.length > 0) {
-        for (let index = 0; index < eligibleForLabelScan.length; index += 20) {
+    if (autoScanLabels && eligibleForLabelScan.length > 0) {
+      for (let index = 0; index < eligibleForLabelScan.length; index += 20) {
+        if (run.cancelled || run.abortController?.signal.aborted) break;
+        const group = eligibleForLabelScan.slice(index, index + 20);
+        try {
+          const analyzed = await requestJson<ScanJsonResult>(
+            "POST",
+            `/api/photos/${photoId}/analyze-labels`,
+            {
+              pins: group.map((pin) => ({
+                pinId: pin.id,
+                pinLabel: pin.label || "",
+                x: pin.xPercent,
+                y: pin.yPercent,
+                ...(pin.stickerGeometry ? { geometryRevision: pin.stickerGeometry.revision } : {}),
+              })),
+            },
+            run,
+            "ai",
+          );
           if (run.cancelled || run.abortController?.signal.aborted) break;
-          const group = eligibleForLabelScan.slice(index, index + 20);
-          try {
-            const analyzed = await requestJson<ScanJsonResult>(
-              "POST",
-              `/api/photos/${photoId}/analyze-labels`,
-              {
-                pins: group.map((pin) => ({
-                  pinId: pin.id,
-                  pinLabel: pin.label || "",
-                  x: pin.xPercent,
-                  y: pin.yPercent,
-                  ...(pin.stickerGeometry ? { geometryRevision: pin.stickerGeometry.revision } : {}),
-                })),
-              },
-              run,
-              "ai",
-            );
-            if (run.cancelled || run.abortController?.signal.aborted) break;
-            options.onResultsSaved?.(photoId);
-            const results = analyzed.results ?? [];
-            const resultByPinId = new Map(results.map((result) => [result.pinId, result]));
-            for (const pin of group) {
-              const result = resultByPinId.get(pin.id);
-              if (!result) {
-                summary.failed++;
-                continue;
-              }
-              summary.labelsScanned++;
-              if (
-                !result.readable ||
-                !result.rawText ||
-                (options.catalogSuggestionCount && options.catalogSuggestionCount(result.rawText) !== 1)
-              ) {
-                summary.needsReview++;
-              }
+          options.onResultsSaved?.(photoId);
+          const results = analyzed.results ?? [];
+          const resultByPinId = new Map(results.map((result) => [result.pinId, result]));
+          for (const pin of group) {
+            const result = resultByPinId.get(pin.id);
+            if (!result) {
+              summary.failed++;
+              continue;
             }
-          } catch (error) {
-            if (run.cancelled || run.abortController?.signal.aborted || isAbortError(error)) break;
-            summary.failed += group.length;
-            warnings.push(`${photoName}: label scanning failed for ${group.length} newly placed pin(s).`);
+            summary.labelsScanned++;
+            if (
+              !result.readable ||
+              !result.rawText ||
+              (options.catalogSuggestionCount && options.catalogSuggestionCount(result.rawText) !== 1)
+            ) {
+              summary.needsReview++;
+            }
           }
+        } catch (error) {
+          if (run.cancelled || run.abortController?.signal.aborted || isAbortError(error)) break;
+          summary.failed += group.length;
+          warnings.push(`${photoName}: label scanning failed for ${group.length} newly placed pin(s).`);
         }
       }
+    }
+  };
 
+  const workUnits = partitionAutoPinPhotoGroups(photos);
+
+  for (const unit of workUnits) {
+    if (run.cancelled || run.abortController?.signal.aborted) break;
+
+    if (unit.kind === "single") {
+      const photo = unit.photo;
+      const photoName = photo.originalFilename || `Photo ${photo.id}`;
+      try {
+        const prepared = await detectPhoto(photo);
+        if (run.cancelled || run.abortController?.signal.aborted || !prepared) break;
+        await saveDetectionsForPhoto(prepared);
+        if (run.cancelled || run.abortController?.signal.aborted) break;
+        done++;
+        publish();
+      } catch (error) {
+        if (run.cancelled || run.abortController?.signal.aborted || isAbortError(error)) break;
+        summary.failed++;
+        const message = error instanceof Error ? error.message : "Auto-pin request failed.";
+        warnings.push(`${photoName}: ${message}`);
+        done++;
+        publish();
+      }
+      continue;
+    }
+
+    // Multi-angle section group: detect each angle photo, consolidate overlapping
+    // reels across angles so each reel lands on the clearest viewpoint, then save.
+    const preparedGroup: PreparedPhotoDetections[] = [];
+    for (const photo of unit.photos) {
       if (run.cancelled || run.abortController?.signal.aborted) break;
-      done++;
-      publish();
-    } catch (error) {
-      if (run.cancelled || run.abortController?.signal.aborted || isAbortError(error)) break;
-      summary.failed++;
-      const message = error instanceof Error ? error.message : "Auto-pin request failed.";
-      warnings.push(`${photoName}: ${message}`);
-      done++;
-      publish();
+      const photoName = photo.originalFilename || `Photo ${photo.id}`;
+      try {
+        const prepared = await detectPhoto(photo);
+        if (run.cancelled || run.abortController?.signal.aborted) break;
+        if (prepared) preparedGroup.push(prepared);
+      } catch (error) {
+        if (run.cancelled || run.abortController?.signal.aborted || isAbortError(error)) break;
+        summary.failed++;
+        const message = error instanceof Error ? error.message : "Auto-pin request failed.";
+        warnings.push(`${photoName}: ${message}`);
+        done++;
+        publish();
+      }
+    }
+
+    if (run.cancelled || run.abortController?.signal.aborted) break;
+
+    const hasAlternateInPrepared = preparedGroup.some((item) => item.photo.isAlternateViewpoint === true);
+    const hasAnyDetections = preparedGroup.some((item) => item.detections.length > 0);
+    if (preparedGroup.length >= 2 && hasAlternateInPrepared && hasAnyDetections) {
+      const cappedGroup = preparedGroup.slice(0, MAX_MULTI_ANGLE_GROUP_PHOTOS);
+      if (preparedGroup.length > MAX_MULTI_ANGLE_GROUP_PHOTOS) {
+        warnings.push(
+          `Aisle ${unit.aisle} Section ${unit.section}: multi-angle consolidation compared the first ${MAX_MULTI_ANGLE_GROUP_PHOTOS} viewpoints.`,
+        );
+      }
+      publish(`Consolidating Aisle ${unit.aisle} Sec ${unit.section} (${cappedGroup.length} angles)`);
+      try {
+        const consolidated = await requestJson<ConsolidateAutoPinResponse>(
+          "POST",
+          `/api/sessions/${options.sessionId}/auto-pin/consolidate`,
+          {
+            photos: cappedGroup.map((item) => ({
+              photoId: item.photo.id,
+              sourceWidth: item.sourceWidth,
+              sourceHeight: item.sourceHeight,
+              detections: item.detections.map((det) => ({
+                source: det.source,
+                xPercent: det.xPercent,
+                yPercent: det.yPercent,
+                confidence: det.confidence,
+                ...(typeof det.clarityScore === "number" ? { clarityScore: det.clarityScore } : {}),
+                ...(det.labelHint ? { labelHint: det.labelHint } : {}),
+                ...(typeof det.leftPx === "number" ? { leftPx: det.leftPx } : {}),
+                ...(typeof det.topPx === "number" ? { topPx: det.topPx } : {}),
+                ...(typeof det.widthPx === "number" ? { widthPx: det.widthPx } : {}),
+                ...(typeof det.heightPx === "number" ? { heightPx: det.heightPx } : {}),
+              })),
+            })),
+          },
+          run,
+          "detection",
+        );
+        if (run.cancelled || run.abortController?.signal.aborted) break;
+
+        if (Array.isArray(consolidated.decisions)) {
+          const decisionMap = new Map<string, MultiAngleDecision>();
+          for (const d of consolidated.decisions) {
+            decisionMap.set(`${d.photoId}:${d.candidateIndex}`, d);
+          }
+          for (const item of cappedGroup) {
+            item.detections = item.detections.filter((_det, idx) => {
+              const decision = decisionMap.get(`${item.photo.id}:${idx}`);
+              return !decision || decision.status === "keep";
+            });
+          }
+          if (typeof consolidated.consolidatedCount === "number" && consolidated.consolidatedCount > 0) {
+            summary.multiAngleConsolidated += consolidated.consolidatedCount;
+          }
+        }
+      } catch (error) {
+        if (run.cancelled || run.abortController?.signal.aborted || isAbortError(error)) break;
+        const message = error instanceof Error ? error.message : "Multi-angle consolidation failed.";
+        warnings.push(
+          `Aisle ${unit.aisle} Section ${unit.section}: kept all angle detections (${message})`,
+        );
+      }
+    }
+
+    for (const prepared of preparedGroup) {
+      if (run.cancelled || run.abortController?.signal.aborted) break;
+      try {
+        await saveDetectionsForPhoto(prepared);
+        if (run.cancelled || run.abortController?.signal.aborted) break;
+        done++;
+        publish();
+      } catch (error) {
+        if (run.cancelled || run.abortController?.signal.aborted || isAbortError(error)) break;
+        summary.failed++;
+        const message = error instanceof Error ? error.message : "Auto-pin draft save failed.";
+        warnings.push(`${prepared.photoName}: ${message}`);
+        done++;
+        publish();
+      }
     }
   }
 

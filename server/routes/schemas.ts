@@ -20,6 +20,7 @@ export const patchPhotoSchema = z.object({
   rotation: z.number().optional(),
   notes: z.string().nullable().optional(),
   isDetailShot: z.boolean().optional(),
+  isAlternateViewpoint: z.boolean().optional(),
   parentPhotoId: z.number().int().positive().nullable().optional(),
   pinScale: z.number().optional(),
   linkReason: z.string().nullable().optional(),

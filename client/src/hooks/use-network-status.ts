@@ -371,6 +371,7 @@ export function useNetworkStatus(currentUserId?: string, identityAliases: readon
               section: claimedPhoto.section,
               notes: claimedPhoto.notes || undefined,
               isDetailShot: claimedPhoto.isDetailShot,
+              isAlternateViewpoint: claimedPhoto.isAlternateViewpoint === true,
               parentPhotoId: claimedPhoto.parentPhotoId,
               linkedPinLabel: claimedPhoto.linkedPinLabel,
             }),

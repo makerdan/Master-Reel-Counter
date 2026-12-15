@@ -286,4 +286,167 @@ export function registerHybridAutoPinTests(buildContext: () => Promise<Context>)
     });
     assert.equal(afterRelease.status, 200);
   });
+
+  test("photo metadata persists isAlternateViewpoint and auto-pin returns label clarity scores", async (t) => {
+    const context = await buildContext();
+    t.after(context.cleanup);
+
+    const enableRes = await fetch(`${context.baseUrl}/api/photos/${context.photoId}`, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ aisle: "A", section: "5", isDetailShot: false, isAlternateViewpoint: true }),
+    });
+    assert.equal(enableRes.status, 200);
+    const enabledPhoto = await enableRes.json();
+    assert.equal(enabledPhoto.isAlternateViewpoint, true);
+
+    const image = await buildGreenBlobImage([
+      { left: 200, top: 400, width: 60, height: 100 },
+    ]);
+    t.mock.method(objectStorageClient, "bucket", (() => ({
+      file: () => ({
+        exists: async () => [true],
+        createReadStream: () => Readable.from([image]),
+      }),
+    })) as any);
+    t.mock.method(getPoeProvider(), "completeVisionAutoPin", (async () => ({
+      model: "Claude-Sonnet-4.6",
+      retries: 0,
+      result: {
+        stickerVerdicts: [
+          { candidateId: "S1", verdict: "foreground", confidence: 0.94, labelClarity: 0.88, labelHint: "THHN-12" },
+        ],
+        additionalReels: [],
+      },
+    })) as any);
+
+    const autoPinRes = await fetch(`${context.baseUrl}/api/photos/${context.photoId}/auto-pin`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ confidenceThreshold: 0.65 }),
+    });
+    assert.equal(autoPinRes.status, 200);
+    const autoPinBody = await autoPinRes.json();
+    assert.equal(autoPinBody.detections.length, 1);
+    assert.equal(typeof autoPinBody.detections[0].clarityScore, "number");
+    assert.ok(autoPinBody.detections[0].clarityScore > 0 && autoPinBody.detections[0].clarityScore <= 1);
+    assert.equal(autoPinBody.detections[0].labelHint, "THHN-12");
+    assert.equal(typeof autoPinBody.detections[0].clarityMetrics?.sharpness, "number");
+    assert.equal(typeof autoPinBody.detections[0].clarityMetrics?.glareFree, "number");
+
+    const disableRes = await fetch(`${context.baseUrl}/api/photos/${context.photoId}`, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ isAlternateViewpoint: false }),
+    });
+    assert.equal(disableRes.status, 200);
+    const disabledPhoto = await disableRes.json();
+    assert.equal(disabledPhoto.isAlternateViewpoint, false);
+  });
+
+  test("multi-angle consolidation endpoint validates section pairing, picks clearest angle winner, and enforces committed-pin precedence", async (t) => {
+    const context = await buildContext();
+    t.after(context.cleanup);
+
+    // Prepare primary photo in Aisle B, Section 8
+    const primaryRes = await fetch(`${context.baseUrl}/api/photos/${context.photoId}`, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ aisle: "B", section: "8", isDetailShot: false, isAlternateViewpoint: false }),
+    });
+    assert.equal(primaryRes.status, 200);
+    const primaryPhoto = await primaryRes.json();
+    const sessionId = primaryPhoto.sessionId;
+
+    const image = await buildGreenBlobImage([{ left: 200, top: 400, width: 60, height: 100 }]);
+    t.mock.method(objectStorageClient, "bucket", (() => ({
+      file: () => ({
+        exists: async () => [true],
+        download: async () => [image],
+        save: async () => {},
+        copy: async () => {},
+        createReadStream: () => Readable.from([image]),
+      }),
+    })) as any);
+
+    // Duplicate to create a second photo in the same session & section
+    const dupRes = await fetch(`${context.baseUrl}/api/photos/${context.photoId}/duplicate`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({}),
+    });
+    assert.equal(dupRes.status, 200);
+    const secondPhoto = await dupRes.json();
+
+    // Two normal shots (neither marked Alternate Viewpoint) -> 400 rejected
+    const rejectedNormal = await fetch(`${context.baseUrl}/api/sessions/${sessionId}/auto-pin/consolidate`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        photos: [
+          { photoId: primaryPhoto.id, sourceWidth: 1000, sourceHeight: 1000, detections: [] },
+          { photoId: secondPhoto.id, sourceWidth: 1000, sourceHeight: 1000, detections: [] },
+        ],
+      }),
+    });
+    assert.equal(rejectedNormal.status, 400);
+
+    // Mark second photo as Alternate Viewpoint
+    const markAlt = await fetch(`${context.baseUrl}/api/photos/${secondPhoto.id}`, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ isAlternateViewpoint: true }),
+    });
+    assert.equal(markAlt.status, 200);
+
+    // Mock bounded vision comparison to confirm overlapping reel across viewpoints
+    t.mock.method(getPoeProvider(), "compareVision", (async () => ({
+      model: "Claude-Sonnet-4.6",
+      retries: 0,
+      matchScore: 0.92,
+    })) as any);
+
+    const consolidateRes = await fetch(`${context.baseUrl}/api/sessions/${sessionId}/auto-pin/consolidate`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        photos: [
+          {
+            photoId: primaryPhoto.id,
+            sourceWidth: 1000,
+            sourceHeight: 1000,
+            detections: [
+              // Glared overlapping reel -> should be suppressed in favor of clearer alternate viewpoint
+              { source: "vision_reel", xPercent: 32, yPercent: 45, confidence: 0.9, clarityScore: 0.25 },
+              // Non-overlapping reel on primary -> must be kept
+              { source: "vision_reel", xPercent: 78, yPercent: 45, confidence: 0.88, clarityScore: 0.84 },
+            ],
+          },
+          {
+            photoId: secondPhoto.id,
+            sourceWidth: 1000,
+            sourceHeight: 1000,
+            detections: [
+              // Clear overlapping reel -> winner
+              { source: "vision_reel", xPercent: 35, yPercent: 46, confidence: 0.92, clarityScore: 0.94, labelHint: "THHN-12-BLK" },
+              // Non-overlapping reel on lower shelf -> must be kept
+              { source: "vision_reel", xPercent: 75, yPercent: 82, confidence: 0.86, clarityScore: 0.88 },
+            ],
+          },
+        ],
+      }),
+    });
+    assert.equal(consolidateRes.status, 200);
+    const body = await consolidateRes.json();
+    assert.equal(body.consolidatedCount, 1);
+
+    const decisions = new Map<string, { status: string; winnerPhotoId?: number }>(
+      body.decisions.map((d: any) => [`${d.photoId}:${d.candidateIndex}`, d]),
+    );
+    assert.equal(decisions.get(`${primaryPhoto.id}:0`)?.status, "suppress_duplicate");
+    assert.equal(decisions.get(`${primaryPhoto.id}:0`)?.winnerPhotoId, secondPhoto.id);
+    assert.equal(decisions.get(`${secondPhoto.id}:0`)?.status, "keep");
+    assert.equal(decisions.get(`${primaryPhoto.id}:1`)?.status, "keep");
+    assert.equal(decisions.get(`${secondPhoto.id}:1`)?.status, "keep");
+  });
 }

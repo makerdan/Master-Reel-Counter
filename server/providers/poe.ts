@@ -142,12 +142,16 @@ export interface AutoPinStickerVerdict {
   candidateId: string;
   verdict: AutoPinStickerVerdictValue;
   confidence: number;
+  labelClarity?: number;
+  labelHint?: string;
 }
 
 export interface AutoPinUnstickeredReel {
   xPercent: number;
   yPercent: number;
   confidence: number;
+  labelClarity?: number;
+  labelHint?: string;
 }
 
 export interface AutoPinVisionResult {
@@ -161,12 +165,16 @@ const autoPinStickerVerdictSchema = z.object({
   candidateId: z.string().min(1).max(64),
   verdict: z.enum(["foreground", "background", "false_positive"]),
   confidence: z.number().finite().min(0).max(1),
+  labelClarity: z.number().finite().min(0).max(1).optional(),
+  labelHint: z.string().max(120).optional(),
 }).strict();
 
 const autoPinAdditionalReelSchema = z.object({
   xPercent: z.number().finite().min(0).max(100),
   yPercent: z.number().finite().min(0).max(100),
   confidence: z.number().finite().min(0).max(1),
+  labelClarity: z.number().finite().min(0).max(1).optional(),
+  labelHint: z.string().max(120).optional(),
 }).strict();
 
 const autoPinVisionSchema = z.object({
@@ -541,7 +549,7 @@ export interface PoeProvider {
   }): Promise<{ model: string; retries: number; labels: string[] }>;
   compareVision?(args: {
     messages: PoeImageMessage[];
-    useCase: "label-scan" | "session-scan";
+    useCase: "label-scan" | "session-scan" | "auto-pin";
     modelId?: string;
     maxTokens: number;
     timeoutMs?: number;
@@ -879,7 +887,7 @@ class PoeProviderImpl implements PoeProvider {
   }
   async compareVision(args: {
     messages: PoeImageMessage[];
-    useCase: "label-scan" | "session-scan";
+    useCase: "label-scan" | "session-scan" | "auto-pin";
     modelId?: string;
     maxTokens: number;
     timeoutMs?: number;

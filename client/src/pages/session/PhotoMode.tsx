@@ -131,7 +131,7 @@ export default function PhotoMode({ sessionId, photos, navigateToPhotoId, naviga
   const [aisle, setAisle] = useState("");
   const [jumpAisle, setJumpAisle] = useState("");
   const [jumpSection, setJumpSection] = useState("");
-  const [uploadedPhotos, setUploadedPhotos] = useState<Array<{ url: string; objectPath: string; section: string; aisle?: string; dbId?: number; filename?: string; timestamp?: string; notes?: string; isDetailShot?: boolean; parentPhotoId?: number; linkedPinLabel?: string; pinScale?: number; rotation?: number }>>([]);
+  const [uploadedPhotos, setUploadedPhotos] = useState<Array<{ url: string; objectPath: string; section: string; aisle?: string; dbId?: number; filename?: string; timestamp?: string; notes?: string; isDetailShot?: boolean; isAlternateViewpoint?: boolean; parentPhotoId?: number; linkedPinLabel?: string; pinScale?: number; rotation?: number }>>([]);
   const pendingPhotoLocationEditsRef = useRef(new Map<number, { aisle?: string; section?: string }>());
   const deletedPhotoIdsRef = useRef(new Set<number>());
   const photoLocationSaveQueuesRef = useRef(new Map<string, Promise<void>>());
@@ -633,6 +633,22 @@ export default function PhotoMode({ sessionId, photos, navigateToPhotoId, naviga
     }, 800);
     locationSaveTimersRef.current.set(timerKey, timer);
   };
+  const togglePhotoAlternateViewpoint = async (photoId: number, enabled: boolean) => {
+    if (!hasFullReelAccess || !effectiveCanEdit) return;
+    setUploadedPhotos(previous => previous.map(photo =>
+      photo.dbId === photoId ? { ...photo, isAlternateViewpoint: enabled } : photo
+    ));
+    try {
+      await apiRequest("PATCH", `/api/photos/${photoId}`, { isAlternateViewpoint: enabled });
+      await queryClient.invalidateQueries({ queryKey: ["/api/sessions", sessionId.toString(), "photos"] });
+    } catch (err) {
+      console.error("Failed to save photo alternate viewpoint flag:", err);
+      setUploadedPhotos(previous => previous.map(photo =>
+        photo.dbId === photoId ? { ...photo, isAlternateViewpoint: !enabled } : photo
+      ));
+      toast({ title: "Could not update Alternate Viewpoint", variant: "destructive" });
+    }
+  };
   activePinPhotoIdRef.current = currentPhoto?.dbId;
   useEffect(() => {
     setJumpAisle(currentPhoto?.aisle || "");
@@ -735,6 +751,7 @@ export default function PhotoMode({ sessionId, photos, navigateToPhotoId, naviga
         timestamp: p.createdAt ? formatFullTimestamp(p.createdAt, tz) : undefined,
         notes: p.notes || "",
         isDetailShot: p.isDetailShot || false,
+        isAlternateViewpoint: p.isAlternateViewpoint || false,
         parentPhotoId: p.parentPhotoId || undefined,
         linkedPinLabel: p.linkedPinLabel || undefined,
         pinScale: p.pinScale ?? 1,
@@ -1291,7 +1308,7 @@ export default function PhotoMode({ sessionId, photos, navigateToPhotoId, naviga
   };
 
   const startHybridAutoPin = async (
-    scope: "photo" | "all",
+    scope: "photo" | "section" | "all",
     targetPhotos: StickerPhotoTarget[],
   ) => {
     if (!hasFullReelAccess || !effectiveCanEdit || autoPinRunRef.current || stickerScanRunRef.current || targetPhotos.length === 0) return;
@@ -1320,6 +1337,7 @@ export default function PhotoMode({ sessionId, photos, navigateToPhotoId, naviga
         backgroundExcluded: 0,
         falsePositiveExcluded: 0,
         guardrailExcluded: 0,
+        multiAngleConsolidated: 0,
         failed: 0,
         labelsScanned: 0,
         needsReview: 0,
@@ -1385,6 +1403,7 @@ export default function PhotoMode({ sessionId, photos, navigateToPhotoId, naviga
             backgroundExcluded: 0,
             falsePositiveExcluded: 0,
             guardrailExcluded: 0,
+            multiAngleConsolidated: 0,
             failed: run.cancelled ? 0 : targetPhotos.length,
             labelsScanned: 0,
             needsReview: 0,
@@ -1406,6 +1425,32 @@ export default function PhotoMode({ sessionId, photos, navigateToPhotoId, naviga
     }
   };
 
+  const currentSectionMultiAnglePhotos: StickerPhotoTarget[] = (() => {
+    if (!currentPhoto?.dbId || currentPhoto.isDetailShot) return [];
+    const targetAisle = (currentPhoto.aisle || "").trim().toLowerCase();
+    const targetSection = (currentPhoto.section || "").trim().toLowerCase();
+    if (!targetAisle || !targetSection) return [];
+    const sameSection = uploadedPhotos.filter(
+      (p) =>
+        p.dbId != null &&
+        !p.isDetailShot &&
+        (p.aisle || "").trim().toLowerCase() === targetAisle &&
+        (p.section || "").trim().toLowerCase() === targetSection,
+    );
+    if (sameSection.length < 2 || !sameSection.some((p) => p.isAlternateViewpoint === true)) {
+      return [];
+    }
+    return sameSection.map((p) => ({
+      id: p.dbId!,
+      rotation: p.rotation ?? 0,
+      originalFilename: p.filename ?? `Photo ${p.dbId}`,
+      aisle: p.aisle ?? null,
+      section: p.section ?? null,
+      isDetailShot: false,
+      isAlternateViewpoint: p.isAlternateViewpoint ?? false,
+    }));
+  })();
+
   const autoPinThisPhoto = () => {
     if (!hasFullReelAccess) return;
     if (!currentPhoto?.dbId) {
@@ -1419,7 +1464,13 @@ export default function PhotoMode({ sessionId, photos, navigateToPhotoId, naviga
       aisle: currentPhoto.aisle ?? null,
       section: currentPhoto.section ?? null,
       isDetailShot: currentPhoto.isDetailShot ?? false,
+      isAlternateViewpoint: currentPhoto.isAlternateViewpoint ?? false,
     }]);
+  };
+
+  const autoPinThisSection = () => {
+    if (!hasFullReelAccess || currentSectionMultiAnglePhotos.length < 2) return;
+    void startHybridAutoPin("section", currentSectionMultiAnglePhotos);
   };
 
   const prepareAllPhotosAutoPin = async () => {
@@ -1454,6 +1505,7 @@ export default function PhotoMode({ sessionId, photos, navigateToPhotoId, naviga
             backgroundExcluded: 0,
             falsePositiveExcluded: 0,
             guardrailExcluded: 0,
+            multiAngleConsolidated: 0,
             failed: 0,
             labelsScanned: 0,
             needsReview: 0,
@@ -1979,6 +2031,7 @@ export default function PhotoMode({ sessionId, photos, navigateToPhotoId, naviga
           timestamp: savedPhoto.createdAt ? formatFullTimestamp(savedPhoto.createdAt, tz) : undefined,
           notes: savedPhoto.notes || "",
           isDetailShot: savedPhoto.isDetailShot || false,
+          isAlternateViewpoint: savedPhoto.isAlternateViewpoint || false,
           parentPhotoId: savedPhoto.parentPhotoId || undefined,
           linkedPinLabel: savedPhoto.linkedPinLabel || undefined,
           pinScale: savedPhoto.pinScale ?? 1,
@@ -3462,6 +3515,28 @@ export default function PhotoMode({ sessionId, photos, navigateToPhotoId, naviga
                     </span>
                   );
                 })()}
+                {!currentPhoto.isDetailShot && currentPhoto.dbId && (
+                  hasFullReelAccess && effectiveCanEdit ? (
+                    <label
+                      className="inline-flex items-center gap-1.5 cursor-pointer select-none text-[hsl(200_60%_65%)]"
+                      title="Mark this photo as an alternate viewpoint of the same aisle section so Auto-Pin places each reel on the clearest angle"
+                      data-testid="toggle-photo-alternate-viewpoint"
+                    >
+                      <input
+                        type="checkbox"
+                        checked={Boolean(currentPhoto.isAlternateViewpoint)}
+                        onChange={(e) => void togglePhotoAlternateViewpoint(currentPhoto.dbId!, e.target.checked)}
+                        className="h-3.5 w-3.5 rounded border-input accent-blue-600"
+                        data-testid="checkbox-photo-alternate-viewpoint"
+                      />
+                      <span className="whitespace-nowrap">Alternate Viewpoint</span>
+                    </label>
+                  ) : currentPhoto.isAlternateViewpoint ? (
+                    <span className="inline-flex items-center gap-1 text-[hsl(200_70%_55%)]" data-testid="badge-photo-alternate-viewpoint">
+                      Alternate Viewpoint
+                    </span>
+                  ) : null
+                )}
                 {currentPhoto.notes && (
                   <span className="inline-flex items-center gap-1 text-[hsl(18_70%_55%)]" title={currentPhoto.notes}>
                     <StickyNote className="h-3 w-3" />
@@ -3506,6 +3581,21 @@ export default function PhotoMode({ sessionId, photos, navigateToPhotoId, naviga
                   : <Sparkles className="mr-1.5 h-4 w-4" />}
                 Auto-Pin — This Photo
               </Button>
+              {currentSectionMultiAnglePhotos.length >= 2 && (
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="secondary"
+                  onClick={autoPinThisSection}
+                  disabled={!effectiveCanEdit || !currentPhoto?.dbId || !pinsLoaded || autoPinActive || autoPinQueueLoading || stickerScanActive || stickerQueueLoading || isDetectingReceived}
+                  data-testid="button-auto-pin-this-section"
+                >
+                  {autoPinActive && autoPinProgress?.scope === "section"
+                    ? <Loader2 className="mr-1.5 h-4 w-4 animate-spin" />
+                    : <Sparkles className="mr-1.5 h-4 w-4" />}
+                  Auto-Pin — This Section ({currentSectionMultiAnglePhotos.length} angles)
+                </Button>
+              )}
               <Button
                 type="button"
                 size="sm"
@@ -3608,6 +3698,11 @@ export default function PhotoMode({ sessionId, photos, navigateToPhotoId, naviga
                       · {totalExcluded} excluded
                       {exclusionParts.length > 0 ? ` (${exclusionParts.join(", ")})` : ""}
                     </span>
+                    {s.multiAngleConsolidated > 0 && (
+                      <span data-testid="text-auto-pin-multi-angle-consolidated">
+                        · {s.multiAngleConsolidated} consolidated across angles
+                      </span>
+                    )}
                     <span>· {s.failed} failed</span>
                     {autoPinProgress.autoScanLabels && (
                       <span>

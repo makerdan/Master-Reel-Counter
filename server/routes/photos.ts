@@ -118,7 +118,7 @@ export function createPhotoRestoreHandler(
       const allowedFields = [
         "uploadedBy", "originalFilename", "mimeType", "width", "height",
         "exifTimestamp", "exifGps", "rotation", "aisle", "section", "notes",
-        "isDetailShot", "parentPhotoId", "linkReason", "linkedPinLabel",
+        "isDetailShot", "isAlternateViewpoint", "parentPhotoId", "linkReason", "linkedPinLabel",
         "pinScale", "fileSize",
       ];
       for (const field of allowedFields) {
@@ -521,7 +521,7 @@ export function registerPhotoRoutes(app: Express, context: PhotoRouteContext): v
       if (!parsedPhoto.success) {
         return res.status(400).json({ message: "Invalid photo update data", errors: parsedPhoto.error.flatten().fieldErrors });
       }
-      const { aisle, section, rotation, notes, isDetailShot, parentPhotoId, pinScale, linkReason, linkedPinLabel, intentionalUnassigned } = parsedPhoto.data;
+      const { aisle, section, rotation, notes, isDetailShot, isAlternateViewpoint, parentPhotoId, pinScale, linkReason, linkedPinLabel, intentionalUnassigned } = parsedPhoto.data;
       // Authorizing the edited photo does not authorize an independent parent ID.
       if (parentPhotoId !== undefined && parentPhotoId !== null) {
         const parent = await storage.getPhoto(parentPhotoId);
@@ -535,6 +535,7 @@ export function registerPhotoRoutes(app: Express, context: PhotoRouteContext): v
       if (rotation !== undefined) safeUpdate.rotation = rotation;
       if (notes !== undefined) safeUpdate.notes = notes;
       if (isDetailShot !== undefined) safeUpdate.isDetailShot = isDetailShot;
+      if (isAlternateViewpoint !== undefined) safeUpdate.isAlternateViewpoint = isAlternateViewpoint;
       if (parentPhotoId !== undefined) safeUpdate.parentPhotoId = parentPhotoId;
       if (linkReason !== undefined) safeUpdate.linkReason = linkReason;
       if (linkedPinLabel !== undefined) safeUpdate.linkedPinLabel = linkedPinLabel;
@@ -700,6 +701,7 @@ export function registerPhotoRoutes(app: Express, context: PhotoRouteContext): v
         section:          original.section,
         notes:            original.notes,
         isDetailShot:     original.isDetailShot ?? false,
+        isAlternateViewpoint: original.isAlternateViewpoint ?? false,
         parentPhotoId:    original.parentPhotoId,
         intentionalUnassigned: false,
         pinScale:         original.pinScale ?? 1,

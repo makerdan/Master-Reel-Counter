@@ -3,6 +3,7 @@ import { createReadStream } from "node:fs";
 import fs from "node:fs/promises";
 import path from "node:path";
 import sharp from "sharp";
+import { z } from "zod";
 
 import { storage } from "../storage";
 import { canonicalPhysicalObjectKey, objectStorageClient } from "../replit_integrations/object_storage";
@@ -72,12 +73,46 @@ import { createChildPinVisionConfirm } from "../lib/childPinVisionConfirm";
 import {
   buildHybridAutoPinPrompt,
   detectGreenStickerBlobs,
+  extractAutoPinComparisonCrop,
   MAX_AUTO_PIN_DETECTIONS,
   mergeHybridAutoPinResults,
   parseAutoPinConfidenceThreshold,
   prepareOrientedAutoPinImage,
+  scoreDetectionsLabelClarity,
   selectStickerCandidatesForVision,
 } from "../lib/hybridAutoPin";
+import {
+  buildPlausibleCrossAnglePairs,
+  consolidateMultiAngleCandidates,
+  MAX_CROSS_ANGLE_COMPARISONS,
+  MAX_MULTI_ANGLE_GROUP_PHOTOS,
+  normalizeActiveZonePoint,
+  normalizeMultiAngleSectionKey,
+  type CrossAngleVisualScore,
+  type MultiAngleCandidateInput,
+} from "@shared/multiAngleAutoPin";
+
+const MAX_MULTI_ANGLE_VISION_COMPARISONS = 12;
+
+const consolidateAutoPinSchema = z.object({
+  photos: z.array(z.object({
+    photoId: z.number().int().positive(),
+    sourceWidth: z.number().int().positive(),
+    sourceHeight: z.number().int().positive(),
+    detections: z.array(z.object({
+      source: z.enum(["green_sticker", "vision_reel"]),
+      xPercent: z.number().finite().min(0).max(100),
+      yPercent: z.number().finite().min(0).max(100),
+      confidence: z.number().finite().min(0).max(1),
+      clarityScore: z.number().finite().min(0).max(1).optional(),
+      labelHint: z.string().max(120).nullable().optional(),
+      leftPx: z.number().finite().min(0).optional(),
+      topPx: z.number().finite().min(0).optional(),
+      widthPx: z.number().finite().positive().optional(),
+      heightPx: z.number().finite().positive().optional(),
+    })).max(MAX_AUTO_PIN_DETECTIONS),
+  })).min(2).max(MAX_MULTI_ANGLE_GROUP_PHOTOS),
+}).strict();
 
 export type ScanResult = {
   pinId: number;
@@ -947,7 +982,17 @@ export function registerScannerRoutes(app: Express, context: ScannerRouteContext
         model: visionResponse.model,
       });
 
-      res.json(merged);
+      const scoredDetections = await scoreDetectionsLabelClarity(
+        photoBuffer,
+        merged.detections,
+        sourceWidth,
+        sourceHeight,
+      );
+
+      res.json({
+        ...merged,
+        detections: scoredDetections,
+      });
     } catch (error) {
       if (error instanceof LabelScanResourceError) {
         if (error.statusCode === 429 || error.statusCode === 503) res.setHeader("Retry-After", "5");
@@ -965,6 +1010,289 @@ export function registerScannerRoutes(app: Express, context: ScannerRouteContext
       }
       console.error("Error running hybrid auto-pin:", error instanceof Error ? error.message : "unknown error");
       res.status(500).json({ message: "Failed to run auto-pin detection" });
+    } finally {
+      releaseScan?.();
+      taskTracker.decrement();
+      if (_sid !== null) taskTracker.endSession(_sid, "scan");
+    }
+  });
+
+  app.post("/api/sessions/:sessionId/auto-pin/consolidate", isAuthenticated, cropAiRateLimiter, async (req: any, res) => {
+    taskTracker.increment();
+    let _sid: number | null = null;
+    let releaseScan: (() => void) | undefined;
+    try {
+      const sessionId = Number.parseInt(req.params.sessionId, 10);
+      if (!Number.isInteger(sessionId) || sessionId <= 0) {
+        return res.status(400).json({ message: "Invalid session ID" });
+      }
+      const access = await verifySessionAccess(
+        sessionId,
+        (req as AuthenticatedRequest).user.claims.sub,
+        getTesterOwner(req as AuthenticatedRequest),
+      );
+      if (!access) return res.status(404).json({ message: "Session not found" });
+      if (!canEdit(access.role)) {
+        return res.status(403).json({ message: "You don't have permission to auto-pin photos" });
+      }
+
+      const parsed = consolidateAutoPinSchema.safeParse(req.body ?? {});
+      if (!parsed.success) {
+        return res.status(400).json({
+          message: "Invalid multi-angle consolidation payload",
+          errors: parsed.error.flatten().fieldErrors,
+        });
+      }
+
+      const seenPhotoIds = new Set<number>();
+      const loadedPhotos = new Map<number, Awaited<ReturnType<typeof storage.getPhoto>>>();
+      let groupSectionKey: string | null = null;
+      let hasAlternateViewpoint = false;
+
+      for (const entry of parsed.data.photos) {
+        if (seenPhotoIds.has(entry.photoId)) {
+          return res.status(400).json({ message: "Duplicate photoId in multi-angle group" });
+        }
+        seenPhotoIds.add(entry.photoId);
+        const photo = await storage.getPhoto(entry.photoId);
+        if (!photo || photo.sessionId !== sessionId) {
+          return res.status(404).json({ message: "Photo not found" });
+        }
+        const sectionKey = normalizeMultiAngleSectionKey(photo);
+        if (!sectionKey) {
+          return res.status(400).json({
+            message: "Multi-angle consolidation requires non-detail photos with non-empty aisle and section.",
+          });
+        }
+        if (groupSectionKey === null) {
+          groupSectionKey = sectionKey;
+        } else if (groupSectionKey !== sectionKey) {
+          return res.status(400).json({
+            message: "All photos in a multi-angle consolidation group must share the same aisle and section.",
+          });
+        }
+        if (photo.isAlternateViewpoint) {
+          hasAlternateViewpoint = true;
+        }
+        loadedPhotos.set(entry.photoId, photo);
+      }
+
+      if (!hasAlternateViewpoint) {
+        return res.status(400).json({
+          message: "At least one photo in the group must be marked as an Alternate Viewpoint.",
+        });
+      }
+
+      _sid = sessionId;
+      taskTracker.startSession(_sid, "scan");
+
+      const allCandidates: MultiAngleCandidateInput[] = [];
+      const candidateGeometryByKey = new Map<
+        string,
+        {
+          photoId: number;
+          sourceWidth: number;
+          sourceHeight: number;
+          xPercent: number;
+          yPercent: number;
+          leftPx?: number;
+          topPx?: number;
+          widthPx?: number;
+          heightPx?: number;
+        }
+      >();
+
+      for (const entry of parsed.data.photos) {
+        const photo = loadedPhotos.get(entry.photoId)!;
+        const existingPins = await storage.getPhotoPins(entry.photoId);
+        const committedPins = existingPins.filter((p) => p.entryId != null);
+        const matchedCommittedIds = new Set<number>();
+
+        for (let idx = 0; idx < entry.detections.length; idx++) {
+          const det = entry.detections[idx];
+          const norm = normalizeActiveZonePoint(photo, det.xPercent, det.yPercent);
+          const nearbyCommitted = committedPins.find(
+            (pin) =>
+              Math.abs(pin.xPercent - det.xPercent) < 3 &&
+              Math.abs(pin.yPercent - det.yPercent) < 3,
+          );
+          if (nearbyCommitted) matchedCommittedIds.add(nearbyCommitted.id);
+
+          allCandidates.push({
+            photoId: entry.photoId,
+            candidateIndex: idx,
+            source: det.source,
+            xPercent: det.xPercent,
+            yPercent: det.yPercent,
+            normX: norm.normX,
+            normY: norm.normY,
+            confidence: det.confidence,
+            clarityScore: det.clarityScore ?? det.confidence,
+            labelHint: det.labelHint ?? null,
+            isAlternateViewpoint: photo.isAlternateViewpoint === true,
+            isCommitted: Boolean(nearbyCommitted),
+            committedPinId: nearbyCommitted?.id ?? null,
+          });
+          candidateGeometryByKey.set(`${entry.photoId}:${idx}`, {
+            photoId: entry.photoId,
+            sourceWidth: entry.sourceWidth,
+            sourceHeight: entry.sourceHeight,
+            xPercent: det.xPercent,
+            yPercent: det.yPercent,
+            leftPx: det.leftPx,
+            topPx: det.topPx,
+            widthPx: det.widthPx,
+            heightPx: det.heightPx,
+          });
+        }
+
+        // Include existing committed pins on this photo that were not re-detected
+        // so alternate-viewpoint drafts cannot duplicate already-reviewed reels.
+        let syntheticIdx = -1;
+        for (const pin of committedPins) {
+          if (matchedCommittedIds.has(pin.id)) continue;
+          const norm = normalizeActiveZonePoint(photo, pin.xPercent, pin.yPercent);
+          const labelHint = [pin.wireDetails, pin.vendorCode].filter(Boolean).join(" ").trim() || null;
+          allCandidates.push({
+            photoId: entry.photoId,
+            candidateIndex: syntheticIdx,
+            source: "committed_pin",
+            xPercent: pin.xPercent,
+            yPercent: pin.yPercent,
+            normX: norm.normX,
+            normY: norm.normY,
+            confidence: 1,
+            clarityScore: 1,
+            labelHint,
+            isAlternateViewpoint: photo.isAlternateViewpoint === true,
+            isCommitted: true,
+            committedPinId: pin.id,
+          });
+          candidateGeometryByKey.set(`${entry.photoId}:${syntheticIdx}`, {
+            photoId: entry.photoId,
+            sourceWidth: entry.sourceWidth,
+            sourceHeight: entry.sourceHeight,
+            xPercent: pin.xPercent,
+            yPercent: pin.yPercent,
+          });
+          syntheticIdx--;
+        }
+      }
+
+      const plausiblePairs = buildPlausibleCrossAnglePairs(allCandidates, MAX_CROSS_ANGLE_COMPARISONS);
+      const visualScores: CrossAngleVisualScore[] = [];
+      const provider = getPoeProvider();
+
+      if (plausiblePairs.length > 0 && provider.compareVision) {
+        const { scanModelId } = await storage.getAiModelSettings();
+        let modelAvailable = false;
+        try {
+          selectPoeModel("vision-json", "auto-pin", scanModelId);
+          modelAvailable = true;
+        } catch {
+          modelAvailable = false;
+        }
+
+        if (modelAvailable) {
+          releaseScan = acquireLabelScanSlot();
+          const bufferCache = new Map<number, Buffer>();
+          const cropCache = new Map<string, string>();
+          let visionComparisons = 0;
+
+          const getCropBase64 = async (photoId: number, candidateIndex: number): Promise<string | null> => {
+            const key = `${photoId}:${candidateIndex}`;
+            const cached = cropCache.get(key);
+            if (cached) return cached;
+            const geom = candidateGeometryByKey.get(key);
+            const photo = loadedPhotos.get(photoId);
+            if (!geom || !photo) return null;
+            let buf = bufferCache.get(photoId);
+            if (!buf) {
+              buf = await loadPhotoBuffer(photo.objectStorageKey, IMAGE_UPLOAD_MAX_BYTES);
+              bufferCache.set(photoId, buf);
+            }
+            const crop = await extractAutoPinComparisonCrop(
+              buf,
+              geom,
+              geom.sourceWidth,
+              geom.sourceHeight,
+              photo.rotation,
+            );
+            cropCache.set(key, crop);
+            return crop;
+          };
+
+          for (const pair of plausiblePairs) {
+            if (visionComparisons >= MAX_MULTI_ANGLE_VISION_COMPARISONS) break;
+            // Skip vision comparison when both sides already have a very strong label match.
+            if (pair.labelScore !== null && pair.labelScore >= 0.92) continue;
+            try {
+              const [cropA, cropB] = await Promise.all([
+                getCropBase64(pair.photoAId, pair.candidateAIndex),
+                getCropBase64(pair.photoBId, pair.candidateBIndex),
+              ]);
+              if (!cropA || !cropB) continue;
+              visionComparisons++;
+              const comparison = await provider.compareVision({
+                messages: [
+                  {
+                    role: "user",
+                    content: [
+                      {
+                        type: "text",
+                        text: 'Compare these two warehouse wire-reel crops taken from slightly different angles of the same rack section. Rate how likely they show the exact same physical reel (same spool, wire color/type, label layout, and rack context). Respond with ONLY raw JSON matching {"matchScore":0.0} where matchScore is between 0.0 (definitely different reels) and 1.0 (definitely the same physical reel).',
+                      },
+                      {
+                        type: "image_url",
+                        image_url: { url: `data:image/jpeg;base64,${cropA}`, detail: "high" },
+                      },
+                      {
+                        type: "image_url",
+                        image_url: { url: `data:image/jpeg;base64,${cropB}`, detail: "high" },
+                      },
+                    ],
+                  },
+                ],
+                useCase: "auto-pin",
+                modelId: scanModelId,
+                maxTokens: 128,
+                timeoutMs: 8_000,
+                userId: (req as AuthenticatedRequest).user?.claims?.sub ?? null,
+              });
+              visualScores.push({
+                photoAId: pair.photoAId,
+                candidateAIndex: pair.candidateAIndex,
+                photoBId: pair.photoBId,
+                candidateBIndex: pair.candidateBIndex,
+                visualSimilarity: comparison.matchScore,
+              });
+            } catch {
+              // Conservative fallback: omit uncertain/failed pair score so reels are not silently dropped.
+            }
+          }
+        }
+      }
+
+      const consolidated = consolidateMultiAngleCandidates({
+        candidates: allCandidates,
+        visualScores,
+      });
+
+      res.json({
+        decisions: consolidated.decisions.filter((d) => d.candidateIndex >= 0),
+        consolidatedCount: consolidated.consolidatedCount,
+        committedPrecedenceCount: consolidated.committedPrecedenceCount,
+      });
+    } catch (error) {
+      if (error instanceof LabelScanResourceError) {
+        if (error.statusCode === 429 || error.statusCode === 503) res.setHeader("Retry-After", "5");
+        return res.status(error.statusCode).json({ message: error.message });
+      }
+      console.error(
+        "Error consolidating multi-angle auto-pin results:",
+        error instanceof Error ? error.message : "unknown error",
+      );
+      res.status(500).json({ message: "Failed to consolidate multi-angle auto-pin results" });
     } finally {
       releaseScan?.();
       taskTracker.decrement();

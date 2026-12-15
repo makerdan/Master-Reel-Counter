@@ -86,6 +86,7 @@ export interface QueuedPhoto {
   claimedAt?: number;
   uploadedObjectPath?: string;
   isDetailShot?: boolean;
+  isAlternateViewpoint?: boolean;
   parentPhotoId?: number;
   linkedPinLabel?: string;
   /**

@@ -84,6 +84,7 @@ type UploadQueueItem = {
   autoSectionStep?: number;
   notes: string;
   isOnFloor: boolean;
+  isAlternateViewpoint: boolean;
   status: "pending" | "uploading" | "waiting" | "failed" | "terminal";
   errorMessage?: string;
   retries: number;
@@ -286,6 +287,7 @@ function MobileCaptureView({ sessionId, photos, initialAisle, initialSection, de
   const captureNotesRef = useRef(captureNotes);
   const [onFloorChecked, setOnFloorChecked] = useState(false);
   const [damagesAreaChecked, setDamagesAreaChecked] = useState(false);
+  const [alternateViewpointChecked, setAlternateViewpointChecked] = useState(false);
   const [showQuickEntry, setShowQuickEntry] = useState(false);
   const [quickEntrySections, setQuickEntrySections] = useState<AutoSectionRecord[]>([]);
   const [uploadQueue, setUploadQueue] = useState<UploadQueueItem[]>([]);
@@ -477,6 +479,7 @@ function MobileCaptureView({ sessionId, photos, initialAisle, initialSection, de
         autoSectionStep: item.autoSectionStep,
         notes: (item as any).notes || "",
         isOnFloor: item.isOnFloor ?? false,
+        isAlternateViewpoint: item.isAlternateViewpoint === true,
         status: "pending" as const,
         retries: 0,
         uploadedObjectPath: item.uploadedObjectPath,
@@ -667,6 +670,7 @@ function MobileCaptureView({ sessionId, photos, initialAisle, initialSection, de
         // Use the durable claimed capture, never the currently active screen.
         const isDetail = claimedPhoto.isDetailShot === true;
         photoPayload.isDetailShot = claimedPhoto.isDetailShot;
+        photoPayload.isAlternateViewpoint = claimedPhoto.isAlternateViewpoint === true;
         photoPayload.parentPhotoId = claimedPhoto.parentPhotoId;
         photoPayload.linkedPinLabel = claimedPhoto.linkedPinLabel;
         const res = await registerQueuedPhoto(
@@ -953,6 +957,7 @@ function MobileCaptureView({ sessionId, photos, initialAisle, initialSection, de
     const autoNumberedAisle = isAutoNumberedAisle(captureAisle);
     const captureOnFloor = onFloorChecked;
     const captureDamagesArea = damagesAreaChecked;
+    const captureAlternateViewpoint = alternateViewpointChecked;
     const photoQuality = captureSettings?.photoQuality ?? 95;
     const notesForPhoto = (index: number) => [
       index === 0 ? oneShotNotes : "",
@@ -1041,6 +1046,7 @@ function MobileCaptureView({ sessionId, photos, initialAisle, initialSection, de
           autoSectionStep: sectionAdvanceStep,
           notes: notesForPhoto(index),
           isOnFloor: captureOnFloor,
+          isAlternateViewpoint: captureAlternateViewpoint,
           status: "pending",
           retries: 0,
         };
@@ -1060,6 +1066,7 @@ function MobileCaptureView({ sessionId, photos, initialAisle, initialSection, de
           notes: item.notes,
           isReceiving: item.aisle.toLowerCase() === "receiving",
           isOnFloor: item.isOnFloor,
+          isAlternateViewpoint: item.isAlternateViewpoint,
           autoSection: item.autoSection,
           autoSectionStep: item.autoSectionStep,
           ...detailMetadata,
@@ -1086,6 +1093,7 @@ function MobileCaptureView({ sessionId, photos, initialAisle, initialSection, de
           autoSectionStep: sectionAdvanceStep,
           notes: notesForPhoto(index),
           isOnFloor: captureOnFloor,
+          isAlternateViewpoint: captureAlternateViewpoint,
           status: "terminal",
           retries: MAX_AUTO_RETRIES,
           errorMessage: error instanceof MobileImageFormatError
@@ -1346,6 +1354,14 @@ function MobileCaptureView({ sessionId, photos, initialAisle, initialSection, de
                     className="h-8 w-8 [&_svg]:h-5 [&_svg]:w-5"
                   />
                   <span className="text-sm text-muted-foreground whitespace-nowrap">Damages Area</span>
+                </label>
+                <label className="flex items-center gap-2 cursor-pointer" data-testid="checkbox-alternate-viewpoint">
+                  <Checkbox
+                    checked={alternateViewpointChecked}
+                    onCheckedChange={(checked) => setAlternateViewpointChecked(checked === true)}
+                    className="h-8 w-8 [&_svg]:h-5 [&_svg]:w-5"
+                  />
+                  <span className="text-sm text-muted-foreground whitespace-nowrap">Alternate Viewpoint</span>
                 </label>
               </div>
             </div>

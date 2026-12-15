@@ -547,4 +547,159 @@ describe("hybrid auto-pin client orchestration", () => {
     assert.equal(result.summary.failed, 1);
     assert.ok(result.warnings?.some((w) => w.includes("broken.jpg")));
   });
+
+  it("consolidates multi-angle section photos onto the clearest viewpoint and skips consolidation for normal wide-section shots", async (t) => {
+    const originalFetch = globalThis.fetch;
+    t.after(() => { globalThis.fetch = originalFetch; });
+
+    const consolidateBodies: Array<Record<string, unknown>> = [];
+    const savedByPhoto = new Map<number, Array<Record<string, unknown>>>();
+
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      const method = init?.method ?? "GET";
+
+      if (method === "POST" && url === "/api/photos/10/auto-pin") {
+        return makeJsonResponse({
+          sourceWidth: 1000,
+          sourceHeight: 1000,
+          detections: [
+            { source: "vision_reel", xPercent: 30, yPercent: 40, confidence: 0.9, clarityScore: 0.25 }, // glared
+            { source: "vision_reel", xPercent: 75, yPercent: 40, confidence: 0.88, clarityScore: 0.86 }, // unique to photo 10
+          ],
+          summary: { totalKept: 2 },
+        });
+      }
+      if (method === "POST" && url === "/api/photos/11/auto-pin") {
+        return makeJsonResponse({
+          sourceWidth: 1000,
+          sourceHeight: 1000,
+          detections: [
+            { source: "vision_reel", xPercent: 33, yPercent: 41, confidence: 0.92, clarityScore: 0.95 }, // clear winner
+            { source: "vision_reel", xPercent: 72, yPercent: 80, confidence: 0.87, clarityScore: 0.89 }, // unique to photo 11
+          ],
+          summary: { totalKept: 2 },
+        });
+      }
+      if (method === "POST" && (url === "/api/photos/20/auto-pin" || url === "/api/photos/21/auto-pin")) {
+        return makeJsonResponse({
+          sourceWidth: 1000,
+          sourceHeight: 1000,
+          detections: [{ source: "vision_reel", xPercent: 40, yPercent: 50, confidence: 0.9, clarityScore: 0.85 }],
+          summary: { totalKept: 1 },
+        });
+      }
+      if (method === "POST" && url === "/api/sessions/15/auto-pin/consolidate") {
+        consolidateBodies.push(JSON.parse(String(init?.body ?? "{}")));
+        return makeJsonResponse({
+          decisions: [
+            { photoId: 10, candidateIndex: 0, status: "suppress_duplicate", winnerPhotoId: 11, winnerCandidateIndex: 0, matchConfidence: 0.89 },
+            { photoId: 10, candidateIndex: 1, status: "keep" },
+            { photoId: 11, candidateIndex: 0, status: "keep", winnerPhotoId: 11, winnerCandidateIndex: 0, matchConfidence: 0.89 },
+            { photoId: 11, candidateIndex: 1, status: "keep" },
+          ],
+          consolidatedCount: 1,
+          committedPrecedenceCount: 0,
+        });
+      }
+      if (method === "GET" && /^\/api\/photos\/\d+\/pins$/.test(url)) {
+        return makeJsonResponse([]);
+      }
+      if (method === "PUT" && /^\/api\/photos\/(\d+)\/draft-pins$/.test(url)) {
+        const photoId = Number(url.match(/\/api\/photos\/(\d+)\/draft-pins$/)![1]);
+        const body = JSON.parse(String(init?.body ?? "{}"));
+        savedByPhoto.set(photoId, body.pins);
+        return makeJsonResponse(body.pins.map((pin: Record<string, unknown>, idx: number) => ({
+          id: photoId * 100 + idx,
+          photoId,
+          entryId: null,
+          ...pin,
+        })));
+      }
+      throw new Error(`Unexpected fetch: ${method} ${url}`);
+    }) as typeof fetch;
+
+    const run: StickerScanRun = { id: "run-multi-angle", sessionId: 15, identityId: "editor-1", cancelled: false };
+    const result = await runHybridAutoPinScan({
+      sessionId: 15,
+      scope: "all",
+      run,
+      photos: [
+        { id: 10, rotation: 0, originalFilename: "a1-primary.jpg", aisle: "A", section: "1", isDetailShot: false, isAlternateViewpoint: false },
+        { id: 11, rotation: 0, originalFilename: "a1-alt.jpg", aisle: "A", section: "1", isDetailShot: false, isAlternateViewpoint: true },
+        // Normal wide-section shots (neither marked alternate viewpoint) -> must NOT consolidate
+        { id: 20, rotation: 0, originalFilename: "a2-left.jpg", aisle: "A", section: "2", isDetailShot: false, isAlternateViewpoint: false },
+        { id: 21, rotation: 0, originalFilename: "a2-right.jpg", aisle: "A", section: "2", isDetailShot: false, isAlternateViewpoint: false },
+      ],
+      getLocalPins: () => [],
+      onPinsSaved: () => {},
+      onProgress: () => {},
+    });
+
+    assert.equal(result.status, "complete");
+    assert.equal(consolidateBodies.length, 1, "only the section with an alternate viewpoint should call consolidate");
+    assert.equal(result.summary.multiAngleConsolidated, 1);
+    assert.equal(savedByPhoto.get(10)?.length, 1, "glared duplicate on photo 10 suppressed, unique reel kept");
+    assert.equal(savedByPhoto.get(11)?.length, 2, "clear winner + unique reel both placed on photo 11");
+    assert.equal(savedByPhoto.get(20)?.length, 1, "normal wide-section photo 20 kept intact");
+    assert.equal(savedByPhoto.get(21)?.length, 1, "normal wide-section photo 21 kept intact");
+    assert.equal(result.summary.placed, 5);
+  });
+
+  it("falls back conservatively and keeps all detections if multi-angle consolidation fails", async (t) => {
+    const originalFetch = globalThis.fetch;
+    t.after(() => { globalThis.fetch = originalFetch; });
+
+    const savedCounts = new Map<number, number>();
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      const method = init?.method ?? "GET";
+      if (method === "POST" && (url === "/api/photos/30/auto-pin" || url === "/api/photos/31/auto-pin")) {
+        return makeJsonResponse({
+          sourceWidth: 1000,
+          sourceHeight: 1000,
+          detections: [{ source: "vision_reel", xPercent: 50, yPercent: 50, confidence: 0.9, clarityScore: 0.8 }],
+          summary: { totalKept: 1 },
+        });
+      }
+      if (method === "POST" && url === "/api/sessions/16/auto-pin/consolidate") {
+        return makeJsonResponse({ message: "Temporary error" }, 500);
+      }
+      if (method === "GET" && /^\/api\/photos\/\d+\/pins$/.test(url)) {
+        return makeJsonResponse([]);
+      }
+      if (method === "PUT" && /^\/api\/photos\/(\d+)\/draft-pins$/.test(url)) {
+        const photoId = Number(url.match(/\/api\/photos\/(\d+)\/draft-pins$/)![1]);
+        const body = JSON.parse(String(init?.body ?? "{}"));
+        savedCounts.set(photoId, body.pins.length);
+        return makeJsonResponse(body.pins.map((pin: Record<string, unknown>, idx: number) => ({
+          id: photoId * 100 + idx,
+          photoId,
+          entryId: null,
+          ...pin,
+        })));
+      }
+      throw new Error(`Unexpected fetch: ${method} ${url}`);
+    }) as typeof fetch;
+
+    const run: StickerScanRun = { id: "run-fallback", sessionId: 16, identityId: "editor-1", cancelled: false };
+    const result = await runHybridAutoPinScan({
+      sessionId: 16,
+      scope: "section",
+      run,
+      photos: [
+        { id: 30, rotation: 0, originalFilename: "p30.jpg", aisle: "B", section: "4", isDetailShot: false, isAlternateViewpoint: false },
+        { id: 31, rotation: 0, originalFilename: "p31.jpg", aisle: "B", section: "4", isDetailShot: false, isAlternateViewpoint: true },
+      ],
+      getLocalPins: () => [],
+      onPinsSaved: () => {},
+      onProgress: () => {},
+    });
+
+    assert.equal(result.status, "complete");
+    assert.equal(result.summary.multiAngleConsolidated, 0);
+    assert.equal(savedCounts.get(30), 1);
+    assert.equal(savedCounts.get(31), 1);
+    assert.ok(result.warnings?.some((w) => w.includes("kept all angle detections")));
+  });
 });

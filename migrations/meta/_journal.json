@@ -355,6 +355,13 @@
       "when": 1797315600000,
       "tag": "0047_add_auto_link_child_pins",
       "breakpoints": true
+    },
+    {
+      "idx": 48,
+      "version": "7",
+      "when": 1797360000000,
+      "tag": "0048_add_photo_alternate_viewpoint",
+      "breakpoints": true
     }
   ]
 }
