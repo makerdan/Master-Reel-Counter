@@ -126,6 +126,9 @@ test.describe("Photos Reel section dividers @photos-reel-dividers", () => {
 
       const multiAisle = page.getByTestId("strip-aisle-group-A1");
       await expect(multiAisle).toBeVisible();
+      await expect(page.getByTestId("link-strip-section-A1-001")).toHaveText("Aisle A1 | Section 001");
+      await expect(page.getByTestId("link-strip-section-A1-002")).toHaveText("Aisle A1 | Section 002");
+      await expect(page.getByTestId("link-strip-section-A1-003")).toHaveText("Aisle A1 | Section 003");
       await expect(multiAisle.locator("hr")).toHaveCount(2);
       await expect(page.getByTestId("divider-strip-section-A1-001")).toHaveCount(0);
       const aisleClasses = (await multiAisle.getAttribute("class"))?.split(/\s+/) ?? [];
@@ -146,6 +149,7 @@ test.describe("Photos Reel section dividers @photos-reel-dividers", () => {
       // Single-section aisle renders zero dividers
       const singleAisle = page.getByTestId("strip-aisle-group-B1");
       await expect(singleAisle).toBeVisible();
+      await expect(page.getByTestId("link-strip-section-B1-001")).toHaveText("Aisle B1 | Section 001");
       await expect(singleAisle.locator("hr")).toHaveCount(0);
 
       // Existing Photos Reel interactions remain intact: lightbox open/close and section jump

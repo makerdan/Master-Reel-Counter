@@ -175,6 +175,18 @@ test.describe("Photos Reel row layout and number size @photos-reel-layout", () =
       section: "2",
       color: { r: 80, g: 140, b: 190 },
     });
+    await uploadStripPhoto(request, session.id, {
+      filename: "AISLE-2-NO-SECTION.png",
+      aisle: "2",
+      section: "",
+      color: { r: 95, g: 120, b: 170 },
+    });
+    await uploadStripPhoto(request, session.id, {
+      filename: "NO-AISLE-NO-SECTION.png",
+      aisle: "",
+      section: "",
+      color: { r: 110, g: 110, b: 150 },
+    });
 
     await openPhotosReel(page, session.id);
 
@@ -194,9 +206,16 @@ test.describe("Photos Reel row layout and number size @photos-reel-layout", () =
       "strip-aisle-group-zebra",
     ]);
     await expect(page.getByTestId("link-strip-aisle-none")).toHaveText("No Aisle Set");
+    await expect(page.getByTestId("link-strip-section-none-none")).toHaveText("No Section Set");
+    await expect(page.getByTestId("link-strip-section-none-1")).toHaveText("Section 1");
+    await expect(page.getByTestId("link-strip-section-2-none")).toHaveText("Aisle 2 | No Section Set");
+    await expect(page.getByTestId("link-strip-section-2-1")).toHaveText("Aisle 2 | Section 1");
+    await expect(page.getByTestId("link-strip-section-Receiving-1")).toHaveText("Aisle Receiving | Section 1");
     await expect(page.locator('[data-testid^="strip-section-A-"]')).toHaveCount(2);
     await expect(page.getByTestId("strip-section-A-1")).toBeVisible();
     await expect(page.getByTestId("strip-section-A-2")).toBeVisible();
+    await expect(page.getByTestId("link-strip-section-A-1")).toHaveText("Aisle A | Section 1");
+    await expect(page.getByTestId("link-strip-section-A-2")).toHaveText("Aisle A | Section 2");
   });
 
   test("groups parent and unaffiliated photos onto new rows, separates orphan details, renders 20px numbers, and preserves section lightbox navigation", async ({

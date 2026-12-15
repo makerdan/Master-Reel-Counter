@@ -21,6 +21,7 @@ import { formatPinLabel, generateDetailPinLabel, isDSuffixLabel } from "./utils"
 import { compareAisleOrder } from "@shared/aisleOrdering";
 import type { Photo, Pin } from "@shared/schema";
 import { buildDetachedDetailPhotoSummaries, type DetachedDetailPhotoSummary } from "./detachedDetailPhotos";
+import { formatPhotoStripSectionLabel } from "./photoStripSectionLabel";
 
 function photoUrl(key: string): string {
   return key.startsWith("/uploads/") ? key : `/uploads/${key}`;
@@ -1712,7 +1713,7 @@ export default function PhotoStrip({
                       onClick={() => onJumpToPhoto(sectionGroup.photos[0].id)}
                       data-testid={`link-strip-section-${aisleGroup.aisle || "none"}-${sectionGroup.section || "none"}`}
                     >
-                      {sectionGroup.section ? `Section ${sectionGroup.section}` : "No Section Set"}
+                      {formatPhotoStripSectionLabel(aisleGroup.aisle, sectionGroup.section)}
                     </button>
                     <span className="text-[11px] text-muted-foreground/50">
                       · {sectionGroup.photos.length} photo{sectionGroup.photos.length !== 1 ? "s" : ""}
