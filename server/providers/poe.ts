@@ -136,6 +136,43 @@ const visionComparisonSchema = z.object({
 const VISION_CONFIRM_MAX_OUTPUT_TOKENS = 256;
 const VISION_CONFIRM_DEFAULT_TIMEOUT_MS = 8_000;
 
+export type AutoPinStickerVerdictValue = "foreground" | "background" | "false_positive";
+
+export interface AutoPinStickerVerdict {
+  candidateId: string;
+  verdict: AutoPinStickerVerdictValue;
+  confidence: number;
+}
+
+export interface AutoPinUnstickeredReel {
+  xPercent: number;
+  yPercent: number;
+  confidence: number;
+}
+
+export interface AutoPinVisionResult {
+  stickerVerdicts: AutoPinStickerVerdict[];
+  additionalReels: AutoPinUnstickeredReel[];
+}
+
+export const MAX_AUTO_PIN_VISION_ADDITIONAL_REELS = 50;
+
+const autoPinStickerVerdictSchema = z.object({
+  candidateId: z.string().min(1).max(64),
+  verdict: z.enum(["foreground", "background", "false_positive"]),
+  confidence: z.number().finite().min(0).max(1),
+}).strict();
+
+const autoPinAdditionalReelSchema = z.object({
+  xPercent: z.number().finite().min(0).max(100),
+  yPercent: z.number().finite().min(0).max(100),
+  confidence: z.number().finite().min(0).max(1),
+}).strict();
+
+const autoPinVisionSchema = z.object({
+  stickerVerdicts: z.array(autoPinStickerVerdictSchema),
+  additionalReels: z.array(autoPinAdditionalReelSchema),
+}).strict();
 const inFlight = { count: 0 };
 
 export function selectPoeModel(
@@ -310,14 +347,54 @@ export function validateVisionComparison(content: string): number {
   return result.data.matchScore;
 }
 
+export function validateAutoPinVisionResponse(
+  content: string,
+  expectedCandidateIds: readonly string[],
+  maxAdditionalReels = MAX_AUTO_PIN_VISION_ADDITIONAL_REELS,
+): AutoPinVisionResult {
+  const parsed = extractVisionLabelsPayload(content);
+  if (!isPlainJsonObject(parsed)) {
+    throw new PoeProviderError("validation", "Poe returned invalid structured output.", 502);
+  }
+  const rawVerdicts = parsed.stickerVerdicts;
+  const rawAdditional = parsed.additionalReels;
+  // Bound array lengths before Zod parses individual elements.
+  if (
+    !Array.isArray(rawVerdicts) ||
+    rawVerdicts.length !== expectedCandidateIds.length ||
+    !Array.isArray(rawAdditional) ||
+    rawAdditional.length > maxAdditionalReels
+  ) {
+    throw new PoeProviderError("validation", "Poe returned invalid structured output.", 502);
+  }
+  const result = autoPinVisionSchema.safeParse(parsed);
+  if (!result.success) {
+    throw new PoeProviderError("validation", "Poe returned invalid structured output.", 502);
+  }
+  const expectedSet = new Set(expectedCandidateIds);
+  const seen = new Set<string>();
+  for (const verdict of result.data.stickerVerdicts) {
+    if (!expectedSet.has(verdict.candidateId) || seen.has(verdict.candidateId)) {
+      throw new PoeProviderError("validation", "Poe returned invalid structured output.", 502);
+    }
+    seen.add(verdict.candidateId);
+  }
+  if (seen.size !== expectedSet.size) {
+    throw new PoeProviderError("validation", "Poe returned invalid structured output.", 502);
+  }
+  return result.data;
+}
 function validateVisionInput(
   messages: PoeImageMessage[],
-  expectedLabels: number,
+  expectedImages: number,
   limits: PoeRegistryEntry["limits"],
+  promptLimitKey: "scanPromptCharacters" | "autoPinPromptCharacters" = "scanPromptCharacters",
 ): void {
   const maxBytes = "scanInputBytes" in limits ? limits.scanInputBytes : 0;
   const maxImages = "scanMaxImages" in limits ? limits.scanMaxImages : 0;
-  const maxPromptCharacters = "scanPromptCharacters" in limits ? limits.scanPromptCharacters : 0;
+  const maxPromptCharacters = promptLimitKey in limits
+    ? (limits as Record<string, number>)[promptLimitKey]
+    : ("scanPromptCharacters" in limits ? limits.scanPromptCharacters : 0);
   if (messages.length !== 1 || messages[0]?.role !== "user") {
     throw new PoeProviderError("validation", "The scan request is invalid.", 400);
   }
@@ -338,7 +415,7 @@ function validateVisionInput(
     imageBytes += (match[1].length / 4) * 3 - padding;
   }
   if (
-    imageCount !== expectedLabels ||
+    imageCount !== expectedImages ||
     imageCount > maxImages ||
     imageBytes > maxBytes ||
     promptCharacters > maxPromptCharacters
@@ -471,6 +548,16 @@ export interface PoeProvider {
     signal?: AbortSignal;
     userId: string | null;
   }): Promise<{ model: string; retries: number; matchScore: number }>;
+  completeVisionAutoPin?(args: {
+    messages: PoeImageMessage[];
+    expectedCandidateIds: readonly string[];
+    useCase: "auto-pin";
+    modelId?: string;
+    maxTokens: number;
+    maxAdditionalReels?: number;
+    signal?: AbortSignal;
+    userId: string | null;
+  }): Promise<{ model: string; retries: number; result: AutoPinVisionResult }>;
 }
 
 export type PoeHealthStatus = {
@@ -790,7 +877,6 @@ class PoeProviderImpl implements PoeProvider {
       throw normalized;
     }
   }
-
   async compareVision(args: {
     messages: PoeImageMessage[];
     useCase: "label-scan" | "session-scan";
@@ -868,6 +954,88 @@ class PoeProviderImpl implements PoeProvider {
       await this.usageRecorder({
         provider: "poe", model: model?.id ?? null, endpoint: this.endpoint, useCase: args.useCase,
         latencyMs: Date.now() - startedAt, status: callerCancelled ? "cancelled" : "error",
+        retries: normalized.retries, fallbackState: "none", cacheState: "not-applicable",
+        usage: { promptTokens: 0, completionTokens: 0 }, userId: args.userId,
+      });
+      throw normalized;
+    }
+  }
+
+  async completeVisionAutoPin(args: {
+    messages: PoeImageMessage[];
+    expectedCandidateIds: readonly string[];
+    useCase: "auto-pin";
+    modelId?: string;
+    maxTokens: number;
+    maxAdditionalReels?: number;
+    signal?: AbortSignal;
+    userId: string | null;
+  }): Promise<{ model: string; retries: number; result: AutoPinVisionResult }> {
+    const startedAt = Date.now();
+    let model: PoeRegistryEntry | undefined;
+    let retries = 0;
+    try {
+      model = selectPoeModel("vision-json", args.useCase, args.modelId);
+      const scanMaxOutputTokens = "scanMaxOutputTokens" in model.limits
+        ? model.limits.scanMaxOutputTokens
+        : 0;
+      const maxAdditionalReels = args.maxAdditionalReels ?? MAX_AUTO_PIN_VISION_ADDITIONAL_REELS;
+      validateVisionInput(args.messages, 1, model.limits, "autoPinPromptCharacters");
+      if (
+        !Array.isArray(args.expectedCandidateIds) ||
+        args.expectedCandidateIds.length > MAX_AUTO_PIN_VISION_ADDITIONAL_REELS ||
+        !Number.isInteger(maxAdditionalReels) ||
+        maxAdditionalReels < 0 ||
+        maxAdditionalReels > MAX_AUTO_PIN_VISION_ADDITIONAL_REELS ||
+        !Number.isInteger(args.maxTokens) ||
+        args.maxTokens < 1 ||
+        args.maxTokens > scanMaxOutputTokens
+      ) {
+        throw new PoeProviderError("validation", "The auto-pin request exceeds its configured limits.", 400);
+      }
+      const response = await this.withRetry(
+        (signal) => {
+          // Recheck the static registry immediately before SDK transport.
+          const authorized = selectPoeModel("vision-json", args.useCase, model!.id);
+          if (authorized.endpoint !== `${POE_ENDPOINT}/chat/completions`) {
+            throw new PoeProviderError("capability", "The configured Poe endpoint is not approved.", 503);
+          }
+          const requestBody: OpenAI.Chat.Completions.ChatCompletionCreateParamsNonStreaming & {
+            extra_body: { web_search: false };
+          } = {
+            model: authorized.id,
+            messages: args.messages as never,
+            max_tokens: args.maxTokens,
+            extra_body: { web_search: false },
+          };
+          return this.getClient().chat.completions.create(requestBody, { signal, maxRetries: 0 });
+        },
+        args.signal,
+        "scanTimeoutMs" in model.limits ? model.limits.scanTimeoutMs : REQUEST_TIMEOUT_MS,
+        "scanMaxAttempts" in model.limits ? model.limits.scanMaxAttempts - 1 : 0,
+      );
+      retries = response.retries;
+      const parsed = completionSchema.safeParse(response.value);
+      if (!parsed.success) throw new PoeProviderError("validation", "Poe returned invalid response data.", 502);
+      const content = parsed.data.choices[0]?.message.content;
+      if (typeof content !== "string") throw new PoeProviderError("validation", "Poe returned invalid response data.", 502);
+      const validated = validateAutoPinVisionResponse(content, args.expectedCandidateIds, maxAdditionalReels);
+      await this.usageRecorder({
+        provider: "poe", model: model.id, endpoint: this.endpoint, useCase: args.useCase,
+        latencyMs: Date.now() - startedAt, status: "success", retries,
+        fallbackState: "none", cacheState: "not-applicable",
+        usage: {
+          promptTokens: parsed.data.usage?.prompt_tokens ?? 0,
+          completionTokens: parsed.data.usage?.completion_tokens ?? 0,
+        },
+        userId: args.userId,
+      });
+      return { model: model.id, retries, result: validated };
+    } catch (error) {
+      const normalized = normalizePoeError(error, retries);
+      await this.usageRecorder({
+        provider: "poe", model: model?.id ?? null, endpoint: this.endpoint, useCase: args.useCase,
+        latencyMs: Date.now() - startedAt, status: args.signal?.aborted ? "cancelled" : "error",
         retries: normalized.retries, fallbackState: "none", cacheState: "not-applicable",
         usage: { promptTokens: 0, completionTokens: 0 }, userId: args.userId,
       });

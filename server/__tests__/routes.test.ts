@@ -257,6 +257,7 @@ import { registerSessionAuthorizationTests } from "./session-authorization-cases
 import { registerBoundedResourceTests } from "./bounded-resource-cases";
 import { registerSamplePixelTests } from "./sample-pixel-cases";
 import { registerDetectReceivedTests } from "./detect-received-cases";
+import { registerHybridAutoPinTests } from "./hybrid-auto-pin-route-cases";
 import { registerSharedWireCatalogTests } from "./shared-wire-catalog-cases";
 import { registerRealtimeAuthAdapterTests } from "./realtime-auth-adapter-cases";
 import { registerGuestSessionTests } from "./guest-session-cases";
@@ -3532,6 +3533,7 @@ registerPdfCapacityTests(() => buildProductionPatchRouteContext(false, false, (r
 ));
 registerSamplePixelTests(buildProductionPatchRouteContext);
 registerDetectReceivedTests(buildProductionPatchRouteContext);
+registerHybridAutoPinTests(buildProductionPatchRouteContext);
 registerGreenStickerRouteTests(buildProductionPatchRouteContext);
 registerSharedWireCatalogTests(createIsolatedPatchTestSchema);
 registerRealtimeAuthAdapterTests(createIsolatedPatchTestSchema);
@@ -7227,42 +7229,42 @@ describe("Admin AI health route contract", () => {
         label: "Claude-Sonnet-4.6",
         enabled: true,
         availability: "unknown",
-        routes: { "help-chat": true, "label-scan": true, "session-scan": true },
+        routes: { "help-chat": true, "label-scan": true, "session-scan": true, "auto-pin": true },
       },
       {
         id: "Gemini-3-Flash",
         label: "Gemini-3-Flash",
         enabled: true,
         availability: "unknown",
-        routes: { "help-chat": true, "label-scan": true, "session-scan": true },
+        routes: { "help-chat": true, "label-scan": true, "session-scan": true, "auto-pin": true },
       },
       {
         id: "GPT-4.1-mini",
         label: "GPT-4.1-mini",
         enabled: true,
         availability: "unknown",
-        routes: { "help-chat": true, "label-scan": true, "session-scan": true },
+        routes: { "help-chat": true, "label-scan": true, "session-scan": true, "auto-pin": true },
       },
       {
         id: "GPT-4.1",
         label: "GPT-4.1",
         enabled: true,
         availability: "unknown",
-        routes: { "help-chat": true, "label-scan": true, "session-scan": true },
+        routes: { "help-chat": true, "label-scan": true, "session-scan": true, "auto-pin": true },
       },
       {
         id: "Gemini-3.1-Pro",
         label: "Gemini 3.1 Pro",
         enabled: true,
         availability: "unknown",
-        routes: { "help-chat": true, "label-scan": false, "session-scan": false },
+        routes: { "help-chat": true, "label-scan": false, "session-scan": false, "auto-pin": false },
       },
       {
         id: "Claude-Sonnet-4.5",
         label: "Claude Sonnet 4.5",
         enabled: true,
         availability: "unknown",
-        routes: { "help-chat": true, "label-scan": true, "session-scan": true },
+        routes: { "help-chat": true, "label-scan": true, "session-scan": true, "auto-pin": true },
       },
     ];
 

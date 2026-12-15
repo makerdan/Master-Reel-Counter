@@ -68,6 +68,30 @@ export function projectPhotoPointToDisplayPercent(
   }
 }
 
+/**
+ * Inverse of `projectPhotoPointToDisplayPercent`: maps a normalized point
+ * `(displayXPercent, displayYPercent)` in the manually rotated upright viewer
+ * frame (0–100%) back into the canonical EXIF-oriented photo frame (0–100%).
+ */
+export function unprojectDisplayPointToPhotoPercent(
+  displayXPercent: number,
+  displayYPercent: number,
+  rotationDegrees?: number | null,
+): { xPercent: number; yPercent: number } {
+  const rotation = normalizeQuarterTurnRotation(rotationDegrees);
+  switch (rotation) {
+    case 90:
+      return { xPercent: displayYPercent, yPercent: 100 - displayXPercent };
+    case 180:
+      return { xPercent: 100 - displayXPercent, yPercent: 100 - displayYPercent };
+    case 270:
+      return { xPercent: 100 - displayYPercent, yPercent: displayXPercent };
+    case 0:
+    default:
+      return { xPercent: displayXPercent, yPercent: displayYPercent };
+  }
+}
+
 export type GuardrailExclusionZone = "left" | "right" | null;
 
 /**

@@ -1,5 +1,5 @@
 export type PoeCapability = "text-chat-stream" | "vision-json";
-export type PoeUseCase = "help-chat" | "label-scan" | "session-scan";
+export type PoeUseCase = "help-chat" | "label-scan" | "session-scan" | "auto-pin";
 export type PoeCapabilityEvidence = "yes" | "no" | "unknown";
 export type AiModelFeature = "scan" | "helpChat";
 
@@ -30,6 +30,7 @@ const STANDARD_SCAN_AND_CHAT_LIMITS = {
   scanInputBytes: 50 * 1024 * 1024,
   scanMaxImages: 20,
   scanPromptCharacters: 4_096,
+  autoPinPromptCharacters: 8_192,
   scanMaxOutputTokens: 2_000,
   scanTimeoutMs: 15_000,
   scanMaxAttempts: 3,
@@ -54,7 +55,7 @@ const ELIGIBLE_FALLBACK_FAILURES = [
 ] as const;
 
 const SCAN_AND_CHAT_DATA_USE =
-  "Help-chat receives bounded messages and public approved help content only. Label scanning receives only authorized server-cropped warehouse-label images, not full photos or unrelated account data.";
+  "Help-chat receives bounded messages and public approved help content only. Label scanning receives only authorized server-cropped warehouse-label images, and auto-pin receives only an authorized resized warehouse section photo for foreground reel detection.";
 
 const SCAN_AND_CHAT_FAILURE_POLICY =
   "Reject unknown capabilities locally. Help-chat may transition once to the separate Replit AI adapter only before any Poe content is emitted; scanner calls never fall back. Never retry ambiguous transmissions or fall back for local, configuration, authentication, policy, validation, or cancellation failures.";
@@ -79,6 +80,7 @@ export const POE_MODEL_REGISTRY = {
       "help-chat": true,
       "label-scan": true,
       "session-scan": true,
+      "auto-pin": true,
     },
     capabilities: {
       textInput: "yes",
@@ -116,6 +118,7 @@ export const POE_MODEL_REGISTRY = {
       "help-chat": true,
       "label-scan": true,
       "session-scan": true,
+      "auto-pin": true,
     },
     capabilities: {
       textInput: "yes",
@@ -153,6 +156,7 @@ export const POE_MODEL_REGISTRY = {
       "help-chat": true,
       "label-scan": true,
       "session-scan": true,
+      "auto-pin": true,
     },
     capabilities: {
       textInput: "yes",
@@ -190,6 +194,7 @@ export const POE_MODEL_REGISTRY = {
       "help-chat": true,
       "label-scan": true,
       "session-scan": true,
+      "auto-pin": true,
     },
     capabilities: {
       textInput: "yes",
@@ -227,6 +232,7 @@ export const POE_MODEL_REGISTRY = {
       "help-chat": true,
       "label-scan": false,
       "session-scan": false,
+      "auto-pin": false,
     },
     capabilities: {
       textInput: "yes",
@@ -266,6 +272,7 @@ export const POE_MODEL_REGISTRY = {
       "help-chat": true,
       "label-scan": true,
       "session-scan": true,
+      "auto-pin": true,
     },
     capabilities: {
       textInput: "yes",
@@ -367,7 +374,7 @@ function evaluateFeatureCompatibility(
     };
   }
   if (feature === "scan") {
-    if (!entry.routes["label-scan"] || !entry.routes["session-scan"]) {
+    if (!entry.routes["label-scan"] || !entry.routes["session-scan"] || !entry.routes["auto-pin"]) {
       if (entry.capabilities.imageInput !== "yes") {
         return {
           supported: false,

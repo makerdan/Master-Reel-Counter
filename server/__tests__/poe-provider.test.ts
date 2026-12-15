@@ -18,6 +18,7 @@ import {
   validateVisionLabels,
   validateVisionComparison,
   type PoeTelemetryEvent,
+  validateAutoPinVisionResponse,
 } from "../providers/poe.js";
 
 const originalFetch = globalThis.fetch;
@@ -175,12 +176,17 @@ describe("Poe static model registry", () => {
     assert.equal(selectPoeModel("text-chat-stream", "help-chat").id, "Claude-Sonnet-4.6");
     assert.equal(selectPoeModel("vision-json", "label-scan").id, "Claude-Sonnet-4.6");
     assert.equal(selectPoeModel("vision-json", "session-scan").id, "Claude-Sonnet-4.6");
+    assert.equal(selectPoeModel("vision-json", "auto-pin").id, "Claude-Sonnet-4.6");
     assert.equal(
       selectPoeModel("text-chat-stream", "help-chat", "Gemini-3.1-Pro").id,
       "Gemini-3.1-Pro",
     );
     assert.equal(
       selectPoeModel("vision-json", "label-scan", "GPT-4.1").id,
+      "GPT-4.1",
+    );
+    assert.equal(
+      selectPoeModel("vision-json", "auto-pin", "GPT-4.1").id,
       "GPT-4.1",
     );
 
@@ -194,6 +200,10 @@ describe("Poe static model registry", () => {
     );
     assert.throws(
       () => selectPoeModel("vision-json", "session-scan", "Gemini-3.1-Pro"),
+      (error: unknown) => error instanceof PoeProviderError && error.code === "capability",
+    );
+    assert.throws(
+      () => selectPoeModel("vision-json", "auto-pin", "Gemini-3.1-Pro"),
       (error: unknown) => error instanceof PoeProviderError && error.code === "capability",
     );
     assert.throws(
@@ -630,5 +640,105 @@ describe("Poe response and error contracts", () => {
     assert.equal(error.statusCode, 503);
     assert.equal(error.retries, 2);
     assert.equal(error.message.includes("secret provider body"), false);
+  });
+
+  test("validateAutoPinVisionResponse enforces candidate IDs, bounds, and caps", () => {
+    const valid = validateAutoPinVisionResponse(
+      '```json\n{"stickerVerdicts":[{"candidateId":"S1","verdict":"foreground","confidence":0.92},{"candidateId":"S2","verdict":"background","confidence":0.85}],"additionalReels":[{"xPercent":50,"yPercent":62.5,"confidence":0.8}]}\n```',
+      ["S1", "S2"],
+    );
+    assert.equal(valid.stickerVerdicts.length, 2);
+    assert.equal(valid.additionalReels.length, 1);
+
+    const empty = validateAutoPinVisionResponse(
+      '{"stickerVerdicts":[],"additionalReels":[]}',
+      [],
+    );
+    assert.deepEqual(empty, { stickerVerdicts: [], additionalReels: [] });
+
+    const oversizedReels = Array.from({ length: 51 }, (_, i) => ({
+      xPercent: (i % 10) * 9 + 5,
+      yPercent: Math.floor(i / 10) * 15 + 10,
+      confidence: 0.9,
+    }));
+
+    const invalidCases: Array<[string, string[]]> = [
+      ["", ["S1"]],
+      ["not json at all", ["S1"]],
+      ['{"stickerVerdicts":[],"additionalReels":[],"extra":true}', []],
+      // Missing candidate ID
+      ['{"stickerVerdicts":[{"candidateId":"S1","verdict":"foreground","confidence":0.9}],"additionalReels":[]}', ["S1", "S2"]],
+      // Duplicate candidate ID
+      ['{"stickerVerdicts":[{"candidateId":"S1","verdict":"foreground","confidence":0.9},{"candidateId":"S1","verdict":"background","confidence":0.8}],"additionalReels":[]}', ["S1", "S2"]],
+      // Unknown candidate ID
+      ['{"stickerVerdicts":[{"candidateId":"S9","verdict":"foreground","confidence":0.9}],"additionalReels":[]}', ["S1"]],
+      // Invalid verdict enum
+      ['{"stickerVerdicts":[{"candidateId":"S1","verdict":"maybe","confidence":0.9}],"additionalReels":[]}', ["S1"]],
+      // Confidence out of range
+      ['{"stickerVerdicts":[{"candidateId":"S1","verdict":"foreground","confidence":1.2}],"additionalReels":[]}', ["S1"]],
+      ['{"stickerVerdicts":[{"candidateId":"S1","verdict":"foreground","confidence":-0.1}],"additionalReels":[]}', ["S1"]],
+      // Coordinates out of range
+      ['{"stickerVerdicts":[],"additionalReels":[{"xPercent":-1,"yPercent":50,"confidence":0.9}]}', []],
+      ['{"stickerVerdicts":[],"additionalReels":[{"xPercent":101,"yPercent":50,"confidence":0.9}]}', []],
+      ['{"stickerVerdicts":[],"additionalReels":[{"xPercent":50,"yPercent":100.5,"confidence":0.9}]}', []],
+      // Oversized additionalReels (> 50)
+      [JSON.stringify({ stickerVerdicts: [], additionalReels: oversizedReels }), []],
+    ];
+
+    for (const [payload, expectedIds] of invalidCases) {
+      assert.throws(
+        () => validateAutoPinVisionResponse(payload, expectedIds),
+        (error: unknown) => error instanceof PoeProviderError && error.code === "validation" && error.statusCode === 502,
+        `expected 502 validation error for: ${payload.slice(0, 120)}`,
+      );
+    }
+  });
+
+  test("completeVisionAutoPin dispatches to Poe and records auto-pin usage telemetry", async () => {
+    process.env.POE_API_KEY_001 = "fake-poe-key";
+    const usageEvents: PoeTelemetryEvent[] = [];
+    let sentBody: Record<string, unknown> | undefined;
+    globalThis.fetch = async (_input, init) => {
+      sentBody = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
+      return Response.json({
+        choices: [{
+          message: {
+            role: "assistant",
+            content: JSON.stringify({
+              stickerVerdicts: [{ candidateId: "S1", verdict: "foreground", confidence: 0.91 }],
+              additionalReels: [{ xPercent: 45, yPercent: 55, confidence: 0.84 }],
+            }),
+          },
+          finish_reason: "stop",
+        }],
+        usage: { prompt_tokens: 120, completion_tokens: 45 },
+      });
+    };
+    const provider = createPoeProvider({
+      recordUsage: async (event) => { usageEvents.push(event); },
+    });
+    const res = await provider.completeVisionAutoPin!({
+      messages: [{
+        role: "user",
+        content: [
+          { type: "text", text: "Detect foreground reels." },
+          { type: "image_url", image_url: { url: "data:image/jpeg;base64,/9j/AA==", detail: "high" } },
+        ],
+      }],
+      expectedCandidateIds: ["S1"],
+      useCase: "auto-pin",
+      modelId: "GPT-4.1",
+      maxTokens: 1000,
+      userId: "user-auto-pin",
+    });
+    assert.equal(res.model, "GPT-4.1");
+    assert.equal(res.result.stickerVerdicts[0].verdict, "foreground");
+    assert.equal(res.result.additionalReels[0].xPercent, 45);
+    assert.deepEqual(sentBody?.extra_body, { web_search: false });
+    assert.equal(usageEvents.length, 1);
+    assert.equal(usageEvents[0].useCase, "auto-pin");
+    assert.equal(usageEvents[0].status, "success");
+    assert.equal(usageEvents[0].model, "GPT-4.1");
+    assert.equal(usageEvents[0].usage.promptTokens, 120);
   });
 });

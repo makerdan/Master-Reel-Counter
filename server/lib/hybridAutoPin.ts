@@ -1,0 +1,579 @@
+import crypto from "node:crypto";
+import sharp from "sharp";
+import {
+  AISLE_SECTION_AUTO_PIN_GUARDRAILS,
+  filterDetectionsByAisleSectionGuardrails,
+  isAisleSectionPhoto,
+  isExcludedByAisleSectionGuardrails,
+  normalizeQuarterTurnRotation,
+  projectPhotoPointToDisplayPercent,
+  unprojectDisplayPointToPhotoPercent,
+  type GuardrailPhotoTarget,
+} from "../../shared/autoPinGuardrails";
+import {
+  createGreenStickerGeometry,
+  type GreenStickerGeometry,
+} from "../../shared/greenStickerGeometry";
+import {
+  IMAGE_DECODE_MAX_PIXELS,
+  IMAGE_DECODE_TIMEOUT_SECONDS,
+} from "./imageUpload";
+import type { AutoPinVisionResult } from "../providers/poe";
+
+export const MAX_AUTO_PIN_DETECTIONS = 50;
+export const DEFAULT_AUTO_PIN_CONFIDENCE_THRESHOLD = 0.65;
+export const MIN_AUTO_PIN_CONFIDENCE_THRESHOLD = 0.1;
+export const MAX_AUTO_PIN_CONFIDENCE_THRESHOLD = 0.99;
+export const AUTO_PIN_VISION_MAX_DIMENSION = 1200;
+
+const STICKER_DEDUPE_PROXIMITY_PERCENT = 3;
+const REEL_DEDUPE_PROXIMITY_PERCENT = 2;
+
+export interface GreenStickerBlobCandidate {
+  xPercent: number;
+  yPercent: number;
+  x1Percent: number;
+  y1Percent: number;
+  x2Percent: number;
+  y2Percent: number;
+  leftPx: number;
+  topPx: number;
+  widthPx: number;
+  heightPx: number;
+}
+
+export interface IdentifiedStickerCandidate extends GreenStickerBlobCandidate {
+  candidateId: string;
+}
+
+export interface HybridAutoPinDetection {
+  source: "green_sticker" | "vision_reel";
+  xPercent: number;
+  yPercent: number;
+  confidence: number;
+  x1Percent?: number;
+  y1Percent?: number;
+  x2Percent?: number;
+  y2Percent?: number;
+  leftPx?: number;
+  topPx?: number;
+  widthPx?: number;
+  heightPx?: number;
+  stickerGeometry?: GreenStickerGeometry;
+}
+
+export interface HybridAutoPinSummary {
+  totalKept: number;
+  foregroundStickersKept: number;
+  unstickeredReelsKept: number;
+  rejectedBackgroundStickers: number;
+  rejectedFalsePositiveStickers: number;
+  rejectedLowConfidence: number;
+  guardrailExcluded: number;
+  duplicateSkipped: number;
+  overflowCount: number;
+}
+
+export interface HybridAutoPinResponse {
+  detections: HybridAutoPinDetection[];
+  sourceWidth: number;
+  sourceHeight: number;
+  rotation: 0 | 90 | 180 | 270;
+  confidenceThreshold: number;
+  model: string;
+  summary: HybridAutoPinSummary;
+}
+
+export function parseAutoPinConfidenceThreshold(
+  raw: unknown,
+): { ok: true; value: number } | { ok: false; message: string } {
+  if (raw === undefined || raw === null) {
+    return { ok: true, value: DEFAULT_AUTO_PIN_CONFIDENCE_THRESHOLD };
+  }
+  if (
+    typeof raw !== "number" ||
+    !Number.isFinite(raw) ||
+    raw < MIN_AUTO_PIN_CONFIDENCE_THRESHOLD ||
+    raw > MAX_AUTO_PIN_CONFIDENCE_THRESHOLD
+  ) {
+    return {
+      ok: false,
+      message: `confidenceThreshold must be a number between ${MIN_AUTO_PIN_CONFIDENCE_THRESHOLD} and ${MAX_AUTO_PIN_CONFIDENCE_THRESHOLD}.`,
+    };
+  }
+  return { ok: true, value: raw };
+}
+
+/**
+ * Runs HSV green-sticker blob detection on a photo buffer.
+ * When `applyManualRotation` is false (calibrated mode / hybrid auto-pin),
+ * returned coordinates and pixel rects are in the canonical EXIF-oriented
+ * source frame (`sourceWidth x sourceHeight`).
+ */
+export async function detectGreenStickerBlobs(
+  photoBuffer: Buffer,
+  options: {
+    manualRotation?: number | null;
+    applyManualRotation: boolean;
+  },
+): Promise<{
+  candidates: GreenStickerBlobCandidate[];
+  sourceWidth: number;
+  sourceHeight: number;
+}> {
+  const rawMetadata = await sharp(photoBuffer, {
+    limitInputPixels: IMAGE_DECODE_MAX_PIXELS,
+  }).metadata();
+  const isExifQuarterTurn =
+    rawMetadata.orientation != null &&
+    rawMetadata.orientation >= 5 &&
+    rawMetadata.orientation <= 8;
+  const sourceWidth = isExifQuarterTurn ? rawMetadata.height! : rawMetadata.width!;
+  const sourceHeight = isExifQuarterTurn ? rawMetadata.width! : rawMetadata.height!;
+
+  let pipeline = sharp(photoBuffer, {
+    limitInputPixels: IMAGE_DECODE_MAX_PIXELS,
+  }).rotate();
+  const manualRotation = normalizeQuarterTurnRotation(options.manualRotation);
+  if (options.applyManualRotation && manualRotation !== 0) {
+    pipeline = pipeline.rotate(manualRotation);
+  }
+  pipeline = pipeline.resize(AUTO_PIN_VISION_MAX_DIMENSION, AUTO_PIN_VISION_MAX_DIMENSION, {
+    fit: "inside",
+    withoutEnlargement: true,
+  });
+
+  const { data, info } = await pipeline
+    .timeout({ seconds: IMAGE_DECODE_TIMEOUT_SECONDS })
+    .raw()
+    .toBuffer({ resolveWithObject: true });
+  const { width, height, channels } = info;
+
+  // HSV green detection on raw pixels (hue ~90–160°, sat >40%, val >25%)
+  const totalPixels = width * height;
+  const greenMask = new Uint8Array(totalPixels);
+  for (let i = 0; i < totalPixels; i++) {
+    const rf = data[i * channels] / 255;
+    const gf = data[i * channels + 1] / 255;
+    const bf = data[i * channels + 2] / 255;
+    const cmax = Math.max(rf, gf, bf);
+    const cmin = Math.min(rf, gf, bf);
+    const delta = cmax - cmin;
+
+    const val = cmax;
+    const sat = cmax === 0 ? 0 : delta / cmax;
+    if (val < 0.25 || sat < 0.40 || delta === 0) continue;
+
+    let hue = 0;
+    if (cmax === rf) {
+      hue = 60 * (((gf - bf) / delta) % 6);
+      if (hue < 0) hue += 360;
+    } else if (cmax === gf) {
+      hue = 60 * ((bf - rf) / delta + 2);
+    } else {
+      hue = 60 * ((rf - gf) / delta + 4);
+    }
+
+    if (hue >= 90 && hue <= 160) {
+      greenMask[i] = 1;
+    }
+  }
+
+  const CELL = 20;
+  const gridW = Math.ceil(width / CELL);
+  const gridH = Math.ceil(height / CELL);
+  const greenCells = new Uint8Array(gridW * gridH);
+
+  for (let cy = 0; cy < gridH; cy++) {
+    for (let cx = 0; cx < gridW; cx++) {
+      let greenCount = 0;
+      let totalCount = 0;
+      const px0 = cx * CELL;
+      const px1 = Math.min((cx + 1) * CELL, width);
+      const py0 = cy * CELL;
+      const py1 = Math.min((cy + 1) * CELL, height);
+      for (let py = py0; py < py1; py++) {
+        for (let px = px0; px < px1; px++) {
+          greenCount += greenMask[py * width + px];
+          totalCount++;
+        }
+      }
+      if (totalCount > 0 && greenCount / totalCount > 0.08) {
+        greenCells[cy * gridW + cx] = 1;
+      }
+    }
+  }
+
+  const visited = new Uint8Array(gridW * gridH);
+  const blobs: Array<{
+    count: number;
+    minPixelX: number;
+    maxPixelX: number;
+    minPixelY: number;
+    maxPixelY: number;
+  }> = [];
+
+  for (let cy = 0; cy < gridH; cy++) {
+    for (let cx = 0; cx < gridW; cx++) {
+      const idx = cy * gridW + cx;
+      if (!greenCells[idx] || visited[idx]) continue;
+      const queue: number[] = [idx];
+      visited[idx] = 1;
+      let count = 0;
+      let minPixelX = width;
+      let maxPixelX = -1;
+      let minPixelY = height;
+      let maxPixelY = -1;
+      while (queue.length > 0) {
+        const cur = queue.shift()!;
+        count++;
+        const curX = cur % gridW;
+        const curY = Math.floor(cur / gridW);
+        for (let py = curY * CELL; py < Math.min((curY + 1) * CELL, height); py++) {
+          for (let px = curX * CELL; px < Math.min((curX + 1) * CELL, width); px++) {
+            if (!greenMask[py * width + px]) continue;
+            if (px < minPixelX) minPixelX = px;
+            if (px > maxPixelX) maxPixelX = px;
+            if (py < minPixelY) minPixelY = py;
+            if (py > maxPixelY) maxPixelY = py;
+          }
+        }
+        const neighbors = [
+          curY > 0 ? (curY - 1) * gridW + curX : -1,
+          curY < gridH - 1 ? (curY + 1) * gridW + curX : -1,
+          curX > 0 ? curY * gridW + (curX - 1) : -1,
+          curX < gridW - 1 ? curY * gridW + (curX + 1) : -1,
+        ];
+        for (const n of neighbors) {
+          if (n >= 0 && greenCells[n] && !visited[n]) {
+            visited[n] = 1;
+            queue.push(n);
+          }
+        }
+      }
+      blobs.push({ count, minPixelX, maxPixelX, minPixelY, maxPixelY });
+    }
+  }
+
+  // Known label: 3"x5". Accept aspect ratios 0.4–4.5 to cover portrait,
+  // landscape, and perspective distortion. Reject obvious false positives.
+  const MIN_ASPECT = 0.4;
+  const MAX_ASPECT = 4.5;
+
+  const orderedCandidates = blobs
+    .filter((b) => {
+      if (b.count < 1 || b.maxPixelX < b.minPixelX || b.maxPixelY < b.minPixelY) return false;
+      const blobW = b.maxPixelX - b.minPixelX + 1;
+      const blobH = b.maxPixelY - b.minPixelY + 1;
+      const aspect = blobW / blobH;
+      return aspect >= MIN_ASPECT && aspect <= MAX_ASPECT;
+    })
+    .sort((a, b) => b.count - a.count);
+
+  const detectionScaleX = sourceWidth / width;
+  const detectionScaleY = sourceHeight / height;
+
+  const candidates: GreenStickerBlobCandidate[] = orderedCandidates.map((b) => ({
+    xPercent: (((b.minPixelX + b.maxPixelX + 1) / 2) / width) * 100,
+    yPercent: (((b.minPixelY + b.maxPixelY + 1) / 2) / height) * 100,
+    x1Percent: (b.minPixelX / width) * 100,
+    y1Percent: (b.minPixelY / height) * 100,
+    x2Percent: ((b.maxPixelX + 1) / width) * 100,
+    y2Percent: ((b.maxPixelY + 1) / height) * 100,
+    leftPx: b.minPixelX * detectionScaleX,
+    topPx: b.minPixelY * detectionScaleY,
+    widthPx: (b.maxPixelX + 1 - b.minPixelX) * detectionScaleX,
+    heightPx: (b.maxPixelY + 1 - b.minPixelY) * detectionScaleY,
+  }));
+
+  return { candidates, sourceWidth, sourceHeight };
+}
+
+/**
+ * Produces a resized, upright (EXIF + manual rotation applied) JPEG buffer
+ * suitable for whole-photo AI vision detection.
+ */
+export async function prepareOrientedAutoPinImage(
+  photoBuffer: Buffer,
+  manualRotation?: number | null,
+): Promise<{ base64: string; width: number; height: number }> {
+  let pipeline = sharp(photoBuffer, {
+    limitInputPixels: IMAGE_DECODE_MAX_PIXELS,
+  }).rotate();
+  const rotation = normalizeQuarterTurnRotation(manualRotation);
+  if (rotation !== 0) {
+    pipeline = pipeline.rotate(rotation);
+  }
+  const { data, info } = await pipeline
+    .resize(AUTO_PIN_VISION_MAX_DIMENSION, AUTO_PIN_VISION_MAX_DIMENSION, {
+      fit: "inside",
+      withoutEnlargement: true,
+    })
+    .jpeg({ quality: 80 })
+    .timeout({ seconds: IMAGE_DECODE_TIMEOUT_SECONDS })
+    .toBuffer({ resolveWithObject: true });
+
+  return {
+    base64: data.toString("base64"),
+    width: info.width,
+    height: info.height,
+  };
+}
+
+/**
+ * Builds the structured prompt for whole-photo hybrid auto-pin detection.
+ * All coordinates in the prompt are expressed in the upright display frame
+ * matching the oriented photo sent to the vision model.
+ */
+export function buildHybridAutoPinPrompt(
+  photo: GuardrailPhotoTarget,
+  candidates: readonly IdentifiedStickerCandidate[],
+): string {
+  const rotation = normalizeQuarterTurnRotation(photo.rotation);
+  const hasGuardrails = isAisleSectionPhoto(photo);
+  const guardrailText = hasGuardrails
+    ? `Active zone guardrail: ignore anything whose center xPercent is < ${AISLE_SECTION_AUTO_PIN_GUARDRAILS.leftPercent} or > ${(100 - AISLE_SECTION_AUTO_PIN_GUARDRAILS.rightPercent).toFixed(1)} (left/right scroll strips).`
+    : "No left/right edge guardrail applies to this photo.";
+
+  const candidateLines = candidates.length > 0
+    ? candidates.map((c) => {
+        const displayCenter = projectPhotoPointToDisplayPercent(c.xPercent, c.yPercent, rotation);
+        const cornerA = projectPhotoPointToDisplayPercent(c.x1Percent, c.y1Percent, rotation);
+        const cornerB = projectPhotoPointToDisplayPercent(c.x2Percent, c.y2Percent, rotation);
+        const w = Math.abs(cornerB.xPercent - cornerA.xPercent);
+        const h = Math.abs(cornerB.yPercent - cornerA.yPercent);
+        return `${c.candidateId}:(${displayCenter.xPercent.toFixed(1)},${displayCenter.yPercent.toFixed(1)},${w.toFixed(1)}x${h.toFixed(1)})`;
+      }).join("; ")
+    : "NONE";
+
+  return [
+    "You are inspecting an upright warehouse wire-reel photo to place inventory pins on foreground reels in the target rack/section.",
+    "Coordinates are percentages of this upright image: xPercent 0..100 (left to right), yPercent 0..100 (top to bottom).",
+    guardrailText,
+    `Green-sticker candidates detected by pixel color (id:(x,y,wx h)): ${candidateLines}.`,
+    "Task 1: For EVERY listed green-sticker candidate, return a verdict in stickerVerdicts with its exact candidateId:",
+    '- "foreground": green sticker attached to a wire reel on the target foreground rack/section.',
+    '- "background": green sticker visible through rack gaps from an opposite aisle or a rack behind the target section.',
+    '- "false_positive": non-reel green object (sign, tape, reflection, floor marking, etc.).',
+    "Include a confidence score from 0.0 to 1.0 for each verdict.",
+    "Task 2: In additionalReels, list any UNSTICKERED foreground wire reels (or clearly labeled foreground reels not already covered by a listed candidate) on the target foreground rack/section within the active zone.",
+    `Return at most ${MAX_AUTO_PIN_DETECTIONS} entries in additionalReels, each with xPercent (0..100), yPercent (0..100), and confidence (0.0..1.0).`,
+    'Respond with ONLY raw JSON matching {"stickerVerdicts":[{"candidateId":"S1","verdict":"foreground","confidence":0.95}],"additionalReels":[{"xPercent":42.5,"yPercent":61.0,"confidence":0.88}]}. No markdown fences, prose, or extra keys.',
+  ].join("\n");
+}
+
+function buildCalibratedGeometryForCandidate(
+  candidate: GreenStickerBlobCandidate,
+  sourceWidth: number,
+  sourceHeight: number,
+  rotation: 0 | 90 | 180 | 270,
+): GreenStickerGeometry {
+  const left = Math.max(0, Math.min(sourceWidth - 1, candidate.leftPx));
+  const top = Math.max(0, Math.min(sourceHeight - 1, candidate.topPx));
+  const width = Math.max(1, Math.min(sourceWidth - left, candidate.widthPx));
+  const height = Math.max(1, Math.min(sourceHeight - top, candidate.heightPx));
+  return createGreenStickerGeometry(
+    { left, top, width, height },
+    sourceWidth,
+    sourceHeight,
+    crypto.randomUUID(),
+    crypto.randomUUID(),
+    rotation,
+  );
+}
+
+function isPointCoveredBySticker(
+  xPercent: number,
+  yPercent: number,
+  sticker: GreenStickerBlobCandidate,
+): boolean {
+  const insideBox =
+    xPercent >= sticker.x1Percent &&
+    xPercent <= sticker.x2Percent &&
+    yPercent >= sticker.y1Percent &&
+    yPercent <= sticker.y2Percent;
+  if (insideBox) return true;
+  return (
+    Math.abs(xPercent - sticker.xPercent) < STICKER_DEDUPE_PROXIMITY_PERCENT &&
+    Math.abs(yPercent - sticker.yPercent) < STICKER_DEDUPE_PROXIMITY_PERCENT
+  );
+}
+
+/**
+ * Merges verified foreground green stickers and unstickered vision reels:
+ * - Drops background and false_positive sticker verdicts.
+ * - Filters out any candidate below `confidenceThreshold`.
+ * - Enforces aisle-section scroll-strip guardrails on vision-detected reels.
+ * - Unprojects vision reel coordinates from the upright display frame back to
+ *   canonical EXIF-oriented photo percentages.
+ * - Preserves calibrated sticker geometry for kept foreground green stickers.
+ * - Deduplicates overlapping vision reels and enforces the 50-pin cap.
+ */
+export function mergeHybridAutoPinResults(args: {
+  photo: GuardrailPhotoTarget;
+  sourceWidth: number;
+  sourceHeight: number;
+  stickerCandidates: readonly IdentifiedStickerCandidate[];
+  initialGuardrailExcluded: number;
+  stickerOverflowCount: number;
+  visionResult: AutoPinVisionResult;
+  confidenceThreshold: number;
+  model: string;
+}): HybridAutoPinResponse {
+  const rotation = normalizeQuarterTurnRotation(args.photo.rotation);
+  const verdictById = new Map(
+    args.visionResult.stickerVerdicts.map((v) => [v.candidateId, v]),
+  );
+
+  let rejectedBackgroundStickers = 0;
+  let rejectedFalsePositiveStickers = 0;
+  let rejectedLowConfidence = 0;
+  let guardrailExcluded = args.initialGuardrailExcluded;
+  let duplicateSkipped = 0;
+
+  const keptStickers: HybridAutoPinDetection[] = [];
+  const keptStickerBlobs: GreenStickerBlobCandidate[] = [];
+
+  for (const candidate of args.stickerCandidates) {
+    const verdict = verdictById.get(candidate.candidateId);
+    if (!verdict) continue;
+    if (verdict.verdict === "background") {
+      rejectedBackgroundStickers++;
+      continue;
+    }
+    if (verdict.verdict === "false_positive") {
+      rejectedFalsePositiveStickers++;
+      continue;
+    }
+    if (verdict.confidence < args.confidenceThreshold) {
+      rejectedLowConfidence++;
+      continue;
+    }
+    const stickerGeometry = buildCalibratedGeometryForCandidate(
+      candidate,
+      args.sourceWidth,
+      args.sourceHeight,
+      rotation,
+    );
+    keptStickerBlobs.push(candidate);
+    keptStickers.push({
+      source: "green_sticker",
+      xPercent: candidate.xPercent,
+      yPercent: candidate.yPercent,
+      confidence: verdict.confidence,
+      x1Percent: candidate.x1Percent,
+      y1Percent: candidate.y1Percent,
+      x2Percent: candidate.x2Percent,
+      y2Percent: candidate.y2Percent,
+      leftPx: candidate.leftPx,
+      topPx: candidate.topPx,
+      widthPx: candidate.widthPx,
+      heightPx: candidate.heightPx,
+      stickerGeometry,
+    });
+  }
+
+  keptStickers.sort((a, b) => b.confidence - a.confidence);
+
+  const sortedAdditional = [...args.visionResult.additionalReels].sort(
+    (a, b) => b.confidence - a.confidence,
+  );
+  const keptVisionReels: HybridAutoPinDetection[] = [];
+
+  for (const reel of sortedAdditional) {
+    if (
+      isExcludedByAisleSectionGuardrails(args.photo, reel.xPercent, reel.yPercent, {
+        coordinatesAlreadyRotated: true,
+      })
+    ) {
+      guardrailExcluded++;
+      continue;
+    }
+    if (reel.confidence < args.confidenceThreshold) {
+      rejectedLowConfidence++;
+      continue;
+    }
+    const normalized = unprojectDisplayPointToPhotoPercent(
+      reel.xPercent,
+      reel.yPercent,
+      rotation,
+    );
+    const overlapsSticker = keptStickerBlobs.some((sticker) =>
+      isPointCoveredBySticker(normalized.xPercent, normalized.yPercent, sticker),
+    );
+    if (overlapsSticker) {
+      duplicateSkipped++;
+      continue;
+    }
+    const overlapsReel = keptVisionReels.some(
+      (existing) =>
+        Math.abs(existing.xPercent - normalized.xPercent) < REEL_DEDUPE_PROXIMITY_PERCENT &&
+        Math.abs(existing.yPercent - normalized.yPercent) < REEL_DEDUPE_PROXIMITY_PERCENT,
+    );
+    if (overlapsReel) {
+      duplicateSkipped++;
+      continue;
+    }
+    keptVisionReels.push({
+      source: "vision_reel",
+      xPercent: normalized.xPercent,
+      yPercent: normalized.yPercent,
+      confidence: reel.confidence,
+    });
+  }
+
+  const merged = [...keptStickers, ...keptVisionReels];
+  const detections = merged.slice(0, MAX_AUTO_PIN_DETECTIONS);
+  const overflowCount =
+    Math.max(0, merged.length - detections.length) + args.stickerOverflowCount;
+
+  const foregroundStickersKept = detections.filter(
+    (d) => d.source === "green_sticker",
+  ).length;
+  const unstickeredReelsKept = detections.length - foregroundStickersKept;
+
+  return {
+    detections,
+    sourceWidth: args.sourceWidth,
+    sourceHeight: args.sourceHeight,
+    rotation,
+    confidenceThreshold: args.confidenceThreshold,
+    model: args.model,
+    summary: {
+      totalKept: detections.length,
+      foregroundStickersKept,
+      unstickeredReelsKept,
+      rejectedBackgroundStickers,
+      rejectedFalsePositiveStickers,
+      rejectedLowConfidence,
+      guardrailExcluded,
+      duplicateSkipped,
+      overflowCount,
+    },
+  };
+}
+
+export function selectStickerCandidatesForVision(
+  photo: GuardrailPhotoTarget,
+  rawCandidates: readonly GreenStickerBlobCandidate[],
+): {
+  candidates: IdentifiedStickerCandidate[];
+  guardrailExcludedCount: number;
+  overflowCount: number;
+} {
+  const { kept, excludedCount } = filterDetectionsByAisleSectionGuardrails(
+    photo,
+    rawCandidates,
+    { coordinatesAlreadyRotated: false },
+  );
+  const capped = kept.slice(0, MAX_AUTO_PIN_DETECTIONS);
+  const candidates: IdentifiedStickerCandidate[] = capped.map((candidate, index) => ({
+    ...candidate,
+    candidateId: `S${index + 1}`,
+  }));
+  return {
+    candidates,
+    guardrailExcludedCount: excludedCount,
+    overflowCount: Math.max(0, kept.length - capped.length),
+  };
+}

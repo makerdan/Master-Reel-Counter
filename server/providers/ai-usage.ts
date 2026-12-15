@@ -1,5 +1,6 @@
 import { sql } from "drizzle-orm";
 import { db } from "../db";
+import type { PoeUseCase } from "./approved-models";
 
 export type AiUsageProvider = "poe" | "replit-ai";
 export type AiUsageStatus = "success" | "error" | "cancelled";
@@ -8,7 +9,7 @@ export interface AiUsageEvent {
   provider: AiUsageProvider;
   model: string | null;
   endpoint: string;
-  useCase: "help-chat" | "label-scan" | "session-scan";
+  useCase: PoeUseCase;
   latencyMs: number;
   status: AiUsageStatus;
   retries: number;

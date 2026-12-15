@@ -69,6 +69,16 @@ import { filterDetectionsByAisleSectionGuardrails } from "@shared/autoPinGuardra
 
 import { createChildPinVisionConfirm } from "../lib/childPinVisionConfirm";
 
+import {
+  buildHybridAutoPinPrompt,
+  detectGreenStickerBlobs,
+  MAX_AUTO_PIN_DETECTIONS,
+  mergeHybridAutoPinResults,
+  parseAutoPinConfidenceThreshold,
+  prepareOrientedAutoPinImage,
+  selectStickerCandidatesForVision,
+} from "../lib/hybridAutoPin";
+
 export type ScanResult = {
   pinId: number;
   pinLabel: string;
@@ -847,6 +857,120 @@ export function registerScannerRoutes(app: Express, context: ScannerRouteContext
       res.status(500).json({ message: "Failed to detect labels" });
     }
   }));
+
+  app.post("/api/photos/:photoId/auto-pin", isAuthenticated, cropAiRateLimiter, async (req: any, res) => {
+    taskTracker.increment();
+    let _sid: number | null = null;
+    let releaseScan: (() => void) | undefined;
+    try {
+      const photoId = Number.parseInt(req.params.photoId, 10);
+      if (!Number.isInteger(photoId) || photoId <= 0) {
+        return res.status(400).json({ message: "Invalid photo ID" });
+      }
+      const parsedThreshold = parseAutoPinConfidenceThreshold((req.body ?? {}).confidenceThreshold);
+      if (!parsedThreshold.ok) {
+        return res.status(400).json({ message: parsedThreshold.message });
+      }
+      const confidenceThreshold = parsedThreshold.value;
+
+      const photo = await storage.getPhoto(photoId);
+      if (!photo) return res.status(404).json({ message: "Photo not found" });
+      const access = await verifySessionAccess(
+        photo.sessionId,
+        (req as AuthenticatedRequest).user.claims.sub,
+        getTesterOwner(req as AuthenticatedRequest),
+      );
+      if (!access) return res.status(404).json({ message: "Photo not found" });
+      if (!canEdit(access.role)) {
+        return res.status(403).json({ message: "You don't have permission to auto-pin photos" });
+      }
+
+      _sid = photo.sessionId;
+      taskTracker.startSession(_sid, "scan");
+
+      const { scanModelId } = await storage.getAiModelSettings();
+      selectPoeModel("vision-json", "auto-pin", scanModelId);
+
+      releaseScan = acquireLabelScanSlot();
+      const photoBuffer = await loadPhotoBuffer(photo.objectStorageKey, IMAGE_UPLOAD_MAX_BYTES);
+
+      const { candidates: rawStickerCandidates, sourceWidth, sourceHeight } =
+        await detectGreenStickerBlobs(photoBuffer, {
+          manualRotation: photo.rotation,
+          applyManualRotation: false,
+        });
+
+      const {
+        candidates: stickerCandidates,
+        guardrailExcludedCount,
+        overflowCount: stickerOverflowCount,
+      } = selectStickerCandidatesForVision(photo, rawStickerCandidates);
+
+      const oriented = await prepareOrientedAutoPinImage(photoBuffer, photo.rotation);
+      const prompt = buildHybridAutoPinPrompt(photo, stickerCandidates);
+
+      const provider = getPoeProvider();
+      if (!provider.completeVisionAutoPin) {
+        throw new PoeProviderError("capability", "Auto-pin vision detection is not available.", 503);
+      }
+
+      const visionResponse = await provider.completeVisionAutoPin({
+        messages: [
+          {
+            role: "user",
+            content: [
+              { type: "text", text: prompt },
+              {
+                type: "image_url",
+                image_url: { url: `data:image/jpeg;base64,${oriented.base64}`, detail: "high" },
+              },
+            ],
+          },
+        ],
+        expectedCandidateIds: stickerCandidates.map((c) => c.candidateId),
+        useCase: "auto-pin",
+        modelId: scanModelId,
+        maxTokens: 2000,
+        maxAdditionalReels: MAX_AUTO_PIN_DETECTIONS,
+        userId: (req as AuthenticatedRequest).user?.claims?.sub ?? null,
+      });
+
+      const merged = mergeHybridAutoPinResults({
+        photo,
+        sourceWidth,
+        sourceHeight,
+        stickerCandidates,
+        initialGuardrailExcluded: guardrailExcludedCount,
+        stickerOverflowCount,
+        visionResult: visionResponse.result,
+        confidenceThreshold,
+        model: visionResponse.model,
+      });
+
+      res.json(merged);
+    } catch (error) {
+      if (error instanceof LabelScanResourceError) {
+        if (error.statusCode === 429 || error.statusCode === 503) res.setHeader("Retry-After", "5");
+        return res.status(error.statusCode).json({ message: error.message });
+      }
+      if (error instanceof Error && /pixel limit/i.test(error.message)) {
+        return res.status(413).json({ message: "Photo exceeds the 20 million pixel auto-pin limit." });
+      }
+      if (error instanceof PoeProviderError) {
+        console.error("[auto-pin] Poe provider error:", error.code);
+        return res.status(error.statusCode).json({
+          message: "Auto-pin detection is temporarily unavailable",
+          code: error.code,
+        });
+      }
+      console.error("Error running hybrid auto-pin:", error instanceof Error ? error.message : "unknown error");
+      res.status(500).json({ message: "Failed to run auto-pin detection" });
+    } finally {
+      releaseScan?.();
+      taskTracker.decrement();
+      if (_sid !== null) taskTracker.endSession(_sid, "scan");
+    }
+  });
 
   app.get("/api/photos/:photoId/label-cache", isAuthenticated, async (req: any, res) => {
     try {

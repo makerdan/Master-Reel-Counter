@@ -69,7 +69,7 @@ export const accountCapabilityMiddleware: RequestHandler = async (req: any, res,
     path === "/api/settings" ||
     path.startsWith("/api/settings/")
   ) capability = "account_settings";
-  else if (path.includes("analyze-labels")) capability = "ai_scanning";
+  else if (path.includes("analyze-labels") || /^\/api\/photos\/[^/]+\/auto-pin\/?$/i.test(path)) capability = "ai_scanning";
   else if (
     path === "/api/uploads/direct" ||
     path.includes("/photos") ||
