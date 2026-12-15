@@ -1,11 +1,13 @@
 ---
-name: CI Validation Parity
+name: ci-validation-parity
 description: >-
   Determine whether remote CI actually participates in validation and compare
   canonical local checks with the commands remote CI executes. Use whenever a
   user asks about CI-validation, GitHub Actions coverage, workflow-parity,
   local-versus-remote validation, merge-blocking checks, or whether a check is
-  active, passing, required, duplicated, or missing in CI. Inspect read-only
+  active, passing, required, duplicated, or missing in CI. Use for read-only
+  coverage and efficiency analysis, not routine post-push status checks or
+  installing workflows. Inspect read-only
   evidence before making claims; do not trigger or modify remote workflows
   unless the user explicitly authorizes that operation.
 ---
@@ -36,6 +38,37 @@ analysis. Remote inspection is read-only by default. Triggering, rerunning,
 dispatching, cancelling, approving, editing, or otherwise modifying a remote
 workflow requires an explicit user request and is outside the default
 workflow.
+
+## Efficiency and build evidence
+
+Apply **ARCHITECTURE (Unified Light), 2026-10-26, §§1–6 and 9**.
+Use the existing coverage map and report, not a new gate or separate audit
+on every task. `git-workflow` owns routine delivery status. Reuse current
+inventory and run evidence when scope and relevant inputs match. Refresh
+only affected rows; if evidence is incomplete, bound the conclusion.
+
+- Trace each applicable production build from the canonical command to the
+  actual executed step, including build mode, working directory, workspace
+  selectors, generated inputs, locked install, runtime, matrix and expected
+  fresh outputs. Identify buildless targets explicitly. Report compilation,
+  type-checking, tests, artifact verification and deployment separately.
+- Match the event, PR head, tested SHA, base or merge candidate and attempt.
+  Distinguish head builds from synthetic merge and merge-queue builds.
+  Never transfer a passing remote status across revisions. A queued or
+  running job is pending. Missing, inaccessible, skipped, cancelled, stale
+  or allowed-to-fail evidence is not build success. Report documented
+  exclusions separately. Do not wait, poll or rerun to fill a missing row.
+- Compare push and PR runs, implicit builds inside test scripts, matrix
+  legs and overlapping local work. Require equivalent commands, covered
+  inputs, targets, trust boundaries and policy purpose before recommending
+  consolidation. A required local baseline or a different integration SHA
+  is not disposable duplication. Check whether filtering or cancellation
+  can strand required checks or conceal shared-input changes.
+- Use available timings to distinguish queue delay, wall time, runner
+  minutes and Agent waiting. Avoid summing parallel durations as elapsed
+  time. Report unmeasured savings as unknown. Name the smallest safe change,
+  its coverage tradeoff and owner in the existing report. Route authorized
+  CI edits to `install-github-actions`; do not implement them here.
 
 ## Required output
 

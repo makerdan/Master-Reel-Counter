@@ -126,3 +126,14 @@ consume the real follow-up opportunity.
 Current package identity and snapshot: `docs/validation/follow-up-tasks-pin.json`.
 Do not overlap existing/downstream tasks, repeat uncertain publication writes or
 fall back to general task creation. No independent reviewer is selected.
+
+## CI Validation Parity
+
+Use the canonical `.agents/skills/ci-validation-parity/SKILL.md` for read-only
+local-versus-remote validation and production-build parity analysis. Reuse the
+existing coverage map in `docs/validation/ci-validation-parity.md` (alongside
+`docs/validation/github-actions.md`) and refresh only affected rows when
+workflows, `docs/validation/manifest.json`, validation scripts, or production
+build targets change. Do not trigger or modify remote workflows from parity
+analysis; route authorized CI edits to `install-github-actions`.
+
