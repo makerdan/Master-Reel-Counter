@@ -33,17 +33,19 @@ Installed the canonical `git-workflow` skill and applied its non-destructive ini
 - **Excluded local shims:** `vendor/picomatch-v2-compat/package.json` and `vendor/picomatch-v4-compat/package.json` are local vendored shims without lockfiles and are intentionally excluded from Dependabot.
 - **Verification:** Structural YAML and group contract asserted in `scripts/__tests__/github-actions-workflow.test.mjs`.
 
-## Deferred Legacy Tracked-File Inventory (Read-Only)
+## Legacy Tracked-File Inventory and Backup Verification
 
-Observed via `git ls-files` against baseline `b78e609d33e1b16adfd5d83a5808b1229d14ecd4`:
+Updated on 2026-12-15 against `HEAD` (`70a963ebd1d212e312befb7a0b067cb60ae7d250`, after commit `19bdab85e693b2bd61db55d0e6788297c8fd82af` removed the 326 legacy files from the Git index without rewriting history or deleting local disk copies):
 
-| Category | Tracked Count | Current Tracked Size | Status | Notes |
-|---|---:|---|---|---|
-| `uploads/` | 321 | ~1.3 GB | `ACTION REQUIRED` | Deferred. Do not run `git rm --cached` without explicit file-specific owner permission and consumer/recovery verification (fresh checkouts, older deployments, App Storage backup confirmation). |
-| `screenshots/` | 5 | ~108 KB | `ACTION REQUIRED` | Deferred (`screenshots/clerk-sign-in-preview-fixed.jpg`, `screenshots/clerk-sign-in-preview.jpg`, `screenshots/task-646-preview-sign-in-final.jpg`, `screenshots/task-646-preview-sign-in-schema-current.jpg`, `screenshots/task-646-preview-sign-in.jpg`). Confirm whether any docs/evidence reference them before untracking or moving. |
-| `backups/` | 0 | 0 | `PASS` | No tracked files. |
-| `*.zip` (case-insensitive) | 0 | 0 | `PASS` | No tracked ZIP archives (`attached_assets/*.zip` are untracked local uploads). |
-| `.env` / `*.env*` (case-insensitive) | 0 | 0 | `PASS` | No tracked environment files. |
+| Category | Tracked Count | Current Tracked Size | Local Disk Count | Status | Notes |
+|---|---:|---|---:|---|---|
+| `uploads/` | 0 | 0 | 321 (~1.3 GB) | `PASS` | Consumer audit found 123/321 referenced by the production database and 247/321 referenced by the development database, with 0/321 originally in App Storage. With explicit owner approval (2026-12-15), all 321 local files were uploaded to Replit App Storage (`.private/uploads/`) and verified 321/321 by byte size (890 total objects under `.private/uploads/`). All 321 remain untracked in Git, ignored by `.gitignore`, and preserved on local disk. |
+| `screenshots/` | 0 | 0 | 5 (~108 KB) | `PASS` | All 5 files (`screenshots/clerk-sign-in-preview-fixed.jpg`, `screenshots/clerk-sign-in-preview.jpg`, `screenshots/task-646-preview-sign-in-final.jpg`, `screenshots/task-646-preview-sign-in-schema-current.jpg`, `screenshots/task-646-preview-sign-in.jpg`) remain untracked in Git, ignored by `.gitignore`, and preserved on local disk with explicit owner approval (2026-12-15). Note: `docs/validation/clerk-repair-review-2026-09-14.md` retains a historical text reference to `screenshots/task-646-preview-sign-in-final.jpg`. |
+| `backups/` | 0 | 0 | 0 | `PASS` | No tracked files. |
+| `*.zip` (case-insensitive) | 0 | 0 | 0 tracked | `PASS` | No tracked ZIP archives (`attached_assets/*.zip` are untracked local uploads). |
+| `.env` / `*.env*` (case-insensitive) | 0 | 0 | 0 tracked | `PASS` | No tracked environment files. |
+
+Other Git checkouts pulling past `19bdab85` will no longer receive tracked copies of `uploads/` or `screenshots/`; runtime `/uploads/:filename` requests are now backed by Replit App Storage for all 321 legacy uploads as well as newer uploads. Git history was not rewritten; older commits still retain historical blobs.
 
 ## Remote GitHub Prerequisites and Sync Status (Read-Only)
 
@@ -60,7 +62,8 @@ Inspected via read-only `gh api --hostname github.com repos/makerdan/Master-Reel
 
 ## Validation Reference
 
-- **Failure Gate Unified Task ID:** `d1d62953-49ad-429b-808c-b18a22732a91` (Revision 1)
-- **Bound tier:** `test-standard` (`unit-tests` including `scripts/__tests__/github-actions-workflow.test.mjs`, plus `validation-contracts` and all registered `test-standard` steps)
-- **Additional contract check:** `npm run test:workspace-skill` (`scripts/workspace-skill-sync.test.mjs`)
+- **Initial setup Failure Gate Unified Task ID:** `d1d62953-49ad-429b-808c-b18a22732a91` (Revision 1, `test-standard`)
+- **Legacy uploads/screenshots backup & untracking Failure Gate Unified Task ID:** `74623cec-feab-4ed2-bdfc-4fd83c3161fc` (Revision 1, `test-standard`)
+- **Bound tier:** `test-standard` (`typecheck`, `storage-lint`, `port-reference-scan`, `storage-lint-contract`, `unit-tests`, `clerk-release-contract`, `vite-hmr-tests`, `validation-contracts`, `manifest-parity`)
+- **Additional contract checks:** `npm run test:workspace-skill` (`scripts/workspace-skill-sync.test.mjs`), `git ls-files`, `git check-ignore`, and App Storage byte-size verification
 - **Pre-existing ignored baselines:** None (`docs/validation/failure-baseline.json` has 0 ignored records).
