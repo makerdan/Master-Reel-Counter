@@ -30,6 +30,7 @@ import {
   REVIEWED_SESSION_INVENTORY_UPDATER_PUBLICATION_TRANSITION,
   REVIEWED_PHOTO_UNDO_RELATIONSHIPS_PUBLICATION_TRANSITION,
   REVIEWED_PARENT_PIN_PUBLICATION_TRANSITION,
+  REVIEWED_AUTO_LINK_CHILD_PINS_PUBLICATION_TRANSITION,
 } from "../release-schema-preflight.mjs";
 import {
   validateMigrationSet,
@@ -683,6 +684,7 @@ test("release-critical migration SQL executes against an isolated PostgreSQL tar
       const exportedLatestCandidate = await assertReleaseSchema(client);
       // Reconstruct historical release candidates before the latest additive
       // migrations; each is tested against the exact reviewed migration below.
+      await client.query('ALTER TABLE "user_settings" DROP COLUMN "auto_link_child_pins"');
       await client.query('ALTER TABLE "pins" DROP COLUMN "parent_pin_id"');
       await client.query("ALTER TABLE upload_intents DROP COLUMN restore_metadata");
       // Reconstruct the reviewed 0043 candidate before testing the updater
@@ -1237,7 +1239,10 @@ test("release-critical migration SQL executes against an isolated PostgreSQL tar
       );
       const exportedPhotoUndoCandidate = structuredClone(exportedLatestCandidate);
       exportedPhotoUndoCandidate.schemaState.columns = exportedPhotoUndoCandidate.schemaState.columns
-        .filter(column => !(column.table_name === "pins" && column.column_name === "parent_pin_id"));
+        .filter(column =>
+          !(column.table_name === "pins" && column.column_name === "parent_pin_id") &&
+          !(column.table_name === "user_settings" && column.column_name === "auto_link_child_pins")
+        );
       exportedPhotoUndoCandidate.schemaState.indexes = exportedPhotoUndoCandidate.schemaState.indexes
         .filter(index => index.indexname !== "pins_parent_pin_id_idx");
       assert.deepEqual(
@@ -1277,11 +1282,6 @@ test("release-critical migration SQL executes against an isolated PostgreSQL tar
       ), error => error.classification === "target-drift");
       await client.query(await readFile(resolve(root, "migrations/0046_add_pins_parent_pin_id.sql"), "utf8"));
       const parentPinCandidate = await readReleaseSchema(client);
-      assert.deepEqual(
-        compareReleaseSchema(exportedLatestCandidate, parentPinCandidate),
-        [],
-        "Drizzle export and migrations 0045–0046 must produce the same columns and indexes",
-      );
       assert.equal(
         releaseSchemaFingerprint(parentPinCandidate),
         REVIEWED_PARENT_PIN_PUBLICATION_TRANSITION.candidateFingerprint,
@@ -1347,6 +1347,51 @@ test("release-critical migration SQL executes against an isolated PostgreSQL tar
         readOnlySchemaClient(photoUndoCandidate),
         { expectedSchema: driftedParentPinCandidate },
       ), error => error.classification === "target-drift");
+      await client.query(await readFile(resolve(root, "migrations/0047_add_auto_link_child_pins.sql"), "utf8"));
+      const autoLinkChildPinsCandidate = await readReleaseSchema(client);
+      assert.deepEqual(
+        compareReleaseSchema(exportedLatestCandidate, autoLinkChildPinsCandidate),
+        [],
+        "Drizzle export and migrations 0045–0047 must produce the same columns and indexes",
+      );
+      assert.equal(
+        releaseSchemaFingerprint(autoLinkChildPinsCandidate),
+        REVIEWED_AUTO_LINK_CHILD_PINS_PUBLICATION_TRANSITION.candidateFingerprint,
+      );
+      assert.equal(
+        releaseSchemaFingerprint(parentPinCandidate),
+        REVIEWED_AUTO_LINK_CHILD_PINS_PUBLICATION_TRANSITION.legacyFingerprint,
+      );
+      assert.deepEqual(
+        autoLinkChildPinsCandidate.schemaState.columns.filter(column =>
+          column.table_name === "user_settings" && column.column_name === "auto_link_child_pins"),
+        [{
+          table_name: "user_settings",
+          column_name: "auto_link_child_pins",
+          data_type: "boolean",
+          udt_name: "bool",
+          is_nullable: "NO",
+          column_default: "false",
+        }],
+      );
+      await client.query(await readFile(resolve(root, "migrations/0047_add_auto_link_child_pins.sql"), "utf8"));
+      assert.deepEqual(
+        compareReleaseSchema(autoLinkChildPinsCandidate, await readReleaseSchema(client)),
+        [],
+        "migration 0047 must be safe to reapply",
+      );
+      assert.equal((await assertPublicationSchema(
+        readOnlySchemaClient(parentPinCandidate),
+        { expectedSchema: autoLinkChildPinsCandidate },
+      )).mode, "reviewed-additive");
+      await assert.rejects(assertPublicationSchema(
+        readOnlySchemaClient(parentPinCandidate),
+        {
+          expectedSchema: autoLinkChildPinsCandidate,
+          transition: REVIEWED_PARENT_PIN_PUBLICATION_TRANSITION,
+        },
+      ), error => error.classification === "target-drift",
+      "the prior parent-pin transition cannot authorize auto_link_child_pins");
       const unreviewedUpdaterSchema = structuredClone(sessionInventoryUpdaterCandidate);
       unreviewedUpdaterSchema.schemaState.columns.find(column =>
         column.table_name === "session_inventory_files" && column.column_name === "updated_by_user_id").udt_name = "text";

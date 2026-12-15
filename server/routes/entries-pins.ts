@@ -27,6 +27,7 @@ import {
   typed,
 } from "./schemas";
 import { selectPrimaryPinForEntry } from "@shared/pinLinking";
+import { autoLinkChildPinsForPhoto } from "../lib/childPinAutoLinker";
 import type { AuthenticatedRequest, EntryCreateBody, PinCreateBody } from "./request-types";
 import { validateGreenStickerGeometry } from "@shared/greenStickerGeometry";
 import { z } from "zod";
@@ -870,6 +871,47 @@ export function registerEntryPinRoutes(app: Express): void {
     } catch (error) {
       console.error("Error unlinking pin from parent pin:", error);
       res.status(500).json({ message: "Failed to unlink pin from parent pin" });
+    }
+  });
+
+  const autoLinkPinsBodySchema = z.object({
+    pinIds: z.array(z.number().int().positive()).max(500).optional(),
+  }).strict();
+
+  app.post("/api/photos/:photoId/auto-link-pins", isAuthenticated, async (req: any, res) => {
+    try {
+      const photoId = parseInt(req.params.photoId, 10);
+      if (!Number.isInteger(photoId) || photoId < 1) {
+        return res.status(400).json({ message: "Invalid photo ID" });
+      }
+      const photo = await storage.getPhoto(photoId);
+      if (!photo) return res.status(404).json({ message: "Photo not found" });
+      const userId = resolveUserId(req as AuthenticatedRequest);
+      const access = await verifySessionAccess(photo.sessionId, userId, getTesterOwner(req as AuthenticatedRequest));
+      if (!access) return res.status(404).json({ message: "Photo not found" });
+      if (!canEdit(access.role)) return res.status(403).json({ message: "You don't have permission to link pins" });
+      { const lockMsg = checkLocked(access.session, access.role); if (lockMsg) return res.status(403).json({ message: lockMsg }); }
+
+      const parsed = autoLinkPinsBodySchema.safeParse(req.body ?? {});
+      if (!parsed.success) {
+        return res.status(400).json({ message: "Invalid auto-link request", errors: parsed.error.flatten().fieldErrors });
+      }
+
+      const username = (req as AuthenticatedRequest).user.claims.first_name
+        || (req as AuthenticatedRequest).user.claims.email
+        || userId;
+      const summary = await autoLinkChildPinsForPhoto({
+        sessionId: photo.sessionId,
+        childPhotoId: photoId,
+        actor: { userId, username },
+        targetChildPinIds: parsed.data.pinIds,
+        requireSettingEnabled: true,
+      });
+
+      res.json(summary);
+    } catch (error) {
+      console.error("Error auto-linking child pins:", error);
+      res.status(500).json({ message: "Failed to auto-link child pins" });
     }
   });
 

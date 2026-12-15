@@ -544,6 +544,7 @@ export function registerProfileStorageSettingsRoutes(app: Express, context: Acco
           largerTouchTargets: false,
           textSize: "default",
           customVendorCodes: [],
+          autoLinkChildPins: false,
           helpGuideVersion: 0,
           helpGuideCompletedAt: null,
         };
@@ -562,7 +563,7 @@ export function registerProfileStorageSettingsRoutes(app: Express, context: Acco
         "useOnFloorQuality", "onFloorPhotoQuality",
         "defaultAislePrefix", "sectionAdvanceStep", "defaultUnit",
         "defaultTheme", "thumbnailSize", "largerTouchTargets", "textSize", "timezone",
-        "customVendorCodes",
+        "customVendorCodes", "autoLinkChildPins",
       ];
       const updates: Record<string, any> = {};
       const settingsBody = (req.body ?? {}) as any;
@@ -570,6 +571,9 @@ export function registerProfileStorageSettingsRoutes(app: Express, context: Acco
         if (settingsBody[field] !== undefined) {
           updates[field] = settingsBody[field];
         }
+      }
+      if (updates.autoLinkChildPins !== undefined && typeof updates.autoLinkChildPins !== "boolean") {
+        return res.status(400).json({ message: "autoLinkChildPins must be a boolean" });
       }
       if (settingsBody.helpGuideVersion !== undefined || settingsBody.helpGuideCompletedAt !== undefined) {
         const parsedHelpGuide = parseHelpGuideStateUpdate(settingsBody);

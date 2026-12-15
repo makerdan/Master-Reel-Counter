@@ -17,6 +17,8 @@ export type StickerScanSummary = {
   noStickerOrSkipped: number;
   needsReview: number;
   failed: number;
+  autoLinked?: number;
+  autoLinkSkipped?: number;
 };
 
 export type StickerScanProgress = {
@@ -52,6 +54,11 @@ interface ScanJsonResult {
   sourceWidth?: number;
   sourceHeight?: number;
   overflowCount?: number;
+  autoLinkSummary?: {
+    enabled: boolean;
+    linkedCount: number;
+    skippedCount: number;
+  };
 }
 
 type RetryMode = "read" | "detection" | "ai" | "never";
@@ -435,6 +442,7 @@ export async function runGreenStickerScan(options: RunStickerScanOptions): Promi
         needsRead.push({ pin, geometry: candidate.geometry });
       }
 
+      let photoAutoLinked = false;
       for (let index = 0; index < needsRead.length; index += 20) {
         if (run.cancelled) break;
         const group = needsRead.slice(index, index + 20);
@@ -456,6 +464,13 @@ export async function runGreenStickerScan(options: RunStickerScanOptions): Promi
           );
           if (run.cancelled) break;
           options.onResultsSaved?.(photoId);
+          if (analyzed.autoLinkSummary?.enabled) {
+            summary.autoLinked = (summary.autoLinked ?? 0) + analyzed.autoLinkSummary.linkedCount;
+            summary.autoLinkSkipped = (summary.autoLinkSkipped ?? 0) + analyzed.autoLinkSummary.skippedCount;
+            if (analyzed.autoLinkSummary.linkedCount > 0) {
+              photoAutoLinked = true;
+            }
+          }
           const results = analyzed.results ?? [];
           const resultByPinId = new Map(results.map((result) => [result.pinId, result]));
           for (const { pin } of group) {
@@ -474,7 +489,20 @@ export async function runGreenStickerScan(options: RunStickerScanOptions): Promi
         }
       }
       if (run.cancelled) break;
-      options.onPinsSaved(photoId, saved);
+      if (photoAutoLinked) {
+        try {
+          const refreshedPins = await requestJson<Pin[]>("GET", `/api/photos/${photoId}/pins`, undefined, run, "read");
+          if (Array.isArray(refreshedPins)) {
+            options.onPinsSaved(photoId, refreshedPins);
+          } else {
+            options.onPinsSaved(photoId, saved);
+          }
+        } catch {
+          options.onPinsSaved(photoId, saved);
+        }
+      } else {
+        options.onPinsSaved(photoId, saved);
+      }
       done++;
       publish();
     } catch (error) {

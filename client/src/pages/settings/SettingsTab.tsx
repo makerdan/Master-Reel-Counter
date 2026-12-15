@@ -57,6 +57,7 @@ interface UserSettingsResponse {
   largerTouchTargets: boolean;
   textSize: string;
   timezone: string;
+  autoLinkChildPins: boolean;
   helpGuideVersion: number;
   helpGuideCompletedAt: string | null;
 }
@@ -1098,6 +1099,20 @@ export default function SettingsTab(props: SettingsTabProps) {
                       <SelectItem value="meters">Meters (m)</SelectItem>
                     </SelectContent>
                   </Select>
+                </div>
+                <Separator />
+                <div className="flex items-center justify-between gap-4">
+                  <div>
+                    <Label className="text-sm font-medium">Auto-link child photo pins to parent pins</Label>
+                    <p className="text-xs text-muted-foreground">
+                      When Auto-Pin or AI Label Scanning completes on a detail photo, automatically link high-confidence, unambiguous pins to matching parent-photo pins. Ambiguous matches and conflicting entries stay unlinked for manual review.
+                    </p>
+                  </div>
+                  <Switch
+                    checked={settings?.autoLinkChildPins ?? false}
+                    onCheckedChange={(checked) => saveSetting("autoLinkChildPins", checked)}
+                    data-testid="switch-auto-link-child-pins"
+                  />
                 </div>
               </CardContent>
             </Card>

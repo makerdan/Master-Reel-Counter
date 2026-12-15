@@ -274,6 +274,7 @@ export const userSettingsColumns = () => ({
   textSize: varchar("text_size", { length: 20 }).notNull().default("default"),
   timezone: varchar("timezone", { length: 50 }).notNull().default("America/Chicago"),
   customVendorCodes: text("custom_vendor_codes").array().notNull().default(sql`'{}'::text[]`),
+  autoLinkChildPins: boolean("auto_link_child_pins").notNull().default(false),
   helpGuideVersion: integer("help_guide_revision").notNull().default(0),
   helpGuideCompletedAt: timestamp("help_guide_completed_at"),
   updatedAt: timestamp("updated_at").defaultNow().notNull(),

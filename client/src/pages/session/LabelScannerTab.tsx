@@ -1385,6 +1385,9 @@ export default function LabelScannerTab({
     }));
 
     let totalResults = 0;
+    let totalAutoLinked = 0;
+    let totalAutoLinkSkipped = 0;
+    const autoLinkedPhotoIds = new Set<number>();
     let succeededPhotos = 0;
     let failedPhotos = 0;
     let failedSavePhotos = 0;
@@ -1425,6 +1428,13 @@ export default function LabelScannerTab({
           if (data?.results) {
             applyResults(data.results);
             totalResults += data.results.length;
+          }
+          if (data?.autoLinkSummary?.enabled) {
+            totalAutoLinked += data.autoLinkSummary.linkedCount ?? 0;
+            totalAutoLinkSkipped += data.autoLinkSummary.skippedCount ?? 0;
+            if ((data.autoLinkSummary.linkedCount ?? 0) > 0) {
+              autoLinkedPhotoIds.add(photoId);
+            }
           }
           if (data?.truncated) anyTruncated = true;
           if (data?.truncatedCount) totalSkippedPins += data.truncatedCount;
@@ -1473,6 +1483,14 @@ export default function LabelScannerTab({
           return sorted;
         });
       }
+      if (totalAutoLinked > 0) {
+        autoLinkedPhotoIds.forEach((pid) => {
+          queryClient.invalidateQueries({ queryKey: ["/api/photos", String(pid), "pins"] });
+        });
+        queryClient.invalidateQueries({ queryKey: ["/api/sessions", String(sessionId), "pins"] });
+        queryClient.invalidateQueries({ queryKey: ["/api/sessions", String(sessionId), "entries"] });
+        onPinDataChanged?.();
+      }
 
       if (failedPhotos > 0) {
         const totalPhotos = succeededPhotos + failedPhotos;
@@ -1486,7 +1504,10 @@ export default function LabelScannerTab({
           variant: "destructive",
         });
       } else if (totalResults > 0) {
-        toast({ title: "Analysis complete", description: `Read ${totalResults} label(s)` });
+        const autoLinkNote = totalAutoLinked > 0 || totalAutoLinkSkipped > 0
+          ? ` · Auto-linked ${totalAutoLinked} pin${totalAutoLinked !== 1 ? "s" : ""}${totalAutoLinkSkipped > 0 ? `, ${totalAutoLinkSkipped} skipped for manual review` : ""}`
+          : "";
+        toast({ title: "Analysis complete", description: `Read ${totalResults} label(s)${autoLinkNote}` });
       }
       if (anyTruncated) {
         const n = totalSkippedPins;

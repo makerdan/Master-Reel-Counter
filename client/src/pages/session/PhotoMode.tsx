@@ -103,11 +103,15 @@ export default function PhotoMode({ sessionId, photos, navigateToPhotoId, naviga
   useEffect(() => () => { uploadBatchCancelledRef.current = true; }, []);
   const { allCodes: vendorCodes, addCustomCode } = useVendorCodes();
   const { supplementalCatalog: userParsedCatalog, sharedError, retryShared } = useEffectiveWireCatalog();
-  const { data: photoSettings } = useQuery<{ defaultUnit: string }>({
+  const { data: photoSettings } = useQuery<{ defaultUnit: string; autoLinkChildPins: boolean }>({
     queryKey: ["/api/settings"],
-    select: (data: any) => ({ defaultUnit: data?.defaultUnit ?? "feet" }),
+    select: (data: any) => ({
+      defaultUnit: data?.defaultUnit ?? "feet",
+      autoLinkChildPins: Boolean(data?.autoLinkChildPins),
+    }),
   });
   const currentUnit: UnitType = (photoSettings?.defaultUnit as UnitType) || "feet";
+  const autoLinkChildPinsEnabled = Boolean(photoSettings?.autoLinkChildPins);
   const uLabel = unitLabel(currentUnit);
   const [customCodeInput, setCustomCodeInput] = useState("");
   const [customCodePinId, setCustomCodePinId] = useState<string | null>(null);
@@ -901,8 +905,14 @@ export default function PhotoMode({ sessionId, photos, navigateToPhotoId, naviga
       // during the await are not incorrectly discarded on retry.
       const deletedIds = [...deletedDraftClientIdsRef.current];
       deletedDraftClientIdsRef.current.clear();
+      let autoLinkSummary: {
+        enabled: boolean;
+        linkedCount: number;
+        skippedCount: number;
+        linked: Array<{ childPinId: number; parentPinId: number }>;
+      } | null = null;
       try {
-        await apiRequest("PUT", `/api/photos/${photoId}/draft-pins`, {
+        const saveRes = await apiRequest("PUT", `/api/photos/${photoId}/draft-pins`, {
           pins: merged.map(p => ({
             pinId: p.pinId,
             xPercent: p.x,
@@ -919,22 +929,58 @@ export default function PhotoMode({ sessionId, photos, navigateToPhotoId, naviga
           })),
           deletedClientIds: deletedIds,
         });
+        const savedPins: Pin[] = await saveRes.json().catch(() => []);
+        if (Array.isArray(savedPins) && savedPins.length > 0) {
+          setLocalPins(prev => prev.map(p => {
+            const key = p.draftClientId || p.id;
+            const found = savedPins.find(s => s.draftClientId === key || (s.label && s.label === p.label));
+            return found ? { ...p, pinId: found.id, parentPinId: found.parentPinId ?? null } : p;
+          }));
+        }
+        if (autoLinkChildPinsEnabled && currentPhoto?.isDetailShot && currentPhoto?.parentPhotoId) {
+          try {
+            const linkRes = await apiRequest("POST", `/api/photos/${photoId}/auto-link-pins`, {});
+            autoLinkSummary = await linkRes.json();
+            if (autoLinkSummary?.linkedCount && autoLinkSummary.linkedCount > 0) {
+              for (const item of autoLinkSummary.linked) {
+                onPushUndo?.({
+                  type: "update-pin-parent-link",
+                  sessionId,
+                  entityId: item.childPinId,
+                  data: { parentPinId: item.parentPinId },
+                  previousData: { parentPinId: null },
+                });
+              }
+              invalidatePinFetch(photoId);
+              setPinLoadKey(k => k + 1);
+              queryClient.invalidateQueries({ queryKey: ["/api/photos", String(photoId), "pins"] });
+              queryClient.invalidateQueries({ queryKey: ["/api/sessions", String(sessionId), "pins"] });
+              onPinDataChanged?.();
+            }
+          } catch (autoLinkErr) {
+            console.error("Failed to auto-link child pins after Auto-Pin:", autoLinkErr);
+          }
+        }
       } catch (err) {
         for (const id of deletedIds) deletedDraftClientIdsRef.current.add(id);
         console.error("Failed to save auto-detected draft pins:", err);
       }
+      const baseDescription = skipped > 0
+        ? `${skipped} detection${skipped !== 1 ? "s" : ""} skipped — pin already nearby`
+        : `${uniqueDetections.length} RECEIVED label${uniqueDetections.length !== 1 ? "s" : ""} detected`;
+      const autoLinkNote = autoLinkSummary?.enabled && (autoLinkSummary.linkedCount > 0 || autoLinkSummary.skippedCount > 0)
+        ? ` · Auto-linked ${autoLinkSummary.linkedCount} pin${autoLinkSummary.linkedCount !== 1 ? "s" : ""}${autoLinkSummary.skippedCount > 0 ? `, ${autoLinkSummary.skippedCount} skipped for manual review` : ""}`
+        : "";
       toast({
         title: `Placed ${uniqueDetections.length} pin${uniqueDetections.length !== 1 ? "s" : ""} automatically`,
-        description: skipped > 0
-          ? `${skipped} detection${skipped !== 1 ? "s" : ""} skipped — pin already nearby`
-          : `${uniqueDetections.length} RECEIVED label${uniqueDetections.length !== 1 ? "s" : ""} detected`,
+        description: `${baseDescription}${autoLinkNote}`,
       });
     } catch {
       toast({ title: "Detection failed", description: "Could not analyze the photo. Please try again.", variant: "destructive" });
     } finally {
       setIsDetectingReceived(false);
     }
-  }, [currentPhoto?.dbId, isDetectingReceived, pinsLoaded, setLocalPins, toast, hasFullReelAccess]);
+  }, [currentPhoto?.dbId, currentPhoto?.isDetailShot, currentPhoto?.parentPhotoId, autoLinkChildPinsEnabled, isDetectingReceived, pinsLoaded, setLocalPins, toast, hasFullReelAccess, onPushUndo, sessionId, invalidatePinFetch, onPinDataChanged]);
 
   const savePendingPinsBeforeStickerScan = async (photoId: number) => {
     if (activePinPhotoIdRef.current !== photoId || pinsLoadedPhotoId !== photoId) return;
@@ -3264,6 +3310,14 @@ export default function PhotoMode({ sessionId, photos, navigateToPhotoId, naviga
                 {stickerScanProgress.summary.noStickerOrSkipped} no-sticker/skipped ·{" "}
                 {stickerScanProgress.summary.needsReview} need review ·{" "}
                 {stickerScanProgress.summary.failed} failed
+                {((stickerScanProgress.summary.autoLinked ?? 0) > 0 || (stickerScanProgress.summary.autoLinkSkipped ?? 0) > 0) && (
+                  <>
+                    {" "}· {stickerScanProgress.summary.autoLinked ?? 0} auto-linked
+                    {(stickerScanProgress.summary.autoLinkSkipped ?? 0) > 0 && (
+                      <> · {stickerScanProgress.summary.autoLinkSkipped} left for manual link</>
+                    )}
+                  </>
+                )}
                 {stickerScanProgress.warnings?.map((warning) => (
                   <span className="block text-amber-200" key={warning}>{warning}</span>
                 ))}

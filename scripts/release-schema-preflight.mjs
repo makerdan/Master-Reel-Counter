@@ -170,6 +170,14 @@ export const REVIEWED_PARENT_PIN_PUBLICATION_TRANSITION = Object.freeze({
   candidateFingerprint: "589530cfbecf67de594e3d464f7cf0c8337e92527bf547292d9064a6c3023cf4",
 });
 
+// Add the opt-in auto_link_child_pins boolean preference (default false) to
+// user_settings on top of the exact reviewed parent-pin candidate.
+export const REVIEWED_AUTO_LINK_CHILD_PINS_PUBLICATION_TRANSITION = Object.freeze({
+  schemaName: "public",
+  legacyFingerprint: "589530cfbecf67de594e3d464f7cf0c8337e92527bf547292d9064a6c3023cf4",
+  candidateFingerprint: "f67ae934a8e0cd224cb2014d75fa868b1132ecd128068bf4c38a4ffce51da0e1",
+});
+
 export class ReleaseSchemaPreflightError extends Error {
   constructor(classification, message, options = {}) {
     super(`${message} [classification: ${classification}]`, options);
@@ -528,6 +536,7 @@ export async function assertPublicationSchema(
         REVIEWED_SESSION_INVENTORY_UPDATER_PUBLICATION_TRANSITION,
         REVIEWED_PHOTO_UNDO_RELATIONSHIPS_PUBLICATION_TRANSITION,
         REVIEWED_PARENT_PIN_PUBLICATION_TRANSITION,
+        REVIEWED_AUTO_LINK_CHILD_PINS_PUBLICATION_TRANSITION,
       ]
     : [transition];
   if (
@@ -585,6 +594,7 @@ export async function assertPublicationSchema(
           || pair === REVIEWED_SESSION_INVENTORY_UPDATER_PUBLICATION_TRANSITION
           || pair === REVIEWED_PHOTO_UNDO_RELATIONSHIPS_PUBLICATION_TRANSITION
           || pair === REVIEWED_PARENT_PIN_PUBLICATION_TRANSITION
+          || pair === REVIEWED_AUTO_LINK_CHILD_PINS_PUBLICATION_TRANSITION
           ? "reviewed-additive" : "reviewed-legacy",
         schema: actual,
       };

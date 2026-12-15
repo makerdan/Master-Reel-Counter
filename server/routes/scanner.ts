@@ -59,6 +59,10 @@ import {
   createScannerApplyJobSchema,
   SCANNER_APPLY_IDEMPOTENCY_KEY_REGEX,
 } from "@shared/scannerApply";
+import {
+  autoLinkChildPinsForPhoto,
+  type AutoLinkSummary,
+} from "../lib/childPinAutoLinker";
 
 export type ScanResult = {
   pinId: number;
@@ -295,7 +299,34 @@ export function registerScannerRoutes(app: Express, context: ScannerRouteContext
         return respondWithScanResultsPersistenceFailure(res);
       }
 
-      res.json({ ...cacheEntry, truncated: anyTruncated, truncatedCount: totalSkipped });
+      let autoLinkSummary: AutoLinkSummary | undefined;
+      if (photo.isDetailShot && photo.parentPhotoId != null && !checkLocked(access.session, access.role)) {
+        try {
+          const actorUserId = resolveUserId(req as AuthenticatedRequest);
+          const actorUsername = (req as AuthenticatedRequest).user?.claims?.first_name
+            || (req as AuthenticatedRequest).user?.claims?.email
+            || actorUserId;
+          const summary = await autoLinkChildPinsForPhoto({
+            sessionId: photo.sessionId,
+            childPhotoId: photoId,
+            actor: { userId: actorUserId, username: actorUsername },
+            targetChildPinIds: resultsWithGeometry.map((r) => r.pinId),
+            requireSettingEnabled: true,
+          });
+          if (summary.enabled) {
+            autoLinkSummary = summary;
+          }
+        } catch (autoLinkError) {
+          console.error("[analyze-labels] Auto-link child pins failed:", autoLinkError);
+        }
+      }
+
+      res.json({
+        ...cacheEntry,
+        truncated: anyTruncated,
+        truncatedCount: totalSkipped,
+        ...(autoLinkSummary ? { autoLinkSummary } : {}),
+      });
     } catch (error) {
       if (error instanceof StaleStickerGeometryError) return res.status(409).json({ message: error.message });
       if (error instanceof StickerNeedsCorrectionError) return res.status(422).json({ message: error.message });
@@ -445,7 +476,55 @@ export function registerScannerRoutes(app: Express, context: ScannerRouteContext
         return respondWithScanResultsPersistenceFailure(res);
       }
 
-      res.json({ results: resultsWithGeometry, totalBatches, truncated: anyTruncated, truncatedCount: totalSkipped });
+      let autoLinkSummary: AutoLinkSummary | undefined;
+      if (!checkLocked(access.session, access.role)) {
+        try {
+          const actorUserId = resolveUserId(req as AuthenticatedRequest);
+          const actorSettings = await storage.getUserSettings(actorUserId);
+          if (actorSettings?.autoLinkChildPins) {
+            const actorUsername = (req as AuthenticatedRequest).user?.claims?.first_name
+              || (req as AuthenticatedRequest).user?.claims?.email
+              || actorUserId;
+            const pinIdsByPhoto = new Map<number, number[]>();
+            for (const entry of allCropRequests) {
+              if (!pinIdsByPhoto.has(entry.photoId)) pinIdsByPhoto.set(entry.photoId, []);
+              pinIdsByPhoto.get(entry.photoId)!.push(entry.pinId);
+            }
+            const combinedLinked: AutoLinkSummary["linked"] = [];
+            const combinedSkipped: AutoLinkSummary["skipped"] = [];
+            for (const [pid, targetPinIds] of pinIdsByPhoto.entries()) {
+              const childSummary = await autoLinkChildPinsForPhoto({
+                sessionId,
+                childPhotoId: pid,
+                actor: { userId: actorUserId, username: actorUsername },
+                targetChildPinIds: targetPinIds,
+                requireSettingEnabled: false,
+              });
+              combinedLinked.push(...childSummary.linked);
+              combinedSkipped.push(...childSummary.skipped);
+            }
+            if (combinedLinked.length > 0 || combinedSkipped.length > 0) {
+              autoLinkSummary = {
+                enabled: true,
+                linkedCount: combinedLinked.length,
+                skippedCount: combinedSkipped.length,
+                linked: combinedLinked,
+                skipped: combinedSkipped,
+              };
+            }
+          }
+        } catch (autoLinkError) {
+          console.error("[session-analyze-labels] Auto-link child pins failed:", autoLinkError);
+        }
+      }
+
+      res.json({
+        results: resultsWithGeometry,
+        totalBatches,
+        truncated: anyTruncated,
+        truncatedCount: totalSkipped,
+        ...(autoLinkSummary ? { autoLinkSummary } : {}),
+      });
     } catch (error) {
       if (error instanceof StaleStickerGeometryError) return res.status(409).json({ message: error.message });
       if (error instanceof StickerNeedsCorrectionError) return res.status(422).json({ message: error.message });
