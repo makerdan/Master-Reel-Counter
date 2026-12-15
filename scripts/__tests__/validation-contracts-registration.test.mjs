@@ -42,6 +42,13 @@ test("routine validation tiers register the standalone contract suites with retr
   const packageJson = JSON.parse(packageText);
   const manifest = JSON.parse(manifestText);
 
+  const unitScript = packageJson.scripts["test:unit"];
+  assert.equal(typeof unitScript, "string");
+  assert.ok(
+    unitScript.includes("scripts/__tests__/github-actions-workflow.test.mjs"),
+    "test:unit must include scripts/__tests__/github-actions-workflow.test.mjs",
+  );
+
   const fastScript = packageJson.scripts["test:validation-contracts"];
   const heavyGateScript = packageJson.scripts["test:unified-gate-contract"];
   assert.equal(typeof fastScript, "string");
