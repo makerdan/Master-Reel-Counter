@@ -1,11 +1,12 @@
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
+import { readdirSync, readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import test from "node:test";
 import {
   SUPPORTED_POSTGRES_IMAGE,
   SUPPORTED_POSTGRES_MAJOR_VERSION,
 } from "../lib/github-actions-validation-contract.mjs";
+import { parseWorkflowYaml } from "../lib/workflow-yaml.mjs";
 
 const root = resolve(import.meta.dirname, "../..");
 const workflowPath = resolve(root, ".github/workflows/validation.yml");
@@ -466,4 +467,185 @@ test("diagnostic uploads are bounded, always attempted, and non-authoritative", 
     .filter(Boolean);
   assert.deepEqual(paths, ["ci-artifacts/", "playwright-report/", "test-results/"]);
   assert.doesNotMatch(upload, /\.env|secrets\.|tests\/\.auth|credential/i);
+});
+
+test("all GitHub Actions workflows and Dependabot config parse as valid structural YAML", () => {
+  const workflowsDir = resolve(root, ".github/workflows");
+  const workflowFiles = readdirSync(workflowsDir)
+    .filter((file) => /\.ya?ml$/i.test(file))
+    .sort();
+
+  assert.deepEqual(
+    workflowFiles,
+    ["dependency-audit.yml", "managed-clerk-release.yml", "validation.yml"],
+    "expected all tracked GitHub Actions workflows to be discovered for structural YAML validation",
+  );
+
+  const parsedWorkflows = new Map();
+  for (const file of workflowFiles) {
+    const filePath = resolve(workflowsDir, file);
+    const content = readFileSync(filePath, "utf8");
+    const doc = parseWorkflowYaml(content, `.github/workflows/${file}`);
+    assert.ok(doc && typeof doc === "object" && !Array.isArray(doc), `${file} root must be a YAML mapping`);
+    assert.equal(typeof doc.name, "string", `${file} must declare a string workflow name`);
+    assert.ok(doc.on && typeof doc.on === "object" && !Array.isArray(doc.on), `${file} must declare an 'on' mapping`);
+    assert.ok(doc.jobs && typeof doc.jobs === "object" && !Array.isArray(doc.jobs), `${file} must declare a 'jobs' mapping`);
+    assert.ok(Object.keys(doc.jobs).length > 0, `${file} must declare at least one job`);
+    for (const [jobId, job] of Object.entries(doc.jobs)) {
+      assert.ok(job && typeof job === "object" && !Array.isArray(job), `${file} job '${jobId}' must be a mapping`);
+      assert.equal(typeof job["runs-on"], "string", `${file} job '${jobId}' must declare runs-on`);
+      assert.ok(Array.isArray(job.steps) && job.steps.length > 0, `${file} job '${jobId}' must declare steps`);
+    }
+    parsedWorkflows.set(file, doc);
+  }
+
+  const validationDoc = parsedWorkflows.get("validation.yml");
+  assert.equal(validationDoc.name, "Canonical validation");
+  assert.deepEqual(validationDoc.on.push.branches, ["main"]);
+  assert.equal(validationDoc.jobs.validate.services.postgres.image, SUPPORTED_POSTGRES_IMAGE);
+  assert.match(validationDoc.jobs.validate.services.postgres.options, /--health-cmd/);
+  assert.equal(validationDoc.jobs.validate.env.PORT, "5000");
+  assert.deepEqual(validationDoc.jobs["validation-result"].needs, ["validate"]);
+
+  const auditDoc = parsedWorkflows.get("dependency-audit.yml");
+  assert.equal(auditDoc.name, "Dependency security audit");
+  assert.equal(auditDoc.jobs.audit["timeout-minutes"], 10);
+  assert.deepEqual(auditDoc.on.schedule, [{ cron: "17 8 * * 1" }]);
+
+  const clerkDoc = parsedWorkflows.get("managed-clerk-release.yml");
+  assert.equal(clerkDoc.name, "Managed Clerk production release gate");
+  assert.deepEqual(clerkDoc.jobs["verify-managed-clerk"].needs, ["require-trusted-main"]);
+  assert.equal(clerkDoc.concurrency["cancel-in-progress"], false);
+
+  const dependabotDoc = parseWorkflowYaml(dependabot, ".github/dependabot.yml");
+  assert.equal(dependabotDoc.version, 2);
+  assert.ok(Array.isArray(dependabotDoc.updates) && dependabotDoc.updates.length > 0);
+});
+
+test("structural YAML validator rejects malformed indentation, tabs, duplicate keys, and broken block structure", () => {
+  const invalidCases = [
+    {
+      label: "leading tab indentation",
+      yaml: "name: Test\njobs:\n\tvalidate:\n\t\truns-on: ubuntu-24.04\n",
+      pattern: /tabs are not allowed/i,
+    },
+    {
+      label: "space followed by tab indentation",
+      yaml: "name: Test\njobs:\n  \tvalidate:\n    runs-on: ubuntu-24.04\n",
+      pattern: /tabs are not allowed/i,
+    },
+    {
+      label: "tab after sequence dash",
+      yaml: "steps:\n  -\tname: Bad\n",
+      pattern: /tabs are not allowed/i,
+    },
+    {
+      label: "tab in block scalar indentation",
+      yaml: "steps:\n  - name: Bad\n    run: |\n\t  echo hi\n",
+      pattern: /tabs are not allowed/i,
+    },
+    {
+      label: "over-indented root",
+      yaml: "  name: Indented root\n",
+      pattern: /unexpected root indentation/i,
+    },
+    {
+      label: "over-indented sibling key after inline scalar",
+      yaml: "jobs:\n  validate:\n    runs-on: ubuntu-24.04\n      timeout-minutes: 10\n",
+      pattern: /unexpected indentation after scalar value/i,
+    },
+    {
+      label: "misaligned step property after sequence item",
+      yaml: "jobs:\n  validate:\n    steps:\n      - name: First\n       run: echo hi\n",
+      pattern: /unexpected indentation/i,
+    },
+    {
+      label: "under-indented line inside block scalar",
+      yaml: "steps:\n  - name: Script\n    run: |\n        echo one\n      echo two\n",
+      pattern: /invalid block scalar indentation/i,
+    },
+    {
+      label: "over-indented leading blank line inside block scalar",
+      yaml: "steps:\n  - name: Script\n    run: |\n          \n      echo one\n",
+      pattern: /leading blank line in block scalar/i,
+    },
+    {
+      label: "duplicate top-level mapping key",
+      yaml: "name: First\nname: Second\n",
+      pattern: /duplicate mapping key "name"/i,
+    },
+    {
+      label: "duplicate nested mapping key",
+      yaml: "jobs:\n  validate:\n    runs-on: ubuntu-24.04\n    timeout-minutes: 10\n    timeout-minutes: 20\n",
+      pattern: /duplicate mapping key "timeout-minutes"/i,
+    },
+    {
+      label: "duplicate key inside sequence-item inline mapping",
+      yaml: "steps:\n  - name: One\n    run: echo 1\n    run: echo 2\n",
+      pattern: /duplicate mapping key "run"/i,
+    },
+    {
+      label: "duplicate key inside flow mapping",
+      yaml: "env: { A: 1, A: 2 }\n",
+      pattern: /duplicate mapping key "A"/i,
+    },
+    {
+      label: "mapping entry mixed into non-compact sequence",
+      yaml: "steps:\n  - name: One\n  run: echo bad\n",
+      pattern: /expected sequence item/i,
+    },
+    {
+      label: "sequence item mixed into mapping",
+      yaml: "env:\n  PORT: 5000\n  - BAD\n",
+      pattern: /cannot mix sequence item into mapping/i,
+    },
+    {
+      label: "missing space after colon in mapping entry",
+      yaml: "jobs:\n  validate:\n    runs-on:ubuntu-24.04\n",
+      pattern: /expected mapping entry/i,
+    },
+    {
+      label: "empty mapping key",
+      yaml: "jobs:\n  : invalid\n",
+      pattern: /empty mapping key/i,
+    },
+    {
+      label: "unterminated double-quoted string",
+      yaml: 'name: "unterminated\n',
+      pattern: /unterminated double-quoted string/i,
+    },
+    {
+      label: "unterminated single-quoted string",
+      yaml: "name: 'unterminated\n",
+      pattern: /unterminated single-quoted string/i,
+    },
+    {
+      label: "trailing tokens after closing quote",
+      yaml: 'name: "ok" extra\n',
+      pattern: /unexpected content after closing double quote/i,
+    },
+    {
+      label: "invalid block scalar header",
+      yaml: "run: |invalid\n  echo hi\n",
+      pattern: /invalid block scalar header/i,
+    },
+    {
+      label: "unterminated flow sequence",
+      yaml: "branches: [main, dev\n",
+      pattern: /unterminated flow sequence/i,
+    },
+    {
+      label: "empty document",
+      yaml: "# only comments\n\n",
+      pattern: /YAML document is empty/i,
+    },
+  ];
+
+  for (const { label, yaml, pattern } of invalidCases) {
+    assert.throws(
+      () => parseWorkflowYaml(yaml, `<invalid:${label}>`),
+      pattern,
+      `expected parser to reject ${label}`,
+    );
+  }
 });
