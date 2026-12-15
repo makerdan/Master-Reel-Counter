@@ -49,16 +49,16 @@ Other Git checkouts pulling past `19bdab85` will no longer receive tracked copie
 
 ## Remote GitHub Prerequisites and Sync Status
 
-Inspected via read-only `gh api --hostname github.com repos/makerdan/Master-Reel-Counter` and `git ls-remote --exit-code --heads origin refs/heads/main` on 2026-12-15 (updated after owner-authorized enablement of secret scanning and Push Protection on 2026-12-15):
+Inspected via read-only `gh api --hostname github.com repos/makerdan/Master-Reel-Counter` and `git ls-remote --exit-code --heads origin refs/heads/main` on 2026-12-15 (updated after owner-authorized enablement of secret scanning and Push Protection and owner-authorized push of `main` to `origin/main` on 2026-12-15):
 
 | Check | Observed Value | Status | Next Action |
 |---|---|---|---|
 | Repository | `makerdan/Master-Reel-Counter` (`visibility: public`, `default_branch: main`) | `PASS` | Read-only metadata confirmed; visibility unchanged. |
-| Dependabot security updates | `enabled` | `PASS` | Active on GitHub. |
+| Dependabot security updates | `enabled` | `PASS` | Active on GitHub. Note: GitHub reported 11 open Dependabot alerts on `main` (5 high, 5 moderate, 1 low) upon push. |
 | GitHub secret scanning | `enabled` | `PASS` | Enabled with explicit owner approval on 2026-12-15 and verified via live read-only `gh api`. |
 | GitHub Push Protection | `enabled` | `PASS` | Enabled with explicit owner approval on 2026-12-15 and verified via live read-only `gh api`. |
 | Secret scanning non-provider patterns / validity checks | `disabled` | `ACTION REQUIRED` | Optional hardening not enabled under the current scope; requires separate owner authorization if desired later. |
-| Branch sync (`main` vs `origin/main`) | Local `main` at `b78e609d33e1b16adfd5d83a5808b1229d14ecd4` vs `origin/main` at `9930bd45c382afd188c0845c60e63487a166133d` (`+403` local-only, `0` remote-only) | `BLOCKED` | Pushing unrelated local commits is out of scope for this task; deliver via normal task merge and authorized session sync. |
+| Branch sync (`main` vs `origin/main`) | Local `main` at `b23b6857fe5c0a2d7f73e805074f5221bcf4ca9f` vs `origin/main` at `b23b6857fe5c0a2d7f73e805074f5221bcf4ca9f` (`0` local-only, `0` remote-only) | `PASS` | Audited all 411 outgoing commits (`9930bd45..b23b6857`, 8,466 unique blobs: 0 ZIP archives, 0 `.env`/key files, 0 real credentials; 31 test-fixture hits verified synthetic; 2 historical 652-byte test avatars already untracked before `HEAD`). Pushed with explicit owner approval under Push Protection and verified live via `git ls-remote`. Note: this documentation update commit will create 1 new local commit until the next session sync. |
 
 ## Validation Reference
 
@@ -68,4 +68,6 @@ Inspected via read-only `gh api --hostname github.com repos/makerdan/Master-Reel
 - **Additional contract checks:** `npm run test:workspace-skill` (`scripts/workspace-skill-sync.test.mjs`), `git ls-files`, `git check-ignore`, and App Storage byte-size verification
 - **Secret scanning & Push Protection update Failure Gate Unified Task ID:** `40b62d06-d50f-4bf6-91bf-b6f3d2817122` (Revision 1, `test-fast`)
 - **Bound tier (remote security settings & doc update):** `test-fast` (`typecheck`, `storage-lint`, `storage-lint-contract`) plus live read-only `gh api --hostname github.com repos/makerdan/Master-Reel-Counter` verification
+- **Branch sync under Push Protection Failure Gate Unified Task ID:** `5b1952b3-8e59-4102-9cce-018e1780542f` (Revision 1, `test-fast`)
+- **Bound tier (authorized `origin/main` push & doc update):** `test-fast` (`typecheck`, `storage-lint`, `storage-lint-contract`) plus outgoing 411-commit audit, `git push --no-follow-tags origin b23b6857fe5c0a2d7f73e805074f5221bcf4ca9f:refs/heads/main`, live `git ls-remote --exit-code --heads origin refs/heads/main`, and `git rev-list --left-right --count` verification
 - **Pre-existing ignored baselines:** None (`docs/validation/failure-baseline.json` has 0 ignored records).
