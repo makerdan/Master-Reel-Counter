@@ -12,11 +12,11 @@ on:
 permissions:
   contents: read
 
-# Do not cancel an older run: a run that is being considered by branch policy
-# must finish with a real result instead of being replaced by a newer run.
+# Cancel only superseded pull_request runs for the same PR. Never cancel
+# push to main, merge_group, or manual workflow_dispatch runs.
 concurrency:
-  group: canonical-validation-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
-  cancel-in-progress: false
+  group: canonical-validation-${{ github.workflow }}-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   validate:
@@ -101,6 +101,19 @@ jobs:
             ),
           }));
           NODE
+
+      - name: Build production bundle and verify fresh artifacts
+        shell: bash
+        env:
+          NODE_ENV: production
+        run: |
+          set -euo pipefail
+          rm -rf dist
+          NODE_ENV=production npm run build
+          test -s dist/index.cjs
+          test -s dist/public/index.html
+          test -d dist/public/assets
+          test -n "$(find dist/public/assets -maxdepth 2 -type f -size +0c -print -quit)"
 
       - name: Cache Playwright browser engines
         id: playwright-cache

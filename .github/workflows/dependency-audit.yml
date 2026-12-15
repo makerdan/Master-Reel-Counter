@@ -10,6 +10,12 @@ on:
 permissions:
   contents: read
 
+# Cancel only superseded pull_request runs for the same PR. Never cancel
+# merge_group, scheduled, or manual workflow_dispatch audits.
+concurrency:
+  group: dependency-audit-${{ github.workflow }}-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   audit:
     name: Audit locked dependencies

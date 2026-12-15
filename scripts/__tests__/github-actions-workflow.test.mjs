@@ -12,6 +12,8 @@ const workflowPath = resolve(root, ".github/workflows/validation.yml");
 const workflow = readFileSync(workflowPath, "utf8");
 const dependencyAuditWorkflowPath = resolve(root, ".github/workflows/dependency-audit.yml");
 const dependencyAuditWorkflow = readFileSync(dependencyAuditWorkflowPath, "utf8");
+const managedClerkReleaseWorkflowPath = resolve(root, ".github/workflows/managed-clerk-release.yml");
+const managedClerkReleaseWorkflow = readFileSync(managedClerkReleaseWorkflowPath, "utf8");
 const validationManifest = JSON.parse(
   readFileSync(resolve(root, "docs/validation/manifest.json"), "utf8"),
 );
@@ -171,14 +173,82 @@ test("Dependabot pull requests run the canonical validation command", () => {
   assert.doesNotMatch(triggers, /paths(?:-ignore)?:/);
 });
 
-test("workflow is read-only and cannot replace an in-flight result", () => {
+test("workflow is read-only and cancels only superseded pull_request runs", () => {
   const blocks = permissionBlocks();
   assert.equal(blocks.length, 3, "expected workflow and both jobs to declare permissions");
   for (const entries of blocks) {
     assert.deepEqual(entries, [["contents", "read"]]);
   }
-  assert.match(workflow, /cancel-in-progress:\s+false/);
-  assert.match(workflow, /group: canonical-validation-/);
+  const concurrency = sectionBetween("concurrency:\n", "\n\njobs:");
+  assert.match(
+    concurrency,
+    /^\s+group:\s+canonical-validation-\$\{\{\s*github\.workflow\s*\}\}-\$\{\{\s*github\.event_name\s*\}\}-\$\{\{\s*github\.event\.pull_request\.number \|\| github\.ref\s*\}\}\s*$/m,
+    "canonical validation concurrency group must isolate event classes and PR/ref targets",
+  );
+  assert.match(
+    concurrency,
+    /^\s+cancel-in-progress:\s+\$\{\{\s*github\.event_name == 'pull_request'\s*\}\}\s*$/m,
+    "canonical validation must cancel only superseded pull_request runs",
+  );
+  assert.doesNotMatch(
+    concurrency,
+    /cancel-in-progress:\s+true\b/,
+    "canonical validation must never unconditionally cancel protected, queue, or manual runs",
+  );
+});
+
+test("dependency audit uses event-scoped PR-only concurrency cancellation", () => {
+  const concurrency = sectionBetween("concurrency:\n", "\n\njobs:", dependencyAuditWorkflow);
+  assert.match(
+    concurrency,
+    /^\s+group:\s+dependency-audit-\$\{\{\s*github\.workflow\s*\}\}-\$\{\{\s*github\.event_name\s*\}\}-\$\{\{\s*github\.event\.pull_request\.number \|\| github\.ref\s*\}\}\s*$/m,
+    "dependency audit concurrency group must isolate event classes and PR/ref targets",
+  );
+  assert.match(
+    concurrency,
+    /^\s+cancel-in-progress:\s+\$\{\{\s*github\.event_name == 'pull_request'\s*\}\}\s*$/m,
+    "dependency audit must cancel only superseded pull_request runs",
+  );
+  assert.doesNotMatch(
+    concurrency,
+    /cancel-in-progress:\s+true\b/,
+    "dependency audit must never unconditionally cancel merge_group, scheduled, or manual runs",
+  );
+});
+
+test("managed Clerk production release workflow remains non-cancellable", () => {
+  const concurrency = sectionBetween("concurrency:\n", "\n\njobs:", managedClerkReleaseWorkflow);
+  assert.match(concurrency, /^\s+group:\s+managed-clerk-production-release\s*$/m);
+  assert.match(concurrency, /^\s+cancel-in-progress:\s+false\s*$/m);
+});
+
+test("workflow executes non-publishing production build and verifies fresh dist artifacts", () => {
+  const buildStep = sectionBetween(
+    "      - name: Build production bundle and verify fresh artifacts",
+    "      - name: Cache Playwright browser engines",
+  );
+  assert.match(buildStep, /^\s+NODE_ENV:\s+production\s*$/m);
+  assert.match(buildStep, /^\s+rm -rf dist\s*$/m);
+  assert.match(buildStep, /^\s+NODE_ENV=production npm run build\s*$/m);
+  assert.match(buildStep, /^\s+test -s dist\/index\.cjs\s*$/m);
+  assert.match(buildStep, /^\s+test -s dist\/public\/index\.html\s*$/m);
+  assert.match(buildStep, /^\s+test -d dist\/public\/assets\s*$/m);
+  assert.match(
+    buildStep,
+    /find dist\/public\/assets -maxdepth 2 -type f -size \+0c -print -quit/,
+    "build step must verify at least one non-empty built client asset",
+  );
+  assert.doesNotMatch(buildStep, /\bsecrets\./i, "PR production build must not use production secrets");
+  assert.doesNotMatch(buildStep, /\brelease:build\b/, "PR CI must not run production-only release:build");
+
+  const frozenInstall = workflow.indexOf("name: Install frozen dependencies");
+  const verifyClerk = workflow.indexOf("name: Verify installed Clerk runtime package");
+  const productionBuild = workflow.indexOf("name: Build production bundle and verify fresh artifacts");
+  const canonicalValidation = workflow.indexOf("name: Run canonical validation");
+  assert.ok(
+    frozenInstall >= 0 && verifyClerk > frozenInstall && productionBuild > verifyClerk && canonicalValidation > productionBuild,
+    "production build must run after frozen dependency install and Clerk verification, before canonical validation",
+  );
 });
 
 test("all third-party actions use immutable commit pins", () => {

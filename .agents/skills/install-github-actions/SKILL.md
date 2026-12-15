@@ -1,11 +1,12 @@
 ---
-name: Install GitHub Actions
+name: install-github-actions
 description: >-
   Safely install, migrate, or centralize GitHub Actions as the primary remote
   validation processor for a repository. Use this skill whenever a user asks to
   add GitHub Actions CI, move validation from another provider, make GitHub the
-  main PR check system, create merge-blocking workflows, or audit an existing
-  GitHub validation setup. Preserve the canonical local validation contract,
+  main PR check system, create merge-blocking workflows, or optimize CI design.
+  For read-only coverage use ci-validation-parity; routine push status belongs
+  to git-workflow. Preserve the canonical local validation contract,
   map every portable check to executable remote coverage, and stop rather than
   guessing when security, coverage, activation, or merge-policy evidence is
   missing.
@@ -56,7 +57,7 @@ not silently omit files or invent scripts, references, assets, or workflow
 templates. The canonical source is `.agents/skills/install-github-actions/`.
 The runtime mirror, when present, is platform-managed and is not a source file.
 
-## 0. Inventory before proposing edits
+## 0b. Inventory before proposing edits
 
 Do this read-only inventory first. Do not create credentials, change GitHub
 settings, trigger runs, or edit files until the user explicitly authorizes the
@@ -230,6 +231,38 @@ Avoid path filters on required checks unless every affected path has a
 documented, safe result. A skipped required job must not become an accidental
 pass; use an explicit changed-path policy and a required aggregator when
 different paths legitimately need different suites.
+
+### Build coverage and efficiency
+
+Apply **ARCHITECTURE (Unified Light), 2026-10-26, §§1–6 and 9** within
+existing inventory, implementation and acceptance. Preserve the visibility
+decision, approval boundaries and all required workloads. Reuse current
+`ci-validation-parity` evidence for the same inputs; fill gaps rather than
+requiring a second audit. Do not install this skill's process on every push.
+
+- Trace production targets from actual build and deployment definitions.
+  In the existing owning job use a clean checkout, locked install, declared
+  runtime and required code generation. Execute the real non-publishing
+  build for applicable frontend, backend and package targets. Check expected
+  fresh artifacts or the project's equivalent success signal. A type check
+  is not a substitute for bundling. Where production-only inputs prevent
+  safe execution, document the gap; do not introduce production secrets.
+- Prefer one owner per equivalent workload and tested revision. Avoid
+  triggering identical feature-branch push and PR jobs. Preserve necessary
+  branch-only coverage, distinct merge candidates, queue checks and required
+  post-merge runs. Never treat a local checkpoint as a remote trigger.
+  Account for shared packages, lockfiles, build tools, workflow changes and
+  generated inputs before suppressing work. On uncertain impact run the
+  owning checks. Keep required results observable even for docs-only PRs.
+- Cancel only superseded, safe-to-interrupt validation for the same workflow
+  and PR or branch. Separate event classes and independent targets. Never
+  cancel protected, release, deployment or queue work to save time. Reuse
+  dependency caches under §5, not prior green statuses on a new revision.
+- Compare available before/after run counts, elapsed time and runner minutes
+  for equivalent work. Distinguish reduced waiting from reduced compute.
+  Do not trigger benchmarks solely to claim savings. Require applicable
+  checks before accepting the installation; pending is not verified.
+  `git-workflow` owns ordinary asynchronous delivery, not this setup review.
 
 ## 3. Security contract for pull requests
 
