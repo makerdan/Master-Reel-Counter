@@ -1,4 +1,5 @@
 import type { Photo, Pin } from "@shared/schema";
+import { filterDetectionsByAisleSectionGuardrails } from "@shared/autoPinGuardrails";
 import {
   createGreenStickerGeometry,
   type GreenStickerGeometry,
@@ -17,6 +18,7 @@ export type StickerScanSummary = {
   noStickerOrSkipped: number;
   needsReview: number;
   failed: number;
+  guardrailExcluded: number;
   autoLinked?: number;
   autoLinkSkipped?: number;
 };
@@ -37,7 +39,8 @@ export interface StickerPhotoSnapshot {
   snapshotMaxId: number;
 }
 
-export type StickerPhotoTarget = Pick<Photo, "id" | "rotation" | "originalFilename">;
+export type StickerPhotoTarget = Pick<Photo, "id" | "rotation" | "originalFilename"> &
+  Partial<Pick<Photo, "aisle" | "section" | "isDetailShot">>;
 
 interface StickerDetection {
   xPercent: number;
@@ -59,6 +62,7 @@ interface ScanJsonResult {
     linkedCount: number;
     skippedCount: number;
   };
+  guardrailExcludedCount?: number;
 }
 
 type RetryMode = "read" | "detection" | "ai" | "never";
@@ -193,6 +197,7 @@ export async function runGreenStickerScan(options: RunStickerScanOptions): Promi
     noStickerOrSkipped: 0,
     needsReview: 0,
     failed: 0,
+    guardrailExcluded: 0,
   };
   let done = 0;
   const warnings: string[] = [];
@@ -222,12 +227,15 @@ export async function runGreenStickerScan(options: RunStickerScanOptions): Promi
       );
       if (run.cancelled) break;
       if (!Array.isArray(detected.detections)) throw new Error("Sticker detector returned invalid regions.");
-      const detections = detected.detections;
       const sourceWidth = detected.sourceWidth;
       const sourceHeight = detected.sourceHeight;
       if (detected.overflowCount !== undefined &&
           (!Number.isSafeInteger(detected.overflowCount) || detected.overflowCount < 0)) {
         throw new Error("Sticker detector returned an invalid overflow count.");
+      }
+      if (detected.guardrailExcludedCount !== undefined &&
+          (!Number.isSafeInteger(detected.guardrailExcludedCount) || detected.guardrailExcludedCount < 0)) {
+        throw new Error("Sticker detector returned an invalid guardrail exclusion count.");
       }
       const overflow = detected.overflowCount ?? 0;
       if (overflow > 0) {
@@ -240,6 +248,21 @@ export async function runGreenStickerScan(options: RunStickerScanOptions): Promi
       if (!Number.isInteger(sourceWidth) || !Number.isInteger(sourceHeight) ||
           sourceWidth! <= 0 || sourceHeight! <= 0) {
         throw new Error("Sticker detector returned invalid image dimensions.");
+      }
+
+      const detectionsWithCenter = detected.detections.map((detection) => ({
+        detection,
+        xPercent: (detection.leftPx + detection.widthPx / 2) / sourceWidth! * 100,
+        yPercent: (detection.topPx + detection.heightPx / 2) / sourceHeight! * 100,
+      }));
+      const {
+        kept: guardrailKeptDetections,
+        excludedCount: clientGuardrailExcluded,
+      } = filterDetectionsByAisleSectionGuardrails(photo, detectionsWithCenter);
+      const detections = guardrailKeptDetections.map((item) => item.detection);
+      const guardrailExcludedForPhoto = (detected.guardrailExcludedCount ?? 0) + clientGuardrailExcluded;
+      if (guardrailExcludedForPhoto > 0) {
+        summary.guardrailExcluded += guardrailExcludedForPhoto;
       }
 
       const [serverPins, previousResults] = await Promise.all([
@@ -374,7 +397,9 @@ export async function runGreenStickerScan(options: RunStickerScanOptions): Promi
       }
 
       if (!regionPins.length) {
-        if (overflow === 0 && !serverPins.some((pin) => pin.entryId)) summary.noStickerOrSkipped++;
+        if (overflow === 0 && guardrailExcludedForPhoto === 0 && !serverPins.some((pin) => pin.entryId)) {
+          summary.noStickerOrSkipped++;
+        }
         done++;
         publish();
         continue;

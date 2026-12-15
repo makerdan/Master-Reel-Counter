@@ -64,6 +64,8 @@ import {
   type AutoLinkSummary,
 } from "../lib/childPinAutoLinker";
 
+import { filterDetectionsByAisleSectionGuardrails } from "@shared/autoPinGuardrails";
+
 export type ScanResult = {
   pinId: number;
   pinLabel: string;
@@ -762,26 +764,30 @@ export function registerScannerRoutes(app: Express, context: ScannerRouteContext
       const MAX_DETECTIONS = 500;
       const detectionScaleX = sourceWidth / width;
       const detectionScaleY = sourceHeight / height;
-      const detections = orderedCandidates
-        .slice(0, MAX_DETECTIONS)
-        .map(b => ({
-          xPercent: ((b.minPixelX + b.maxPixelX + 1) / 2) * detectionScaleX / sourceWidth * 100,
-          yPercent: ((b.minPixelY + b.maxPixelY + 1) / 2) * detectionScaleY / sourceHeight * 100,
-          x1Percent: b.minPixelX / width * 100,
-          y1Percent: b.minPixelY / height * 100,
-          x2Percent: (b.maxPixelX + 1) / width * 100,
-          y2Percent: (b.maxPixelY + 1) / height * 100,
-          leftPx: b.minPixelX * detectionScaleX,
-          topPx: b.minPixelY * detectionScaleY,
-          widthPx: (b.maxPixelX + 1 - b.minPixelX) * detectionScaleX,
-          heightPx: (b.maxPixelY + 1 - b.minPixelY) * detectionScaleY,
-        }));
+      const mappedCandidates = orderedCandidates.map(b => ({
+        xPercent: ((b.minPixelX + b.maxPixelX + 1) / 2) / width * 100,
+        yPercent: ((b.minPixelY + b.maxPixelY + 1) / 2) / height * 100,
+        x1Percent: b.minPixelX / width * 100,
+        y1Percent: b.minPixelY / height * 100,
+        x2Percent: (b.maxPixelX + 1) / width * 100,
+        y2Percent: (b.maxPixelY + 1) / height * 100,
+        leftPx: b.minPixelX * detectionScaleX,
+        topPx: b.minPixelY * detectionScaleY,
+        widthPx: (b.maxPixelX + 1 - b.minPixelX) * detectionScaleX,
+        heightPx: (b.maxPixelY + 1 - b.minPixelY) * detectionScaleY,
+      }));
+      const { kept: eligibleCandidates, excludedCount: guardrailExcludedCount } =
+        filterDetectionsByAisleSectionGuardrails(photo, mappedCandidates, {
+          coordinatesAlreadyRotated: !calibrated,
+        });
+      const detections = eligibleCandidates.slice(0, MAX_DETECTIONS);
 
       res.json({
         detections,
         sourceWidth,
         sourceHeight,
-        overflowCount: Math.max(0, orderedCandidates.length - detections.length),
+        overflowCount: Math.max(0, eligibleCandidates.length - detections.length),
+        guardrailExcludedCount,
       });
     } catch (error) {
       if (error instanceof LabelScanResourceError) {

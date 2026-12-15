@@ -385,11 +385,20 @@
 }
 .photo-scroll-strip.left {
   left: 0;
-  width: 4.8%;
+  width: var(--photo-guardrail-left, 4.8%);
 }
 .photo-scroll-strip.right {
   right: 0;
-  width: 52px;
+  width: var(--photo-guardrail-right, 4.8%);
+}
+.photo-scroll-strip.guardrail-active {
+  background: rgba(15, 23, 42, 0.14);
+}
+.photo-scroll-strip.left.guardrail-active {
+  border-right: 1px dashed rgba(255, 255, 255, 0.55);
+}
+.photo-scroll-strip.right.guardrail-active {
+  border-left: 1px dashed rgba(255, 255, 255, 0.55);
 }
 
 .photo-overlay-controls {

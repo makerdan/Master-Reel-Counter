@@ -47,6 +47,11 @@ import { useToast } from "@/hooks/use-toast";
 import { useAuth } from "@/hooks/use-auth";
 import { lookupCatalog, countCatalogMatchesForReview, type ParsedCatalogEntry } from "@/lib/wireReference";
 import {
+  AISLE_SECTION_AUTO_PIN_GUARDRAILS,
+  filterDetectionsByAisleSectionGuardrails,
+  isAisleSectionPhoto,
+} from "@shared/autoPinGuardrails";
+import {
   createGreenStickerGeometry,
   type GreenStickerGeometry,
   type StickerRect,
@@ -67,6 +72,7 @@ import {
   runGreenStickerScan,
   type StickerScanProgress,
   type StickerPhotoSnapshot,
+  type StickerPhotoTarget,
   type StickerScanRun,
 } from "./greenStickerScan";
 import { deriveVendorCode, formatPinLabel, generateDetailPinLabel } from "./utils";
@@ -644,6 +650,7 @@ export default function PhotoMode({ sessionId, photos, navigateToPhotoId, naviga
   );
 
   const isDisplayedPhotoDetail = displayedPhoto?.isDetailShot || false;
+  const isDisplayedAisleSectionPhoto = isAisleSectionPhoto(displayedPhoto);
 
   const [showLinkedBanner, setShowLinkedBanner] = useState(false);
   const linkedBannerTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -864,9 +871,28 @@ export default function PhotoMode({ sessionId, photos, navigateToPhotoId, naviga
       const res = await apiRequest("POST", `/api/photos/${photoId}/detect-received`, {});
       const data = await res.json();
       type Detection = { xPercent: number; yPercent: number; x1Percent: number; y1Percent: number; x2Percent: number; y2Percent: number };
-      const { detections } = data as { detections: Detection[] };
+      const { detections: rawDetections, guardrailExcludedCount } = data as {
+        detections: Detection[];
+        guardrailExcludedCount?: number;
+      };
+      const { kept: detections, excludedCount: clientGuardrailExcluded } =
+        filterDetectionsByAisleSectionGuardrails(currentPhoto, rawDetections, {
+          coordinatesAlreadyRotated: true,
+        });
+      const guardrailExcluded = (typeof guardrailExcludedCount === "number" && guardrailExcludedCount > 0 ? guardrailExcludedCount : 0)
+        + clientGuardrailExcluded;
       if (detections.length === 0) {
-        toast({ title: "No RECEIVED labels found", description: "No bright green RECEIVED labels detected in this photo." });
+        toast(
+          guardrailExcluded > 0
+            ? {
+                title: "No pins added",
+                description: `${guardrailExcluded} detection${guardrailExcluded !== 1 ? "s" : ""} excluded by aisle-section guardrails.`,
+              }
+            : {
+                title: "No RECEIVED labels found",
+                description: "No bright green RECEIVED labels detected in this photo.",
+              },
+        );
         return;
       }
       const PROXIMITY_THRESHOLD = 3; // percent — detections within this distance of an existing pin are skipped
@@ -879,7 +905,13 @@ export default function PhotoMode({ sessionId, photos, navigateToPhotoId, naviga
       );
       const skipped = detections.length - uniqueDetections.length;
       if (uniqueDetections.length === 0) {
-        toast({ title: "No new pins added", description: `All ${detections.length} detected label${detections.length !== 1 ? "s" : ""} already ${detections.length !== 1 ? "have" : "has"} a pin nearby.` });
+        const guardrailNote = guardrailExcluded > 0
+          ? ` (${guardrailExcluded} excluded by guardrails)`
+          : "";
+        toast({
+          title: "No new pins added",
+          description: `All ${detections.length} detected label${detections.length !== 1 ? "s" : ""} already ${detections.length !== 1 ? "have" : "has"} a pin nearby${guardrailNote}.`,
+        });
         return;
       }
       const newPinIds: string[] = [];
@@ -965,8 +997,15 @@ export default function PhotoMode({ sessionId, photos, navigateToPhotoId, naviga
         for (const id of deletedIds) deletedDraftClientIdsRef.current.add(id);
         console.error("Failed to save auto-detected draft pins:", err);
       }
-      const baseDescription = skipped > 0
-        ? `${skipped} detection${skipped !== 1 ? "s" : ""} skipped — pin already nearby`
+      const toastDetails: string[] = [];
+      if (skipped > 0) {
+        toastDetails.push(`${skipped} detection${skipped !== 1 ? "s" : ""} skipped — pin already nearby`);
+      }
+      if (guardrailExcluded > 0) {
+        toastDetails.push(`${guardrailExcluded} excluded by guardrails`);
+      }
+      const baseDescription = toastDetails.length > 0
+        ? toastDetails.join(" · ")
         : `${uniqueDetections.length} RECEIVED label${uniqueDetections.length !== 1 ? "s" : ""} detected`;
       const autoLinkNote = autoLinkSummary?.enabled && (autoLinkSummary.linkedCount > 0 || autoLinkSummary.skippedCount > 0)
         ? ` · Auto-linked ${autoLinkSummary.linkedCount} pin${autoLinkSummary.linkedCount !== 1 ? "s" : ""}${autoLinkSummary.skippedCount > 0 ? `, ${autoLinkSummary.skippedCount} skipped for manual review` : ""}`
@@ -980,7 +1019,7 @@ export default function PhotoMode({ sessionId, photos, navigateToPhotoId, naviga
     } finally {
       setIsDetectingReceived(false);
     }
-  }, [currentPhoto?.dbId, currentPhoto?.isDetailShot, currentPhoto?.parentPhotoId, autoLinkChildPinsEnabled, isDetectingReceived, pinsLoaded, setLocalPins, toast, hasFullReelAccess, onPushUndo, sessionId, invalidatePinFetch, onPinDataChanged]);
+  }, [currentPhoto, autoLinkChildPinsEnabled, isDetectingReceived, pinsLoaded, setLocalPins, toast, hasFullReelAccess, onPushUndo, sessionId, invalidatePinFetch, onPinDataChanged]);
 
   const savePendingPinsBeforeStickerScan = async (photoId: number) => {
     if (activePinPhotoIdRef.current !== photoId || pinsLoadedPhotoId !== photoId) return;
@@ -1062,7 +1101,7 @@ export default function PhotoMode({ sessionId, photos, navigateToPhotoId, naviga
 
   const startStickerScan = async (
     scope: "photo" | "all",
-    targetPhotos: Array<Pick<Photo, "id" | "rotation" | "originalFilename">>,
+    targetPhotos: StickerPhotoTarget[],
   ) => {
     if (!hasFullReelAccess || !effectiveCanEdit || stickerScanRunRef.current || targetPhotos.length === 0) return;
     const run: StickerScanRun = {
@@ -1078,7 +1117,7 @@ export default function PhotoMode({ sessionId, photos, navigateToPhotoId, naviga
       status: "running",
       done: 0,
       total: targetPhotos.length,
-      summary: { completed: 0, noStickerOrSkipped: 0, needsReview: 0, failed: 0 },
+      summary: { completed: 0, noStickerOrSkipped: 0, needsReview: 0, failed: 0, guardrailExcluded: 0 },
     });
     try {
       if (currentPhoto?.dbId && pinsLoadedPhotoId === currentPhoto.dbId) {
@@ -1129,6 +1168,7 @@ export default function PhotoMode({ sessionId, photos, navigateToPhotoId, naviga
             noStickerOrSkipped: 0,
             needsReview: 0,
             failed: run.cancelled ? 0 : targetPhotos.length,
+            guardrailExcluded: 0,
           },
         });
         if (!run.cancelled) {
@@ -1157,6 +1197,9 @@ export default function PhotoMode({ sessionId, photos, navigateToPhotoId, naviga
       id: currentPhoto.dbId,
       rotation: currentPhoto.rotation ?? 0,
       originalFilename: currentPhoto.filename ?? `Photo ${currentPhoto.dbId}`,
+      aisle: currentPhoto.aisle ?? null,
+      section: currentPhoto.section ?? null,
+      isDetailShot: currentPhoto.isDetailShot ?? false,
     }]);
   };
 
@@ -1180,7 +1223,7 @@ export default function PhotoMode({ sessionId, photos, navigateToPhotoId, naviga
           status: "complete",
           done: 0,
           total: 0,
-          summary: { completed: 0, noStickerOrSkipped: 0, needsReview: 0, failed: 0 },
+          summary: { completed: 0, noStickerOrSkipped: 0, needsReview: 0, failed: 0, guardrailExcluded: 0 },
         });
         toast({ title: "No photos to scan", description: "This session has no saved photos." });
         return;
@@ -1740,7 +1783,10 @@ export default function PhotoMode({ sessionId, photos, navigateToPhotoId, naviga
     const rawX = (e.clientX - rect.left) / rect.width;
     const rawY = (e.clientY - rect.top) / rect.height;
 
-    if (rawX < 0.048 || rawX > 0.952) return;
+    if (
+      rawX < AISLE_SECTION_AUTO_PIN_GUARDRAILS.leftPercent / 100 ||
+      rawX > 1 - AISLE_SECTION_AUTO_PIN_GUARDRAILS.rightPercent / 100
+    ) return;
 
     const cx = 0.5, cy = 0.5;
     let relX = rawX - cx;
@@ -3310,6 +3356,9 @@ export default function PhotoMode({ sessionId, photos, navigateToPhotoId, naviga
                 {stickerScanProgress.summary.noStickerOrSkipped} no-sticker/skipped ·{" "}
                 {stickerScanProgress.summary.needsReview} need review ·{" "}
                 {stickerScanProgress.summary.failed} failed
+                {stickerScanProgress.summary.guardrailExcluded > 0 && (
+                  <> · {stickerScanProgress.summary.guardrailExcluded} excluded by guardrails</>
+                )}
                 {((stickerScanProgress.summary.autoLinked ?? 0) > 0 || (stickerScanProgress.summary.autoLinkSkipped ?? 0) > 0) && (
                   <>
                     {" "}· {stickerScanProgress.summary.autoLinked ?? 0} auto-linked
@@ -3359,8 +3408,22 @@ export default function PhotoMode({ sessionId, photos, navigateToPhotoId, naviga
                   <span>This is a linked photo</span>
                 </div>
               )}
-              <div className="photo-scroll-strip left" onWheel={(e) => e.stopPropagation()} />
-              <div className="photo-scroll-strip right" onWheel={(e) => e.stopPropagation()} />
+              <div
+                className={`photo-scroll-strip left${isDisplayedAisleSectionPhoto ? " guardrail-active" : ""}`}
+                style={{ width: `${AISLE_SECTION_AUTO_PIN_GUARDRAILS.leftPercent}%` }}
+                data-guardrail-active={isDisplayedAisleSectionPhoto ? "true" : "false"}
+                data-testid="photo-scroll-strip-left"
+                title={isDisplayedAisleSectionPhoto ? "Scroll strip & auto-pin guardrail zone" : undefined}
+                onWheel={(e) => e.stopPropagation()}
+              />
+              <div
+                className={`photo-scroll-strip right${isDisplayedAisleSectionPhoto ? " guardrail-active" : ""}`}
+                style={{ width: `${AISLE_SECTION_AUTO_PIN_GUARDRAILS.rightPercent}%` }}
+                data-guardrail-active={isDisplayedAisleSectionPhoto ? "true" : "false"}
+                data-testid="photo-scroll-strip-right"
+                title={isDisplayedAisleSectionPhoto ? "Scroll strip & auto-pin guardrail zone" : undefined}
+                onWheel={(e) => e.stopPropagation()}
+              />
               <div
                 className="relative w-full"
                 style={{
