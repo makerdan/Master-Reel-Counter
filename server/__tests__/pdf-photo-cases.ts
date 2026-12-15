@@ -126,12 +126,27 @@ function drawnImages(pdf: Buffer) {
 
 type ParsedPdf = ReturnType<typeof drawnImages>;
 // PDFKit emits normalized color components without rounding them.
-const ORANGE_STROKE = `${[234 / 255, 88 / 255, 12 / 255].join(" ")} SCN`;
+const hexToStroke = (hex: string) => {
+  const clean = hex.replace(/^#/, "");
+  const r = parseInt(clean.slice(0, 2), 16) / 255;
+  const g = parseInt(clean.slice(2, 4), 16) / 255;
+  const b = parseInt(clean.slice(4, 6), 16) / 255;
+  return `${[r, g, b].join(" ")} SCN`;
+};
+const ORANGE_STROKE = hexToStroke("#ea580c");
+const LINKED_BLUE_STROKE_0 = hexToStroke("#3B82F6");
 
-function assertPinAt(pdf: ParsedPdf, image: ParsedPdf["drawn"][number], label: string, x: number, y: number) {
+function assertPinAt(
+  pdf: ParsedPdf,
+  image: ParsedPdf["drawn"][number],
+  label: string,
+  x: number,
+  y: number,
+  expectedStroke = ORANGE_STROKE,
+) {
   const centerX = image.x + x * image.widthPoints;
   const centerY = image.y + y * image.heightPoints;
-  const marker = pdf.paths.find(p => p.page === image.page && p.paint === "S"
+  const marker = pdf.paths.find(p => p.page === image.page && p.paint === "S" && p.stroke === expectedStroke
     && p.ops.length === 1 && p.ops[0].command === "re"
     && Math.abs(p.ops[0].values[0] + p.ops[0].values[2] / 2 - centerX) < 0.01
     && Math.abs(p.ops[0].values[1] + p.ops[0].values[3] / 2 - centerY) < 0.01);
@@ -142,7 +157,7 @@ function assertPinAt(pdf: ParsedPdf, image: ParsedPdf["drawn"][number], label: s
   measure.font("Helvetica").fontSize(7);
   const labelWidth = measure.widthOfString(label);
   assert.ok(pdf.textRuns.some(run => run.page === image.page && run.text === label && run.fontSize === 7
-    && run.font === "Helvetica" && run.fill === markerColor
+    && run.font === "Helvetica" && run.fill === markerColor && `${run.fill} SCN` === expectedStroke
     && Math.abs(run.x + labelWidth / 2 - centerX) < 0.02
     && Math.abs(run.y - centerY) < 4), `${label} must be legible, centered, and match its marker color`);
 }
@@ -632,15 +647,15 @@ export function registerPdfPhotoTests(build: () => Promise<Context>) {
     }
     const parentImages = pdf.drawn.filter(image => image.width === 41);
     for (const image of parentImages) {
-      assertPinAt(pdf, image, "P0001", 0.7, 0.2); // parent rotation 90
-      assertPinAt(pdf, image, "P007", 0.4, 0.7); // unreferenced, repeated on continuation
+      assertPinAt(pdf, image, "P0001", 0.7, 0.2, LINKED_BLUE_STROKE_0); // parent rotation 90, linked to details -> matching blue shade
+      assertPinAt(pdf, image, "P007", 0.4, 0.7); // unreferenced, repeated on continuation -> default orange
     }
-    assertPinAt(pdf, pdf.drawn.find(image => image.width === 67)!, "P0001d2", 0.75, 0.65); // 180
-    assertPinAt(pdf, pdf.drawn.find(image => image.width === 59)!, "P008d", 0.4, 0.6); // 0
-    assertPinAt(pdf, pdf.drawn.find(image => image.width === 29)!, "P0001d3", 0.4, 0.8); // 270
+    assertPinAt(pdf, pdf.drawn.find(image => image.width === 67)!, "P0001d2", 0.75, 0.65, LINKED_BLUE_STROKE_0); // 180, linked to P0001
+    assertPinAt(pdf, pdf.drawn.find(image => image.width === 59)!, "P008d", 0.4, 0.6); // 0, unlinked detail
+    assertPinAt(pdf, pdf.drawn.find(image => image.width === 29)!, "P0001d3", 0.4, 0.8, LINKED_BLUE_STROKE_0); // 270, linked to P0001
     const standalone = pdf.drawn.find(image => image.width === 61)!;
     assertPinAt(pdf, standalone, "P002", 0.5, 0.5);
-    assertPinAt(pdf, standalone, "P0001", 0.8, 0.2); // same label on another parent
+    assertPinAt(pdf, standalone, "P0001", 0.8, 0.2); // same label on another parent, unlinked -> default orange
     assertPinAt(pdf, standalone, "P099", 0.1, 0.7); // cannot resolve first parent's missing reference
     const expected = [
       { page: firstPhotoPage, x: parentImages[0].x + parentImages[0].widthPoints * 0.7, y: parentImages[0].y + parentImages[0].heightPoints * 0.2, endY: 204 },
@@ -649,7 +664,11 @@ export function registerPdfPhotoTests(build: () => Promise<Context>) {
       { page: firstPhotoPage + 1, x: parentImages[1].x + parentImages[1].widthPoints * 0.7, y: parentImages[1].y + parentImages[1].heightPoints * 0.2, endY: 204 },
     ];
     assertConnectors(pdf, expected);
-    // Isolated old-behavior controls: omission, wrong photo origin, segmented or dashed paths must fail.
+    // Isolated old-behavior controls: omission, wrong photo origin, wrong link color, segmented or dashed paths must fail.
+    assert.throws(() => assertPinAt(pdf, parentImages[0], "P0001", 0.7, 0.2, ORANGE_STROKE), /marker/,
+      "linked parent pin must render in its matching blue shade, not default orange");
+    assert.throws(() => assertPinAt(pdf, standalone, "P0001", 0.8, 0.2, LINKED_BLUE_STROKE_0), /marker/,
+      "same-label pin on an unlinked photo must keep default orange");
     assert.throws(() => assertPinAt({ ...pdf, paths: [] }, standalone, "P0001", 0.8, 0.2), /marker/);
     assert.throws(() => assertPinAt({ ...pdf, textRuns: [] }, standalone, "P0001", 0.8, 0.2), /legible/);
     assert.throws(() => assertPinAt({ ...pdf, paths: pdf.paths.map(p => ({ ...p, paint: "f" })) },
