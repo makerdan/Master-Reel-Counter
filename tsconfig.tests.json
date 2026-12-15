@@ -6,6 +6,7 @@
     "client/src/lib/__tests__/scannerApplyClient.test.ts",
     "client/src/pages/session/__tests__/autoPinGuardrails.test.ts",
     "client/src/pages/session/__tests__/detachedDetailPhotos.test.ts",
+    "client/src/pages/session/__tests__/hybridAutoPinScan.test.ts",
     "client/src/pages/session/__tests__/photoStripSectionLabel.test.ts",
     "server/__tests__/dependency-network-security.test.ts",
     "server/__tests__/routes.test.ts",

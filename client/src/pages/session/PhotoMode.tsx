@@ -4,7 +4,7 @@ import {
   Camera, Plus, Trash2, RotateCw, ZoomIn, ZoomOut, ChevronLeft, ChevronRight,
   Loader2, RotateCcw, AlertTriangle, Move, StickyNote, Focus, Eye, EyeOff,
   AlertCircle, Flag, ImagePlus, Pencil, ListPlus, ChevronDown, ChevronUp,
-  ScanLine, X as PanelCloseX, Pipette, Link2, CheckCircle2,
+  ScanLine, Sparkles, X as PanelCloseX, Pipette, Link2, CheckCircle2,
 } from "lucide-react";
 import type { ReviewFlagNavigationContext } from "./reviewPhotoContext";
 import { Button } from "@/components/ui/button";
@@ -68,8 +68,11 @@ import type { LocalPin } from "./types";
 import GreenStickerOverlay from "./GreenStickerOverlay";
 import GreenStickerDrawLayer from "./GreenStickerDrawLayer";
 import {
+  DEFAULT_AUTO_PIN_CONFIDENCE_THRESHOLD,
   fetchStickerPhotoSnapshot,
   runGreenStickerScan,
+  runHybridAutoPinScan,
+  type HybridAutoPinProgress,
   type StickerScanProgress,
   type StickerPhotoSnapshot,
   type StickerPhotoTarget,
@@ -475,12 +478,28 @@ export default function PhotoMode({ sessionId, photos, navigateToPhotoId, naviga
     photoId: number; width: number; height: number;
   }>>({});
   const stickerScanRunRef = useRef<StickerScanRun | null>(null);
+  const [autoPinProgress, setAutoPinProgress] = useState<HybridAutoPinProgress | null>(null);
+  const [autoPinConfirmPhotos, setAutoPinConfirmPhotos] = useState<StickerPhotoSnapshot | null>(null);
+  const [autoPinConfirmOpen, setAutoPinConfirmOpen] = useState(false);
+  const [autoPinQueueLoading, setAutoPinQueueLoading] = useState(false);
+  const [autoPinActive, setAutoPinActive] = useState(false);
+  const [autoPinConfidence, setAutoPinConfidence] = useState<number>(DEFAULT_AUTO_PIN_CONFIDENCE_THRESHOLD);
+  const [autoPinScanLabels, setAutoPinScanLabels] = useState<boolean>(false);
+  const autoPinRunRef = useRef<StickerScanRun | null>(null);
   useEffect(() => {
     const activeRun = stickerScanRunRef.current;
     if (activeRun &&
         (activeRun.sessionId !== sessionId || activeRun.identityId !== identityId)) {
       activeRun.cancelled = true;
+      activeRun.abortController?.abort();
       stickerScanRunRef.current = null;
+    }
+    const activeAutoPin = autoPinRunRef.current;
+    if (activeAutoPin &&
+        (activeAutoPin.sessionId !== sessionId || activeAutoPin.identityId !== identityId)) {
+      activeAutoPin.cancelled = true;
+      activeAutoPin.abortController?.abort();
+      autoPinRunRef.current = null;
     }
     setStickerScanActive(false);
     setStickerQueueLoading(false);
@@ -488,12 +507,23 @@ export default function PhotoMode({ sessionId, photos, navigateToPhotoId, naviga
     setStickerConfirmPhotos(null);
     setStickerConfirmOpen(false);
     setStickerSourceDimensionsByPhoto({});
+    setAutoPinActive(false);
+    setAutoPinQueueLoading(false);
+    setAutoPinProgress(null);
+    setAutoPinConfirmPhotos(null);
+    setAutoPinConfirmOpen(false);
   }, [sessionId, identityId]);
   useEffect(() => {
     const cancelLeavingPage = () => {
       if (stickerScanRunRef.current) {
         stickerScanRunRef.current.cancelled = true;
+        stickerScanRunRef.current.abortController?.abort();
         stickerScanRunRef.current = null;
+      }
+      if (autoPinRunRef.current) {
+        autoPinRunRef.current.cancelled = true;
+        autoPinRunRef.current.abortController?.abort();
+        autoPinRunRef.current = null;
       }
     };
     window.addEventListener("beforeunload", cancelLeavingPage);
@@ -1062,6 +1092,12 @@ export default function PhotoMode({ sessionId, photos, navigateToPhotoId, naviga
     });
     queryClient.invalidateQueries({ queryKey: ["/api/sessions", String(sessionId), "pins"] });
     queryClient.invalidateQueries({ queryKey: ["/api/sessions", sessionId.toString(), "incomplete-pins"] });
+    for (const pin of savedPins) {
+      const parsed = Number.parseInt(pin.label || "", 10);
+      if (Number.isFinite(parsed) && parsed > globalMaxPinRef.current) {
+        globalMaxPinRef.current = parsed;
+      }
+    }
     // The saved rows are merged below. A full own-photo reload here can race
     // the next correction and re-enable hydration-only autosave suppression.
 
@@ -1103,7 +1139,7 @@ export default function PhotoMode({ sessionId, photos, navigateToPhotoId, naviga
     scope: "photo" | "all",
     targetPhotos: StickerPhotoTarget[],
   ) => {
-    if (!hasFullReelAccess || !effectiveCanEdit || stickerScanRunRef.current || targetPhotos.length === 0) return;
+    if (!hasFullReelAccess || !effectiveCanEdit || stickerScanRunRef.current || autoPinRunRef.current || targetPhotos.length === 0) return;
     const run: StickerScanRun = {
       id: crypto.randomUUID(),
       sessionId,
@@ -1204,7 +1240,7 @@ export default function PhotoMode({ sessionId, photos, navigateToPhotoId, naviga
   };
 
   const prepareAllPhotosStickerScan = async () => {
-    if (!hasFullReelAccess || !effectiveCanEdit || stickerScanActive || stickerQueueLoading || stickerScanRunRef.current) return;
+    if (!hasFullReelAccess || !effectiveCanEdit || stickerScanActive || stickerQueueLoading || stickerScanRunRef.current || autoPinActive || autoPinQueueLoading || autoPinRunRef.current) return;
     setStickerQueueLoading(true);
     const run: StickerScanRun = {
       id: crypto.randomUUID(),
@@ -1250,7 +1286,206 @@ export default function PhotoMode({ sessionId, photos, navigateToPhotoId, naviga
     const run = stickerScanRunRef.current;
     if (!run) return;
     run.cancelled = true;
+    run.abortController?.abort();
     setStickerScanProgress((current) => current ? { ...current, status: "cancelled" } : current);
+  };
+
+  const startHybridAutoPin = async (
+    scope: "photo" | "all",
+    targetPhotos: StickerPhotoTarget[],
+  ) => {
+    if (!hasFullReelAccess || !effectiveCanEdit || autoPinRunRef.current || stickerScanRunRef.current || targetPhotos.length === 0) return;
+    const run: StickerScanRun = {
+      id: crypto.randomUUID(),
+      sessionId,
+      identityId,
+      cancelled: false,
+      abortController: new AbortController(),
+    };
+    autoPinRunRef.current = run;
+    setAutoPinActive(true);
+    setAutoPinProgress({
+      scope,
+      status: "running",
+      done: 0,
+      total: targetPhotos.length,
+      confidenceThreshold: autoPinConfidence,
+      autoScanLabels: autoPinScanLabels,
+      summary: {
+        placed: 0,
+        placedForegroundStickers: 0,
+        placedVisionReels: 0,
+        skippedExisting: 0,
+        lowConfidenceSkipped: 0,
+        backgroundExcluded: 0,
+        falsePositiveExcluded: 0,
+        guardrailExcluded: 0,
+        failed: 0,
+        labelsScanned: 0,
+        needsReview: 0,
+      },
+    });
+    try {
+      if (currentPhoto?.dbId && pinsLoadedPhotoId === currentPhoto.dbId) {
+        await savePendingPinsBeforeStickerScan(currentPhoto.dbId);
+      }
+      if (run.cancelled) return;
+      const result = await runHybridAutoPinScan({
+        sessionId,
+        photos: targetPhotos,
+        scope,
+        run,
+        confidenceThreshold: autoPinConfidence,
+        autoScanLabels: autoPinScanLabels,
+        getLocalPins: (photoId) =>
+          activePinPhotoIdRef.current === photoId ? localPinsRef.current : [],
+        onPinsSaved: handleStickerPinsSaved,
+        onSourceDimensions: (photoId, width, height) =>
+          setStickerSourceDimensionsByPhoto((previous) => ({
+            ...previous, [photoId]: { photoId, width, height },
+          })),
+        onResultsSaved: () => {
+          queryClient.invalidateQueries({ queryKey: ["/api/sessions", String(sessionId), "scan-results"] });
+        },
+        catalogSuggestionCount: (rawText) => countCatalogMatchesForReview(rawText, userParsedCatalog),
+        onProgress: (progress) => {
+          if (autoPinRunRef.current === run &&
+              run.sessionId === sessionId && run.identityId === identityId) {
+            setAutoPinProgress(progress);
+          }
+        },
+      });
+      if (autoPinRunRef.current === run &&
+          run.sessionId === sessionId && run.identityId === identityId) {
+        setAutoPinProgress(result);
+        if (result.summary.placed > 0) {
+          onPinDataChanged?.();
+        }
+        if (autoPinScanLabels && (result.summary.labelsScanned > 0 || result.summary.needsReview > 0)) {
+          setScanPanelOpen(true);
+          try { localStorage.setItem(scanPanelOpenKey(sessionId), "true"); } catch {}
+        }
+      }
+    } catch (error) {
+      if (autoPinRunRef.current === run &&
+          run.sessionId === sessionId && run.identityId === identityId) {
+        setAutoPinProgress({
+          scope,
+          status: run.cancelled ? "cancelled" : "complete",
+          done: 0,
+          total: targetPhotos.length,
+          confidenceThreshold: autoPinConfidence,
+          autoScanLabels: autoPinScanLabels,
+          summary: {
+            placed: 0,
+            placedForegroundStickers: 0,
+            placedVisionReels: 0,
+            skippedExisting: 0,
+            lowConfidenceSkipped: 0,
+            backgroundExcluded: 0,
+            falsePositiveExcluded: 0,
+            guardrailExcluded: 0,
+            failed: run.cancelled ? 0 : targetPhotos.length,
+            labelsScanned: 0,
+            needsReview: 0,
+          },
+        });
+        if (!run.cancelled) {
+          toast({
+            title: "Auto-Pin failed",
+            description: error instanceof Error ? error.message : "Could not run Auto-Pin.",
+            variant: "destructive",
+          });
+        }
+      }
+    } finally {
+      if (autoPinRunRef.current === run) {
+        autoPinRunRef.current = null;
+        setAutoPinActive(false);
+      }
+    }
+  };
+
+  const autoPinThisPhoto = () => {
+    if (!hasFullReelAccess) return;
+    if (!currentPhoto?.dbId) {
+      toast({ title: "No photo selected", description: "Select a saved photo to auto-pin." });
+      return;
+    }
+    void startHybridAutoPin("photo", [{
+      id: currentPhoto.dbId,
+      rotation: currentPhoto.rotation ?? 0,
+      originalFilename: currentPhoto.filename ?? `Photo ${currentPhoto.dbId}`,
+      aisle: currentPhoto.aisle ?? null,
+      section: currentPhoto.section ?? null,
+      isDetailShot: currentPhoto.isDetailShot ?? false,
+    }]);
+  };
+
+  const prepareAllPhotosAutoPin = async () => {
+    if (!hasFullReelAccess || !effectiveCanEdit || autoPinActive || autoPinQueueLoading || autoPinRunRef.current || stickerScanActive || stickerQueueLoading || stickerScanRunRef.current) return;
+    setAutoPinQueueLoading(true);
+    const run: StickerScanRun = {
+      id: crypto.randomUUID(),
+      sessionId,
+      identityId,
+      cancelled: false,
+      abortController: new AbortController(),
+    };
+    autoPinRunRef.current = run;
+    try {
+      const snapshot = await fetchStickerPhotoSnapshot(sessionId, run);
+      if (run.cancelled || autoPinRunRef.current !== run ||
+          identityId !== run.identityId || sessionId !== run.sessionId) return;
+      if (snapshot.photos.length === 0) {
+        setAutoPinProgress({
+          scope: "all",
+          status: "complete",
+          done: 0,
+          total: 0,
+          confidenceThreshold: autoPinConfidence,
+          autoScanLabels: autoPinScanLabels,
+          summary: {
+            placed: 0,
+            placedForegroundStickers: 0,
+            placedVisionReels: 0,
+            skippedExisting: 0,
+            lowConfidenceSkipped: 0,
+            backgroundExcluded: 0,
+            falsePositiveExcluded: 0,
+            guardrailExcluded: 0,
+            failed: 0,
+            labelsScanned: 0,
+            needsReview: 0,
+          },
+        });
+        toast({ title: "No photos to auto-pin", description: "This session has no saved photos." });
+        return;
+      }
+      setAutoPinConfirmPhotos(snapshot);
+      setAutoPinConfirmOpen(true);
+    } catch (error) {
+      if (!run.cancelled) {
+        toast({
+          title: "Could not list session photos",
+          description: error instanceof Error ? error.message : "Please try again.",
+          variant: "destructive",
+        });
+      }
+    } finally {
+      if (autoPinRunRef.current === run) {
+        autoPinRunRef.current = null;
+        setAutoPinQueueLoading(false);
+      }
+    }
+  };
+
+  const cancelAutoPinScan = () => {
+    const run = autoPinRunRef.current;
+    if (!run) return;
+    run.cancelled = true;
+    run.abortController?.abort();
+    setAutoPinProgress((current) => current ? { ...current, status: "cancelled" } : current);
   };
 
   const updateStickerGeometry = (pinId: string, edited: GreenStickerGeometry) => {
@@ -2791,6 +3026,9 @@ export default function PhotoMode({ sessionId, photos, navigateToPhotoId, naviga
     stickerScanActive ||
     stickerQueueLoading ||
     stickerConfirmOpen ||
+    autoPinActive ||
+    autoPinQueueLoading ||
+    autoPinConfirmOpen ||
     isDetectingReceived ||
     stickerEditMode ||
     manualStickerDraw ||
@@ -3251,6 +3489,158 @@ export default function PhotoMode({ sessionId, photos, navigateToPhotoId, naviga
           )}
 
           {hasFullReelAccess && <section
+            className="rounded-md border border-blue-500/25 bg-blue-950/10 p-3 space-y-2"
+            aria-label="Hybrid Auto-Pin"
+            data-testid="hybrid-auto-pin-controls"
+          >
+            <div className="flex flex-wrap items-center gap-2">
+              <Button
+                type="button"
+                size="sm"
+                onClick={autoPinThisPhoto}
+                disabled={!effectiveCanEdit || !currentPhoto?.dbId || !pinsLoaded || autoPinActive || autoPinQueueLoading || stickerScanActive || stickerQueueLoading || isDetectingReceived}
+                data-testid="button-auto-pin-this-photo"
+              >
+                {autoPinActive && autoPinProgress?.scope === "photo"
+                  ? <Loader2 className="mr-1.5 h-4 w-4 animate-spin" />
+                  : <Sparkles className="mr-1.5 h-4 w-4" />}
+                Auto-Pin — This Photo
+              </Button>
+              <Button
+                type="button"
+                size="sm"
+                variant="outline"
+                onClick={prepareAllPhotosAutoPin}
+                disabled={!effectiveCanEdit || uploadedPhotos.length === 0 || autoPinActive || autoPinQueueLoading || stickerScanActive || stickerQueueLoading || isDetectingReceived}
+                data-testid="button-auto-pin-all-photos"
+              >
+                {autoPinQueueLoading || (autoPinActive && autoPinProgress?.scope === "all")
+                  ? <Loader2 className="mr-1.5 h-4 w-4 animate-spin" />
+                  : <Sparkles className="mr-1.5 h-4 w-4" />}
+                Auto-Pin — All Photos
+              </Button>
+              <label className="inline-flex items-center gap-1.5 text-xs text-muted-foreground">
+                <span>Confidence:</span>
+                <select
+                  value={String(autoPinConfidence)}
+                  onChange={(e) => {
+                    const parsed = Number(e.target.value);
+                    if (Number.isFinite(parsed)) setAutoPinConfidence(parsed);
+                  }}
+                  disabled={!effectiveCanEdit || autoPinActive || autoPinQueueLoading}
+                  className="h-8 rounded-md border border-input bg-background px-2 text-xs text-foreground"
+                  aria-label="Auto-Pin confidence threshold"
+                  data-testid="select-auto-pin-confidence"
+                >
+                  <option value="0.5">50% (More pins)</option>
+                  <option value="0.65">65% (Balanced)</option>
+                  <option value="0.75">75% (Strict)</option>
+                  <option value="0.85">85% (Very strict)</option>
+                </select>
+              </label>
+              <label className="inline-flex items-center gap-1.5 text-xs text-muted-foreground cursor-pointer select-none">
+                <input
+                  type="checkbox"
+                  checked={autoPinScanLabels}
+                  onChange={(e) => setAutoPinScanLabels(e.target.checked)}
+                  disabled={!effectiveCanEdit || autoPinActive || autoPinQueueLoading}
+                  className="h-3.5 w-3.5 rounded border-input accent-blue-600"
+                  data-testid="checkbox-auto-pin-scan-labels"
+                />
+                <span>Auto-scan labels</span>
+              </label>
+              {autoPinActive && (
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="destructive"
+                  onClick={cancelAutoPinScan}
+                  data-testid="button-cancel-auto-pin"
+                >
+                  Cancel Auto-Pin
+                </Button>
+              )}
+            </div>
+            {autoPinActive && autoPinProgress?.status === "running" && (
+              <div className="space-y-1" role="status" aria-live="polite" data-testid="hybrid-auto-pin-progress">
+                <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                  <span>
+                    Photo {autoPinProgress.done} of {autoPinProgress.total}
+                    {autoPinProgress.currentPhoto ? ` — ${autoPinProgress.currentPhoto}` : ""}
+                  </span>
+                  <span>
+                    {autoPinProgress.summary.placed} placed so far · Draft pins stay editable; nothing is committed automatically.
+                  </span>
+                </div>
+                <Progress
+                  value={autoPinProgress.total
+                    ? autoPinProgress.done / autoPinProgress.total * 100
+                    : 0}
+                  aria-label="Auto-pin progress"
+                />
+              </div>
+            )}
+            {autoPinProgress && autoPinProgress.status !== "running" && (() => {
+              const s = autoPinProgress.summary;
+              const totalExcluded = s.backgroundExcluded + s.falsePositiveExcluded + s.guardrailExcluded;
+              const exclusionParts: string[] = [];
+              if (s.backgroundExcluded > 0) exclusionParts.push(`${s.backgroundExcluded} background`);
+              if (s.falsePositiveExcluded > 0) exclusionParts.push(`${s.falsePositiveExcluded} non-reel`);
+              if (s.guardrailExcluded > 0) exclusionParts.push(`${s.guardrailExcluded} guardrail`);
+              return (
+                <div
+                  className="text-xs text-muted-foreground space-y-1"
+                  role="status"
+                  aria-live="polite"
+                  data-testid="hybrid-auto-pin-summary"
+                >
+                  <div className="flex flex-wrap items-center gap-x-1.5 gap-y-1">
+                    <strong>{autoPinProgress.status === "cancelled" ? "Auto-Pin stopped." : "Auto-Pin finished."}</strong>
+                    <span>
+                      {s.placed} placed
+                      {s.placed > 0 && s.placedForegroundStickers > 0 && s.placedVisionReels > 0
+                        ? ` (${s.placedForegroundStickers} sticker, ${s.placedVisionReels} vision)`
+                        : ""}
+                    </span>
+                    <span>· {s.skippedExisting} skipped existing</span>
+                    <span>· {s.lowConfidenceSkipped} low-confidence</span>
+                    <span>
+                      · {totalExcluded} excluded
+                      {exclusionParts.length > 0 ? ` (${exclusionParts.join(", ")})` : ""}
+                    </span>
+                    <span>· {s.failed} failed</span>
+                    {autoPinProgress.autoScanLabels && (
+                      <span>
+                        · {s.labelsScanned} label{s.labelsScanned !== 1 ? "s" : ""} scanned
+                        {s.needsReview > 0 ? ` (${s.needsReview} need review)` : ""}
+                      </span>
+                    )}
+                    {s.placed > 0 && !scanPanelOpen && (
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant="outline"
+                        className="h-6 px-2 text-xs ml-1"
+                        onClick={() => {
+                          setScanPanelOpen(true);
+                          try { localStorage.setItem(scanPanelOpenKey(sessionId), "true"); } catch {}
+                        }}
+                        data-testid="button-auto-pin-open-scanner"
+                      >
+                        <ScanLine className="mr-1 h-3 w-3" />
+                        Open AI Label Scanner
+                      </Button>
+                    )}
+                  </div>
+                  {autoPinProgress.warnings?.map((warning) => (
+                    <span className="block text-amber-200" key={warning}>{warning}</span>
+                  ))}
+                </div>
+              );
+            })()}
+          </section>}
+
+          {hasFullReelAccess && <section
             className="rounded-md border border-emerald-500/25 bg-emerald-950/10 p-3 space-y-2"
             aria-label="Green sticker scanning"
             data-testid="green-sticker-scan-controls"
@@ -3260,7 +3650,7 @@ export default function PhotoMode({ sessionId, photos, navigateToPhotoId, naviga
                 type="button"
                 size="sm"
                 onClick={scanThisPhotoForGreenStickers}
-                disabled={!effectiveCanEdit || !currentPhoto?.dbId || !pinsLoaded || stickerScanActive || stickerQueueLoading || isDetectingReceived}
+                disabled={!effectiveCanEdit || !currentPhoto?.dbId || !pinsLoaded || stickerScanActive || stickerQueueLoading || autoPinActive || autoPinQueueLoading || isDetectingReceived}
                 data-testid="button-scan-green-stickers-this-photo"
               >
                 {stickerScanActive && stickerScanProgress?.scope === "photo"
@@ -3273,7 +3663,7 @@ export default function PhotoMode({ sessionId, photos, navigateToPhotoId, naviga
                 size="sm"
                 variant="outline"
                 onClick={prepareAllPhotosStickerScan}
-                disabled={!effectiveCanEdit || uploadedPhotos.length === 0 || stickerScanActive || stickerQueueLoading || isDetectingReceived}
+                disabled={!effectiveCanEdit || uploadedPhotos.length === 0 || stickerScanActive || stickerQueueLoading || autoPinActive || autoPinQueueLoading || isDetectingReceived}
                 data-testid="button-scan-green-stickers-all-photos"
               >
                 {stickerQueueLoading || (stickerScanActive && stickerScanProgress?.scope === "all")
@@ -3287,7 +3677,7 @@ export default function PhotoMode({ sessionId, photos, navigateToPhotoId, naviga
                   size="sm"
                   variant={stickerEditMode ? "default" : "outline"}
                   onClick={() => setStickerEditMode((editing) => !editing)}
-                  disabled={!effectiveCanEdit || stickerScanActive}
+                  disabled={!effectiveCanEdit || stickerScanActive || autoPinActive}
                   data-testid="button-edit-green-sticker-boxes"
                 >
                   {stickerEditMode ? "Finish Editing Boxes" : "Edit Sticker Boxes"}
@@ -3299,7 +3689,7 @@ export default function PhotoMode({ sessionId, photos, navigateToPhotoId, naviga
                   size="sm"
                   variant={manualStickerDraw ? "default" : "outline"}
                   onClick={() => setManualStickerDraw((drawing) => !drawing)}
-                  disabled={!effectiveCanEdit || stickerScanActive || !pinsLoaded}
+                  disabled={!effectiveCanEdit || stickerScanActive || autoPinActive || !pinsLoaded}
                   data-testid="button-add-missed-green-sticker"
                 >
                   {manualStickerDraw ? "Cancel Drawing" : "Add Missed Sticker"}
@@ -4774,6 +5164,46 @@ export default function PhotoMode({ sessionId, photos, navigateToPhotoId, naviga
               data-testid="button-confirm-all-green-sticker-scan"
             >
               Start Scan
+            </AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
+
+      <AlertDialog
+        open={hasFullReelAccess && autoPinConfirmOpen}
+        onOpenChange={(open) => {
+          setAutoPinConfirmOpen(open);
+          if (!open) setAutoPinConfirmPhotos(null);
+        }}
+      >
+        <AlertDialogContent data-testid="hybrid-auto-pin-all-photos-confirm">
+          <AlertDialogHeader>
+            <AlertDialogTitle>Auto-Pin all {autoPinConfirmPhotos?.total ?? 0} photos in this session?</AlertDialogTitle>
+            <AlertDialogDescription>
+              Auto-Pin checks every saved, non-deleted photo in this session, including photos on later pages, at a{" "}
+              {Math.round(autoPinConfidence * 100)}% confidence threshold. Confident foreground reels are placed as
+              editable draft pins synced to collaborators without duplicating existing pins or committing inventory
+              entries.
+              {autoPinScanLabels
+                ? " Eligible newly placed pins will also be sent to the AI Label Scanner for review."
+                : " You can review or edit placed draft pins and run the AI Label Scanner afterward."}{" "}
+              You can cancel immediately at any time, and already-placed draft pins will remain saved.
+            </AlertDialogDescription>
+          </AlertDialogHeader>
+          <AlertDialogFooter>
+            <AlertDialogCancel data-testid="button-cancel-all-auto-pin">Cancel</AlertDialogCancel>
+            <AlertDialogAction
+              disabled={!autoPinConfirmPhotos || autoPinActive}
+              onClick={(event) => {
+                event.preventDefault();
+                const snapshot = autoPinConfirmPhotos;
+                setAutoPinConfirmOpen(false);
+                setAutoPinConfirmPhotos(null);
+                if (snapshot) void startHybridAutoPin("all", snapshot.photos);
+              }}
+              data-testid="button-confirm-all-auto-pin"
+            >
+              Start Auto-Pin
             </AlertDialogAction>
           </AlertDialogFooter>
         </AlertDialogContent>

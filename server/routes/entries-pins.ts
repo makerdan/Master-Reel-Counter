@@ -1021,6 +1021,9 @@ export function registerEntryPinRoutes(app: Express): void {
         photo.id, pinData, Array.isArray(deletedClientIds) ? deletedClientIds : undefined,
         { stickerPreparation: stickerPreparation === true, restoreDeletedClientIds },
       );
+      if (saved.length > 0 || (Array.isArray(deletedClientIds) && deletedClientIds.length > 0)) {
+        broadcastToSession(photo.sessionId, { type: "sync", entity: "pins", sessionId: photo.sessionId });
+      }
       res.json(saved);
     } catch (error) {
       if (error instanceof DraftPinRestoreConflictError) {
