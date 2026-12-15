@@ -13,7 +13,7 @@ import {
   clearKey,
 } from "@/lib/storageKeys";
 
-export type ActionType = "create-entry" | "update-entry" | "delete-entry" | "create-pin" | "update-pin" | "delete-pin" | "restore-draft-pins" | "dismiss-duplicate" | "undismiss-duplicate" | "flag-pin" | "unflag-pin" | "flag-pin-group" | "unflag-pin-group" | "delete-photo" | "duplicate-photo" | "update-photo" | "update-session" | "lock-session" | "create-comment" | "update-comment" | "delete-comment";
+export type ActionType = "create-entry" | "update-entry" | "delete-entry" | "create-pin" | "update-pin" | "update-pin-parent-link" | "delete-pin" | "restore-draft-pins" | "dismiss-duplicate" | "undismiss-duplicate" | "flag-pin" | "unflag-pin" | "flag-pin-group" | "unflag-pin-group" | "delete-photo" | "duplicate-photo" | "update-photo" | "update-session" | "lock-session" | "create-comment" | "update-comment" | "delete-comment";
 
 export interface UndoAction {
   type: ActionType;
@@ -123,6 +123,8 @@ function actionLabel(action: UndoAction): string {
       if (label) return `Pin ${label}${wire ? ` (${wire})` : ""}`;
       return `Pin #${action.entityId}`;
     }
+    case "update-pin-parent-link":
+      return `Pin #${action.entityId}`;
     case "flag-pin":
     case "unflag-pin":
       return `Pin #${action.entityId}`;
@@ -189,7 +191,7 @@ export function useUndoRedo(sessionId: number) {
       queryClient.invalidateQueries({ queryKey: ["/api/sessions", sessionId.toString()] });
       queryClient.invalidateQueries({ queryKey: ["/api/sessions"] });
     }
-    if (actionType === "delete-photo" || actionType === "duplicate-photo" || actionType === "create-entry" || actionType === "delete-entry" || actionType === "update-entry") {
+    if (actionType === "delete-photo" || actionType === "duplicate-photo" || actionType === "create-entry" || actionType === "delete-entry" || actionType === "update-entry" || actionType === "update-pin-parent-link") {
       queryClient.invalidateQueries({ queryKey: ["/api/sessions", sessionId.toString(), "pins"] });
       queryClient.invalidateQueries({ queryKey: ["/api/sessions", sessionId.toString(), "incomplete-pins"] });
     }
@@ -237,6 +239,21 @@ export function useUndoRedo(sessionId: number) {
         const res = await apiRequest("PATCH", `/api/pins/${action.entityId}`, { ...action.previousData, serverUpdatedAt: action.serverUpdatedAt });
         const updated = await res.json().catch(() => null);
         return { type: "update-pin", sessionId: action.sessionId, entityId: action.entityId, data: action.previousData, previousData: action.data, serverUpdatedAt: updated?.updatedAt ?? undefined };
+      }
+      case "update-pin-parent-link": {
+        const parentPinId = action.previousData?.parentPinId ?? null;
+        if (parentPinId == null) {
+          await apiRequest("DELETE", `/api/pins/${action.entityId}/link-parent`);
+        } else {
+          await apiRequest("POST", `/api/pins/${action.entityId}/link-parent`, { parentPinId });
+        }
+        return {
+          type: "update-pin-parent-link",
+          sessionId: action.sessionId,
+          entityId: action.entityId,
+          data: action.previousData,
+          previousData: action.data,
+        };
       }
       case "restore-draft-pins": {
         // Compute which pins in the current snapshot (data.pins) are absent from the

@@ -1360,8 +1360,9 @@ export default function PhotoMode({ sessionId, photos, navigateToPhotoId, naviga
   useEffect(() => {
     if (!undoRedoSignal || !currentPhoto?.dbId) return;
     invalidatePinFetch(currentPhoto.dbId);
+    if (currentPhoto.parentPhotoId) invalidatePinFetch(currentPhoto.parentPhotoId);
     setPinLoadKey(k => k + 1);
-  }, [undoRedoSignal, currentPhoto?.dbId, invalidatePinFetch]);
+  }, [undoRedoSignal, currentPhoto?.dbId, currentPhoto?.parentPhotoId, invalidatePinFetch]);
 
   useEffect(() => {
     if (currentPhoto && onDraftPinsHint) {
@@ -2523,7 +2524,20 @@ export default function PhotoMode({ sessionId, photos, navigateToPhotoId, naviga
     });
   }, [hasFullReelAccess, currentPhoto?.dbId, currentPhoto?.isDetailShot, currentPhoto?.parentPhotoId, toast]);
 
-  const handleParentPinLinked = useCallback(async () => {
+  const handleParentPinLinked = useCallback(async (change?: { pinId: number; previousParentPinId: number | null; parentPinId: number | null; deletedEntryId?: number | null }) => {
+    if (
+      change &&
+      change.previousParentPinId !== change.parentPinId &&
+      change.deletedEntryId == null
+    ) {
+      onPushUndo?.({
+        type: "update-pin-parent-link",
+        sessionId,
+        entityId: change.pinId,
+        data: { parentPinId: change.parentPinId },
+        previousData: { parentPinId: change.previousParentPinId },
+      });
+    }
     if (currentPhoto?.dbId) {
       invalidatePinFetch(currentPhoto.dbId);
       try {
@@ -2544,7 +2558,7 @@ export default function PhotoMode({ sessionId, photos, navigateToPhotoId, naviga
       queryClient.invalidateQueries({ queryKey: ["/api/sessions", sessionId.toString(), "incomplete-pins"] }),
     ]);
     onPinDataChanged?.();
-  }, [currentPhoto?.dbId, currentPhoto?.parentPhotoId, applyPins, sessionId, onPinDataChanged]);
+  }, [currentPhoto?.dbId, currentPhoto?.parentPhotoId, applyPins, sessionId, onPinDataChanged, onPushUndo]);
 
   const handleCommitClick = useCallback(() => {
     if (!pinsLoaded) return;

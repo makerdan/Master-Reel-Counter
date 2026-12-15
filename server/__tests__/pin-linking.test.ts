@@ -198,6 +198,54 @@ describe("Pin-to-pin linking API integration", () => {
     await db.delete(users).where(eq(users.id, userId));
   });
 
+  test("link-parent endpoints support undo and redo for link and unlink without deleting entries", async () => {
+    const parentPin = await storage.createPin({
+      photoId: parentPhotoId,
+      xPercent: 20,
+      yPercent: 30,
+      label: `UNDO-P-${randomUUID().slice(0, 8)}`,
+      reelCount: 1,
+    });
+    const childPin = await storage.createPin({
+      photoId: childPhotoId,
+      xPercent: 40,
+      yPercent: 50,
+      label: `UNDO-C-${randomUUID().slice(0, 8)}`,
+      reelCount: 1,
+    });
+
+    const link = await req("POST", `/api/pins/${childPin.id}/link-parent`, {
+      parentPinId: parentPin.id,
+    });
+    assert.equal(link.status, 200);
+    assert.equal(link.body.deletedEntryId, null);
+    assert.equal((await storage.getPin(childPin.id))?.parentPinId, parentPin.id);
+
+    // Undo the link, then redo it through the same public pin endpoints.
+    const undoLink = await req("DELETE", `/api/pins/${childPin.id}/link-parent`);
+    assert.equal(undoLink.status, 200);
+    assert.equal(undoLink.body.pin.parentPinId, null);
+    assert.equal((await storage.getPin(childPin.id))?.parentPinId, null);
+    const redoLink = await req("POST", `/api/pins/${childPin.id}/link-parent`, {
+      parentPinId: parentPin.id,
+    });
+    assert.equal(redoLink.status, 200);
+    assert.equal((await storage.getPin(childPin.id))?.parentPinId, parentPin.id);
+
+    // Unlink, undo that unlink by restoring the parent, and redo the unlink.
+    const unlink = await req("DELETE", `/api/pins/${childPin.id}/link-parent`);
+    assert.equal(unlink.status, 200);
+    assert.equal((await storage.getPin(childPin.id))?.parentPinId, null);
+    const undoUnlink = await req("POST", `/api/pins/${childPin.id}/link-parent`, {
+      parentPinId: parentPin.id,
+    });
+    assert.equal(undoUnlink.status, 200);
+    assert.equal((await storage.getPin(childPin.id))?.parentPinId, parentPin.id);
+    const redoUnlink = await req("DELETE", `/api/pins/${childPin.id}/link-parent`);
+    assert.equal(redoUnlink.status, 200);
+    assert.equal((await storage.getPin(childPin.id))?.parentPinId, null);
+  });
+
   test("draft-to-draft linking auto-commits counterpart when child or parent is committed", async () => {
     const parentPin = await storage.createPin({
       photoId: parentPhotoId,

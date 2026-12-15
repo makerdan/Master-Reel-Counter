@@ -27,6 +27,13 @@ export interface ParentPinPickerTarget {
   reelCount?: number;
 }
 
+export interface ParentPinLinkChange {
+  pinId: number;
+  previousParentPinId: number | null;
+  parentPinId: number | null;
+  deletedEntryId?: number | null;
+}
+
 function getPhotoSrc(photo: Photo): string {
   const key = photo.objectStorageKey;
   if (key.startsWith("/uploads/") || key.startsWith("/objects/")) return key;
@@ -63,7 +70,7 @@ export default function ParentPinPickerDialog({
   parentPhoto: Photo | null;
   entries: Entry[];
   sessionPins: Pin[];
-  onLinked: () => Promise<void> | void;
+  onLinked: (change?: ParentPinLinkChange) => Promise<void> | void;
 }) {
   const { toast } = useToast();
   const [parentPins, setParentPins] = useState<Pin[]>([]);
@@ -153,7 +160,12 @@ export default function ParentPinPickerDialog({
       if (!res.ok) {
         throw new Error(body?.message || "Failed to link pins");
       }
-      await onLinked();
+      await onLinked({
+        pinId: childPin.dbId,
+        previousParentPinId: childPin.parentPinId ?? null,
+        parentPinId: body?.childPin?.parentPinId ?? selectedParentPin.id,
+        deletedEntryId: body?.deletedEntryId ?? null,
+      });
       toast({
         title: body?.deletedEntryId
           ? `Linked pin ${formatPinLabel(childPin.label)} to parent pin ${formatPinLabel(selectedParentPin.label || "")} and merged entries`
@@ -186,7 +198,11 @@ export default function ParentPinPickerDialog({
     setSubmitting(true);
     try {
       await apiRequest("DELETE", `/api/pins/${childPin.dbId}/link-parent`);
-      await onLinked();
+      await onLinked({
+        pinId: childPin.dbId,
+        previousParentPinId: childPin.parentPinId ?? null,
+        parentPinId: null,
+      });
       toast({ title: `Unlinked pin ${formatPinLabel(childPin.label)} from parent pin` });
       onOpenChange(false);
     } catch (err) {

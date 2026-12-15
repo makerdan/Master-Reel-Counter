@@ -8,7 +8,7 @@
  * - Confirming matching blue committed boxes on both child and parent photos while
  *   unlinked child pins stay the standard committed color
  */
-import { test, expect, createSessionViaApi, uploadTestPhoto } from "./fixtures";
+import { test, expect, createSessionViaApi, createEntryViaApi, uploadTestPhoto } from "./fixtures";
 
 test.describe("Link Child and Parent Pins in Reel IDs @pin-linking", () => {
   test("links committed child pin to parent pin, deduplicates entry, and renders matching blue committed boxes", async ({
@@ -156,6 +156,7 @@ test.describe("Link Child and Parent Pins in Reel IDs @pin-linking", () => {
     await expect(page.getByTestId("parent-pin-merge-step")).toBeVisible();
     await page.getByTestId("button-confirm-merge-link").click();
     await expect(picker).toBeHidden({ timeout: 8_000 });
+    await expect(page.getByTestId("button-undo")).toBeDisabled();
 
     // 5. Verify single-count entries via API (3 entries merged down to 2, keeping CHILD-CLOSEUP-750)
     await expect.poll(async () => {
@@ -187,5 +188,112 @@ test.describe("Link Child and Parent Pins in Reel IDs @pin-linking", () => {
       el => getComputedStyle(el).getPropertyValue("--pin-linked-color").trim(),
     );
     expect(parentBlueColor).toBe(childBlueColor);
+  });
+
+  test("undoes and redoes pin links and unlinks without deleting an entry", async ({
+    page,
+    request,
+    cleanupIds,
+  }) => {
+    const session = await createSessionViaApi(request, `Pin Link Undo Redo ${Date.now()}`);
+    cleanupIds.push(session.id);
+    const parentPhoto = await uploadTestPhoto(request, session.id);
+    const childPhoto = await uploadTestPhoto(request, session.id);
+    const detailResponse = await request.patch(`/api/photos/${childPhoto.id}`, {
+      data: {
+        isDetailShot: true,
+        parentPhotoId: parentPhoto.id,
+        linkReason: "Close-up",
+        linkedPinLabel: null,
+      },
+    });
+    expect(detailResponse.ok(), `Failed to link child photo: ${await detailResponse.text()}`).toBe(true);
+
+    // Both pins share one entry, so linking them does not merge or delete an entry.
+    const entry = await createEntryViaApi(request, session.id, {
+      photoId: parentPhoto.id,
+      aisle: "A1",
+      section: "S1",
+      reelTag: "SHARED-PIN-LINK-500",
+    });
+    const parentPinResponse = await request.post(`/api/photos/${parentPhoto.id}/pins`, {
+      data: { entryId: entry.id, xPercent: 30, yPercent: 40, label: "101", reelCount: 1 },
+    });
+    expect(parentPinResponse.ok(), `Parent pin creation failed: ${await parentPinResponse.text()}`).toBe(true);
+    const parentPin = await parentPinResponse.json() as { id: number };
+    const childPinResponse = await request.post(`/api/photos/${childPhoto.id}/pins`, {
+      data: { entryId: entry.id, xPercent: 45, yPercent: 55, label: "102", reelCount: 1 },
+    });
+    expect(childPinResponse.ok(), `Child pin creation failed: ${await childPinResponse.text()}`).toBe(true);
+    const childPin = await childPinResponse.json() as { id: number };
+
+    await page.route("**/uploads/**", (route) => route.fulfill({
+      status: 200,
+      contentType: "image/png",
+      body: Buffer.from(
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGJwAAAABJRU5ErkJggg==",
+        "base64",
+      ),
+    }));
+    const welcomeDialog = page.getByTestId("dialog-help-onboarding");
+    await page.addLocatorHandler(welcomeDialog, async (dialog) => {
+      await dialog.getByRole("button", { name: "Not now", exact: true }).click();
+    });
+    await page.goto(`/session/${session.id}?tab=photo`);
+    await page.waitForLoadState("domcontentloaded");
+
+    const parentMarker = page.getByTestId(`pin-committed-committed-${parentPin.id}`);
+    const childMarker = page.getByTestId(`pin-committed-committed-${childPin.id}`);
+    await expect(parentMarker).toBeVisible({ timeout: 12_000 });
+    await page.getByTestId("button-next-photo").click();
+    await expect(childMarker).toBeVisible({ timeout: 12_000 });
+
+    const readChildParentPinId = async () => {
+      const response = await request.get(`/api/photos/${childPhoto.id}/pins`);
+      expect(response.ok()).toBe(true);
+      const pins = await response.json() as { id: number; parentPinId: number | null }[];
+      return pins.find((pin) => pin.id === childPin.id)?.parentPinId ?? null;
+    };
+    const assertLinkState = async (linked: boolean) => {
+      await expect.poll(readChildParentPinId).toBe(linked ? parentPin.id : null);
+      if (linked) await expect(childMarker).toHaveClass(/pin-linked/);
+      else await expect(childMarker).not.toHaveClass(/pin-linked/);
+
+      await page.getByTestId("button-prev-photo").click();
+      if (linked) await expect(parentMarker).toHaveClass(/pin-linked/);
+      else await expect(parentMarker).not.toHaveClass(/pin-linked/);
+      await page.getByTestId("button-next-photo").click();
+      if (linked) await expect(childMarker).toHaveClass(/pin-linked/);
+      else await expect(childMarker).not.toHaveClass(/pin-linked/);
+    };
+
+    // Link, undo, and redo.
+    await page.getByTestId(`button-link-committed-committed-${childPin.id}`).click();
+    await page.getByTestId(`picker-parent-pin-marker-${parentPin.id}`).click();
+    await page.getByTestId("button-confirm-link-parent-pin").click();
+    await expect(page.getByTestId("dialog-parent-pin-picker")).toBeHidden();
+    await assertLinkState(true);
+    const undoButton = page.getByTestId("button-undo");
+    const redoButton = page.getByTestId("button-redo");
+    await expect(undoButton).toBeEnabled();
+    await undoButton.click();
+    await assertLinkState(false);
+    await expect(redoButton).toBeEnabled();
+    await redoButton.click();
+    await assertLinkState(true);
+
+    // Unlink, undo, and redo.
+    await page.getByTestId(`button-link-committed-committed-${childPin.id}`).click();
+    await page.getByTestId("button-unlink-parent-pin").click();
+    await expect(page.getByTestId("dialog-parent-pin-picker")).toBeHidden();
+    await assertLinkState(false);
+    await undoButton.click();
+    await assertLinkState(true);
+    await redoButton.click();
+    await assertLinkState(false);
+
+    const entriesResponse = await request.get(`/api/sessions/${session.id}/entries`);
+    expect(entriesResponse.ok()).toBe(true);
+    expect((await entriesResponse.json() as { id: number }[]).map((item) => item.id)).toEqual([entry.id]);
   });
 });
