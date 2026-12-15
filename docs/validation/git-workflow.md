@@ -47,23 +47,25 @@ Updated on 2026-12-15 against `HEAD` (`70a963ebd1d212e312befb7a0b067cb60ae7d250`
 
 Other Git checkouts pulling past `19bdab85` will no longer receive tracked copies of `uploads/` or `screenshots/`; runtime `/uploads/:filename` requests are now backed by Replit App Storage for all 321 legacy uploads as well as newer uploads. Git history was not rewritten; older commits still retain historical blobs.
 
-## Remote GitHub Prerequisites and Sync Status (Read-Only)
+## Remote GitHub Prerequisites and Sync Status
 
-Inspected via read-only `gh api --hostname github.com repos/makerdan/Master-Reel-Counter` and `git ls-remote --exit-code --heads origin refs/heads/main` on 2026-12-15:
+Inspected via read-only `gh api --hostname github.com repos/makerdan/Master-Reel-Counter` and `git ls-remote --exit-code --heads origin refs/heads/main` on 2026-12-15 (updated after owner-authorized enablement of secret scanning and Push Protection on 2026-12-15):
 
 | Check | Observed Value | Status | Next Action |
 |---|---|---|---|
-| Repository | `makerdan/Master-Reel-Counter` (`visibility: public`, `default_branch: main`) | `PASS` | Read-only metadata confirmed. |
+| Repository | `makerdan/Master-Reel-Counter` (`visibility: public`, `default_branch: main`) | `PASS` | Read-only metadata confirmed; visibility unchanged. |
 | Dependabot security updates | `enabled` | `PASS` | Active on GitHub. |
-| GitHub secret scanning | `disabled` | `ACTION REQUIRED` | Eligible on public repository; requires explicit owner authorization to enable in repository settings. |
-| GitHub Push Protection | `disabled` | `ACTION REQUIRED` | Eligible on public repository; requires explicit owner authorization to enable in repository settings. |
-| Secret scanning non-provider patterns / validity checks | `disabled` | `ACTION REQUIRED` | Optional hardening alongside secret scanning if authorized by owner. |
+| GitHub secret scanning | `enabled` | `PASS` | Enabled with explicit owner approval on 2026-12-15 and verified via live read-only `gh api`. |
+| GitHub Push Protection | `enabled` | `PASS` | Enabled with explicit owner approval on 2026-12-15 and verified via live read-only `gh api`. |
+| Secret scanning non-provider patterns / validity checks | `disabled` | `ACTION REQUIRED` | Optional hardening not enabled under the current scope; requires separate owner authorization if desired later. |
 | Branch sync (`main` vs `origin/main`) | Local `main` at `b78e609d33e1b16adfd5d83a5808b1229d14ecd4` vs `origin/main` at `9930bd45c382afd188c0845c60e63487a166133d` (`+403` local-only, `0` remote-only) | `BLOCKED` | Pushing unrelated local commits is out of scope for this task; deliver via normal task merge and authorized session sync. |
 
 ## Validation Reference
 
 - **Initial setup Failure Gate Unified Task ID:** `d1d62953-49ad-429b-808c-b18a22732a91` (Revision 1, `test-standard`)
 - **Legacy uploads/screenshots backup & untracking Failure Gate Unified Task ID:** `74623cec-feab-4ed2-bdfc-4fd83c3161fc` (Revision 1, `test-standard`)
-- **Bound tier:** `test-standard` (`typecheck`, `storage-lint`, `port-reference-scan`, `storage-lint-contract`, `unit-tests`, `clerk-release-contract`, `vite-hmr-tests`, `validation-contracts`, `manifest-parity`)
+- **Bound tier (initial setup & legacy untracking):** `test-standard` (`typecheck`, `storage-lint`, `port-reference-scan`, `storage-lint-contract`, `unit-tests`, `clerk-release-contract`, `vite-hmr-tests`, `validation-contracts`, `manifest-parity`)
 - **Additional contract checks:** `npm run test:workspace-skill` (`scripts/workspace-skill-sync.test.mjs`), `git ls-files`, `git check-ignore`, and App Storage byte-size verification
+- **Secret scanning & Push Protection update Failure Gate Unified Task ID:** `40b62d06-d50f-4bf6-91bf-b6f3d2817122` (Revision 1, `test-fast`)
+- **Bound tier (remote security settings & doc update):** `test-fast` (`typecheck`, `storage-lint`, `storage-lint-contract`) plus live read-only `gh api --hostname github.com repos/makerdan/Master-Reel-Counter` verification
 - **Pre-existing ignored baselines:** None (`docs/validation/failure-baseline.json` has 0 ignored records).
