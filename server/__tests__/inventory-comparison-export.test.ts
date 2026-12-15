@@ -8,7 +8,7 @@ import { inflateSync } from "node:zlib";
 import express from "express";
 import ExcelJS from "exceljs";
 import { eq } from "drizzle-orm";
-import { db } from "../db";
+import { db, pool } from "../db";
 import { storage } from "../storage";
 import { registerRoutes } from "../routes";
 import { authStorage } from "../replit_integrations/auth";
@@ -47,10 +47,17 @@ interface PdfUnderlineStroke {
   lineWidth: number;
 }
 
+interface PdfTextRun {
+  text: string;
+  x: number;
+  y: number;
+}
+
 interface PdfPageGeometry {
   pageId: number;
   pageHeight: number;
   text: string;
+  textRuns: PdfTextRun[];
   links: PdfLinkRect[];
   underlines: PdfUnderlineStroke[];
 }
@@ -75,6 +82,7 @@ function extractPdfPageGeometry(pdf: Buffer): PdfPageGeometry[] {
     const pageHeight = mediaBox ? Number(mediaBox[1]) : 612;
     const contents = /\/Contents\s+(\[[^\]]+\]|\d+ 0 R)/.exec(page)?.[1];
     let text = "";
+    const textRuns: PdfTextRun[] = [];
     const underlines: PdfUnderlineStroke[] = [];
     if (contents) {
       const ops = [...contents.matchAll(/(\d+) 0 R/g)]
@@ -86,6 +94,22 @@ function extractPdfPageGeometry(pdf: Buffer): PdfPageGeometry[] {
       text = [...ops.matchAll(/<([0-9a-f]+)>/gi)]
         .map((m) => Buffer.from(m[1], "hex").toString("latin1"))
         .join("");
+
+      for (const block of ops.matchAll(/\bBT\b([\s\S]*?)\bET\b/g)) {
+        const body = block[1];
+        const textValue = [...body.matchAll(/<([0-9a-f]+)>/gi)]
+          .map((match) => Buffer.from(match[1], "hex").toString("latin1"))
+          .join("");
+        const matrix = [...body.matchAll(
+          /([-+0-9.]+)\s+([-+0-9.]+)\s+([-+0-9.]+)\s+([-+0-9.]+)\s+([-+0-9.]+)\s+([-+0-9.]+)\s+Tm/g,
+        )].at(-1);
+        if (!textValue || !matrix) continue;
+        textRuns.push({
+          text: textValue,
+          x: Number(matrix[5]),
+          y: Number(matrix[6]),
+        });
+      }
 
       // Parse horizontal strokes emitted as: q ... x1 y1 m x2 y2 l ... <w> w ... S Q
       const strokePattern = /([0-9.-]+)\s+([0-9.-]+)\s+m\s+([0-9.-]+)\s+([0-9.-]+)\s+l\s+([0-9.-]+)\s+w[\s\S]*?\bS\b/g;
@@ -122,7 +146,7 @@ function extractPdfPageGeometry(pdf: Buffer): PdfPageGeometry[] {
       }
     }
 
-    result.push({ pageId, pageHeight, text, links, underlines });
+    result.push({ pageId, pageHeight, text, textRuns, links, underlines });
   }
   return result;
 }
@@ -570,6 +594,7 @@ async function buildExportFixture(t: TestContext, options?: { unit?: "feet" | "m
     if (server.listening) {
       await new Promise<void>((resolve) => server.close(() => resolve()));
     }
+    await pool.query("DELETE FROM pdf_export_jobs WHERE user_id = $1", [userId]);
     await db.delete(sessionInventoryFiles).where(eq(sessionInventoryFiles.sessionId, session.id));
     await db.delete(countingSessions).where(eq(countingSessions.id, session.id));
     await db.delete(userSettings).where(eq(userSettings.userId, userId));
@@ -1136,4 +1161,93 @@ test("PDF Final Results paginates cleanly with repeated column headers across pa
   assert.ok(pdf.fullText.includes("BULK-CAT-055"));
   assert.ok(pdf.fullText.indexOf("BULK-CAT-055") < pdf.fullText.indexOf("GRAND TOTAL"));
   assert.ok(pdf.fullText.indexOf("GRAND TOTAL") < pdf.fullText.indexOf("Audit Trail:"));
+});
+
+test("PDF Final Results keeps GRAND TOTAL on one line at the page boundary in both layouts", { timeout: 60_000 }, async (t) => {
+  const fixture = await buildExportFixture(t);
+  const boundaryRows = Array.from({ length: 19 }, (_, index) => {
+    const catalog = `ZZZ-BOUNDARY-${String(index + 1).padStart(3, "0")}`;
+    return `${catalog},SW,1,100`;
+  });
+  await fixture.saveInventory(
+    "grand-total-boundary.csv",
+    Buffer.from(["Catalog,Vendor Code,Reel Count,Footage", ...boundaryRows].join("\n")),
+  );
+
+  for (const layout of ["standard", "exploded"] as const) {
+    const pdfBuffer = layout === "standard"
+      ? await (async () => {
+          const response = await fetch(
+            `${fixture.baseUrl}/api/sessions/${fixture.sessionId}/export/pdf`,
+            { headers: E2E_HEADERS },
+          );
+          assert.equal(response.status, 200);
+          return Buffer.from(await response.arrayBuffer());
+        })()
+      : await fetchExplodedPdf(fixture.baseUrl, fixture.sessionId);
+    const pages = extractPdfPageGeometry(pdfBuffer);
+    const runs = pages.flatMap((page, pageIndex) =>
+      page.textRuns.map((run) => ({ ...run, pageId: page.pageId, pageIndex })),
+    );
+    const findRun = (predicate: (run: PdfTextRun) => boolean) =>
+      runs.filter((run) => predicate(run));
+    const grandTotalRuns = findRun((run) => run.text.trim() === "GRAND TOTAL");
+    const reelTotalRuns = findRun((run) => /^\d[\d,]* reels$/.test(run.text.trim()));
+    const footageTotalRuns = findRun((run) => /^\d[\d,]* total ft$/.test(run.text.trim()));
+    const catalogTotalRuns = findRun((run) => /^\d[\d,]* total catalogs$/.test(run.text.trim()));
+    assert.equal(grandTotalRuns.length, 1, `${layout}: expected one GRAND TOTAL text run`);
+    assert.equal(reelTotalRuns.length, 1, `${layout}: expected one reel total text run`);
+    assert.equal(footageTotalRuns.length, 1, `${layout}: expected one footage total text run`);
+    assert.equal(catalogTotalRuns.length, 1, `${layout}: expected one catalog total text run`);
+
+    const totalRuns = [
+      grandTotalRuns[0],
+      reelTotalRuns[0],
+      footageTotalRuns[0],
+      catalogTotalRuns[0],
+    ];
+    const totalPageId = totalRuns[0].pageId;
+    assert.ok(
+      totalRuns.every((run) => run.pageId === totalPageId),
+      `${layout}: all GRAND TOTAL cells must share a page; got ${JSON.stringify(totalRuns)}`,
+    );
+    const baselineYs = totalRuns.map((run) => run.y);
+    assert.ok(
+      Math.max(...baselineYs) - Math.min(...baselineYs) <= 0.5,
+      `${layout}: GRAND TOTAL cells must share one baseline; got ${JSON.stringify(baselineYs)}`,
+    );
+
+    const boundaryCatalog = "ZZZ-BOUNDARY-019";
+    const boundaryRuns = findRun((run) => run.text.trim() === boundaryCatalog);
+    assert.equal(boundaryRuns.length, 1, `${layout}: expected the final boundary row`);
+    const boundaryRun = boundaryRuns[0];
+    const totalPageIndex = pages.findIndex((page) => page.pageId === totalPageId);
+    const boundaryPageIndex = pages.findIndex((page) => page.pageId === boundaryRun.pageId);
+    assert.equal(
+      totalPageIndex,
+      boundaryPageIndex + 1,
+      `${layout}: GRAND TOTAL should move to the page immediately after the final data row`,
+    );
+    const boundaryPage = pages[boundaryPageIndex];
+    assert.ok(
+      boundaryPage.pageHeight - boundaryRun.y > boundaryPage.pageHeight - 130,
+      `${layout}: final data row should land near the bottom margin; y=${boundaryRun.y}, pageHeight=${boundaryPage.pageHeight}`,
+    );
+
+    const totalPage = pages[totalPageIndex];
+    for (const header of ["Catalog", "Location"]) {
+      assert.ok(
+        totalPage.textRuns.some(
+          (run) => run.text.trim() === header && run.y > totalRuns[0].y,
+        ),
+        `${layout}: repeated ${header} column header should appear above GRAND TOTAL`,
+      );
+    }
+
+    const fullText = pages.map((page) => page.text).join("\n");
+    assert.ok(
+      fullText.indexOf("GRAND TOTAL") < fullText.indexOf("Audit Trail:"),
+      `${layout}: Audit Trail should follow GRAND TOTAL`,
+    );
+  }
 });

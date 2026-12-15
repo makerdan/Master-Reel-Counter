@@ -3752,7 +3752,7 @@ test("shared-session search hides entry snippets after the owner trashes a sessi
   const photo = await storage.getPhoto(context.photoId);
   assert.ok(photo, "the fixture photo identifies the shared session");
   const sessionId = photo.sessionId;
-  const token = `trashed-shared-search-${randomUUID()}`;
+  const token = `trashed-shared-search-4192-${randomUUID().replace(/-/g, "")}`;
   await db.update(databaseSchema.entries)
     .set({ notes: token })
     .where(eq(databaseSchema.entries.id, context.entryId));

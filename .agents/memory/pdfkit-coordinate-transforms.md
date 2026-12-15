@@ -3,7 +3,7 @@ name: PDFKit coordinate transforms
 description: How PDFKit encodes text and image positions in compressed page streams.
 ---
 
-When extracting geometry from PDFKit's page content, convert text baselines from the flipped page coordinate system, but derive image top-left positions from the image transform's translated y value minus the absolute image height. Do not apply the text conversion formula to image transforms.
+When extracting geometry from PDFKit's page content, text matrix y coordinates use a bottom-origin space after the page flip; convert them to top-origin with `pageHeight - y` for margin assertions. Equal text baselines can still compare raw y values. Derive image top-left positions from the image transform's translated y value minus the absolute image height. Do not apply the text conversion formula to image transforms.
 
 **Why:** PDFKit flips the page coordinate system and also emits negative image heights; applying one formula to both operators produces plausible but incorrect geometry and can make caption-overlap assertions fail.
 

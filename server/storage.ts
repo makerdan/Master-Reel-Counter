@@ -2325,13 +2325,20 @@ export class DatabaseStorage implements IStorage {
     if (!dateMonth && !dateYear) {
       const mmyyyyMatch = lowerQuery.match(/^(\d{1,2})[\/\-](\d{4})$/);
       if (mmyyyyMatch) {
-        dateMonth = parseInt(mmyyyyMatch[1]);
-        dateYear = parseInt(mmyyyyMatch[2]);
+        const parsedMonth = parseInt(mmyyyyMatch[1]);
+        const parsedYear = parseInt(mmyyyyMatch[2]);
+        if (parsedMonth >= 1 && parsedMonth <= 12 && parsedYear >= 2000 && parsedYear <= 2100) {
+          dateMonth = parsedMonth;
+          dateYear = parsedYear;
+        }
       } else {
         const parts = lowerQuery.split(/[\s,/\-]+/);
         for (const part of parts) {
           if (monthNames[part] !== undefined) dateMonth = monthNames[part];
-          else if (/^\d{4}$/.test(part)) dateYear = parseInt(part);
+          else if (/^\d{4}$/.test(part)) {
+            const parsedYear = parseInt(part);
+            if (parsedYear >= 2000 && parsedYear <= 2100) dateYear = parsedYear;
+          }
         }
       }
     }
