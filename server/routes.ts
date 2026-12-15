@@ -210,7 +210,7 @@ export type {
 import { insertEntrySchema, insertPinSchema, photos, pins, entries } from "@shared/schema";
 import { renderExplodedReportSections } from "./lib/explodedReportSections";
 import { drawExplodedPins } from "./lib/explodedPhotoPdf";
-import { drawPaginatedInventoryTable } from "./lib/pdfInventoryTable";
+import { drawPaginatedInventoryTable, wrappedLines } from "./lib/pdfInventoryTable";
 import { PDF_REPORT_THEME } from "./lib/pdfReportTheme";
 import { reportPageLabels } from "./lib/pdfReportPageLabels";
 import {
@@ -1903,40 +1903,60 @@ export async function registerRoutes(
         }
       }
 
+      const centeredTextY = (boxY: number, boxH: number) =>
+        boxY + (boxH - doc.currentLineHeight(false)) / 2;
+
       const secEntryCols = [
-        { header: "Catalog:", width: 110 },
-        { header: "Vendor:", width: 70 },
-        { header: "# of Reels:", width: 45, centered: true },
-        { header: `Total (${pdfULabel}):`, width: 65, centered: true },
-        { header: "Notes:", width: 110 },
+        { header: "Catalog:", width: 92 },
+        { header: "Vendor:", width: 64 },
+        { header: "# of Reels:", width: 76, centered: true },
+        { header: `Total (${pdfULabel}):`, width: 72, centered: true },
+        { header: "Notes:", width: 96 },
       ];
 
       const scaleSecCols = (tblW: number) => {
         const secTotalW = secEntryCols.reduce((s, c) => s + c.width, 0);
         const secScale = tblW / secTotalW;
-        return secEntryCols.map(c => ({ ...c, width: Math.floor(c.width * secScale) }));
+        const scaled = secEntryCols.map(c => ({ ...c, width: Math.floor(c.width * secScale) }));
+        const usedW = scaled.reduce((s, c) => s + c.width, 0);
+        if (scaled.length > 0 && tblW > usedW) {
+          scaled[scaled.length - 1].width += tblW - usedW;
+        }
+        return scaled;
       };
 
-      const drawSecEntryHeader = (y: number, tblX: number, tblW: number, cols: { header: string; width: number; centered?: boolean }[]) => {
-        doc.rect(tblX, y, tblW, headerHeight).fill(headerBg);
-        doc.font('Helvetica-Bold').fontSize(6.5).fillColor("#333333");
+      const drawSecEntryHeader = (
+        y: number,
+        tblX: number,
+        tblW: number,
+        cols: { header: string; width: number; centered?: boolean }[],
+        headerFontSize = 13,
+      ) => {
+        doc.font('Helvetica-Bold').fontSize(headerFontSize);
+        const lineH = doc.currentLineHeight(false);
+        const padY = Math.max(4, Math.round(headerFontSize * 0.45));
+        const hdrH = Math.max(22, Math.ceil(lineH + padY * 2));
+        doc.rect(tblX, y, tblW, hdrH).fill(headerBg);
+        doc.font('Helvetica-Bold').fontSize(headerFontSize).fillColor("#333333");
+        const textY = centeredTextY(y, hdrH);
+        const underlineY = Math.min(y + hdrH - 2, textY + lineH + 1);
         let x = tblX;
         for (const col of cols) {
           if (col.centered) {
-            doc.text(col.header, x, y + 4, { width: col.width, align: 'center', lineBreak: false });
-            const tw = doc.widthOfString(col.header);
+            doc.text(col.header, x, textY, { width: col.width, align: 'center', lineBreak: false });
+            const tw = Math.min(doc.widthOfString(col.header), Math.max(0, col.width - 2));
             const lineX = x + (col.width - tw) / 2;
-            doc.save().moveTo(lineX, y + 13).lineTo(lineX + tw, y + 13).lineWidth(0.4).strokeColor("#333333").stroke().restore();
+            doc.save().moveTo(lineX, underlineY).lineTo(lineX + tw, underlineY).lineWidth(0.6).strokeColor("#333333").stroke().restore();
           } else {
-            doc.text(col.header, x + 2, y + 4, { width: col.width - 4, lineBreak: false });
-            const tw = doc.widthOfString(col.header);
-            doc.save().moveTo(x + 2, y + 13).lineTo(x + 2 + tw, y + 13).lineWidth(0.4).strokeColor("#333333").stroke().restore();
+            doc.text(col.header, x + 2, textY, { width: col.width - 4, lineBreak: false });
+            const tw = Math.min(doc.widthOfString(col.header), Math.max(0, col.width - 4));
+            doc.save().moveTo(x + 2, underlineY).lineTo(x + 2 + tw, underlineY).lineWidth(0.6).strokeColor("#333333").stroke().restore();
           }
           x += col.width;
         }
         doc.font('Helvetica');
-        doc.rect(tblX, y, tblW, headerHeight).stroke(borderColor);
-        return y + headerHeight;
+        doc.rect(tblX, y, tblW, hdrH).stroke(borderColor);
+        return y + hdrH;
       };
 
       const drawCommittedPin = (pin: any, imgX: number, imgY: number, imgW: number, imgH: number, _imgOrigW: number, pinScale: number, overrideColor?: string) => {
@@ -2253,16 +2273,18 @@ export async function registerRoutes(
         const listX = x + w + 8;
         const listW = maxW - w - 8;
         let listY = y;
-        const lineH = 9;
         const bottomLimit = y + maxH;
+        const indentPx = 8;
+        const noticeFontSize = 10;
+        const noticeLineH = 13;
 
         for (const e of entries) {
-          const entryLines: { text: string; fontSize: number; color: string; font: string; indent: boolean }[] = [];
+          const entryLines: { text: string; fontSize: number; lineH: number; color: string; font: string; indent: boolean }[] = [];
           const pinLabel = photoPins.find((p: any) => p.entryId === e.id)?.label;
           const rawTag = e.reelTag || e.wireType;
           const tagDisplay = rawTag && !isSentinel(rawTag) ? rawTag : (isSentinel(rawTag) ? CORRUPT_DISPLAY : "Entry");
           const header = pinLabel ? `${formatPinLabel(String(pinLabel))} — ${tagDisplay}` : tagDisplay;
-          entryLines.push({ text: header, fontSize: 6.5, color: isSentinel(rawTag) ? "#999999" : accentHex, font: isSentinel(rawTag) ? 'Helvetica-Oblique' : 'Helvetica-Bold', indent: false });
+          entryLines.push({ text: header, fontSize: 13, lineH: 16, color: isSentinel(rawTag) ? "#999999" : accentHex, font: isSentinel(rawTag) ? 'Helvetica-Oblique' : 'Helvetica-Bold', indent: false });
 
           const details: string[] = [];
           const detailCorrupted: boolean[] = [];
@@ -2279,27 +2301,37 @@ export async function registerRoutes(
           const slice2Corrupted = detailCorrupted.slice(3).some(Boolean);
           const line1 = slice1.join("  •  ");
           const line2 = slice2.join("  •  ");
-          if (line1) entryLines.push({ text: line1, fontSize: 5.5, color: slice1Corrupted ? "#999999" : "#333333", font: slice1Corrupted ? 'Helvetica-Oblique' : 'Helvetica', indent: true });
-          if (line2) entryLines.push({ text: line2, fontSize: 5.5, color: slice2Corrupted ? "#999999" : "#333333", font: slice2Corrupted ? 'Helvetica-Oblique' : 'Helvetica', indent: true });
-          if (e.notes) entryLines.push({ text: `Notes: ${fmtSentinel(e.notes)}`, fontSize: 5, color: isSentinel(e.notes) ? "#999999" : "#666666", font: isSentinel(e.notes) ? 'Helvetica-Oblique' : 'Helvetica', indent: true });
+          if (line1) entryLines.push({ text: line1, fontSize: 11, lineH: 14, color: slice1Corrupted ? "#999999" : "#333333", font: slice1Corrupted ? 'Helvetica-Oblique' : 'Helvetica', indent: true });
+          if (line2) entryLines.push({ text: line2, fontSize: 11, lineH: 14, color: slice2Corrupted ? "#999999" : "#333333", font: slice2Corrupted ? 'Helvetica-Oblique' : 'Helvetica', indent: true });
+          if (e.notes) entryLines.push({ text: `Notes: ${fmtSentinel(e.notes)}`, fontSize: 10, lineH: 13, color: isSentinel(e.notes) ? "#999999" : "#666666", font: isSentinel(e.notes) ? 'Helvetica-Oblique' : 'Helvetica', indent: true });
 
-          const neededH = entryLines.length * (lineH - 1) + 4;
+          const wrappedEntryLines = entryLines.map(ln => {
+            doc.font(ln.font).fontSize(ln.fontSize);
+            const availW = ln.indent ? Math.max(1, listW - indentPx) : listW;
+            return { ...ln, availW, lines: wrappedLines(doc, ln.text, availW) };
+          });
+          const neededH = wrappedEntryLines.reduce((sum, ln) => sum + Math.max(1, ln.lines.length) * ln.lineH, 0) + 6;
           if (listY + neededH > bottomLimit) {
-            if (listY > y + 10) {
-              doc.font('Helvetica').fontSize(5).fillColor("#999999")
+            if (listY > y + 10 && listY + noticeLineH <= bottomLimit) {
+              doc.font('Helvetica').fontSize(noticeFontSize).fillColor("#999999")
                 .text(`(${entries.indexOf(e) + 1}/${entries.length} continued in table below)`, listX, listY, { width: listW, lineBreak: false });
-              listY += lineH;
+              listY += noticeLineH;
             }
             break;
           }
 
           addEntryPdfDestination(e.id, listY);
-          for (const ln of entryLines) {
-            doc.font(ln.font).fontSize(ln.fontSize).fillColor(ln.color)
-              .text(ln.indent ? `  ${ln.text}` : ln.text, listX, listY, { width: listW, lineBreak: false });
-            listY += lineH - 1;
+          for (const ln of wrappedEntryLines) {
+            const lineX = ln.indent ? listX + indentPx : listX;
+            doc.font(ln.font).fontSize(ln.fontSize).fillColor(ln.color);
+            for (const textLine of ln.lines) {
+              if (textLine) {
+                doc.text(textLine, lineX, listY, { width: ln.availW, lineBreak: false });
+              }
+              listY += ln.lineH;
+            }
           }
-          listY += 3;
+          listY += 6;
         }
 
         const totalH = Math.max(layout.renderedH, listY - y);
@@ -2307,22 +2339,25 @@ export async function registerRoutes(
       };
 
       const drawSectionHeader = (aisle: string, section: string, entryCount: number, reelCount: number, footage: number, photoLabel?: string, titleSuffix?: string) => {
-        doc.rect(tableLeft, currentY, pageWidth, 22).fill("#e8e0d8");
-        doc.fontSize(11).fillColor(accentHex).text(
+        const barH = 22;
+        doc.rect(tableLeft, currentY, pageWidth, barH).fill("#e8e0d8");
+        doc.font('Helvetica-Bold').fontSize(11).fillColor(accentHex);
+        doc.text(
           `Aisle ${aisle || "—"}  /  Section ${section || "—"}${titleSuffix || ""}`,
-          tableLeft + 6, currentY + 4, { width: pageWidth - 100, lineBreak: false }
+          tableLeft + 6, centeredTextY(currentY, barH), { width: pageWidth - 230, lineBreak: false }
         );
-        doc.fontSize(7).fillColor("#666666").text(
+        doc.font('Helvetica').fontSize(7).fillColor("#666666").text(
           `${entryCount} entries  |  ${reelCount} reels  |  ${fmtFootage(footage)} ${pdfULabel}`,
-          tableLeft + pageWidth - 220, currentY + 6, { width: 210, align: "right", lineBreak: false }
+          tableLeft + pageWidth - 220, photoLabel ? currentY + 4 : centeredTextY(currentY, barH), { width: 210, align: "right", lineBreak: false }
         );
-        doc.rect(tableLeft, currentY, pageWidth, 22).stroke(borderColor);
+        doc.rect(tableLeft, currentY, pageWidth, barH).stroke(borderColor);
         if (photoLabel) {
-          doc.fontSize(6).fillColor("#999999").text(
+          doc.font('Helvetica').fontSize(6).fillColor("#999999").text(
             photoLabel,
-            tableLeft + pageWidth - 220, currentY + 14, { width: 210, align: "right", lineBreak: false }
+            tableLeft + pageWidth - 220, currentY + 13, { width: 210, align: "right", lineBreak: false }
           );
         }
+        doc.font('Helvetica');
         currentY += 28;
       };
 
@@ -2346,56 +2381,55 @@ export async function registerRoutes(
         pinMap?: Map<number, string>,
         continuationTitle?: string,
       ) => {
-        const pinColW = pinMap ? 30 : 0;
+        const pinColW = pinMap ? Math.max(48, Math.round(fontSize * 4.6)) : 0;
         const dataW = tblW - pinColW;
         const secScaled = scaleSecCols(dataW);
         const allCols = pinMap
           ? [{ header: "Pin:", width: pinColW }, ...secScaled]
           : secScaled;
-        let tblY = drawSecEntryHeader(startY, tblX, tblW, allCols);
-        const notesColIdx = allCols.length - 1;
-        const notesColWidth = allCols[notesColIdx].width;
+        const lineH = Math.ceil(fontSize * 1.35);
+        let tblY = drawSecEntryHeader(startY, tblX, tblW, allCols, fontSize);
         for (let i = 0; i < entries.length; i++) {
           const e: any = entries[i];
-          const notesText = fmtSentinel(e.notes);
-          doc.font('Helvetica-Bold').fontSize(fontSize);
-          const measuredNotesH = notesText ? doc.heightOfString(notesText, { width: notesColWidth - 4 }) : 0;
-          const actualRowH = Math.max(rH, measuredNotesH + 6);
+          const cells = inventoryCells(e, pinMap);
+          const cellLines = cells.map((cell, j) => {
+            const col = allCols[j] as { header: string; width: number; centered?: boolean };
+            const availW = col.centered ? col.width - 4 : col.width - 6;
+            doc.font(cell.corrupted ? 'Helvetica-Oblique' : 'Helvetica-Bold').fontSize(fontSize);
+            return wrappedLines(doc, cell.text, availW);
+          });
+          const maxLines = Math.max(1, ...cellLines.map(lines => lines.length));
+          const actualRowH = Math.max(rH, maxLines * lineH + 6);
           if (tblY + actualRowH > maxY) {
             if (!continuationTitle) break;
             doc.addPage({ size: "LETTER", layout: "landscape", margin: 36 });
-            doc.fontSize(14).fillColor(accentHex).text(continuationTitle, 36, 36);
-            tblY = drawSecEntryHeader(58, tblX, tblW, allCols);
+            doc.font('Helvetica-Bold').fontSize(14).fillColor(accentHex).text(continuationTitle, 36, 36);
+            tblY = drawSecEntryHeader(58, tblX, tblW, allCols, fontSize);
           }
           addEntryPdfDestination(e.id, tblY);
           if (i % 2 === 1) doc.rect(tblX, tblY, tblW, actualRowH).fill("#fafaf8");
-          doc.font('Helvetica-Bold').fontSize(fontSize).fillColor("#333333");
           let x = tblX;
-          const cells = inventoryCells(e, pinMap);
-          const vals = cells.map(cell => cell.text);
-          const corruptedFlags = cells.map(cell => cell.corrupted);
-          const cellTextY = tblY + Math.max(1, (actualRowH - fontSize) / 2);
           for (let j = 0; j < allCols.length; j++) {
-            const isNotesCol = j === notesColIdx;
             const isPinCol = pinMap !== undefined && j === 0;
             const col = allCols[j] as { header: string; width: number; centered?: boolean };
-            const cellCorrupted = corruptedFlags[j] ?? false;
-            if (cellCorrupted) {
-              doc.font('Helvetica-Oblique').fillColor("#999999");
-            }
-            if (isPinCol) {
-              doc.fillColor(accentHex);
-              doc.text(vals[j], x + 2, cellTextY, { width: col.width - 4, lineBreak: false });
-              doc.fillColor("#333333");
-            } else if (isNotesCol) {
-              doc.text(vals[j], x + 2, tblY + 3, { width: col.width - 4, lineBreak: true, height: actualRowH - 4 });
-            } else if (col.centered) {
-              doc.text(vals[j], x, cellTextY, { width: col.width, align: 'center', lineBreak: false });
-            } else {
-              doc.text(vals[j], x + 2, cellTextY, { width: col.width - 4, lineBreak: false });
-            }
-            if (cellCorrupted) {
-              doc.font('Helvetica-Bold').fillColor("#333333");
+            const cell = cells[j];
+            const lines = cellLines[j];
+            doc.font(cell.corrupted ? 'Helvetica-Oblique' : 'Helvetica-Bold')
+              .fontSize(fontSize)
+              .fillColor(cell.corrupted ? "#999999" : isPinCol ? accentHex : "#333333");
+            const blockH = Math.max(1, lines.length) * lineH;
+            const startLineY = maxLines === 1
+              ? tblY + Math.max(3, (actualRowH - doc.currentLineHeight(false)) / 2)
+              : tblY + Math.max(3, (actualRowH - blockH) / 2);
+            for (let li = 0; li < lines.length; li++) {
+              const textLine = lines[li];
+              if (!textLine) continue;
+              const ly = startLineY + li * lineH;
+              if (col.centered) {
+                doc.text(textLine, x + 2, ly, { width: col.width - 4, align: 'center', lineBreak: false });
+              } else {
+                doc.text(textLine, x + 3, ly, { width: col.width - 6, lineBreak: false });
+              }
             }
             x += col.width;
           }
@@ -2488,7 +2522,7 @@ export async function registerRoutes(
           drawTable: (entries, pinMap, y) => {
             const byId = new Map(entries.map(entry => [entry.id, entry]));
             return drawPaginatedInventoryTable({
-              doc, entries, columns: [{ header: "Pin:", width: 30 }, ...scaleSecCols(pageWidth - 30)],
+              doc, entries, columns: [{ header: "Pin:", width: 60 }, ...scaleSecCols(pageWidth - 60)],
               cells: entry => inventoryCells(entry, pinMap), header: drawSecEntryHeader,
               addDestination: (id, rowY) => {
                 addEntryPdfDestination(id, rowY);
@@ -2727,7 +2761,7 @@ export async function registerRoutes(
                 notes: e.notes ? `${detailNote}; ${e.notes}` : detailNote,
               }));
             }
-            tblEndY = drawEntriesTable(augmentedEntries, tblX, tblW, y, 5.5, 14, entryPinMap.size > 0 ? entryPinMap : undefined);
+            tblEndY = drawEntriesTable(augmentedEntries, tblX, tblW, y, 11, 22, entryPinMap.size > 0 ? entryPinMap : undefined);
           }
 
           const totalH = Math.max(layout.renderedH, tblEndY - y);
@@ -2843,7 +2877,7 @@ export async function registerRoutes(
                 entryPinMap.set(pin.entryId, formatPinLabel(String(pin.label)));
               }
             }
-            tblEndY = drawEntriesTable(item.entries, tblX, tblW, y, 5.5, 14, entryPinMap.size > 0 ? entryPinMap : undefined);
+            tblEndY = drawEntriesTable(item.entries, tblX, tblW, y, 11, 22, entryPinMap.size > 0 ? entryPinMap : undefined);
           }
           return { bottomY: Math.max(y + result.renderedH, tblEndY) };
         };
@@ -2996,32 +3030,35 @@ export async function registerRoutes(
           const entryFootage = section.entries.reduce((sum: number, entry: any) => sum + (entry.footage || 0), 0);
           const aisleDisplay = `Aisle ${section.aisle || "—"}`;
 
-          if (currentY + 50 > maxY) {
+          if (currentY + 80 > maxY) {
             doc.addPage({ size: "LETTER", layout: "landscape", margin: 36 });
             currentY = 36;
-            doc.fontSize(14).fillColor(accentHex).text(bucket.continuationTitle, 36, currentY);
+            doc.font('Helvetica-Bold').fontSize(14).fillColor(accentHex).text(bucket.continuationTitle, 36, currentY);
             currentY += 22;
           }
 
           addSectionPdfDestination(section.aisle, section.section, currentY);
-          doc.rect(tableLeft, currentY, pageWidth, 22).fill("#e8e0d8");
-          doc.fontSize(11).fillColor(accentHex).text(
+          const deferredBarH = 22;
+          doc.rect(tableLeft, currentY, pageWidth, deferredBarH).fill("#e8e0d8");
+          doc.font('Helvetica-Bold').fontSize(11).fillColor(accentHex);
+          doc.text(
             `${aisleDisplay} / Section ${section.section || "—"}`,
-            tableLeft + 6, currentY + 4, { width: pageWidth - 100, lineBreak: false }
+            tableLeft + 6, centeredTextY(currentY, deferredBarH), { width: pageWidth - 230, lineBreak: false }
           );
-          doc.fontSize(7).fillColor("#666666").text(
+          doc.font('Helvetica').fontSize(7).fillColor("#666666");
+          doc.text(
             `${section.entries.length} entries  |  ${entryReels} reels  |  ${fmtFootage(entryFootage)} ${pdfULabel}`,
-            tableLeft + pageWidth - 220, currentY + 6, { width: 210, align: "right", lineBreak: false }
+            tableLeft + pageWidth - 220, centeredTextY(currentY, deferredBarH), { width: 210, align: "right", lineBreak: false }
           );
-          doc.rect(tableLeft, currentY, pageWidth, 22).stroke(borderColor);
+          doc.rect(tableLeft, currentY, pageWidth, deferredBarH).stroke(borderColor);
           currentY += 26;
           const afterTable = drawEntriesTable(
             section.entries,
             tableLeft,
             pageWidth,
             currentY,
-            6.5,
-            rowHeight,
+            13,
+            26,
             undefined,
             bucket.continuationTitle,
           );
@@ -3059,18 +3096,25 @@ export async function registerRoutes(
           tableLeft + 8, currentY + 8, { width: pageWidth - 16, lineBreak: false }
         );
         currentY += disclaimerH + 10;
+        const firstFlaggedPageStartY = currentY;
 
         const flaggedItemH = 160;
         const flaggedGap = 12;
+        const flaggedTitleSize = 18;
+        const flaggedTitleLineH = 22;
+        const flaggedDetailSize = 14;
+        const flaggedDetailLineH = 18;
+        const flaggedLabelW = 68;
+        const flaggedBarH = 18;
 
         for (const item of sortedFlaggedItems) {
           await checkpoint();
           const pl = item.photo ? await loadPhoto(item.photo) : undefined;
           const photoW = Math.min(pageWidth * 0.4, 280);
           const e = item.entry;
-          const lineH = 13;
           const infoX = tableLeft + photoW + 14;
           const infoW = pageWidth - photoW - 14;
+          const valueW = Math.max(1, infoW - flaggedLabelW);
           const a = item.photo?.aisle || "—";
           const s = item.photo?.section || "—";
           const aisleDisplay = `Aisle ${a}`;
@@ -3083,11 +3127,19 @@ export async function registerRoutes(
             ["Footage:", e.footage ? `${fmtFootage(e.footage)} ${pdfULabel}` : `0 ${pdfULabel}`, false],
           ];
           if (e.notes) infoLines.push(["Notes:", fmtSentinel(e.notes), isSentinel(e.notes)]);
-          const infoContentHeight = lineH + 2
-            + (reasonText
-              ? (doc.font("Helvetica-Oblique").fontSize(7).heightOfString(reasonText, { width: infoW }) + 4)
-              : 0)
-            + infoLines.length * lineH;
+          const reasonWrappedLines = reasonText
+            ? (() => {
+                doc.font("Helvetica-Oblique").fontSize(flaggedDetailSize);
+                return wrappedLines(doc, reasonText, infoW);
+              })()
+            : [];
+          const wrappedInfoEntries = infoLines.map(([label, value, isCorrupted]) => {
+            doc.font(isCorrupted ? "Helvetica-Oblique" : "Helvetica").fontSize(flaggedDetailSize);
+            return { label, isCorrupted, valueLines: wrappedLines(doc, value, valueW) };
+          });
+          const infoContentHeight = flaggedTitleLineH + 2
+            + (reasonWrappedLines.length > 0 ? reasonWrappedLines.length * flaggedDetailLineH + 4 : 0)
+            + wrappedInfoEntries.reduce((sum, entry) => sum + Math.max(1, entry.valueLines.length) * flaggedDetailLineH, 0);
           const flaggedCaptionParts: string[] = [];
           if (pl?.photo.originalFilename) flaggedCaptionParts.push(pl.photo.originalFilename);
           if (pl?.photo.createdAt) flaggedCaptionParts.push(formatCT(new Date(pl.photo.createdAt)));
@@ -3099,15 +3151,13 @@ export async function registerRoutes(
             ? fitPhotoWithCaption(pl, photoW, maxY - y - 22, flaggedCaptionHeight, 1, 130)
             : undefined;
           let flaggedLayout = layoutFlaggedPhoto(currentY);
-          let itemHeight = Math.max(
-            flaggedItemH,
-            22 + (flaggedLayout?.renderedH || 0),
-            22 + infoContentHeight,
-          );
-          if (currentY + itemHeight > maxY) {
+          const minItemBlockHeight = Math.max(flaggedItemH, 22 + (flaggedLayout?.renderedH || 0));
+          let itemHeight = Math.max(minItemBlockHeight, 22 + infoContentHeight);
+          const isAtPageTop = currentY <= 58 || currentY === firstFlaggedPageStartY;
+          if (currentY + itemHeight > maxY && (!isAtPageTop || currentY + minItemBlockHeight > maxY)) {
             doc.addPage({ size: "LETTER", layout: "landscape", margin: 36 });
             currentY = 36;
-            doc.fontSize(14).fillColor(accentHex).text("Flagged Reels (cont.)", 36, currentY);
+            doc.font('Helvetica-Bold').fontSize(14).fillColor(accentHex).text("Flagged Reels (cont.)", 36, currentY);
             currentY += 22;
             flaggedLayout = layoutFlaggedPhoto(currentY);
             itemHeight = Math.max(
@@ -3117,16 +3167,18 @@ export async function registerRoutes(
             );
           }
 
-          doc.rect(tableLeft, currentY, pageWidth, 18).fill("#e8e0d8");
-          doc.fontSize(9).fillColor(accentHex).text(
+          doc.rect(tableLeft, currentY, pageWidth, flaggedBarH).fill("#e8e0d8");
+          doc.font('Helvetica-Bold').fontSize(9).fillColor(accentHex);
+          doc.text(
             `${aisleDisplay} / Section ${s}  —  ${pinLabel}`,
-            tableLeft + 6, currentY + 4, { width: pageWidth - 120, lineBreak: false }
+            tableLeft + 6, centeredTextY(currentY, flaggedBarH), { width: pageWidth - 120, lineBreak: false }
           );
-          doc.fontSize(7).fillColor("#cc4400").text(
+          doc.font('Helvetica').fontSize(7).fillColor("#cc4400");
+          doc.text(
             "[FLAGGED]",
-            tableLeft + pageWidth - 100, currentY + 5, { width: 90, align: "right", lineBreak: false }
+            tableLeft + pageWidth - 100, centeredTextY(currentY, flaggedBarH), { width: 90, align: "right", lineBreak: false }
           );
-          doc.rect(tableLeft, currentY, pageWidth, 18).stroke(borderColor);
+          doc.rect(tableLeft, currentY, pageWidth, flaggedBarH).stroke(borderColor);
           currentY += 22;
 
           let photoBottomY = currentY;
@@ -3163,23 +3215,44 @@ export async function registerRoutes(
           }
 
           let infoY = currentY;
+          const startFlaggedContinuationPage = () => {
+            doc.addPage({ size: "LETTER", layout: "landscape", margin: 36 });
+            currentY = 36;
+            doc.font('Helvetica-Bold').fontSize(14).fillColor(accentHex)
+              .text("Flagged Reels (cont.)", 36, currentY, { lineBreak: false });
+            currentY += 22;
+            photoBottomY = currentY;
+            infoY = currentY;
+          };
 
-          doc.font('Helvetica-Bold').fontSize(9).fillColor("#cc4400")
+          doc.font('Helvetica-Bold').fontSize(flaggedTitleSize).fillColor("#cc4400")
             .text(`${pinLabel}  [FLAGGED]`, infoX, infoY, { width: infoW, lineBreak: false });
-          infoY += lineH + 2;
+          infoY += flaggedTitleLineH + 2;
 
-          if (reasonText) {
-            doc.font('Helvetica-Oblique').fontSize(7).fillColor("#cc4400")
-              .text(reasonText, infoX, infoY, { width: infoW, lineBreak: true });
-            infoY += doc.heightOfString(reasonText, { width: infoW }) + 4;
+          if (reasonWrappedLines.length > 0) {
+            for (const line of reasonWrappedLines) {
+              if (infoY + flaggedDetailLineH > maxY) startFlaggedContinuationPage();
+              doc.font('Helvetica-Oblique').fontSize(flaggedDetailSize).fillColor("#cc4400")
+                .text(line, infoX, infoY, { width: infoW, lineBreak: false });
+              infoY += flaggedDetailLineH;
+            }
+            infoY += 4;
           }
 
-          for (const [label, value, isCorrupted] of infoLines) {
-            doc.font('Helvetica-Bold').fontSize(7).fillColor("#555555")
-              .text(label, infoX, infoY, { width: 55, lineBreak: false });
-            doc.font(isCorrupted ? 'Helvetica-Oblique' : 'Helvetica').fontSize(7).fillColor(isCorrupted ? "#999999" : "#333333")
-              .text(value, infoX + 55, infoY, { width: infoW - 55, lineBreak: false });
-            infoY += lineH;
+          for (const { label, valueLines, isCorrupted } of wrappedInfoEntries) {
+            if (infoY + flaggedDetailLineH > maxY) startFlaggedContinuationPage();
+            doc.font('Helvetica-Bold').fontSize(flaggedDetailSize).fillColor("#555555")
+              .text(label, infoX, infoY, { width: flaggedLabelW, lineBreak: false });
+            if (valueLines.length === 0) {
+              infoY += flaggedDetailLineH;
+            } else {
+              for (let li = 0; li < valueLines.length; li++) {
+                if (li > 0 && infoY + flaggedDetailLineH > maxY) startFlaggedContinuationPage();
+                doc.font(isCorrupted ? 'Helvetica-Oblique' : 'Helvetica').fontSize(flaggedDetailSize).fillColor(isCorrupted ? "#999999" : "#333333")
+                  .text(valueLines[li], infoX + flaggedLabelW, infoY, { width: valueW, lineBreak: false });
+                infoY += flaggedDetailLineH;
+              }
+            }
           }
 
           currentY = Math.max(photoBottomY, infoY) + flaggedGap;

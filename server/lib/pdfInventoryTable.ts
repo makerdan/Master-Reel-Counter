@@ -3,17 +3,18 @@ import { PDF_REPORT_THEME as theme } from "./pdfReportTheme";
 export type ReportCell = { text: string; corrupted?: boolean };
 export type ReportColumn = { header: string; width: number; centered?: boolean };
 
-function wrappedLines(doc: PDFKit.PDFDocument, text: string, width: number): string[] {
+export function wrappedLines(doc: PDFKit.PDFDocument, text: string, width: number): string[] {
   const lines: string[] = [];
+  const safeWidth = Math.max(1, width);
   for (const paragraph of text.split(/\r?\n/)) {
     let line = "";
     for (const word of paragraph.split(/\s+/).filter(Boolean)) {
-      if (line && doc.widthOfString(`${line} ${word}`) > width) {
+      if (line && doc.widthOfString(`${line} ${word}`) > safeWidth) {
         lines.push(line);
         line = "";
       }
       for (const character of (line ? ` ${word}` : word)) {
-        if (line && doc.widthOfString(line + character) > width) {
+        if (line && doc.widthOfString(line + character) > safeWidth) {
           lines.push(line);
           line = "";
         }
@@ -40,8 +41,9 @@ export async function drawPaginatedInventoryTable(options: {
   const x0 = 36;
   const width = doc.page.width - 72;
   const bottom = doc.page.height - 50;
-  const fontSize = 6.5;
-  const lineHeight = 9;
+  const fontSize = 13;
+  const lineHeight = 18;
+  const minRowHeight = 26;
   let y = header(options.startY, x0, width, columns);
   const nextPage = () => {
     doc.addPage({ size: "LETTER", layout: "landscape", margin: 36 });
@@ -60,10 +62,10 @@ export async function drawPaginatedInventoryTable(options: {
     let offset = 0;
     while (offset < count) {
       await checkpoint();
-      if (y + 16 > bottom) nextPage();
+      if (y + minRowHeight > bottom) nextPage();
       const capacity = Math.max(1, Math.floor((bottom - y - 6) / lineHeight));
       const take = Math.min(capacity, count - offset);
-      const height = Math.max(16, take * lineHeight + 6);
+      const height = Math.max(minRowHeight, take * lineHeight + 6);
       if (offset === 0) addDestination(entry.id, y);
       if (index % 2) doc.rect(x0, y, width, height).fill("#fafaf8");
       let x = x0;

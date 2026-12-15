@@ -46,7 +46,7 @@ function drawnImages(pdf: Buffer) {
   }
   const drawn: { width: number; height: number; hash: string; page: number; x: number; y: number; widthPoints: number; heightPoints: number }[] = [];
   const textRuns: { page: number; text: string; x: number; y: number; fontSize: number; font: string; fill: string }[] = [];
-  const paths: { page: number; stroke: string; dashed: boolean; paint: string; ops: { command: string; values: number[] }[] }[] = [];
+  const paths: { page: number; stroke: string; fill: string; dashed: boolean; paint: string; ops: { command: string; values: number[] }[] }[] = [];
   const pageOperators: string[] = [];
   let text = "";
   const pages = [...objects.entries()]
@@ -61,19 +61,21 @@ function drawnImages(pdf: Buffer) {
     }).join("\n");
     pageOperators.push(ops);
     let stroke = "";
+    let fill = "";
     let dashed = false;
-    const stack: { stroke: string; dashed: boolean }[] = [];
+    const stack: { stroke: string; fill: string; dashed: boolean }[] = [];
     let current: typeof paths[number]["ops"] = [];
     for (const line of ops.split("\n")) {
-      if (line === "q") stack.push({ stroke, dashed });
-      else if (line === "Q") ({ stroke, dashed } = stack.pop()!);
+      if (line === "q") stack.push({ stroke, fill, dashed });
+      else if (line === "Q") ({ stroke, fill, dashed } = stack.pop()!);
       else if (line.endsWith(" SCN")) stroke = line;
+      else if (line.endsWith(" scn")) fill = line;
       else if (/ d$/.test(line)) dashed = !/^\[\s*\]/.test(line);
       else {
         const operation = /^([-\d. ]+)\s([mlc]|re)$/.exec(line);
         if (operation) current.push({ command: operation[2], values: operation[1].trim().split(/\s+/).map(Number) });
         else if (/^[SfBn](?:\*)?$/.test(line)) {
-          if (current.length) paths.push({ page: pageIndex + 1, stroke, dashed, paint: line, ops: current });
+          if (current.length) paths.push({ page: pageIndex + 1, stroke, fill, dashed, paint: line, ops: current });
           current = [];
         }
       }
@@ -399,10 +401,13 @@ export function registerPdfPhotoTests(build: () => Promise<Context>) {
         && ["Pin:", "Catalog:", "Vendor:", "# of Reels:", `Total (${encoded ? "m" : "ft"}):`, "Notes:"].includes(run.text));
       assert.deepEqual(headings.sort((a, b) => a.x - b.x).map(run => run.text),
         ["Pin:", "Catalog:", "Vendor:", "# of Reels:", `Total (${encoded ? "m" : "ft"}):`, "Notes:"]);
+      assert.ok(headings.every(run => run.fontSize === 13 && run.font === "Helvetica-Bold"),
+        "exploded Found Reels column headers scale proportionally with doubled body text");
       assert.ok(beforeSummary.includes("P001d1"), "child table retains its local pin association");
       const childRow = exploded.textRuns.find(run => run.text === "CHILD-CATALOG")!;
+      assert.equal(childRow.fontSize, 13, "exploded Found Reels body rows render at doubled 13pt size");
       assert.ok(exploded.textRuns.some(run => run.text === "P001d1" && run.page === childRow.page
-        && Math.abs(run.y - childRow.y) < 1), "child entry and its local pin share the same table row");
+        && run.fontSize === 13 && Math.abs(run.y - childRow.y) < 1), "child entry and its local pin share the same table row");
       const childLocationName = `location-section-${encodeURIComponent(JSON.stringify(["C", "3"]))}`;
       assert.equal(exploded.pages[childRow.page - 1][0], destinations.get(childLocationName),
         "a linked entry with a different inventory location navigates to its actual row, not an empty placeholder");
@@ -1193,14 +1198,19 @@ export function registerPdfPhotoTests(build: () => Promise<Context>) {
     const pageHeight = 612;
     const margin = 36;
     const infoX = targetPhoto.x + 280 + 14;
-    const infoColumnRuns = pdf.textRuns.filter(run => run.page === targetPhoto.page
-      && run.x >= infoX - 1
+    const nextItem = pdf.textRuns.find(run => run.page >= targetPhoto.page
+      && run.text.includes("Aisle 3 / Section 3"));
+    assert.ok(nextItem, "the flagged item after the long reason must be rendered");
+    const infoColumnRuns = pdf.textRuns.filter(run =>
+      run.x >= infoX - 1
       && run.x < 792 - margin
-      && run.y >= targetPhoto.y);
-    const infoRuns = infoColumnRuns.filter(run => Math.abs(run.x - infoX) < 1 && run.fontSize === 7);
+      && (run.page > targetPhoto.page || (run.page === targetPhoto.page && run.y >= targetPhoto.y))
+      && (run.page < nextItem.page || (run.page === nextItem.page && run.y < nextItem.y - 9)));
+    const infoRuns = infoColumnRuns.filter(run => Math.abs(run.x - infoX) < 1 && run.fontSize === 14);
     const catalogRun = infoRuns.find(run => run.text === "Catalog:");
     assert.ok(catalogRun, "entry details must be rendered after the reason");
-    const reasonRuns = infoRuns.filter(run => run.y < catalogRun.y);
+    const reasonRuns = infoRuns.filter(run => run.page < catalogRun.page
+      || (run.page === catalogRun.page && run.y < catalogRun.y));
     assert.ok(reasonRuns.length >= 10, "the flag reason must wrap into multiple lines");
     assert.ok(reasonRuns.map(run => run.text).join(" ").replace(/\s+/g, " ").includes(reason),
       "the complete long reason must remain in the report");
@@ -1209,26 +1219,28 @@ export function registerPdfPhotoTests(build: () => Promise<Context>) {
     assert.ok(reasonRuns.every(run => run.y - run.fontSize >= margin),
       "reason lines must remain within the page's top margin");
     const geometryDoc = new PDFDocument({ autoFirstPage: false });
-    for (const run of [...reasonRuns, ...infoColumnRuns.filter(candidate => candidate.y >= catalogRun.y)]) {
-      geometryDoc.font("Helvetica").fontSize(run.fontSize);
+    const detailRuns = infoColumnRuns.filter(candidate => candidate.page > catalogRun.page
+      || (candidate.page === catalogRun.page && candidate.y >= catalogRun.y));
+    for (const run of [...reasonRuns, ...detailRuns]) {
+      geometryDoc.font(run.font || "Helvetica").fontSize(run.fontSize);
       const right = run.x + geometryDoc.widthOfString(run.text);
       assert.ok(run.x >= margin && right <= 792 - margin,
-        "reason and entry detail text must remain within the page's horizontal bounds");
+        `reason and entry detail text must remain within the page's horizontal bounds: "${run.text}"`);
       assert.ok(run.y - run.fontSize >= margin && run.y + 1 <= pageHeight - margin,
-        "reason and entry detail text must remain within the page's vertical bounds");
+        `reason and entry detail text must remain within the page's vertical bounds: "${run.text}"`);
     }
+    const lastReasonRun = reasonRuns[reasonRuns.length - 1];
     for (const label of ["Catalog:", "Vendor:", "Reels:", "Footage:", "Notes:"]) {
       const run = infoRuns.find(candidate => candidate.text === label);
       assert.ok(run, `${label} details must be present`);
-      assert.ok(run.y > reasonRuns[reasonRuns.length - 1].y, `${label} must appear below the full reason`);
+      assert.ok(run.page > lastReasonRun.page || (run.page === lastReasonRun.page && run.y > lastReasonRun.y),
+        `${label} must appear below the full reason`);
       assert.ok(run.y - run.fontSize >= margin && run.y + 1 <= pageHeight - margin,
         `${label} must remain within the page bounds`);
     }
-    const detailBottom = Math.max(...infoRuns.map(run => run.y + 1));
-    const nextItem = pdf.textRuns.find(run => run.page >= targetPhoto.page
-      && run.text.includes("Aisle 3 / Section 3"));
-    assert.ok(nextItem, "the flagged item after the long reason must be rendered");
-    assert.ok(nextItem.page > targetPhoto.page || nextItem.y - 9 >= detailBottom,
+    const lastDetailPage = Math.max(...detailRuns.map(run => run.page));
+    const detailBottom = Math.max(...detailRuns.filter(run => run.page === lastDetailPage).map(run => run.y + 1));
+    assert.ok(nextItem.page > lastDetailPage || (nextItem.page === lastDetailPage && nextItem.y - 9 >= detailBottom),
       "the following item must start after the complete long-reason details");
     assert.ok(nextItem.y - 9 >= margin && nextItem.y + 1 <= pageHeight - margin,
       "the following item header must remain within page bounds");
@@ -1237,11 +1249,11 @@ export function registerPdfPhotoTests(build: () => Promise<Context>) {
       fit: "inside", withoutEnlargement: true,
     }).jpeg({ quality: 82 }).toBuffer();
     const followingPhoto = pdf.drawn.find(image => image.hash === digest(expectedFollowing)
-      && image.page >= targetPhoto.page);
+      && image.page >= lastDetailPage);
     assert.ok(followingPhoto, "the following flagged photo must appear after the long-reason item");
     assert.ok(followingPhoto.y >= margin && followingPhoto.y + followingPhoto.heightPoints <= pageHeight - margin,
       "the following flagged photo must remain within page bounds");
-    assert.ok(followingPhoto.page > targetPhoto.page || followingPhoto.y >= detailBottom,
+    assert.ok(followingPhoto.page > lastDetailPage || followingPhoto.y >= detailBottom,
       "the following flagged photo must not overlap the long-reason details");
   });
 
@@ -1564,7 +1576,11 @@ export function registerPdfPhotoTests(build: () => Promise<Context>) {
           assert.ok(pdf.drawn.some(img => img.page === targetPage),
             `${layoutName} photo-backed destination ${destName} must navigate to its photo page`);
         } else {
-          assert.ok(pdf.textRuns.some(run => run.page === targetPage && run.text.includes(expected.reelTag)),
+          const targetPageText = pdf.textRuns
+            .filter(run => run.page === targetPage)
+            .map(run => run.text)
+            .join("");
+          assert.ok(targetPageText.includes(expected.reelTag),
             `${layoutName} destination ${destName} must navigate to page containing ${expected.reelTag}`);
         }
 
@@ -1579,5 +1595,176 @@ export function registerPdfPhotoTests(build: () => Promise<Context>) {
           `${layoutName} link hitbox width for "${expected.tocText}" should match text width (${actualWidth} vs ${expectedWidth})`);
       }
     }
+  });
+
+  test("PDF typography: bold centered beige headers, doubled reel text, proportional column headers, and clean geometry", async t => {
+    const f = await fixture(t);
+    const BEIGE_FILL = `${[0xe8 / 255, 0xe0 / 255, 0xd8 / 255].join(" ")} scn`;
+    const ORANGE_FILL = [234 / 255, 88 / 255, 12 / 255].join(" ");
+
+    // Give the standard photo's entry long unbroken values to stress 11pt wrapping & column isolation.
+    const [parentPin] = await db.select().from(pins).where(eq(pins.photoId, f.parent.id));
+    await db.update(entries).set({
+      reelTag: "SUPERLONGCATALOG-12AWG-THHN-500FT",
+      manufacturer: "LONGVENDORCORPORATION",
+      reelCount: 4,
+      footage: 12345,
+      notes: "Wide wrapped note for standard photo table geometry check",
+    }).where(eq(entries.id, parentPin.entryId!));
+
+    // Add a Receiving compact photo + entry (13pt header, 11pt details, 10pt notes).
+    const recvKey = `/uploads/${f.userId}-recv-typo.jpg`;
+    const recvImg = await sharp({ create: { width: 120, height: 90, channels: 3, background: "teal" } }).jpeg().toBuffer();
+    f.images.set(path.basename(recvKey), recvImg);
+    const [recvPhoto] = await db.insert(photos).values({
+      sessionId: f.sessionId, userId: f.userId, objectStorageKey: recvKey,
+      aisle: "Receiving", section: "1", originalFilename: "Receiving-typo.jpg",
+    }).returning();
+    const [recvEntry] = await db.insert(entries).values({
+      sessionId: f.sessionId, userId: f.userId, photoId: recvPhoto.id,
+      aisle: "Receiving", section: "1",
+      reelTag: "RECV-CAT-100", manufacturer: "Southwire",
+      reelCount: 3, footage: 750, gauge: "10 AWG", color: "Black", conductors: "3C",
+      notes: "Receiving compact list note that stays within page bounds",
+    }).returning();
+    await db.insert(pins).values({
+      photoId: recvPhoto.id, entryId: recvEntry.id, xPercent: 50, yPercent: 50, label: "5",
+    });
+
+    // Add a deferred entry without a photo (13pt deferred table + beige section header).
+    await db.insert(entries).values({
+      sessionId: f.sessionId, userId: f.userId, photoId: null,
+      aisle: "D", section: "4",
+      reelTag: "DEFERRED-CAT-99", manufacturer: "Cerrowire",
+      reelCount: 2, footage: 400, notes: "Deferred entry note",
+    });
+
+    t.mock.method(pdfCloudPhotos, "open", async (_bucket: string, key: string) => {
+      const image = f.images.get(path.basename(key));
+      assert.ok(image, `expected fixture image for ${key}`);
+      return Readable.from([image]);
+    });
+
+    const response = await fetchPdf(`${f.baseUrl}/api/sessions/${f.sessionId}/export/pdf?quality=standard`);
+    assert.equal(response.status, 200, await response.clone().text());
+    const pdf = drawnImages(Buffer.from(await response.arrayBuffer()));
+    const measureDoc = new PDFDocument({ autoFirstPage: false });
+    const textWidth = (run: ParsedPdf["textRuns"][number]) => {
+      measureDoc.font(run.font || "Helvetica").fontSize(run.fontSize);
+      return measureDoc.widthOfString(run.text);
+    };
+
+    // 1. Every beige Aisle/Section header bar has bold, vertically centered orange text and unbolded metadata.
+    const beigeBars = pdf.paths.filter(p =>
+      p.paint === "f" && p.fill === BEIGE_FILL
+      && p.ops.length === 1 && p.ops[0].command === "re"
+      && p.ops[0].values[2] >= 700,
+    );
+    assert.ok(beigeBars.length >= 4, `expected at least 4 beige header bars (standard, receiving, deferred, flagged), got ${beigeBars.length}`);
+    for (const bar of beigeBars) {
+      const [, barTop, , barH] = bar.ops[0].values;
+      const barCenter = barTop + barH / 2;
+      const barRuns = pdf.textRuns.filter(run =>
+        run.page === bar.page && run.y >= barTop && run.y <= barTop + barH,
+      );
+      const orangeTitle = barRuns.find(run => run.fill === ORANGE_FILL && run.text.includes("Aisle "));
+      assert.ok(orangeTitle, `beige bar on page ${bar.page} must contain an orange Aisle/Section title`);
+      assert.equal(orangeTitle.font, "Helvetica-Bold", `orange title "${orangeTitle.text}" must be bold`);
+      // Helvetica-Bold ascender = 0.718, descender = -0.207 -> glyph box center = baseline - 0.2555 * fontSize.
+      const glyphCenter = orangeTitle.y - (0.718 - 0.207) / 2 * orangeTitle.fontSize;
+      assert.ok(Math.abs(glyphCenter - barCenter) < 0.75,
+        `orange title "${orangeTitle.text}" must be vertically centered in beige bar (glyphCenter=${glyphCenter.toFixed(2)}, barCenter=${barCenter.toFixed(2)})`);
+      const secondaryRuns = barRuns.filter(run => run !== orangeTitle);
+      assert.ok(secondaryRuns.length >= 1, `beige bar on page ${bar.page} must contain right-aligned metadata`);
+      for (const secRun of secondaryRuns) {
+        assert.equal(secRun.font, "Helvetica", `secondary header text "${secRun.text}" must remain unbolded`);
+      }
+    }
+
+    // 2. Standard photo-adjacent entry table: 11pt headers & 11pt wrapped body with zero column overlap.
+    const stdHeaderNames = ["Pin:", "Catalog:", "Vendor:", "# of Reels:", "Total (ft):", "Notes:"];
+    const stdBodyAnchor = pdf.textRuns.find(run => run.fontSize === 11 && run.text.startsWith("SUPERLONG"));
+    assert.ok(stdBodyAnchor, "wrapped 11pt catalog text must be rendered on standard photo page");
+    const stdPage = stdBodyAnchor.page;
+    const allStdHeaders = pdf.textRuns
+      .filter(run => run.page === stdPage && stdHeaderNames.includes(run.text));
+    assert.ok(allStdHeaders.length >= 6, "standard photo table must render all 6 column headers");
+    const firstHeaderY = Math.min(...allStdHeaders.map(h => h.y));
+    const stdHeaders = allStdHeaders
+      .filter(h => Math.abs(h.y - firstHeaderY) < 1)
+      .sort((a, b) => a.x - b.x);
+    assert.deepEqual(stdHeaders.map(h => h.text), stdHeaderNames);
+    for (let i = 0; i < stdHeaders.length; i++) {
+      assert.equal(stdHeaders[i].fontSize, 11, `standard header "${stdHeaders[i].text}" must be 11pt`);
+      assert.equal(stdHeaders[i].font, "Helvetica-Bold");
+      const right = stdHeaders[i].x + textWidth(stdHeaders[i]);
+      assert.ok(right <= 756, `standard header "${stdHeaders[i].text}" must stay within right margin`);
+      if (i + 1 < stdHeaders.length) {
+        assert.ok(right < stdHeaders[i + 1].x,
+          `standard header "${stdHeaders[i].text}" must not overlap "${stdHeaders[i + 1].text}"`);
+      }
+    }
+    const stdBodyRuns = pdf.textRuns.filter(run =>
+      run.page === stdPage && run.fontSize === 11 && run.y > firstHeaderY + 4 && !stdHeaderNames.includes(run.text),
+    );
+    assert.ok(stdBodyRuns.some(r => r.text.includes("SUPERLONG")), "long catalog must render at 11pt");
+    assert.ok(stdBodyRuns.some(r => r.text.includes("12,345 ft")), "footage must render at 11pt");
+    for (const run of stdBodyRuns) {
+      const right = run.x + textWidth(run);
+      assert.ok(run.x >= 36 && right <= 756, `standard body "${run.text}" must stay within page margins`);
+      for (const other of stdBodyRuns) {
+        if (other === run || Math.abs(other.y - run.y) >= 8) continue;
+        const otherRight = other.x + textWidth(other);
+        assert.ok(right <= other.x + 0.5 || otherRight <= run.x + 0.5,
+          `standard table cells "${run.text}" and "${other.text}" must not overlap horizontally`);
+      }
+    }
+
+    // 3. Deferred entry table ("Entries Without Photos"): 13pt headers & 13pt body.
+    const deferredRun = pdf.textRuns.find(run => run.text === "DEFERRED-CAT-99");
+    assert.ok(deferredRun, "deferred entry must be rendered");
+    assert.equal(deferredRun.fontSize, 13, "deferred entry body must render at doubled 13pt size");
+    const deferredHeaders = pdf.textRuns
+      .filter(run => run.page === deferredRun.page && ["Catalog:", "Vendor:", "# of Reels:", "Total (ft):", "Notes:"].includes(run.text))
+      .sort((a, b) => a.x - b.x);
+    assert.equal(deferredHeaders.length, 5);
+    assert.ok(deferredHeaders.every(h => h.fontSize === 13 && h.font === "Helvetica-Bold"),
+      "deferred entry column headers must scale to 13pt");
+
+    // 4. Compact Receiving photo entry list: 13pt header, 11pt details, 10pt notes, within margins.
+    const recvHeaderRun = pdf.textRuns.find(run => run.text.includes("RECV-CAT-100"));
+    assert.ok(recvHeaderRun, "Receiving compact entry header must be rendered");
+    assert.equal(recvHeaderRun.fontSize, 13, "Receiving compact entry header must be doubled to 13pt");
+    const recvDetailRun = pdf.textRuns.find(run => run.page === recvHeaderRun.page && run.text.includes("Vendor: Southwire"));
+    assert.ok(recvDetailRun, "Receiving compact entry detail line must be rendered");
+    assert.equal(recvDetailRun.fontSize, 11, "Receiving compact entry detail line must be doubled to 11pt");
+    const recvNotesRun = pdf.textRuns.find(run => run.page === recvHeaderRun.page && run.text.includes("Notes: Receiving compact"));
+    assert.ok(recvNotesRun, "Receiving compact entry notes line must be rendered");
+    assert.equal(recvNotesRun.fontSize, 10, "Receiving compact entry notes line must be doubled to 10pt");
+    for (const run of [recvHeaderRun, recvDetailRun, recvNotesRun]) {
+      assert.ok(run.x >= 36 && run.x + textWidth(run) <= 756,
+        `Receiving text "${run.text}" must stay within page margins`);
+    }
+
+    // 5. Flagged Reels detail lines: 18pt heading, 14pt labels & values with no label/value overlap.
+    const flaggedPage = pdf.textRuns.find(run => run.text === "Flagged Reels")!.page;
+    const flaggedHeading = pdf.textRuns.find(run => run.page === flaggedPage && run.text.includes("[FLAGGED]") && run.fontSize === 18);
+    assert.ok(flaggedHeading, "Flagged Reels detail heading must render at doubled 18pt size");
+    const flaggedFootageLabel = pdf.textRuns.find(run => run.page === flaggedPage && run.text === "Footage:");
+    assert.ok(flaggedFootageLabel, "Flagged Reels Footage label must be rendered");
+    assert.equal(flaggedFootageLabel.fontSize, 14, "Flagged Reels detail labels must render at doubled 14pt size");
+    const flaggedFootageValue = pdf.textRuns.find(run =>
+      run.page === flaggedPage && Math.abs(run.y - flaggedFootageLabel.y) < 1 && run !== flaggedFootageLabel,
+    );
+    assert.ok(flaggedFootageValue, "Flagged Reels Footage value must be rendered on the same row");
+    assert.equal(flaggedFootageValue.fontSize, 14, "Flagged Reels detail values must render at doubled 14pt size");
+    assert.ok(flaggedFootageLabel.x + textWidth(flaggedFootageLabel) < flaggedFootageValue.x,
+      "Flagged Reels label must not overlap its value at 14pt");
+
+    // 6. Session Count Tally summary table remains unchanged (out of scope).
+    const tallyPage = pdf.textRuns.find(run => run.text === "Session Count Tally")!.page;
+    const tallyCatalogHeader = pdf.textRuns.find(run => run.page === tallyPage && run.text === "Catalog");
+    assert.ok(tallyCatalogHeader && tallyCatalogHeader.fontSize <= 7.5,
+      "Session Count Tally column headers must remain unchanged");
   });
 }
