@@ -308,7 +308,7 @@ test("all unrelated scripts, validation order/budgets and private-state ignore b
     ["docs/validation/manifest.json", "c012379ed2202cee6acd3d9a326f20975b78869ce14f444dd80a3593d9db507d"],
     ["playwright.config.ts", "db24ec64d59a1f30926e354fd74f538402d750dc5c6b616b04368020e216b39d"],
     ["scripts/run-browser-tests.mjs", "cf239cd9a615ee58cb05561c6a3aa64b1002e132a7ba1cc0ff65b51603e7a0cf"],
-    [".gitignore", "bf0957e64dddaab8c18caeac8b9da5e975059598f3b1c4159fee2050b9ff869f"],
+    [".gitignore", "abe4bb0a9738623c036d0198917fe7e84f0279e4e2f5770ede339b785913dd8e"],
     [".replitignore", "201ae5654f40fb151fe08baf32dda4d323d8514cdc9e91d8f3fc82a6750b566d"],
   ]) assert.equal(sha(readFileSync(path)), hash, path);
   const steps = JSON.parse(readFileSync("docs/validation/manifest.json")).tiers["test-heavy"];
@@ -348,4 +348,57 @@ test("all unrelated scripts, validation order/budgets and private-state ignore b
   assert.deepEqual(steps.steps.filter(({ name }) => name === "workspace-skill-contract"), [
     { name: "workspace-skill-contract", kind: "test", command: ["npm", "run", "test:workspace-skill"] },
   ]);
+});
+test("gitignore enforces git-workflow exclusions while preserving archive negations and private-state ignores", () => {
+  const lines = readFileSync(".gitignore", "utf8").split("\n").filter(Boolean);
+  for (const required of [
+    "/uploads/",
+    "/screenshots/",
+    "/backups/",
+    "*.[zZ][iI][pP]",
+    ".[eE][nN][vV]",
+    ".[eE][nN][vV].*",
+    "*.[eE][nN][vV]",
+    "*.[eE][nN][vV].*",
+    ".agents/skills/.workspace-projections/",
+    ".agents/skills/.workspace-projections.lock",
+    "/.local/failure-gate-unified/",
+    "/.local/fgu-migration/",
+    "/.local/tasks/",
+    "!docs/validation/archive/legacy-failure-gate/.local/",
+    "!docs/validation/archive/legacy-failure-gate/.local/**",
+    "!docs/validation/archive/legacy-failure-gate/test-results/",
+    "!docs/validation/archive/legacy-failure-gate/test-results/**",
+  ]) {
+    assert.ok(lines.includes(required), `.gitignore must include ${required}`);
+  }
+  assert.equal(
+    lines.filter((line) => line === ".crash_log.json").length,
+    1,
+    ".gitignore must not duplicate .crash_log.json",
+  );
+  for (const ignoredPath of [
+    "uploads/sample.jpg",
+    "screenshots/preview.png",
+    "backups/db.sql",
+    "archive.zip",
+    "archive.ZIP",
+    "nested/file.Zip",
+    ".env",
+    ".ENV",
+    ".env.local",
+    "app.env",
+    "app.env.production",
+  ]) {
+    const res = spawnSync("git", ["check-ignore", "-q", "--no-index", "--", ignoredPath], { encoding: "utf8" });
+    assert.equal(res.status, 0, `${ignoredPath} must be ignored by .gitignore`);
+  }
+  for (const unignoredPath of [
+    "docs/validation/archive/legacy-failure-gate/.local/sample.txt",
+    "docs/validation/archive/legacy-failure-gate/test-results/sample.txt",
+    "client/src/uploads/component.ts",
+  ]) {
+    const res = spawnSync("git", ["check-ignore", "-q", "--no-index", "--", unignoredPath], { encoding: "utf8" });
+    assert.equal(res.status, 1, `${unignoredPath} must remain unignored`);
+  }
 });

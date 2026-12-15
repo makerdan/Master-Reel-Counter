@@ -152,20 +152,54 @@ test("workflow configures the application port through its environment", () => {
   assert.match(validationEnvironment, /^\s+PORT:\s+"?\d+"?\s*$/m);
 });
 
-test("Dependabot proposes npm updates and groups only security patches", () => {
-  assert.match(dependabot, /^version:\s*2$/m);
-  assert.match(dependabot, /package-ecosystem:\s*npm/);
-  assert.match(dependabot, /directory:\s*\/$/m);
-  assert.match(dependabot, /interval:\s*weekly/);
+test("Dependabot covers npm and github-actions with independent security patches and grouped weekly updates", () => {
+  const dependabotDoc = parseWorkflowYaml(dependabot, ".github/dependabot.yml");
+  assert.equal(dependabotDoc.version, 2);
+  assert.ok(Array.isArray(dependabotDoc.updates), "Dependabot must declare updates as a sequence");
 
-  const securityPatchGroup = dependabot.match(
-    /security-patches:\s*\n([\s\S]*?)(?=\n {4}\S|\n\S|$)/,
+  const targets = dependabotDoc.updates.map((u) => `${u["package-ecosystem"]}:${u.directory}`);
+  assert.equal(
+    new Set(targets).size,
+    targets.length,
+    "Dependabot update blocks must not overlap on ecosystem and directory",
   );
-  assert.ok(securityPatchGroup, "Dependabot must define the security-patches group");
-  assert.match(securityPatchGroup[1], /applies-to:\s*security-updates/);
-  assert.match(securityPatchGroup[1], /patterns:\s*\n\s+- "\*"/);
-  assert.match(securityPatchGroup[1], /update-types:\s*\n\s+- patch/);
-  assert.doesNotMatch(securityPatchGroup[1], /-\s+(minor|major)\b/);
+  assert.deepEqual(
+    targets,
+    ["npm:/", "npm:/artifacts/mockup-sandbox", "github-actions:/"],
+    "Dependabot must cover root npm, nested mockup-sandbox npm, and github-actions",
+  );
+
+  for (const update of dependabotDoc.updates) {
+    assert.deepEqual(update.schedule, {
+      interval: "weekly",
+      day: "monday",
+      time: "09:00",
+      timezone: "America/Chicago",
+    });
+    assert.equal(update["open-pull-requests-limit"], 10);
+
+    const groups = update.groups;
+    assert.ok(groups && typeof groups === "object", `${update["package-ecosystem"]}:${update.directory} must define groups`);
+
+    assert.deepEqual(groups["weekly-compatible"], {
+      "applies-to": "version-updates",
+      patterns: ["*"],
+      "update-types": ["minor", "patch"],
+    });
+    assert.deepEqual(groups["weekly-majors"], {
+      "applies-to": "version-updates",
+      patterns: ["*"],
+      "update-types": ["major"],
+    });
+
+    if (update["package-ecosystem"] === "npm") {
+      assert.deepEqual(groups["security-patches"], {
+        "applies-to": "security-updates",
+        patterns: ["*"],
+        "update-types": ["patch"],
+      });
+    }
+  }
 });
 
 test("Dependabot pull requests run the canonical validation command", () => {

@@ -137,3 +137,15 @@ workflows, `docs/validation/manifest.json`, validation scripts, or production
 build targets change. Do not trigger or modify remote workflows from parity
 analysis; route authorized CI edits to `install-github-actions`.
 
+## Git Workflow
+
+Use the canonical `.agents/skills/git-workflow/SKILL.md` as the standard Git
+procedure for pre-task baseline checks, post-task change isolation, session sync,
+file exclusion policy, Dependabot updates, release tagging, and read-only health
+reviews. Apply it alongside Failure Gate Unified, Regression Guard, and CI
+Validation Parity without adding new Git hooks, daemons, scheduled scans,
+validation tiers, or duplicate CI workflows. Never silently untrack pre-existing
+legacy files, rewrite Git history, force-push, or mutate remote GitHub settings
+without explicit authorization. See `docs/validation/git-workflow.md` for setup
+evidence, deferred legacy tracked-file inventory, and remote prerequisite status.
+
