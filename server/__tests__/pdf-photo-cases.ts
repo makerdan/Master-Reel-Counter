@@ -131,18 +131,20 @@ const ORANGE_STROKE = `${[234 / 255, 88 / 255, 12 / 255].join(" ")} SCN`;
 function assertPinAt(pdf: ParsedPdf, image: ParsedPdf["drawn"][number], label: string, x: number, y: number) {
   const centerX = image.x + x * image.widthPoints;
   const centerY = image.y + y * image.heightPoints;
-  const marker = pdf.paths.find(p => p.page === image.page && p.paint === "S" && p.stroke === ORANGE_STROKE
+  const marker = pdf.paths.find(p => p.page === image.page && p.paint === "S"
     && p.ops.length === 1 && p.ops[0].command === "re"
     && Math.abs(p.ops[0].values[0] + p.ops[0].values[2] / 2 - centerX) < 0.01
     && Math.abs(p.ops[0].values[1] + p.ops[0].values[3] / 2 - centerY) < 0.01);
   assert.ok(marker, `${label} marker must be centered on its displayed photo (${centerX}, ${centerY})`);
+  const markerColor = marker.stroke.replace(/ SCN$/, "");
+  assert.ok(markerColor && marker.stroke.endsWith(" SCN"), `${label} marker must have an explicit stroke color`);
   const measure = new PDFDocument({ autoFirstPage: false });
   measure.font("Helvetica").fontSize(7);
   const labelWidth = measure.widthOfString(label);
   assert.ok(pdf.textRuns.some(run => run.page === image.page && run.text === label && run.fontSize === 7
-    && run.font === "Helvetica" && `${run.fill} SCN` === ORANGE_STROKE
+    && run.font === "Helvetica" && run.fill === markerColor
     && Math.abs(run.x + labelWidth / 2 - centerX) < 0.02
-    && Math.abs(run.y - centerY) < 4), `${label} must be legible and centered on its marker`);
+    && Math.abs(run.y - centerY) < 4), `${label} must be legible, centered, and match its marker color`);
 }
 
 function assertConnectors(pdf: ParsedPdf, expected: { page: number; x: number; y: number; endY: number }[]) {

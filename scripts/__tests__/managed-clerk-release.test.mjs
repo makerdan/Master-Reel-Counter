@@ -578,6 +578,34 @@ test("release workflow and production startup share the two-key tenant contract"
   );
 });
 
+test("managed Clerk release jobs keep finite timeouts within their current bounds", () => {
+  const lines = workflow.split(/\r?\n/);
+  for (const [jobName, maximumMinutes] of [
+    ["require-trusted-main", 2],
+    ["verify-managed-clerk", 15],
+  ]) {
+    const jobStart = lines.findIndex((line) => line === `  ${jobName}:`);
+    assert.notEqual(jobStart, -1, `release workflow must define the ${jobName} job`);
+
+    const nextJob = lines.findIndex(
+      (line, index) => index > jobStart && /^  [A-Za-z0-9_-]+:\s*$/.test(line),
+    );
+    const jobBlock = lines.slice(jobStart + 1, nextJob === -1 ? undefined : nextJob).join("\n");
+    const timeoutDeclarations = [...jobBlock.matchAll(/^    timeout-minutes:\s*(.*?)\s*$/gm)];
+    assert.equal(
+      timeoutDeclarations.length,
+      1,
+      `${jobName} must declare exactly one timeout-minutes value`,
+    );
+
+    const timeoutMinutes = Number(timeoutDeclarations[0][1]);
+    assert.ok(
+      Number.isFinite(timeoutMinutes) && timeoutMinutes > 0 && timeoutMinutes <= maximumMinutes,
+      `${jobName} timeout-minutes must be positive, finite, and no greater than ${maximumMinutes}`,
+    );
+  }
+});
+
 test("production and release testing derive the proxy path from one shared source", () => {
   assert.match(sharedClerkConfig, /export const CLERK_PROXY_PATH = "\/api\/__clerk";/);
   assert.match(clerkProxyMiddleware, /CLERK_PROXY_PATH[\s\S]*from "@shared\/clerk-config"/);
