@@ -381,6 +381,28 @@ export interface IStorage {
   updatePin(id: number, data: Partial<Pin>): Promise<Pin | undefined>;
   updatePinIfUpdatedAt(id: number, updatedAt: Date, data: Partial<Pin>): Promise<Pin | undefined>;
   deletePin(id: number): Promise<void>;
+  deletePinPreservingSharedEntry(
+    pinId: number,
+    sessionId: number,
+    expectedUpdatedAt?: Date,
+  ): Promise<
+    | { kind: "deleted"; deletedEntryId: number | null; entryChanged: boolean }
+    | { kind: "not_found" }
+    | { kind: "conflict" }
+  >;
+  linkChildPinToParentPin(
+    sessionId: number,
+    childPinId: number,
+    parentPinId: number,
+    keepEntry?: "child" | "parent",
+  ): Promise<
+    | { kind: "linked"; childPin: Pin; parentPin: Pin; keptEntryId: number | null; deletedEntryId: number | null; entriesChanged: boolean }
+    | { kind: "not_found" }
+    | { kind: "invalid_scope"; message: string }
+    | { kind: "duplicate_entry_choice_required"; childEntryId: number; parentEntryId: number }
+  >;
+  unlinkChildPinFromParentPin(sessionId: number, childPinId: number): Promise<Pin | undefined>;
+  clearParentPinLinksForPhoto(photoId: number): Promise<void>;
   /**
    * Atomically keeps one pin and deletes all other pins in a duplicate group.
    * Runs inside a single DB transaction. Only pins whose photo belongs to
@@ -1634,6 +1656,311 @@ export class DatabaseStorage implements IStorage {
     await db.delete(pins).where(eq(pins.id, id));
   }
 
+  async deletePinPreservingSharedEntry(
+    pinId: number,
+    sessionId: number,
+    expectedUpdatedAt?: Date,
+  ): Promise<
+    | { kind: "deleted"; deletedEntryId: number | null; entryChanged: boolean }
+    | { kind: "not_found" }
+    | { kind: "conflict" }
+  > {
+    return db.transaction(async (tx) => {
+      const [row] = await tx
+        .select({
+          id: pins.id,
+          photoId: pins.photoId,
+          entryId: pins.entryId,
+          updatedAt: pins.updatedAt,
+        })
+        .from(pins)
+        .innerJoin(photos, and(eq(pins.photoId, photos.id), eq(photos.sessionId, sessionId)))
+        .where(eq(pins.id, pinId))
+        .for("update");
+
+      if (!row) return { kind: "not_found" } as const;
+
+      if (expectedUpdatedAt && row.updatedAt) {
+        const current = new Date(row.updatedAt).toISOString();
+        if (current !== expectedUpdatedAt.toISOString()) {
+          return { kind: "conflict" } as const;
+        }
+      }
+
+      await tx.delete(pins).where(eq(pins.id, row.id));
+
+      if (row.entryId == null) {
+        return { kind: "deleted", deletedEntryId: null, entryChanged: false } as const;
+      }
+
+      const [survivingPin] = await tx
+        .select({ id: pins.id, photoId: pins.photoId })
+        .from(pins)
+        .innerJoin(photos, and(eq(pins.photoId, photos.id), eq(photos.sessionId, sessionId)))
+        .where(eq(pins.entryId, row.entryId))
+        .orderBy(asc(pins.id))
+        .limit(1);
+
+      if (!survivingPin) {
+        await tx.delete(entries).where(and(eq(entries.id, row.entryId), eq(entries.sessionId, sessionId)));
+        return { kind: "deleted", deletedEntryId: row.entryId, entryChanged: true } as const;
+      }
+
+      const updated = await tx
+        .update(entries)
+        .set({ photoId: survivingPin.photoId, updatedAt: new Date() })
+        .where(and(
+          eq(entries.id, row.entryId),
+          eq(entries.sessionId, sessionId),
+          eq(entries.photoId, row.photoId),
+        ))
+        .returning({ id: entries.id });
+
+      return { kind: "deleted", deletedEntryId: null, entryChanged: updated.length > 0 } as const;
+    });
+  }
+
+  async linkChildPinToParentPin(
+    sessionId: number,
+    childPinId: number,
+    parentPinId: number,
+    keepEntry?: "child" | "parent",
+  ): Promise<
+    | { kind: "linked"; childPin: Pin; parentPin: Pin; keptEntryId: number | null; deletedEntryId: number | null; entriesChanged: boolean }
+    | { kind: "not_found" }
+    | { kind: "invalid_scope"; message: string }
+    | { kind: "duplicate_entry_choice_required"; childEntryId: number; parentEntryId: number }
+  > {
+    if (childPinId === parentPinId) {
+      return { kind: "invalid_scope", message: "A pin cannot be linked to itself" };
+    }
+
+    return db.transaction(async (tx) => {
+      const lockedPins = await tx
+        .select()
+        .from(pins)
+        .where(inArray(pins.id, [childPinId, parentPinId]))
+        .orderBy(asc(pins.id))
+        .for("update");
+
+      const childPin = lockedPins.find(p => p.id === childPinId);
+      const parentPin = lockedPins.find(p => p.id === parentPinId);
+      if (!childPin || !parentPin) {
+        return { kind: "not_found" } as const;
+      }
+
+      const relatedPhotos = await tx
+        .select()
+        .from(photos)
+        .where(inArray(photos.id, [childPin.photoId, parentPin.photoId]));
+
+      const childPhoto = relatedPhotos.find(p => p.id === childPin.photoId);
+      const parentPhoto = relatedPhotos.find(p => p.id === parentPin.photoId);
+      if (!childPhoto || !parentPhoto || childPhoto.sessionId !== sessionId || parentPhoto.sessionId !== sessionId) {
+        return { kind: "not_found" } as const;
+      }
+
+      if (!childPhoto.isDetailShot || childPhoto.parentPhotoId !== parentPhoto.id) {
+        return { kind: "invalid_scope", message: "Target pin must belong to this detail photo's direct parent photo" } as const;
+      }
+
+      if (parentPhoto.isDetailShot || parentPhoto.parentPhotoId != null || parentPin.parentPinId != null) {
+        return { kind: "invalid_scope", message: "Multi-level pin hierarchies are not supported" } as const;
+      }
+
+      const [existingGrandchild] = await tx
+        .select({ id: pins.id })
+        .from(pins)
+        .where(eq(pins.parentPinId, childPin.id))
+        .limit(1);
+      if (existingGrandchild) {
+        return { kind: "invalid_scope", message: "Multi-level pin hierarchies are not supported" } as const;
+      }
+
+      const now = new Date();
+
+      // Case 1: Both pins are draft (uncommitted)
+      if (childPin.entryId == null && parentPin.entryId == null) {
+        const [updatedChild] = await tx
+          .update(pins)
+          .set({ parentPinId: parentPin.id, updatedAt: now })
+          .where(eq(pins.id, childPin.id))
+          .returning();
+        return {
+          kind: "linked",
+          childPin: updatedChild,
+          parentPin,
+          keptEntryId: null,
+          deletedEntryId: null,
+          entriesChanged: false,
+        } as const;
+      }
+
+      // Case 2: Child is committed, parent is draft -> commit parent (and any draft siblings) to child's entry
+      if (childPin.entryId != null && parentPin.entryId == null) {
+        const [updatedChild] = await tx
+          .update(pins)
+          .set({ parentPinId: parentPin.id, updatedAt: now })
+          .where(eq(pins.id, childPin.id))
+          .returning();
+        const syncFields = {
+          entryId: childPin.entryId,
+          wireDetails: childPin.wireDetails,
+          vendorCode: childPin.vendorCode,
+          footage: childPin.footage,
+          reelCount: childPin.reelCount,
+          updatedAt: now,
+        };
+        const [updatedParent] = await tx
+          .update(pins)
+          .set(syncFields)
+          .where(eq(pins.id, parentPin.id))
+          .returning();
+        await tx
+          .update(pins)
+          .set(syncFields)
+          .where(and(eq(pins.parentPinId, parentPin.id), isNull(pins.entryId)));
+        return {
+          kind: "linked",
+          childPin: updatedChild,
+          parentPin: updatedParent,
+          keptEntryId: childPin.entryId,
+          deletedEntryId: null,
+          entriesChanged: false,
+        } as const;
+      }
+
+      // Case 3: Child is draft, parent is committed -> commit child to parent's entry
+      if (childPin.entryId == null && parentPin.entryId != null) {
+        const [updatedChild] = await tx
+          .update(pins)
+          .set({
+            parentPinId: parentPin.id,
+            entryId: parentPin.entryId,
+            wireDetails: parentPin.wireDetails,
+            vendorCode: parentPin.vendorCode,
+            footage: parentPin.footage,
+            reelCount: parentPin.reelCount,
+            updatedAt: now,
+          })
+          .where(eq(pins.id, childPin.id))
+          .returning();
+        return {
+          kind: "linked",
+          childPin: updatedChild,
+          parentPin,
+          keptEntryId: parentPin.entryId,
+          deletedEntryId: null,
+          entriesChanged: false,
+        } as const;
+      }
+
+      // Case 4: Both pins are committed
+      const childEntryId = childPin.entryId!;
+      const parentEntryId = parentPin.entryId!;
+      if (childEntryId === parentEntryId) {
+        const [updatedChild] = await tx
+          .update(pins)
+          .set({ parentPinId: parentPin.id, updatedAt: now })
+          .where(eq(pins.id, childPin.id))
+          .returning();
+        return {
+          kind: "linked",
+          childPin: updatedChild,
+          parentPin,
+          keptEntryId: childEntryId,
+          deletedEntryId: null,
+          entriesChanged: false,
+        } as const;
+      }
+
+      if (!keepEntry) {
+        return {
+          kind: "duplicate_entry_choice_required",
+          childEntryId,
+          parentEntryId,
+        } as const;
+      }
+
+      const keptPin = keepEntry === "child" ? childPin : parentPin;
+      const keptEntryId = keptPin.entryId!;
+      const droppedEntryId = keepEntry === "child" ? parentEntryId : childEntryId;
+
+      const sessionPhotoRows = await tx
+        .select({ id: photos.id })
+        .from(photos)
+        .where(eq(photos.sessionId, sessionId));
+      const sessionPhotoIds = sessionPhotoRows.map(p => p.id);
+
+      if (sessionPhotoIds.length > 0) {
+        await tx
+          .update(pins)
+          .set({
+            entryId: keptEntryId,
+            wireDetails: keptPin.wireDetails,
+            vendorCode: keptPin.vendorCode,
+            footage: keptPin.footage,
+            reelCount: keptPin.reelCount,
+            updatedAt: now,
+          })
+          .where(and(
+            inArray(pins.photoId, sessionPhotoIds),
+            eq(pins.entryId, droppedEntryId),
+          ));
+      }
+
+      const [updatedChild] = await tx
+        .update(pins)
+        .set({ parentPinId: parentPin.id, updatedAt: now })
+        .where(eq(pins.id, childPin.id))
+        .returning();
+
+      const [updatedParent] = await tx
+        .select()
+        .from(pins)
+        .where(eq(pins.id, parentPin.id));
+
+      await tx
+        .delete(entries)
+        .where(and(eq(entries.id, droppedEntryId), eq(entries.sessionId, sessionId)));
+
+      return {
+        kind: "linked",
+        childPin: updatedChild,
+        parentPin: updatedParent ?? parentPin,
+        keptEntryId,
+        deletedEntryId: droppedEntryId,
+        entriesChanged: true,
+      } as const;
+    });
+  }
+
+  async unlinkChildPinFromParentPin(sessionId: number, childPinId: number): Promise<Pin | undefined> {
+    return db.transaction(async (tx) => {
+      const [row] = await tx
+        .select({ id: pins.id })
+        .from(pins)
+        .innerJoin(photos, and(eq(pins.photoId, photos.id), eq(photos.sessionId, sessionId)))
+        .where(eq(pins.id, childPinId))
+        .for("update");
+      if (!row) return undefined;
+
+      const [updated] = await tx
+        .update(pins)
+        .set({ parentPinId: null, updatedAt: new Date() })
+        .where(eq(pins.id, row.id))
+        .returning();
+      return updated;
+    });
+  }
+
+  async clearParentPinLinksForPhoto(photoId: number): Promise<void> {
+    await db
+      .update(pins)
+      .set({ parentPinId: null, updatedAt: new Date() })
+      .where(and(eq(pins.photoId, photoId), sql`${pins.parentPinId} IS NOT NULL`));
+  }
+
   async batchKeepPins(sessionId: number, pinIdToKeep: number, pinIdsToDelete: number[]): Promise<{ deletedCount: number }> {
     // Guard: never delete the keeper, even if the caller included it by mistake.
     const safeToDelete = pinIdsToDelete.filter(id => id !== pinIdToKeep);
@@ -1664,11 +1991,20 @@ export class DatabaseStorage implements IStorage {
       const toDelete = locked.filter(r => r.id !== pinIdToKeep);
       if (!toDelete.length) return { deletedCount: 0 };
 
-      const entryIds = toDelete.map(r => r.entryId).filter((id): id is number => id !== null);
-      if (entryIds.length) {
-        await tx.delete(entries).where(inArray(entries.id, entryIds));
-      }
       await tx.delete(pins).where(inArray(pins.id, toDelete.map(r => r.id)));
+
+      const candidateEntryIds = [...new Set(toDelete.map(r => r.entryId).filter((id): id is number => id !== null))];
+      if (candidateEntryIds.length) {
+        const stillReferenced = await tx
+          .select({ entryId: pins.entryId })
+          .from(pins)
+          .where(inArray(pins.entryId, candidateEntryIds));
+        const referencedSet = new Set(stillReferenced.map(r => r.entryId).filter((id): id is number => id !== null));
+        const orphanEntryIds = candidateEntryIds.filter(id => !referencedSet.has(id));
+        if (orphanEntryIds.length) {
+          await tx.delete(entries).where(and(inArray(entries.id, orphanEntryIds), eq(entries.sessionId, sessionId)));
+        }
+      }
       return { deletedCount: toDelete.length };
     });
   }

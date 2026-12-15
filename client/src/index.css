@@ -521,6 +521,7 @@
 }
 .pin-marker.committed.topbar-below .pin-label,
 .pin-marker.committed.topbar-below .pin-delete-btn,
+.pin-marker.committed.topbar-below .pin-link-btn,
 .pin-marker.committed.topbar-below .pin-reel-badge {
   border-radius: 0 0 3px 3px;
 }
@@ -533,13 +534,40 @@
   border-radius: 3px 3px 0 0;
   color: white;
 }
-.pin-marker.committed .pin-delete-btn {
+.pin-marker.committed .pin-delete-btn,
+.pin-marker.committed .pin-link-btn {
   pointer-events: auto;
   width: 14px;
   height: 14px;
   font-size: 10px;
   border-radius: 3px 3px 0 0;
   opacity: 1;
+}
+.pin-marker .pin-link-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 16px;
+  height: 16px;
+  border-radius: 3px;
+  border: none;
+  background: rgba(30, 41, 59, 0.85);
+  color: white;
+  cursor: pointer;
+  padding: 0;
+  flex-shrink: 0;
+}
+.pin-marker .pin-link-btn:hover {
+  background: rgba(37, 99, 235, 0.95);
+}
+.pin-marker .pin-link-btn.is-linked {
+  background: rgba(59, 130, 246, 1);
+}
+.pin-marker.committed .pin-link-btn {
+  background: rgba(234, 88, 12, 1);
+}
+.pin-marker.committed .pin-link-btn:hover {
+  background: rgba(194, 65, 12, 1);
 }
 .pin-marker.committed .pin-reel-badge {
   background: rgba(234, 88, 12, 1);
@@ -561,10 +589,12 @@
 .pin-marker.committed.pin-linked .pin-reel-badge {
   background: var(--pin-linked-color, rgba(59, 130, 246, 1));
 }
-.pin-marker.committed.pin-linked .pin-delete-btn {
+.pin-marker.committed.pin-linked .pin-delete-btn,
+.pin-marker.committed.pin-linked .pin-link-btn {
   background: var(--pin-linked-color, rgba(59, 130, 246, 1));
 }
-.pin-marker.committed.pin-linked .pin-delete-btn:hover {
+.pin-marker.committed.pin-linked .pin-delete-btn:hover,
+.pin-marker.committed.pin-linked .pin-link-btn:hover {
   background: color-mix(in srgb, var(--pin-linked-color, rgba(59, 130, 246, 1)) 80%, black);
 }
 .pin-marker.dragging {

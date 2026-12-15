@@ -572,6 +572,11 @@ export function registerPhotoRoutes(app: Express, context: PhotoRouteContext): v
           : res.status(404).json({ message: "Photo not found" });
       }
 
+      if (parentChanges || isDetailShot === false) {
+        await storage.clearParentPinLinksForPhoto(photo.id);
+        broadcastToSession(photo.sessionId, { type: "sync", entity: "pins", sessionId: photo.sessionId });
+      }
+
       if (safeUpdate.section !== undefined || safeUpdate.aisle !== undefined) {
         const { db } = await import("../db");
         await db.transaction(async () => {

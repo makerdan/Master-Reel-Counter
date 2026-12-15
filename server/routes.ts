@@ -124,6 +124,7 @@ export {
 export { createHelpChatHandler } from "./routes/help-chat";
 import {
   entryPinCommitSchema,
+  linkPinSchema,
   patchEntrySchema,
   patchPhotoSchema,
   patchPinFlagSchema,
@@ -191,6 +192,7 @@ export {
   getCurrentPdfJobAccess,
   helpChatRateLimiter,
   entryPinCommitSchema,
+  linkPinSchema,
   patchEntrySchema,
   patchPhotoSchema,
   patchPinFlagSchema,
@@ -208,6 +210,7 @@ export type {
 // Fire-and-forget helper: records one AI API call to ai_usage_logs.
 // Errors are suppressed so logging never disrupts the caller's flow.
 import { insertEntrySchema, insertPinSchema, photos, pins, entries } from "@shared/schema";
+import { buildPinBlueShadeResolver } from "@shared/pinLinking";
 import { renderExplodedReportSections } from "./lib/explodedReportSections";
 import { drawExplodedPins } from "./lib/explodedPhotoPdf";
 import { drawPaginatedInventoryTable, wrappedLines } from "./lib/pdfInventoryTable";
@@ -2470,43 +2473,16 @@ export async function registerRoutes(
         console.warn(`[pdf] session ${session.id}: ${allPhotosFlat.length} photos exceeds ${LARGE_SESSION_PHOTO_THRESHOLD} — streaming in batches of ${PDF_PHOTO_BATCH_SIZE}; export may take extra time`);
       }
 
-      const originalShadeMap = new Map<number, Map<string, number>>();
-      const detailShadeMap = new Map<number, number>();
-      for (const photo of allPhotosFlat) {
-        if (photo.isDetailShot || photo.parentPhotoId) continue;
-        const labels: string[] = [];
-        for (const dp of allPhotosFlat) {
-          if (dp.parentPhotoId === photo.id && dp.linkedPinLabel && !labels.includes(dp.linkedPinLabel)) {
-            labels.push(dp.linkedPinLabel);
-          }
-        }
-        if (labels.length === 0) continue;
-        labels.sort();
-        const shadeMap = new Map<string, number>();
-        labels.forEach((l, i) => shadeMap.set(l, i % BLUE_SHADES_HEX.length));
-        originalShadeMap.set(photo.id, shadeMap);
-      }
-      for (const photo of allPhotosFlat) {
-        if (!photo.isDetailShot || !photo.parentPhotoId) continue;
-        const parentShades = originalShadeMap.get(photo.parentPhotoId);
-        if (parentShades && photo.linkedPinLabel) {
-          const idx = parentShades.get(photo.linkedPinLabel);
-          if (idx !== undefined) detailShadeMap.set(photo.id, idx);
-        }
-      }
+      const allSessionPinsForPdf = await storage.getSessionPins(session.id);
+      const pdfShadeResolver = buildPinBlueShadeResolver(allPhotosFlat, allSessionPinsForPdf);
 
-      const getPinColor = (pin: any, photoId: number, photo: any): string | undefined => {
-        const parentShades = originalShadeMap.get(photoId);
-        if (parentShades && pin.label) {
-          const labelStr = String(pin.label);
-          const shadeIdx = parentShades.get(labelStr);
-          if (shadeIdx !== undefined) return BLUE_SHADES_HEX[shadeIdx];
-        }
-        if (photo.isDetailShot && photo.parentPhotoId) {
-          const dIdx = detailShadeMap.get(photoId);
-          if (dIdx !== undefined) return BLUE_SHADES_HEX[dIdx];
-        }
-        return undefined;
+      const getPinColor = (pin: any, _photoId: number, photo: any): string | undefined => {
+        if (!photo) return undefined;
+        const shadeIdx = pdfShadeResolver.getShadeIndex(
+          { id: pin.id, label: pin.label, parentPinId: pin.parentPinId },
+          photo,
+        );
+        return shadeIdx !== undefined ? BLUE_SHADES_HEX[shadeIdx % BLUE_SHADES_HEX.length] : undefined;
       };
 
       let pdfSecsDone = 0;
@@ -2516,7 +2492,7 @@ export async function registerRoutes(
       if (layout === "exploded") {
         await renderExplodedReportSections({
           doc, session, sections: sortedSections, entries: activeEntries,
-          pins: await storage.getSessionPins(session.id), loadPhoto, checkpoint,
+          pins: allSessionPinsForPdf, getPinColor, loadPhoto, checkpoint,
           companyName, footerText, dateLabel: formatCT(new Date(session.startedAt)),
           addSectionDestination: addSectionPdfDestination,
           drawTable: (entries, pinMap, y) => {

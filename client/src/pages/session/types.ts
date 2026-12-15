@@ -20,6 +20,8 @@ export interface LocalPin {
   draftClientId?: string;
   /** Server identity for legacy drafts that predate stable client IDs. */
   pinId?: number;
+  /** Linked parent photo pin ID when this pin belongs to a child detail photo. */
+  parentPinId?: number | null;
   stickerGeometry?: GreenStickerGeometry;
 }
 

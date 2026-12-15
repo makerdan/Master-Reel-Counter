@@ -46,6 +46,11 @@ export const patchPinFlagSchema = z.object({
   serverUpdatedAt: z.union([z.string(), z.number()]).optional(),
 });
 
+export const linkPinSchema = z.object({
+  parentPinId: z.number().int().positive(),
+  keepEntry: z.enum(["child", "parent"]).optional(),
+}).strict();
+
 export const patchEntrySchema = z.object({
   aisle: z.string().optional(),
   section: z.string().optional(),

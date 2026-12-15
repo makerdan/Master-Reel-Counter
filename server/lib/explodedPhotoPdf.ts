@@ -19,6 +19,7 @@ export type ExplodedPdfPin = {
   label?: string | null;
   xPercent: number;
   yPercent: number;
+  color?: string;
 };
 
 export type ExplodedPdfDetail = {
@@ -114,13 +115,14 @@ function connector(
   doc.restore();
 }
 
-function pinMarker(doc: PDFKit.PDFDocument, x: number, y: number, label: string): void {
+function pinMarker(doc: PDFKit.PDFDocument, x: number, y: number, label: string, color?: string): void {
   const text = explodedPinLabel(label);
+  const strokeAndFill = color || ACCENT;
   doc.save();
   doc.font("Helvetica").fontSize(7);
   const width = Math.max(18, doc.widthOfString(text) + 6);
-  doc.rect(x - width / 2, y - 7, width, 14).lineWidth(0.6).strokeColor(ACCENT).stroke();
-  doc.fillColor(ACCENT)
+  doc.rect(x - width / 2, y - 7, width, 14).lineWidth(0.6).strokeColor(strokeAndFill).stroke();
+  doc.fillColor(strokeAndFill)
     .text(text, x - width / 2, y - 3.3, { width, align: "center", lineBreak: false });
   doc.restore();
 }
@@ -144,7 +146,7 @@ export function drawExplodedPins(doc: PDFKit.PDFDocument, photo: ExplodedPdfPhot
   for (const pin of pins) {
     if (pin.label == null || !pin.label.trim()) continue;
     const position = pinPosition(photo, pin, box);
-    pinMarker(doc, position.x, position.y, pin.label);
+    pinMarker(doc, position.x, position.y, pin.label, pin.color);
   }
 }
 

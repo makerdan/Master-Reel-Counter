@@ -20,11 +20,13 @@ import {
 import { broadcastToSession, broadcastToSessionOwners, getOnlineUsers } from "./realtime";
 import {
   entryPinCommitSchema,
+  linkPinSchema,
   patchEntrySchema,
   patchPinFlagSchema,
   patchPinSchema,
   typed,
 } from "./schemas";
+import { selectPrimaryPinForEntry } from "@shared/pinLinking";
 import type { AuthenticatedRequest, EntryCreateBody, PinCreateBody } from "./request-types";
 import { validateGreenStickerGeometry } from "@shared/greenStickerGeometry";
 import { z } from "zod";
@@ -191,11 +193,34 @@ export function registerEntryPinRoutes(app: Express): void {
               updatedAt: pinValues.updatedAt,
             },
             setWhere: or(isNull(pins.entryId), eq(pins.entryId, entry.id)),
-          }).returning({ id: pins.id });
+          }).returning({
+            id: pins.id,
+            parentPinId: pins.parentPinId,
+            wireDetails: pins.wireDetails,
+            vendorCode: pins.vendorCode,
+            footage: pins.footage,
+            reelCount: pins.reelCount,
+          });
+          let committedPinRow: {
+            id: number;
+            parentPinId: number | null;
+            wireDetails: string | null;
+            vendorCode: string | null;
+            footage: number | null;
+            reelCount: number | null;
+          } | undefined = savedPin;
           if (savedPin) {
             committedPinId = savedPin.id;
           } else {
-            const [existingPin] = await tx.select({ id: pins.id, entryId: pins.entryId }).from(pins).where(and(
+            const [existingPin] = await tx.select({
+              id: pins.id,
+              entryId: pins.entryId,
+              parentPinId: pins.parentPinId,
+              wireDetails: pins.wireDetails,
+              vendorCode: pins.vendorCode,
+              footage: pins.footage,
+              reelCount: pins.reelCount,
+            }).from(pins).where(and(
               eq(pins.photoId, pinPhoto.id),
               eq(pins.draftClientId, pinCommit.draftClientId),
             )).limit(1);
@@ -203,6 +228,45 @@ export function registerEntryPinRoutes(app: Express): void {
               throw new Error("ENTRY_PIN_ALREADY_COMMITTED");
             }
             committedPinId = existingPin.id;
+            committedPinRow = existingPin;
+          }
+
+          if (committedPinRow) {
+            const counterpartSync = {
+              entryId: entry.id,
+              wireDetails: committedPinRow.wireDetails,
+              vendorCode: committedPinRow.vendorCode,
+              footage: committedPinRow.footage,
+              reelCount: committedPinRow.reelCount,
+              updatedAt: pinValues.updatedAt,
+            };
+            // If this is a child pin linked to a draft parent pin, commit the parent pin (and any draft siblings) to the same entry.
+            if (committedPinRow.parentPinId != null) {
+              const [linkedParent] = await tx
+                .select({ id: pins.id, entryId: pins.entryId })
+                .from(pins)
+                .innerJoin(photos, and(eq(pins.photoId, photos.id), eq(photos.sessionId, access.session.id)))
+                .where(eq(pins.id, committedPinRow.parentPinId))
+                .limit(1);
+              if (linkedParent && linkedParent.entryId == null) {
+                await tx.update(pins).set(counterpartSync).where(and(eq(pins.id, linkedParent.id), isNull(pins.entryId)));
+              }
+              if (linkedParent) {
+                await tx.update(pins).set(counterpartSync).where(and(
+                  eq(pins.parentPinId, linkedParent.id),
+                  isNull(pins.entryId),
+                ));
+              }
+            }
+            // If this is a parent pin with linked draft child pins, commit those child pins to the same entry.
+            const linkedDraftChildren = await tx
+              .select({ id: pins.id })
+              .from(pins)
+              .innerJoin(photos, and(eq(pins.photoId, photos.id), eq(photos.sessionId, access.session.id)))
+              .where(and(eq(pins.parentPinId, committedPinRow.id), isNull(pins.entryId)));
+            for (const child of linkedDraftChildren) {
+              await tx.update(pins).set(counterpartSync).where(and(eq(pins.id, child.id), isNull(pins.entryId)));
+            }
           }
         }
 
@@ -332,29 +396,47 @@ export function registerEntryPinRoutes(app: Express): void {
       }
 
       if (safeBody.section !== undefined || safeBody.aisle !== undefined) {
-        const allSessionPins = await storage.getSessionPins(entry.sessionId);
-        const linkedPin = allSessionPins.find(p => p.entryId === entry.id);
-        if (linkedPin) {
+        const [allSessionPins, sessionPhotos] = await Promise.all([
+          storage.getSessionPins(entry.sessionId),
+          storage.getSessionPhotos(entry.sessionId),
+        ]);
+        const photoMap = new Map(sessionPhotos.map(p => [p.id, p]));
+        const entryPins = allSessionPins.filter(p => p.entryId === entry.id);
+        const primaryPin = selectPrimaryPinForEntry(entryPins, photoMap, entry.photoId);
+        if (primaryPin) {
           const { db } = await import("../db");
           await db.transaction(async () => {
             const photoUpdate: Record<string, any> = {};
             if (safeBody.section !== undefined) photoUpdate.section = safeBody.section;
             if (safeBody.aisle !== undefined) photoUpdate.aisle = safeBody.aisle;
-            await storage.updatePhoto(linkedPin.photoId, photoUpdate);
-            const siblingPins = allSessionPins.filter(p => p.photoId === linkedPin.photoId && p.entryId && p.entryId !== entry.id);
-            for (const sp of siblingPins) {
-              if (sp.entryId) {
-                await storage.updateEntry(sp.entryId, photoUpdate);
+
+            const updatedPhotoIds = new Set<number>();
+            const updatedEntryIds = new Set<number>([entry.id]);
+
+            // Start from the primary pin's photo (preferring parent/overview) and include
+            // all photos carrying pins for this shared entry plus their detail shots.
+            const rootPhotoIds = new Set<number>([primaryPin.photoId]);
+            for (const ep of entryPins) {
+              rootPhotoIds.add(ep.photoId);
+            }
+            for (const photoId of [...rootPhotoIds]) {
+              for (const ds of sessionPhotos) {
+                if (ds.parentPhotoId === photoId) {
+                  rootPhotoIds.add(ds.id);
+                }
               }
             }
-            const sessionPhotos = await storage.getSessionPhotos(entry.sessionId);
-            const detailShots = sessionPhotos.filter(p => p.parentPhotoId === linkedPin.photoId);
-            for (const ds of detailShots) {
-              await storage.updatePhoto(ds.id, photoUpdate);
-              const dsPins = allSessionPins.filter(p => p.photoId === ds.id && p.entryId && p.entryId !== entry.id);
-              for (const dp of dsPins) {
-                if (dp.entryId) {
-                  await storage.updateEntry(dp.entryId, photoUpdate);
+
+            const sortedPhotoIds = [...rootPhotoIds].sort((a, b) => a - b);
+            for (const pid of sortedPhotoIds) {
+              if (updatedPhotoIds.has(pid)) continue;
+              updatedPhotoIds.add(pid);
+              await storage.updatePhoto(pid, photoUpdate);
+              const siblingPins = allSessionPins.filter(p => p.photoId === pid && p.entryId && !updatedEntryIds.has(p.entryId));
+              for (const sp of siblingPins) {
+                if (sp.entryId && !updatedEntryIds.has(sp.entryId)) {
+                  updatedEntryIds.add(sp.entryId);
+                  await storage.updateEntry(sp.entryId, photoUpdate);
                 }
               }
             }
@@ -673,23 +755,121 @@ export function registerEntryPinRoutes(app: Express): void {
       { const lockMsg = checkLocked(access.session, access.role); if (lockMsg) return res.status(403).json({ message: lockMsg }); }
 
       const { serverUpdatedAt: pinDeleteToken } = req.body || {};
-      if (pinDeleteToken && pin.updatedAt) {
-        const current = new Date(pin.updatedAt).toISOString();
-        const expected = new Date(pinDeleteToken).toISOString();
-        if (current !== expected) {
+      let expectedUpdatedAt: Date | undefined;
+      if (pinDeleteToken) {
+        expectedUpdatedAt = new Date(pinDeleteToken);
+        if (!Number.isFinite(expectedUpdatedAt.getTime())) {
           return res.status(409).json({ message: "This pin was modified by another user — undo skipped." });
         }
       }
 
-      if (pin.entryId) {
-        await storage.deleteEntry(pin.entryId, photo.sessionId);
+      const outcome = await storage.deletePinPreservingSharedEntry(pin.id, photo.sessionId, expectedUpdatedAt);
+      if (outcome.kind === "not_found") {
+        return res.status(404).json({ message: "Pin not found" });
+      }
+      if (outcome.kind === "conflict") {
+        return res.status(409).json({ message: "This pin was modified by another user — undo skipped." });
+      }
+      if (outcome.entryChanged) {
         broadcastToSession(photo.sessionId, { type: "sync", entity: "entries", sessionId: photo.sessionId });
       }
-      await storage.deletePin(pin.id);
+      broadcastToSession(photo.sessionId, { type: "sync", entity: "pins", sessionId: photo.sessionId });
       logActivity(photo.sessionId, (req as AuthenticatedRequest).user.claims.sub, (req as AuthenticatedRequest).user.claims.username, "pin_deleted", "pin", pin.id);
-      res.json({ success: true });
+      res.json({ success: true, deletedEntryId: outcome.deletedEntryId });
     } catch (error) {
       res.status(500).json({ message: "Failed to delete pin" });
+    }
+  });
+
+  app.post("/api/pins/:id/link-parent", isAuthenticated, typed(async (req, res) => {
+    try {
+      const childPinId = parseInt(req.params.id);
+      if (!Number.isInteger(childPinId) || childPinId < 1) {
+        return res.status(400).json({ message: "Invalid pin ID" });
+      }
+      const pin = await storage.getPin(childPinId);
+      if (!pin) return res.status(404).json({ message: "Pin not found" });
+      const photo = await storage.getPhoto(pin.photoId);
+      if (!photo) return res.status(404).json({ message: "Pin not found" });
+      const access = await verifySessionAccess(photo.sessionId, resolveUserId(req), getTesterOwner(req));
+      if (!access) return res.status(404).json({ message: "Pin not found" });
+      if (!canEdit(access.role)) return res.status(403).json({ message: "You don't have permission to link pins" });
+      { const lockMsg = checkLocked(access.session, access.role); if (lockMsg) return res.status(403).json({ message: lockMsg }); }
+
+      const parsed = linkPinSchema.safeParse(req.body);
+      if (!parsed.success) {
+        return res.status(400).json({ message: "Invalid pin link data", errors: parsed.error.flatten().fieldErrors });
+      }
+
+      const outcome = await storage.linkChildPinToParentPin(
+        photo.sessionId,
+        childPinId,
+        parsed.data.parentPinId,
+        parsed.data.keepEntry,
+      );
+
+      if (outcome.kind === "not_found") {
+        return res.status(404).json({ message: "Pin not found" });
+      }
+      if (outcome.kind === "invalid_scope") {
+        return res.status(400).json({ message: outcome.message });
+      }
+      if (outcome.kind === "duplicate_entry_choice_required") {
+        return res.status(409).json({
+          code: "DUPLICATE_ENTRY_CHOICE_REQUIRED",
+          message: "Both pins already have entries. Choose which entry to keep.",
+          childEntryId: outcome.childEntryId,
+          parentEntryId: outcome.parentEntryId,
+        });
+      }
+
+      broadcastToSession(photo.sessionId, { type: "sync", entity: "pins", sessionId: photo.sessionId });
+      if (outcome.entriesChanged) {
+        broadcastToSession(photo.sessionId, { type: "sync", entity: "entries", sessionId: photo.sessionId });
+      }
+      const userId = resolveUserId(req);
+      const username = req.user.claims.first_name || req.user.claims.email || userId;
+      logActivity(photo.sessionId, userId, username, "pin_linked", "pin", outcome.childPin.id, `parent:${outcome.parentPin.id}`);
+
+      res.json({
+        childPin: outcome.childPin,
+        parentPin: outcome.parentPin,
+        keptEntryId: outcome.keptEntryId,
+        deletedEntryId: outcome.deletedEntryId,
+      });
+    } catch (error) {
+      console.error("Error linking pin to parent pin:", error);
+      res.status(500).json({ message: "Failed to link pin to parent pin" });
+    }
+  }));
+
+  app.delete("/api/pins/:id/link-parent", isAuthenticated, async (req: any, res) => {
+    try {
+      const childPinId = parseInt(req.params.id);
+      if (!Number.isInteger(childPinId) || childPinId < 1) {
+        return res.status(400).json({ message: "Invalid pin ID" });
+      }
+      const pin = await storage.getPin(childPinId);
+      if (!pin) return res.status(404).json({ message: "Pin not found" });
+      const photo = await storage.getPhoto(pin.photoId);
+      if (!photo) return res.status(404).json({ message: "Pin not found" });
+      const access = await verifySessionAccess(photo.sessionId, resolveUserId(req as AuthenticatedRequest), getTesterOwner(req as AuthenticatedRequest));
+      if (!access) return res.status(404).json({ message: "Pin not found" });
+      if (!canEdit(access.role)) return res.status(403).json({ message: "You don't have permission to unlink pins" });
+      { const lockMsg = checkLocked(access.session, access.role); if (lockMsg) return res.status(403).json({ message: lockMsg }); }
+
+      const updated = await storage.unlinkChildPinFromParentPin(photo.sessionId, childPinId);
+      if (!updated) return res.status(404).json({ message: "Pin not found" });
+
+      broadcastToSession(photo.sessionId, { type: "sync", entity: "pins", sessionId: photo.sessionId });
+      const userId = resolveUserId(req as AuthenticatedRequest);
+      const username = (req as AuthenticatedRequest).user.claims.first_name || (req as AuthenticatedRequest).user.claims.email || userId;
+      logActivity(photo.sessionId, userId, username, "pin_unlinked", "pin", updated.id);
+
+      res.json({ pin: updated });
+    } catch (error) {
+      console.error("Error unlinking pin from parent pin:", error);
+      res.status(500).json({ message: "Failed to unlink pin from parent pin" });
     }
   });
 
@@ -970,12 +1150,18 @@ export function registerPinIdDeleteRoute(app: Express): void {
       if (!access) return res.status(404).json({ message: "Pin not found" });
       if (!canEdit(access.role)) return res.status(403).json({ message: "You don't have permission to delete pins" });
       { const lockMsg = checkLocked(access.session, access.role); if (lockMsg) return res.status(403).json({ message: lockMsg }); }
-      if (pin.entryId) {
-        await storage.deleteEntry(pin.entryId, photo.sessionId);
+      const outcome = await storage.deletePinPreservingSharedEntry(pin.id, photo.sessionId);
+      if (outcome.kind === "not_found") {
+        return res.status(404).json({ message: "Pin not found" });
+      }
+      if (outcome.kind === "conflict") {
+        return res.status(409).json({ message: "This pin was modified by another user — undo skipped." });
+      }
+      if (outcome.entryChanged) {
         broadcastToSession(photo.sessionId, { type: "sync", entity: "entries", sessionId: photo.sessionId });
       }
-      await storage.deletePin(pin.id);
-      res.json({ success: true });
+      broadcastToSession(photo.sessionId, { type: "sync", entity: "pins", sessionId: photo.sessionId });
+      res.json({ success: true, deletedEntryId: outcome.deletedEntryId });
     } catch (error) {
       console.error("Error deleting pin:", error);
       res.status(500).json({ message: "Failed to delete pin" });

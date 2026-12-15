@@ -175,27 +175,59 @@ function LinkedPhotoPreview({ photo, pinLabel }: { photo: Photo; pinLabel: strin
   );
 }
 
-export function ReviewLinkedPhotos({ sessionId, entryId, pin, photos }: {
-  sessionId: number; entryId: number; pin: Pin; photos: Photo[];
+export function ReviewLinkedPhotos({ sessionId, entryId, pin, photos, sessionPins = [] }: {
+  sessionId: number; entryId: number; pin: Pin; photos: Photo[]; sessionPins?: Pin[];
 }) {
   const [selectedPhotoIdentity, setSelectedPhotoIdentity] = useState<{ id: number; url: string } | null>(null);
   const selectedTriggerRef = useRef<HTMLButtonElement | null>(null);
   const linkedPhotos = useMemo(() => {
-    if (!pin.photoId || typeof pin.label !== "string" || pin.label.length === 0) return [];
     const byId = new Map<number, Photo>();
+    const photoById = new Map<number, Photo>();
     for (const photo of photos) {
-      if (
-        photo.sessionId === sessionId &&
-        photo.isDetailShot &&
-        photo.parentPhotoId === pin.photoId &&
-        photo.linkedPinLabel === pin.label
-      ) byId.set(photo.id, photo);
+      if (photo.sessionId === sessionId) {
+        photoById.set(photo.id, photo);
+      }
     }
+
+    // 1. Direct pin-to-pin links and shared-entry pins
+    if (sessionPins.length > 0) {
+      const pinById = new Map(sessionPins.map(p => [p.id, p]));
+      for (const candidate of sessionPins) {
+        if (candidate.photoId === pin.photoId) continue;
+        const isDirectChild = candidate.parentPinId === pin.id;
+        const isDirectParent = pin.parentPinId != null && candidate.id === pin.parentPinId;
+        const sharesEntry = candidate.entryId != null && candidate.entryId === entryId;
+        if (isDirectChild || isDirectParent || sharesEntry) {
+          const matchedPhoto = photoById.get(candidate.photoId);
+          if (matchedPhoto) byId.set(matchedPhoto.id, matchedPhoto);
+        }
+      }
+      if (pin.parentPinId != null) {
+        const parentPin = pinById.get(pin.parentPinId);
+        if (parentPin && parentPin.photoId !== pin.photoId) {
+          const parentPhoto = photoById.get(parentPin.photoId);
+          if (parentPhoto) byId.set(parentPhoto.id, parentPhoto);
+        }
+      }
+    }
+
+    // 2. Legacy photo-level linkedPinLabel links
+    if (pin.photoId && typeof pin.label === "string" && pin.label.length > 0) {
+      for (const photo of photos) {
+        if (
+          photo.sessionId === sessionId &&
+          photo.isDetailShot &&
+          photo.parentPhotoId === pin.photoId &&
+          photo.linkedPinLabel === pin.label
+        ) byId.set(photo.id, photo);
+      }
+    }
+
     return [...byId.values()].sort((a, b) => {
       const dateOrder = new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime();
       return dateOrder || b.id - a.id;
     });
-  }, [photos, pin.label, pin.photoId, sessionId]);
+  }, [photos, sessionPins, entryId, pin.id, pin.parentPinId, pin.label, pin.photoId, sessionId]);
   const selectedPhoto = selectedPhotoIdentity
     ? linkedPhotos.find(photo => photo.id === selectedPhotoIdentity.id && getPhotoUrl(photo) === selectedPhotoIdentity.url) ?? null
     : null;

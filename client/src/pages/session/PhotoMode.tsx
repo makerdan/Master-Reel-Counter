@@ -56,7 +56,9 @@ import type { UnitType } from "@/lib/unit-conversion";
 import { useEffectiveWireCatalog } from "@/hooks/use-effective-wire-catalog";
 import { SharedWireCatalogStatus } from "@/components/SharedWireCatalogStatus";
 import type { Photo, Pin, Entry } from "@shared/schema";
+import { buildPinBlueShadeResolver } from "@shared/pinLinking";
 import ReelCropPreview from "./ReelCropPreview";
+import ParentPinPickerDialog, { type ParentPinPickerTarget } from "./ParentPinPickerDialog";
 import type { LocalPin } from "./types";
 import GreenStickerOverlay from "./GreenStickerOverlay";
 import GreenStickerDrawLayer from "./GreenStickerDrawLayer";
@@ -273,7 +275,8 @@ export default function PhotoMode({ sessionId, photos, navigateToPhotoId, naviga
   const [photoErrorKey, setPhotoErrorKey] = useState("");
   const [previewHeight, setPreviewHeight] = useState(0);
   const [focusedFootagePinId, setFocusedFootagePinId] = useState<string | null>(null);
-  const [committedPins, setCommittedPins] = useState<Array<{ id: string; dbId?: number; x: number; y: number; label: string; reelCount: number; entryId?: number; flagged?: boolean; updatedAt?: string }>>([]);
+  const [committedPins, setCommittedPins] = useState<Array<{ id: string; dbId?: number; x: number; y: number; label: string; reelCount: number; entryId?: number; parentPinId?: number | null; flagged?: boolean; updatedAt?: string }>>([]);
+  const [linkingChildPin, setLinkingChildPin] = useState<ParentPinPickerTarget | null>(null);
   const [pinLoadKey, setPinLoadKey] = useState(0);
   const [nearbyCommittedPins, setNearbyCommittedPins] = useState<Array<{ id: string; x: number; y: number; label: string; reelCount: number }>>([]);
   const [pinsLoadedPhotoId, setPinsLoadedPhotoId] = useState<number | null>(null);
@@ -401,16 +404,19 @@ export default function PhotoMode({ sessionId, photos, navigateToPhotoId, naviga
     rowRefs.current.get(selectedPinId)?.scrollIntoView({ behavior: "smooth", block: "center" });
   }, [selectedPinId]);
 
+  const { data: sessionPins = [] } = useQuery<Pin[]>({
+    queryKey: ["/api/sessions", sessionId.toString(), "pins"],
+    enabled: sessionId > 0,
+  });
+
   useEffect(() => {
-    apiRequest("GET", `/api/sessions/${sessionId}/pins`).then(async (res) => {
-      const allPins: { label?: string | null }[] = await res.json();
-      const max = allPins.reduce((m, p) => {
-        const n = parseInt(p.label || "0", 10);
-        return isNaN(n) ? m : Math.max(m, n);
-      }, 0);
-      globalMaxPinRef.current = Math.max(globalMaxPinRef.current, max);
-    }).catch(() => {});
-  }, [sessionId]);
+    if (sessionPins.length === 0) return;
+    const max = sessionPins.reduce((m, p) => {
+      const n = parseInt(p.label || "0", 10);
+      return isNaN(n) ? m : Math.max(m, n);
+    }, 0);
+    globalMaxPinRef.current = Math.max(globalMaxPinRef.current, max);
+  }, [sessionPins]);
 
   const [scanPanelOpen, setScanPanelOpen] = useState(() => {
     if (isGuest) return false;
@@ -618,34 +624,20 @@ export default function PhotoMode({ sessionId, photos, navigateToPhotoId, naviga
     : null;
   const photoSrc = displayedPhoto?.url || currentPhoto?.url || "";
 
-  const linkedPinShadeMapForPhoto = useMemo(() => {
-    const map = new Map<string, number>();
-    const photoDbId = displayedPhoto?.dbId;
-    if (!photoDbId || displayedPhoto?.isDetailShot) return map;
-    const labels: string[] = [];
-    for (const p of photos) {
-      if (p.parentPhotoId === photoDbId && p.linkedPinLabel && !labels.includes(p.linkedPinLabel)) {
-        labels.push(p.linkedPinLabel);
-      }
-    }
-    labels.sort();
-    labels.forEach((l, i) => map.set(l, i));
-    return map;
-  }, [photos, displayedPhoto?.dbId, displayedPhoto?.isDetailShot]);
+  const pinBlueShadeResolver = useMemo(
+    () => buildPinBlueShadeResolver(photos, sessionPins),
+    [photos, sessionPins],
+  );
 
-  const detailShadeIndexForPhoto = useMemo(() => {
-    if (!displayedPhoto?.isDetailShot || !displayedPhoto?.parentPhotoId) return 0;
-    const currentLinkedPin = photos.find(p => p.id === displayedPhoto.dbId)?.linkedPinLabel;
-    if (!currentLinkedPin) return 0;
-    const sibs: string[] = [];
-    for (const p of photos) {
-      if (p.parentPhotoId === displayedPhoto.parentPhotoId && p.linkedPinLabel && !sibs.includes(p.linkedPinLabel)) {
-        sibs.push(p.linkedPinLabel);
-      }
-    }
-    sibs.sort();
-    return Math.max(0, sibs.indexOf(currentLinkedPin));
-  }, [photos, displayedPhoto?.isDetailShot, displayedPhoto?.parentPhotoId, displayedPhoto?.dbId]);
+  const displayedPhotoRecord = useMemo(
+    () => (displayedPhoto?.dbId ? photos.find(p => p.id === displayedPhoto.dbId) ?? null : null),
+    [photos, displayedPhoto?.dbId],
+  );
+
+  const currentParentPhotoRecord = useMemo(
+    () => (currentPhoto?.parentPhotoId ? photos.find(p => p.id === currentPhoto.parentPhotoId) ?? null : null),
+    [photos, currentPhoto?.parentPhotoId],
+  );
 
   const isDisplayedPhotoDetail = displayedPhoto?.isDetailShot || false;
 
@@ -1264,6 +1256,7 @@ export default function PhotoMode({ sessionId, photos, navigateToPhotoId, naviga
       label: p.label || "001",
       reelCount: p.reelCount || 1,
       entryId: p.entryId ?? undefined,
+      parentPinId: p.parentPinId ?? null,
       flagged: p.flagged || false,
       updatedAt: p.updatedAt ? (p.updatedAt instanceof Date ? p.updatedAt.toISOString() : new Date(p.updatedAt as unknown as string).toISOString()) : undefined,
     })).sort((a, b) => a.label.localeCompare(b.label, undefined, { numeric: true })));
@@ -1272,6 +1265,7 @@ export default function PhotoMode({ sessionId, photos, navigateToPhotoId, naviga
         id: p.draftClientId || `pin-${p.id}`,
         draftClientId: p.draftClientId || undefined,
         pinId: p.id,
+        parentPinId: p.parentPinId ?? null,
         x: p.xPercent,
         y: p.yPercent,
         label: p.label || "001",
@@ -2449,6 +2443,7 @@ export default function PhotoMode({ sessionId, photos, navigateToPhotoId, naviga
             label: p.label,
             reelCount: p.reelCount,
             entryId: (p as any)._entryId as number | undefined,
+            parentPinId: p.parentPinId ?? null,
             flagged: p.flagged || false,
           })),
         ]);
@@ -2470,14 +2465,95 @@ export default function PhotoMode({ sessionId, photos, navigateToPhotoId, naviga
     },
   });
 
+  const openParentPinPickerForDraft = useCallback(async (pin: LocalPin) => {
+    if (!hasFullReelAccess || !currentPhoto?.dbId || !currentPhoto.isDetailShot || !currentPhoto.parentPhotoId) return;
+    let resolvedDbId = pin.pinId;
+    if (!resolvedDbId) {
+      try {
+        if (autoSaveTimer.current) clearTimeout(autoSaveTimer.current);
+        const allDrafts = localPinsRef.current;
+        const res = await apiRequest("PUT", `/api/photos/${currentPhoto.dbId}/draft-pins`, {
+          pins: allDrafts.map(p => ({
+            pinId: p.pinId,
+            xPercent: p.x,
+            yPercent: p.y,
+            label: p.label,
+            reelCount: p.reelCount,
+            wireDetails: p.wireDetails || null,
+            vendorCode: p.vendorCode || null,
+            footage: p.footage || null,
+            flagged: p.flagged || false,
+            flagReason: p.flagReason || null,
+            draftClientId: p.draftClientId || p.id,
+            stickerGeometry: p.stickerGeometry || null,
+          })),
+          deletedClientIds: [...deletedDraftClientIdsRef.current],
+        });
+        const saved: Pin[] = await res.json();
+        deletedDraftClientIdsRef.current.clear();
+        const clientKey = pin.draftClientId || pin.id;
+        const match = saved.find(s => s.draftClientId === clientKey || (s.label && s.label === pin.label));
+        if (match) {
+          resolvedDbId = match.id;
+          setLocalPins(prev => prev.map(p => {
+            const k = p.draftClientId || p.id;
+            const found = saved.find(s => s.draftClientId === k);
+            return found ? { ...p, pinId: found.id, parentPinId: found.parentPinId ?? null } : p;
+          }));
+        }
+      } catch {
+        toast({ title: "Could not save draft pin before linking", variant: "destructive" });
+        return;
+      }
+    }
+    if (!resolvedDbId) {
+      toast({ title: "Pin must be saved before linking", variant: "destructive" });
+      return;
+    }
+    setLinkingChildPin({
+      id: pin.id,
+      dbId: resolvedDbId,
+      label: pin.label,
+      isCommitted: false,
+      parentPinId: pin.parentPinId ?? null,
+      wireDetails: pin.wireDetails,
+      vendorCode: pin.vendorCode,
+      footage: pin.footage,
+      reelCount: pin.reelCount,
+    });
+  }, [hasFullReelAccess, currentPhoto?.dbId, currentPhoto?.isDetailShot, currentPhoto?.parentPhotoId, toast]);
+
+  const handleParentPinLinked = useCallback(async () => {
+    if (currentPhoto?.dbId) {
+      invalidatePinFetch(currentPhoto.dbId);
+      try {
+        const res = await apiRequest("GET", `/api/photos/${currentPhoto.dbId}/pins`);
+        const dbPins: Pin[] = await res.json();
+        pinFetchCache.current.set(currentPhoto.dbId, dbPins);
+        applyPins(dbPins);
+      } catch {
+        setPinLoadKey(k => k + 1);
+      }
+    }
+    if (currentPhoto?.parentPhotoId) {
+      invalidatePinFetch(currentPhoto.parentPhotoId);
+    }
+    await Promise.all([
+      queryClient.invalidateQueries({ queryKey: ["/api/sessions", sessionId.toString(), "pins"] }),
+      queryClient.invalidateQueries({ queryKey: ["/api/sessions", sessionId.toString(), "entries"] }),
+      queryClient.invalidateQueries({ queryKey: ["/api/sessions", sessionId.toString(), "incomplete-pins"] }),
+    ]);
+    onPinDataChanged?.();
+  }, [currentPhoto?.dbId, currentPhoto?.parentPhotoId, applyPins, sessionId, onPinDataChanged]);
+
   const handleCommitClick = useCallback(() => {
     if (!pinsLoaded) return;
     const allPins = [...localPinsRef.current];
     const pinsToCommit = allPins.filter(p => p.wireDetails && p.wireDetails.trim().length > 0 && p.footage && p.footage > 0 && !p.flagged);
-    if (!currentPhoto?.isDetailShot) {
+    if (!currentPhoto?.isDetailShot && currentPhoto?.dbId) {
       const warnedLabels = pinsToCommit
-        .map(p => p.label)
-        .filter(label => linkedPinShadeMapForPhoto.has(label) && !dismissedDetailWarn.current.has(label));
+        .filter(p => pinBlueShadeResolver.isParentPinLinked(currentPhoto.dbId!, { id: p.pinId, label: p.label }) && !dismissedDetailWarn.current.has(p.label))
+        .map(p => p.label);
       if (warnedLabels.length > 0) {
         setDetailWarnLabels(warnedLabels);
         return;
@@ -2499,7 +2575,7 @@ export default function PhotoMode({ sessionId, photos, navigateToPhotoId, naviga
     } else {
       createEntries.mutate({});
     }
-  }, [committedPins, createEntries, currentPhoto?.isDetailShot, linkedPinShadeMapForPhoto, pinsLoaded, hasFullReelAccess, toast]);
+  }, [committedPins, createEntries, currentPhoto?.isDetailShot, currentPhoto?.dbId, pinBlueShadeResolver, pinsLoaded, hasFullReelAccess, toast]);
 
   const resetView = () => {
     setScale(1);
@@ -3330,17 +3406,17 @@ export default function PhotoMode({ sessionId, photos, navigateToPhotoId, naviga
                       title={hasFullReelAccess && pin.stickerGeometry ? "Move this calibrated pin using Edit Sticker Boxes" : undefined}
                       onPointerDown={(e) => {
                         if (!hasFullReelAccess || !pin.stickerGeometry ||
-                            (e.target as HTMLElement).closest(".pin-label, .pin-delete-btn, .pin-count-btn")) return;
+                            (e.target as HTMLElement).closest(".pin-label, .pin-delete-btn, .pin-count-btn, .pin-link-btn")) return;
                         // Keep the release/click on this marker: a rejected drag
                         // must not turn into a new pin on the underlying photo.
                         e.currentTarget.setPointerCapture(e.pointerId);
                       }}
                       onMouseDown={(e) => {
-                        if ((e.target as HTMLElement).closest(".pin-label, .pin-delete-btn, .pin-count-btn")) return;
+                        if ((e.target as HTMLElement).closest(".pin-label, .pin-delete-btn, .pin-count-btn, .pin-link-btn")) return;
                         startPinDrag(e, pin.id);
                       }}
                       onTouchStart={(e) => {
-                        if ((e.target as HTMLElement).closest(".pin-label, .pin-delete-btn, .pin-count-btn")) return;
+                        if ((e.target as HTMLElement).closest(".pin-label, .pin-delete-btn, .pin-count-btn, .pin-link-btn")) return;
                         startPinDrag(e, pin.id);
                       }}
                       onClick={(e) => { e.stopPropagation(); if (justDraggedRef.current) { justDraggedRef.current = false; } }}
@@ -3396,6 +3472,21 @@ export default function PhotoMode({ sessionId, photos, navigateToPhotoId, naviga
                         >
                           {formatPinLabel(pin.label)}
                         </div>
+                        {hasFullReelAccess && isDisplayedPhotoDetail && displayedPhoto?.parentPhotoId && (
+                          <button
+                            type="button"
+                            className={`pin-link-btn${pin.parentPinId != null ? " is-linked" : ""}`}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              void openParentPinPickerForDraft(pin);
+                            }}
+                            title={pin.parentPinId != null ? "Linked to parent pin — click to change or unlink" : "Link to Parent Pin"}
+                            aria-label="Link to Parent Pin"
+                            data-testid={`button-link-draft-${pin.id}`}
+                          >
+                            <Link2 className="w-2.5 h-2.5" />
+                          </button>
+                        )}
                       </div>
                       <div className="pin-bottom-row">
                         {hasFullReelAccess && <button
@@ -3431,7 +3522,12 @@ export default function PhotoMode({ sessionId, photos, navigateToPhotoId, naviga
                     </div>
                   ))}
                   {photoLoaded && pinsLoaded && pinsVisible && committedPins.map((pin) => {
-                    const shadeIdx = isDisplayedPhotoDetail ? detailShadeIndexForPhoto : linkedPinShadeMapForPhoto.get(pin.label);
+                    const shadeIdx = displayedPhotoRecord
+                      ? pinBlueShadeResolver.getShadeIndex(
+                          { id: pin.dbId, label: pin.label, parentPinId: pin.parentPinId },
+                          displayedPhotoRecord,
+                        )
+                      : undefined;
                     const hasShade = shadeIdx !== undefined && shadeIdx >= 0;
                     return (
                     <div
@@ -3463,6 +3559,29 @@ export default function PhotoMode({ sessionId, photos, navigateToPhotoId, naviga
                         >
                           <Pencil className="w-2.5 h-2.5" />
                         </button>}
+                        {hasFullReelAccess && isDisplayedPhotoDetail && displayedPhoto?.parentPhotoId && pin.dbId && (
+                          <button
+                            type="button"
+                            className="pin-link-btn"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              setLinkingChildPin({
+                                id: pin.id,
+                                dbId: pin.dbId!,
+                                label: pin.label,
+                                isCommitted: true,
+                                entryId: pin.entryId,
+                                parentPinId: pin.parentPinId ?? null,
+                                reelCount: pin.reelCount,
+                              });
+                            }}
+                            title={pin.parentPinId != null ? "Linked to parent pin — click to change or unlink" : "Link to Parent Pin"}
+                            aria-label="Link to Parent Pin"
+                            data-testid={`button-link-committed-${pin.id}`}
+                          >
+                            <Link2 className="w-2.5 h-2.5" />
+                          </button>
+                        )}
                         <div className="pin-label">{formatPinLabel(pin.label)}</div>
                         {pin.reelCount >= 2 && (
                           <div className="pin-reel-badge" data-testid={`badge-reel-count-${pin.id}`}>
@@ -4736,6 +4855,17 @@ export default function PhotoMode({ sessionId, photos, navigateToPhotoId, naviga
           </div>
         </SheetContent>
       </Sheet>
+      <ParentPinPickerDialog
+        open={linkingChildPin !== null}
+        onOpenChange={(open) => {
+          if (!open) setLinkingChildPin(null);
+        }}
+        childPin={linkingChildPin}
+        parentPhoto={currentParentPhotoRecord}
+        entries={sessionEntries ?? []}
+        sessionPins={sessionPins}
+        onLinked={handleParentPinLinked}
+      />
       <datalist id="vendor-code-suggestions-committed">
         {vendorCodes.map(code => (
           <option key={code} value={code} />

@@ -182,6 +182,7 @@ export const pins = pgTable("pins", {
   id: serial("id").primaryKey(),
   photoId: integer("photo_id").notNull().references(() => photos.id, { onDelete: "cascade" }),
   entryId: integer("entry_id").references(() => entries.id, { onDelete: "set null" }),
+  parentPinId: integer("parent_pin_id"),
   xPercent: real("x_percent").notNull(),
   yPercent: real("y_percent").notNull(),
   label: text("label"),
@@ -198,7 +199,9 @@ export const pins = pgTable("pins", {
 }, (table) => [
   index("pins_photo_id_idx").on(table.photoId),
   index("pins_entry_id_idx").on(table.entryId),
+  index("pins_parent_pin_id_idx").on(table.parentPinId),
   index("pins_label_idx").on(table.label),
+  foreignKey({ columns: [table.parentPinId], foreignColumns: [table.id] }).onDelete("set null"),
   // Prevents duplicate labels on the same photo. NULL labels (draft pins) are
   // considered distinct in PostgreSQL unique indexes so multiple draft pins per
   // photo are still allowed.

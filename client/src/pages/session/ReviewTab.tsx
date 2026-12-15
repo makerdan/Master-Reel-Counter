@@ -16,6 +16,7 @@ import { reviewCohortKey, reviewQueueKey, reviewPosKey } from "@/lib/storageKeys
 import { useToast } from "@/hooks/use-toast";
 import { useAuth } from "@/hooks/use-auth";
 import type { Entry, Photo, Pin, ReviewResponse } from "@shared/schema";
+import { selectPrimaryPinForEntry } from "@shared/pinLinking";
 import { ReviewLinkedPhotos } from "./ReviewLinkedPhotos";
 import { ZoomablePhoto } from "./ReviewPhotoViewer";
 import type { ZoomablePhotoHandle } from "./ReviewPhotoViewer";
@@ -171,13 +172,25 @@ export default function ReviewTab({
     enabled: sessionId > 0,
   });
 
-  const pinByEntryId = useMemo(() => {
-    const map = new Map<number, Pin>();
-    for (const p of sessionPins) { if (p.entryId) map.set(p.entryId, p); }
-    return map;
-  }, [sessionPins]);
-
   const photoMap = useMemo(() => new Map(photos.map(p => [p.id, p])), [photos]);
+
+  const pinByEntryId = useMemo(() => {
+    const grouped = new Map<number, Pin[]>();
+    for (const p of sessionPins) {
+      if (p.entryId) {
+        const list = grouped.get(p.entryId) || [];
+        list.push(p);
+        grouped.set(p.entryId, list);
+      }
+    }
+    const entryPhotoMap = new Map(entries.map(e => [e.id, e.photoId]));
+    const map = new Map<number, Pin>();
+    for (const [entryId, list] of grouped) {
+      const primary = selectPrimaryPinForEntry(list, photoMap, entryPhotoMap.get(entryId));
+      if (primary) map.set(entryId, primary);
+    }
+    return map;
+  }, [sessionPins, photoMap, entries]);
 
   const flaggedEntryIds = useMemo(() => {
     const ids = new Set<number>();
@@ -1151,6 +1164,7 @@ export default function ReviewTab({
                 entryId={currentEntry.id}
                 pin={currentPin}
                 photos={photos}
+                sessionPins={sessionPins}
               />
             )}
 

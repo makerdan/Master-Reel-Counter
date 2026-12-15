@@ -341,6 +341,13 @@
       "when": 1797000472666,
       "tag": "0045_photo_undo_relationships",
       "breakpoints": true
+    },
+    {
+      "idx": 46,
+      "version": "7",
+      "when": 1797312000000,
+      "tag": "0046_add_pins_parent_pin_id",
+      "breakpoints": true
     }
   ]
 }
