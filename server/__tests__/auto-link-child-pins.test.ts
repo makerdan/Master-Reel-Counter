@@ -5,6 +5,13 @@ import express from "express";
 import http from "node:http";
 import { eq } from "drizzle-orm";
 import { WebSocket } from "ws";
+import sharp from "sharp";
+import { Readable } from "node:stream";
+import { createChildPinVisionConfirm, CHILD_PIN_VISION_LIMITS } from "../lib/childPinVisionConfirm";
+import { getPoeProvider, type PoeProvider } from "../providers/poe";
+import { registerScannerRoutes } from "../routes/scanner";
+import { objectStorageClient } from "../replit_integrations/object_storage";
+import { createIsolatedTestSchema, type IsolatedTestSchema } from "./helpers/isolated-test-schema";
 
 import { db } from "../db.js";
 import { storage } from "../storage.js";
@@ -157,6 +164,191 @@ describe("childPinAutoLinker — confidence scoring and safety gates", () => {
       assert.ok(withVision.score >= AUTO_LINK_CONFIDENCE_THRESHOLD);
     }
   });
+
+  test("rejects mismatches, preserves equal visual ties and falls back on provider errors", async () => {
+    const child = makeCandidate({ id: 207, photoId: 20 }, "CUSTOM REEL ALPHA 500FT");
+    const parent = makeCandidate({ id: 107, photoId: 10 }, "CUSTOM REEL ALPHA 500FT LOT8");
+    const baseline = await evaluateChildPinMatch(child, [parent]);
+    const mismatch = await evaluateChildPinMatch(child, [parent], { visionConfirm: async () => 0 });
+    assert.equal(mismatch.status, "skipped");
+    if (mismatch.status === "skipped") assert.ok(mismatch.topScore! < 0.76);
+    for (const invalid of [null, NaN, Infinity, -1, 2]) {
+      assert.deepEqual(await evaluateChildPinMatch(child, [parent], {
+        visionConfirm: async () => invalid,
+      }), baseline);
+    }
+    assert.deepEqual(await evaluateChildPinMatch(child, [parent], {
+      visionConfirm: async () => { throw new Error("offline"); },
+    }), baseline);
+    const parents = [parent, makeCandidate({ id: 108, photoId: 10 }, "CUSTOM REEL ALPHA 500FT LOT8")];
+    const tied = await evaluateChildPinMatch(child, parents, { visionConfirm: async () => 0.99 });
+    assert.equal(tied.status, "skipped");
+    if (tied.status === "skipped") assert.equal(tied.reason, "ambiguous");
+  });
+
+  test("incomplete close-race confirmation cannot let an unconfirmed rival win", async () => {
+    const child = makeCandidate({ id: 209, photoId: 20 }, "THHN12BK500");
+    const parents = [101, 102].map((id) => makeCandidate({ id, photoId: 10, wireDetails: "THHN12BK500" }));
+    const baseline = await evaluateChildPinMatch(child, parents);
+    for (const fail of ["null", "throw"]) {
+      let calls = 0;
+      assert.deepEqual(await evaluateChildPinMatch(child, parents, {
+        visionConfirm: async () => {
+          if (++calls === 1) return 0;
+          if (fail === "throw") throw new Error("quota");
+          return null;
+        },
+      }), baseline);
+    }
+    const resolved = await evaluateChildPinMatch(child, parents, {
+      visionConfirm: async ({ parentPin }) => parentPin.id === 101 ? 1 : 0,
+    });
+    assert.equal(resolved.status, "matched");
+    if (resolved.status === "matched") assert.equal(resolved.parentPinId, 101);
+  });
+
+  test("three-way high-confidence ties stay ambiguous and never promote an unconfirmed third parent", async () => {
+    const child = makeCandidate({ id: 210, photoId: 20 }, "THHN12BK500");
+    const parents = [101, 102, 103].map((id) =>
+      makeCandidate({ id, photoId: 10, wireDetails: "THHN12BK500", vendorCode: "COP", footage: 500 }),
+    );
+    for (const score of [0, 0.5]) {
+      let visionCalls = 0;
+      const decision = await evaluateChildPinMatch(child, parents, {
+        visionConfirm: async () => {
+          visionCalls++;
+          return score;
+        },
+      });
+      assert.equal(decision.status, "skipped");
+      if (decision.status === "skipped") assert.equal(decision.reason, "ambiguous");
+      assert.equal(visionCalls, 0, "3+-way tie must skip 2-way vision confirmation");
+    }
+  });
+
+  test("bounded adapter boosts a borderline match using ordered crops and persisted model", async () => {
+    const child = makeCandidate({ id: 207, photoId: 20 }, "CUSTOM REEL ALPHA 500FT");
+    const parent = makeCandidate({ id: 107, photoId: 10 }, "CUSTOM REEL ALPHA 500FT LOT8");
+    let calls = 0;
+    const provider = {
+      compareVision: async (args) => {
+        calls++;
+        assert.equal(args.modelId, "Claude-Sonnet-4.6");
+        assert.equal(args.maxTokens, 128);
+        assert.equal(args.timeoutMs, 8000);
+        assert.equal(args.userId, "actor");
+        const images = args.messages[0].content.filter((item) => item.type === "image_url");
+        assert.deepEqual(images.map((item) => item.image_url.url), [
+          "data:image/jpeg;base64,Y2hpbGQ=", "data:image/jpeg;base64,cGFyZW50",
+        ]);
+        return { model: args.modelId!, retries: 0, matchScore: 0.98 };
+      },
+    } satisfies Pick<PoeProvider, "compareVision">;
+    const visionConfirm = createChildPinVisionConfirm({
+      modelId: "Claude-Sonnet-4.6", useCase: "label-scan", userId: "actor",
+      provider: provider as PoeProvider,
+      prepareCrops: async () => ["Y2hpbGQ=", "cGFyZW50"],
+    });
+    assert.equal((await evaluateChildPinMatch(child, [parent], { visionConfirm })).status, "matched");
+    assert.equal(calls, 1);
+    // High-confidence matches do not consume optional inference.
+    await evaluateChildPinMatch(child, [child], { visionConfirm });
+    assert.equal(calls, 1);
+  });
+
+  test("adapter limits comparisons, expired budgets, missing crops and repeated provider failures", async () => {
+    const input = {
+      childPin: makeCandidate({ id: 1, photoId: 1 }).pin,
+      parentPin: makeCandidate({ id: 2, photoId: 2 }).pin,
+      childRawText: null, parentRawText: null, baseScore: 0.76,
+    };
+    let calls = 0;
+    let reads = 0;
+    let clock = 0;
+    let fail = false;
+    const options = {
+      modelId: "Claude-Sonnet-4.6", useCase: "session-scan" as const, userId: "actor",
+      now: () => clock,
+      prepareCrops: async (): Promise<[string, string]> => { reads++; return ["YQ==", "Yg=="]; },
+      provider: { compareVision: async () => {
+        calls++;
+        if (fail) throw new Error("rate limited");
+        return { model: "Claude-Sonnet-4.6", retries: 0, matchScore: 0.98 };
+      } } as unknown as PoeProvider,
+    };
+    const confirm = createChildPinVisionConfirm(options);
+    for (let i = 0; i < 8; i++) await confirm(input);
+    assert.equal(calls, CHILD_PIN_VISION_LIMITS.comparisons);
+    assert.equal(reads, calls);
+    const expires = createChildPinVisionConfirm(options);
+    await expires(input);
+    clock += CHILD_PIN_VISION_LIMITS.deadlineMs;
+    const before = calls;
+    assert.equal(await expires(input), null);
+    assert.equal(calls, before);
+    fail = true;
+    const failed = createChildPinVisionConfirm(options);
+    assert.equal(await failed(input), null);
+    assert.equal(await failed(input), null);
+    assert.equal(calls, before + 1);
+    const missing = createChildPinVisionConfirm({ ...options, prepareCrops: async () => null });
+    assert.equal(await missing(input), null);
+    const unknown = createChildPinVisionConfirm({ ...options, modelId: "unknown" });
+    const readsBefore = reads;
+    assert.equal(await unknown(input), null);
+    assert.equal(reads, readsBefore);
+    assert.equal(calls, before + 1);
+  });
+
+  test("adapter aborts timed-out comparison and ignores late success", async (t) => {
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    let signal: AbortSignal | undefined;
+    let finish!: (value: { model: string; retries: number; matchScore: number }) => void;
+    const confirm = createChildPinVisionConfirm({
+      modelId: "Claude-Sonnet-4.6", useCase: "label-scan", userId: "actor",
+      prepareCrops: async () => ["YQ==", "Yg=="],
+      provider: { compareVision: async (args: { signal: AbortSignal }) => {
+        signal = args.signal;
+        return new Promise((resolve) => { finish = resolve; });
+      } } as unknown as PoeProvider,
+    });
+    const input = {
+      childPin: makeCandidate({ id: 1, photoId: 1 }).pin,
+      parentPin: makeCandidate({ id: 2, photoId: 2 }).pin,
+      childRawText: null, parentRawText: null, baseScore: 0.76,
+    };
+    const pending = confirm(input);
+    await Promise.resolve();
+    assert.ok(signal);
+    t.mock.timers.tick(CHILD_PIN_VISION_LIMITS.comparisonTimeoutMs);
+    assert.equal(await pending, null);
+    assert.equal(signal.aborted, true);
+    finish({ model: "Claude-Sonnet-4.6", retries: 0, matchScore: 1 });
+    assert.equal(await confirm(input), null);
+
+    // Async rejection after abort must not produce an unhandledRejection event.
+    const unhandled: unknown[] = [];
+    const onUnhandled = (reason: unknown) => { unhandled.push(reason); };
+    process.on("unhandledRejection", onUnhandled);
+    try {
+      let rejectLate!: (reason: Error) => void;
+      const rejectingConfirm = createChildPinVisionConfirm({
+        modelId: "Claude-Sonnet-4.6", useCase: "label-scan", userId: "actor",
+        prepareCrops: async () => ["YQ==", "Yg=="],
+        provider: { compareVision: async () => new Promise((_resolve, reject) => { rejectLate = reject; }) } as unknown as PoeProvider,
+      });
+      const pendingReject = rejectingConfirm(input);
+      await Promise.resolve();
+      t.mock.timers.tick(CHILD_PIN_VISION_LIMITS.comparisonTimeoutMs);
+      assert.equal(await pendingReject, null);
+      rejectLate(new Error("aborted after timeout"));
+      await Promise.resolve();
+      await Promise.resolve();
+      assert.deepEqual(unhandled, []);
+    } finally {
+      process.off("unhandledRejection", onUnhandled);
+    }
+  });
 });
 
 describe("Auto-link child pins API, settings persistence, and collaborator sync", () => {
@@ -167,6 +359,7 @@ describe("Auto-link child pins API, settings persistence, and collaborator sync"
   let parentPhotoId: number;
   let childPhotoId: number;
   let unrelatedPhotoId: number;
+  let isolated: IsolatedTestSchema | undefined;
 
   async function req(method: string, path: string, body?: unknown) {
     const res = await fetch(`${baseUrl}${path}`, {
@@ -182,6 +375,7 @@ describe("Auto-link child pins API, settings persistence, and collaborator sync"
   }
 
   before(async () => {
+    isolated = await createIsolatedTestSchema({ prefix: "child_pin_vision" });
     await db.insert(users).values({
       id: userId,
       clerkUserId: userId,
@@ -247,6 +441,9 @@ describe("Auto-link child pins API, settings persistence, and collaborator sync"
     });
 
     registerEntryPinRoutes(app);
+    registerScannerRoutes(app, {
+      uploadsDir: "/tmp", bucketName: "test-bucket", toStorageObjectName: (key) => key,
+    });
     registerProfileStorageSettingsRoutes(app, {
       uploadsDir: "/tmp",
       bucketName: "test-bucket",
@@ -272,6 +469,7 @@ describe("Auto-link child pins API, settings persistence, and collaborator sync"
     await db.delete(userSettings).where(eq(userSettings.userId, userId)).catch(() => {});
     await db.delete(countingSessions).where(eq(countingSessions.id, sessionId)).catch(() => {});
     await db.delete(users).where(eq(users.id, userId)).catch(() => {});
+    await isolated?.dispose();
   });
 
   test("autoLinkChildPins defaults to false, rejects invalid values, and persists toggles", async () => {
@@ -542,5 +740,57 @@ describe("Auto-link child pins API, settings persistence, and collaborator sync"
     }
     await db.delete(entries).where(eq(entries.id, parentEntry.id));
     await db.delete(entries).where(eq(entries.id, childEntry.id));
+  });
+
+  test("both scanner routes use authorized crops for optional confirmation and preserve scans on failure", async (t) => {
+    await req("PATCH", "/api/settings", { autoLinkChildPins: true });
+    const image = await sharp({ create: { width: 100, height: 100, channels: 3, background: "white" } }).jpeg().toBuffer();
+    t.mock.method(objectStorageClient, "bucket", (() => ({
+      file: () => ({ exists: async () => [true], createReadStream: () => Readable.from([image]) }),
+    })) as any);
+    t.mock.method(getPoeProvider(), "completeVision", async () => ({
+      model: "Claude-Sonnet-4.6", retries: 0, labels: ["CUSTOM REEL ALPHA 500FT"],
+    }));
+    const [parent] = await db.insert(pins).values({
+      photoId: parentPhotoId, xPercent: 50, yPercent: 50, label: "VISION-PARENT",
+    }).returning();
+    const [child] = await db.insert(pins).values({
+      photoId: childPhotoId, xPercent: 50, yPercent: 50, label: "VISION-CHILD",
+    }).returning();
+    await storage.upsertScanResults([{
+      sessionId, photoId: parentPhotoId, pinId: parent.id, pinLabel: "VISION-PARENT",
+      rawText: "CUSTOM REEL ALPHA 500FT LOT8", readable: true, scannedBy: userId,
+    }]);
+    let reject = false;
+    const compare = t.mock.method(getPoeProvider(), "compareVision", async (args) => {
+      assert.ok(args.signal);
+      assert.ok(args.modelId);
+      assert.equal(args.messages[0].content.filter((item) => item.type === "image_url").length, 2);
+      if (reject) throw new Error("provider unavailable");
+      return { model: args.modelId!, retries: 0, matchScore: 0.98 };
+    });
+    try {
+      for (const endpoint of [
+        `/api/photos/${childPhotoId}/analyze-labels`,
+        `/api/sessions/${sessionId}/analyze-labels`,
+      ]) {
+        for (const unavailable of [false, true]) {
+          reject = unavailable;
+          await storage.updatePin(child.id, { parentPinId: null });
+          const response = await req("POST", endpoint, {
+            pins: [{ pinId: child.id, photoId: childPhotoId, x: 50, y: 50, zoomLevel: 0.15 }],
+          });
+          assert.equal(response.status, 200, JSON.stringify(response.body));
+          assert.equal(response.body.autoLinkSummary.linkedCount, unavailable ? 0 : 1);
+          assert.equal((await storage.getPin(child.id))?.parentPinId, unavailable ? null : parent.id);
+          assert.equal((await storage.getPhotoScanResults(childPhotoId)).find((scan) => scan.pinId === child.id)?.rawText,
+            "CUSTOM REEL ALPHA 500FT");
+        }
+      }
+      assert.equal(compare.mock.callCount(), 4);
+    } finally {
+      await db.delete(pins).where(eq(pins.id, child.id));
+      await db.delete(pins).where(eq(pins.id, parent.id));
+    }
   });
 });

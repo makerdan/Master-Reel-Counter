@@ -62,9 +62,12 @@ import {
 import {
   autoLinkChildPinsForPhoto,
   type AutoLinkSummary,
+  type VisionConfirmInput,
 } from "../lib/childPinAutoLinker";
 
 import { filterDetectionsByAisleSectionGuardrails } from "@shared/autoPinGuardrails";
+
+import { createChildPinVisionConfirm } from "../lib/childPinVisionConfirm";
 
 export type ScanResult = {
   pinId: number;
@@ -166,6 +169,36 @@ export function registerScannerRoutes(app: Express, context: ScannerRouteContext
       return readBoundedScanImage(createReadStream(path.join(UPLOADS_DIR, photoFilename)), maxBytes);
     }
     return fs.readFile(path.join(UPLOADS_DIR, photoFilename));
+  }
+
+  async function preparePinComparisonCrops(
+    sessionId: number,
+    input: VisionConfirmInput,
+  ): Promise<[string, string] | null> {
+    // Only server-owned positions/geometry and the real parent relationship may
+    // select images. Never trust client crop geometry for the parent candidate.
+    const [child, parent] = await Promise.all([
+      storage.getPin(input.childPin.id),
+      storage.getPin(input.parentPin.id),
+    ]);
+    if (!child || !parent || child.photoId !== input.childPin.photoId ||
+        parent.photoId !== input.parentPin.photoId) return null;
+    const [childPhoto, parentPhoto] = await Promise.all([
+      storage.getPhoto(child.photoId), storage.getPhoto(parent.photoId),
+    ]);
+    if (!childPhoto || !parentPhoto || childPhoto.sessionId !== sessionId ||
+        parentPhoto.sessionId !== sessionId || !childPhoto.isDetailShot ||
+        childPhoto.parentPhotoId !== parentPhoto.id || parentPhoto.isDetailShot ||
+        parentPhoto.parentPhotoId != null || child.parentPinId != null || parent.parentPinId != null) return null;
+    const pins = await resolveStickerScanPins([child, parent].map((pin) => ({
+      pinId: pin.id, photoId: pin.photoId,
+      x: pin.xPercent, y: pin.yPercent, zoomLevel: 0.15,
+    })), undefined, sessionId);
+    await authorizeLabelScanPins(sessionId, pins, (id) => storage.getPin(id), (id) => storage.getPhoto(id));
+    const prepared = await prepareLabelScan(sessionId, pins, (id) => storage.getPhoto(id), loadPhotoBuffer);
+    const childCrop = prepared.crops.find((crop) => crop.pinId === child.id);
+    const parentCrop = prepared.crops.find((crop) => crop.pinId === parent.id);
+    return childCrop && parentCrop ? [childCrop.base64, parentCrop.base64] : null;
   }
 
   app.post("/api/photos/:photoId/analyze-labels", isAuthenticated, cropAiRateLimiter, async (req: any, res) => {
@@ -314,6 +347,12 @@ export function registerScannerRoutes(app: Express, context: ScannerRouteContext
             actor: { userId: actorUserId, username: actorUsername },
             targetChildPinIds: resultsWithGeometry.map((r) => r.pinId),
             requireSettingEnabled: true,
+            visionConfirm: createChildPinVisionConfirm({
+              modelId: scanModelId,
+              useCase: "label-scan",
+              userId: actorUserId,
+              prepareCrops: (input) => preparePinComparisonCrops(photo.sessionId, input),
+            }),
           });
           if (summary.enabled) {
             autoLinkSummary = summary;
@@ -494,6 +533,12 @@ export function registerScannerRoutes(app: Express, context: ScannerRouteContext
             }
             const combinedLinked: AutoLinkSummary["linked"] = [];
             const combinedSkipped: AutoLinkSummary["skipped"] = [];
+            const visionConfirm = createChildPinVisionConfirm({
+              modelId: scanModelId,
+              useCase: "session-scan",
+              userId: actorUserId,
+              prepareCrops: (input) => preparePinComparisonCrops(sessionId, input),
+            });
             for (const [pid, targetPinIds] of pinIdsByPhoto.entries()) {
               const childSummary = await autoLinkChildPinsForPhoto({
                 sessionId,
@@ -501,6 +546,7 @@ export function registerScannerRoutes(app: Express, context: ScannerRouteContext
                 actor: { userId: actorUserId, username: actorUsername },
                 targetChildPinIds: targetPinIds,
                 requireSettingEnabled: false,
+                visionConfirm,
               });
               combinedLinked.push(...childSummary.linked);
               combinedSkipped.push(...childSummary.skipped);

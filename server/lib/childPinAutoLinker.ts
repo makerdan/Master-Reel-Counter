@@ -324,16 +324,21 @@ export async function evaluateChildPinMatch(
 
   scored.sort((a, b) => b.score - a.score || a.parent.pin.id - b.parent.pin.id);
 
-  // Optional vision confirmation for borderline or close candidates
+  // Optional vision confirmation for borderline or 2-way close candidates
   if (options.visionConfirm && scored.length > 0) {
     const top = scored[0];
     const runnerUp = scored[1];
+    const third = scored[2];
     const isBorderline = top.score >= 0.60 && top.score < threshold;
     const isCloseRace =
       runnerUp != null && top.score >= 0.60 && top.score - runnerUp.score < minMargin;
+    // Never let an unconfirmed 3rd+ contender win by downgrading the top two.
+    const hasUnconfirmedThirdContender =
+      third != null && (top.score - third.score < minMargin || third.score >= threshold);
 
-    if (isBorderline || isCloseRace) {
+    if ((isBorderline || isCloseRace) && !hasUnconfirmedThirdContender) {
       const toConfirm = isCloseRace ? scored.slice(0, 2) : scored.slice(0, 1);
+      const confirmedScores: number[] = [];
       for (const candidate of toConfirm) {
         try {
           const visionScore = await options.visionConfirm({
@@ -343,13 +348,17 @@ export async function evaluateChildPinMatch(
             parentRawText: candidate.parent.scanResult?.rawText ?? candidate.parent.pin.wireDetails ?? null,
             baseScore: candidate.score,
           });
-          if (typeof visionScore === "number" && Number.isFinite(visionScore)) {
-            const clamped = Math.max(0, Math.min(1, visionScore));
-            candidate.score = Number(Math.max(0, Math.min(1, candidate.score * 0.65 + clamped * 0.35)).toFixed(4));
-          }
+          if (typeof visionScore !== "number" || !Number.isFinite(visionScore) || visionScore < 0 || visionScore > 1) break;
+          confirmedScores.push(Number((candidate.score * 0.65 + visionScore * 0.35).toFixed(4)));
         } catch {
           // Optional vision confirmation must never fail the deterministic matcher.
+          break;
         }
+      }
+      // A partially evaluated race must never eliminate one rival and let an
+      // unconfirmed candidate win. Apply the comparison set atomically.
+      if (confirmedScores.length === toConfirm.length) {
+        toConfirm.forEach((candidate, index) => { candidate.score = confirmedScores[index]; });
       }
       scored.sort((a, b) => b.score - a.score || a.parent.pin.id - b.parent.pin.id);
     }

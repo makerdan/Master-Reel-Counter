@@ -16,6 +16,7 @@ import {
   createPoeProvider,
   selectPoeModel,
   validateVisionLabels,
+  validateVisionComparison,
   type PoeTelemetryEvent,
 } from "../providers/poe.js";
 
@@ -56,6 +57,92 @@ function streamResponse(): Response {
 }
 
 describe("Poe static model registry", () => {
+  test("comparison output requires a finite numeric score with no extra properties", () => {
+    for (const score of [0, 0.5, 0.98, 1]) {
+      assert.equal(validateVisionComparison(JSON.stringify({ matchScore: score })), score);
+    }
+    for (const content of [
+      '{"matchScore":"0.98"}', '{"matchScore":null}', '{"matchScore":-1}',
+      '{"matchScore":1.01}', '{"matchScore":0.98,"link":true}', '{"labels":["yes"]}',
+      '{"matchScore":NaN}', '{"matchScore":1} {"matchScore":0}',
+    ]) assert.throws(() => validateVisionComparison(content), PoeProviderError);
+  });
+
+  test("comparison enforces models, image count, token bounds and a single fixed-endpoint attempt", async () => {
+    process.env.POE_API_KEY_001 = "fake-poe-key";
+    let calls = 0;
+    let rateLimited = false;
+    globalThis.fetch = async (input, init) => {
+      calls++;
+      assert.equal(String(input), "https://api.poe.com/v1/chat/completions");
+      const body = JSON.parse(String(init?.body));
+      assert.equal(body.model, "Claude-Sonnet-4.6");
+      assert.equal(body.max_tokens, 128);
+      assert.deepEqual(body.extra_body, { web_search: false });
+      if (rateLimited) return Response.json({ error: { message: "quota" } }, { status: 429 });
+      return Response.json({
+        choices: [{ message: { content: '{"matchScore":0.98}' }, finish_reason: "stop" }],
+      });
+    };
+    const provider = createPoeProvider({ recordUsage: async () => {} });
+    const args = {
+      messages: [{
+        role: "user" as const,
+        content: [1, 2].map(() => ({
+          type: "image_url" as const,
+          image_url: { url: "data:image/jpeg;base64,/9j/AA==", detail: "high" as const },
+        })),
+      }],
+      useCase: "label-scan" as const, modelId: "Claude-Sonnet-4.6", maxTokens: 128, userId: null,
+    };
+    for (const invalid of [
+      { ...args, modelId: "unapproved-model" },
+      { ...args, modelId: "Gemini-3.1-Pro" },
+      { ...args, maxTokens: 257 },
+      { ...args, timeoutMs: 15001 },
+      { ...args, messages: [{ ...args.messages[0], content: args.messages[0].content.slice(0, 1) }] },
+    ]) await assert.rejects(provider.compareVision!(invalid), PoeProviderError);
+    assert.equal(calls, 0);
+    assert.equal((await provider.compareVision!(args)).matchScore, 0.98);
+    rateLimited = true;
+    await assert.rejects(provider.compareVision!(args),
+      (error: unknown) => error instanceof PoeProviderError && error.code === "rate_limit");
+    assert.equal(calls, 2, "rate-limited optional comparison must not retry");
+  });
+
+  test("comparison deadline aborts transport and reports an error without retries", async () => {
+    process.env.POE_API_KEY_001 = "fake-poe-key";
+    let calls = 0;
+    let aborted = false;
+    const events: PoeTelemetryEvent[] = [];
+    globalThis.fetch = async (_input, init) => {
+      calls++;
+      return new Promise((_resolve, reject) => {
+        const onAbort = () => {
+          aborted = true;
+          reject(new DOMException("Aborted", "AbortError"));
+        };
+        if (init?.signal?.aborted) onAbort();
+        else init?.signal?.addEventListener("abort", onAbort, { once: true });
+      });
+    };
+    const provider = createPoeProvider({ recordUsage: async (event) => { events.push(event); } });
+    await assert.rejects(provider.compareVision!({
+      messages: [{
+        role: "user", content: [1, 2].map(() => ({
+          type: "image_url" as const,
+          image_url: { url: "data:image/jpeg;base64,/9j/AA==", detail: "high" as const },
+        })),
+      }],
+      useCase: "label-scan", maxTokens: 128, timeoutMs: 100, userId: null,
+    }), (error: unknown) => error instanceof PoeProviderError && error.code === "timeout");
+    assert.equal(aborted, true);
+    assert.equal(calls, 1);
+    assert.equal(events.length, 1);
+    assert.equal(events[0].status, "error");
+    assert.equal(events[0].retries, 0);
+  });
+
   test("contains verified documented IDs and denies unknown capability claims", () => {
     const expectedIds = [
       "Claude-Sonnet-4.6",

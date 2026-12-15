@@ -129,6 +129,13 @@ const visionLabelsSchema = z.object({
   labels: z.array(z.union([z.string(), z.null()])),
 }).strict();
 
+const visionComparisonSchema = z.object({
+  matchScore: z.number().finite().min(0).max(1),
+}).strict();
+
+const VISION_CONFIRM_MAX_OUTPUT_TOKENS = 256;
+const VISION_CONFIRM_DEFAULT_TIMEOUT_MS = 8_000;
+
 const inFlight = { count: 0 };
 
 export function selectPoeModel(
@@ -294,6 +301,15 @@ export function validateVisionLabels(content: string, expectedCount: number): st
   return result.data.labels.map((label) => label ?? "");
 }
 
+export function validateVisionComparison(content: string): number {
+  const parsed = extractVisionLabelsPayload(content);
+  const result = visionComparisonSchema.safeParse(parsed);
+  if (!result.success) {
+    throw new PoeProviderError("validation", "Poe returned invalid structured output.", 502);
+  }
+  return result.data.matchScore;
+}
+
 function validateVisionInput(
   messages: PoeImageMessage[],
   expectedLabels: number,
@@ -446,6 +462,15 @@ export interface PoeProvider {
     signal?: AbortSignal;
     userId: string | null;
   }): Promise<{ model: string; retries: number; labels: string[] }>;
+  compareVision?(args: {
+    messages: PoeImageMessage[];
+    useCase: "label-scan" | "session-scan";
+    modelId?: string;
+    maxTokens: number;
+    timeoutMs?: number;
+    signal?: AbortSignal;
+    userId: string | null;
+  }): Promise<{ model: string; retries: number; matchScore: number }>;
 }
 
 export type PoeHealthStatus = {
@@ -759,6 +784,90 @@ class PoeProviderImpl implements PoeProvider {
       await this.usageRecorder({
         provider: "poe", model: model?.id ?? null, endpoint: this.endpoint, useCase: args.useCase,
         latencyMs: Date.now() - startedAt, status: args.signal?.aborted ? "cancelled" : "error",
+        retries: normalized.retries, fallbackState: "none", cacheState: "not-applicable",
+        usage: { promptTokens: 0, completionTokens: 0 }, userId: args.userId,
+      });
+      throw normalized;
+    }
+  }
+
+  async compareVision(args: {
+    messages: PoeImageMessage[];
+    useCase: "label-scan" | "session-scan";
+    modelId?: string;
+    maxTokens: number;
+    timeoutMs?: number;
+    signal?: AbortSignal;
+    userId: string | null;
+  }): Promise<{ model: string; retries: number; matchScore: number }> {
+    const startedAt = Date.now();
+    let model: PoeRegistryEntry | undefined;
+    let retries = 0;
+    try {
+      model = selectPoeModel("vision-json", args.useCase, args.modelId);
+      const scanMaxOutputTokens = "scanMaxOutputTokens" in model.limits
+        ? model.limits.scanMaxOutputTokens
+        : 0;
+      const scanTimeoutMs = "scanTimeoutMs" in model.limits
+        ? model.limits.scanTimeoutMs
+        : REQUEST_TIMEOUT_MS;
+      const maxAllowedTokens = Math.min(scanMaxOutputTokens, VISION_CONFIRM_MAX_OUTPUT_TOKENS);
+      validateVisionInput(args.messages, 2, model.limits);
+      if (
+        !Number.isInteger(args.maxTokens) ||
+        args.maxTokens < 1 ||
+        args.maxTokens > maxAllowedTokens
+      ) {
+        throw new PoeProviderError("validation", "The vision comparison request exceeds its configured limits.", 400);
+      }
+      const effectiveTimeoutMs = args.timeoutMs ?? Math.min(VISION_CONFIRM_DEFAULT_TIMEOUT_MS, scanTimeoutMs);
+      if (!Number.isFinite(effectiveTimeoutMs) || effectiveTimeoutMs < 100 || effectiveTimeoutMs > scanTimeoutMs) {
+        throw new PoeProviderError("validation", "The vision comparison timeout exceeds its configured limits.", 400);
+      }
+      const result = await this.withRetry(
+        (signal) => {
+          // Recheck the static registry immediately before SDK transport.
+          const authorized = selectPoeModel("vision-json", args.useCase, model!.id);
+          if (authorized.endpoint !== `${POE_ENDPOINT}/chat/completions`) {
+            throw new PoeProviderError("capability", "The configured Poe endpoint is not approved.", 503);
+          }
+          const requestBody: OpenAI.Chat.Completions.ChatCompletionCreateParamsNonStreaming & {
+            extra_body: { web_search: false };
+          } = {
+            model: authorized.id,
+            messages: args.messages as never,
+            max_tokens: args.maxTokens,
+            extra_body: { web_search: false },
+          };
+          return this.getClient().chat.completions.create(requestBody, { signal, maxRetries: 0 });
+        },
+        args.signal,
+        effectiveTimeoutMs,
+        0,
+      );
+      retries = result.retries;
+      const parsed = completionSchema.safeParse(result.value);
+      if (!parsed.success) throw new PoeProviderError("validation", "Poe returned invalid response data.", 502);
+      const content = parsed.data.choices[0]?.message.content;
+      if (typeof content !== "string") throw new PoeProviderError("validation", "Poe returned invalid response data.", 502);
+      const matchScore = validateVisionComparison(content);
+      await this.usageRecorder({
+        provider: "poe", model: model.id, endpoint: this.endpoint, useCase: args.useCase,
+        latencyMs: Date.now() - startedAt, status: "success", retries,
+        fallbackState: "none", cacheState: "not-applicable",
+        usage: {
+          promptTokens: parsed.data.usage?.prompt_tokens ?? 0,
+          completionTokens: parsed.data.usage?.completion_tokens ?? 0,
+        },
+        userId: args.userId,
+      });
+      return { model: model.id, retries, matchScore };
+    } catch (error) {
+      const callerCancelled = Boolean(args.signal?.aborted);
+      const normalized = normalizePoeError(error, retries);
+      await this.usageRecorder({
+        provider: "poe", model: model?.id ?? null, endpoint: this.endpoint, useCase: args.useCase,
+        latencyMs: Date.now() - startedAt, status: callerCancelled ? "cancelled" : "error",
         retries: normalized.retries, fallbackState: "none", cacheState: "not-applicable",
         usage: { promptTokens: 0, completionTokens: 0 }, userId: args.userId,
       });
