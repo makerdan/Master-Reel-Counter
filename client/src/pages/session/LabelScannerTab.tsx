@@ -33,6 +33,12 @@ import { toDisplayUnit } from "@/lib/unit-conversion";
 import type { UnitType } from "@/lib/unit-conversion";
 import { formatPinLabel } from "./utils";
 import type { Photo, Pin } from "@shared/schema";
+import type { GreenStickerGeometry } from "@shared/greenStickerGeometry";
+import {
+  computeCalibratedCanvasDraw,
+  computeCalibratedPreviewCrop,
+  computeManualPreviewSourceRect,
+} from "@/lib/scannerCropPreview";
 import {
   isScannerApplyJobActive,
   isScannerApplyJobTerminal,
@@ -322,6 +328,8 @@ function CropCanvas({
   panY = 0,
   onPan,
   size = 180,
+  stickerGeometry,
+  photoRotation = 0,
 }: {
   photoUrl: string;
   xPercent: number;
@@ -331,10 +339,13 @@ function CropCanvas({
   panY?: number;
   onPan?: (dx: number, dy: number) => void;
   size?: number;
+  stickerGeometry?: GreenStickerGeometry | null;
+  photoRotation?: number;
 }) {
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const imgRef = useRef<HTMLImageElement | null>(null);
   const dragRef = useRef<{ startX: number; startY: number; startPanX: number; startPanY: number } | null>(null);
+  const isCalibrated = !!stickerGeometry;
 
   const draw = useCallback(() => {
     const canvas = canvasRef.current;
@@ -344,24 +355,64 @@ function CropCanvas({
     const ctx = canvas.getContext("2d");
     if (!ctx) return;
 
-    const fraction = Math.max(ZOOM_MIN, Math.min(ZOOM_MAX, zoomLevel));
-    const cropW = img.naturalWidth * fraction;
-    const cropH = img.naturalHeight * fraction;
-
-    const centerX = (xPercent / 100) * img.naturalWidth + panX;
-    const centerY = (yPercent / 100) * img.naturalHeight + panY;
-
-    let sx = centerX - cropW / 2;
-    let sy = centerY - cropH / 2;
-    if (sx < 0) sx = 0;
-    if (sy < 0) sy = 0;
-    if (sx + cropW > img.naturalWidth) sx = img.naturalWidth - cropW;
-    if (sy + cropH > img.naturalHeight) sy = img.naturalHeight - cropH;
-
     canvas.width = size;
     canvas.height = size;
-    ctx.drawImage(img, sx, sy, cropW, cropH, 0, 0, size, size);
-  }, [xPercent, yPercent, zoomLevel, panX, panY, size]);
+    ctx.clearRect(0, 0, size, size);
+
+    if (stickerGeometry) {
+      const calibrated = computeCalibratedPreviewCrop(
+        stickerGeometry.reading,
+        img.naturalWidth,
+        img.naturalHeight,
+        photoRotation ?? stickerGeometry.rotationDegrees,
+      );
+      if (!calibrated) return;
+      const drawMetrics = computeCalibratedCanvasDraw(calibrated, size);
+      ctx.save();
+      ctx.translate(size / 2, size / 2);
+      if (drawMetrics.rotationDegrees) {
+        ctx.rotate((drawMetrics.rotationDegrees * Math.PI) / 180);
+      }
+      ctx.drawImage(
+        img,
+        calibrated.sourceRect.left,
+        calibrated.sourceRect.top,
+        calibrated.sourceRect.width,
+        calibrated.sourceRect.height,
+        -drawMetrics.drawWidth / 2,
+        -drawMetrics.drawHeight / 2,
+        drawMetrics.drawWidth,
+        drawMetrics.drawHeight,
+      );
+      ctx.restore();
+      return;
+    }
+
+    const manualRect = computeManualPreviewSourceRect(
+      img.naturalWidth,
+      img.naturalHeight,
+      xPercent,
+      yPercent,
+      zoomLevel,
+      panX,
+      panY,
+      ZOOM_MIN,
+      ZOOM_MAX,
+    );
+    if (!manualRect) return;
+
+    ctx.drawImage(
+      img,
+      manualRect.left,
+      manualRect.top,
+      manualRect.width,
+      manualRect.height,
+      0,
+      0,
+      size,
+      size,
+    );
+  }, [xPercent, yPercent, zoomLevel, panX, panY, size, stickerGeometry, photoRotation]);
 
   useEffect(() => {
     const img = getOrLoadImage(photoUrl);
@@ -388,12 +439,13 @@ function CropCanvas({
   };
 
   const handlePointerDown = (e: React.MouseEvent | React.TouchEvent) => {
+    if (isCalibrated || !onPan) return;
     const pos = getPointerPos(e);
     dragRef.current = { startX: pos.x, startY: pos.y, startPanX: panX, startPanY: panY };
   };
 
   const handlePointerMove = (e: React.MouseEvent | React.TouchEvent) => {
-    if (!dragRef.current || !onPan || !imgRef.current) return;
+    if (isCalibrated || !dragRef.current || !onPan || !imgRef.current) return;
     const pos = getPointerPos(e);
     const dx = pos.x - dragRef.current.startX;
     const dy = pos.y - dragRef.current.startY;
@@ -419,7 +471,14 @@ function CropCanvas({
       width={size}
       height={size}
       className="rounded border border-blue-600/30 bg-black"
-      style={{ width: size, height: "auto", maxWidth: "100%", aspectRatio: "1", cursor: dragRef.current ? "grabbing" : "grab", touchAction: "none" }}
+      style={{
+        width: size,
+        height: "auto",
+        maxWidth: "100%",
+        aspectRatio: "1",
+        cursor: isCalibrated ? "default" : dragRef.current ? "grabbing" : "grab",
+        touchAction: isCalibrated ? "auto" : "none",
+      }}
       onMouseDown={handlePointerDown}
       onMouseMove={handlePointerMove}
       onMouseUp={handlePointerUp}
@@ -428,6 +487,7 @@ function CropCanvas({
       onTouchMove={handlePointerMove}
       onTouchEnd={handlePointerUp}
       onTouchCancel={handlePointerUp}
+      data-crop-mode={isCalibrated ? "calibrated" : "manual"}
       data-testid="canvas-crop-preview"
     />
   );
@@ -2258,23 +2318,27 @@ export default function LabelScannerTab({
                                 zoomLevel={card.zoomLevel}
                                 panX={card.panX}
                                 panY={card.panY}
-                                onPan={(px, py) => setCardPan(card.pin.id, px, py)}
+                                onPan={card.pin.stickerGeometry ? undefined : (px, py) => setCardPan(card.pin.id, px, py)}
                                 size={isBatch ? 300 : 180}
+                                stickerGeometry={card.pin.stickerGeometry}
+                                photoRotation={(batchPhotoObj || cardPhotoObj || pinPhotoObj)?.rotation ?? 0}
                               />
                             </div>
-                            <div className="flex items-center gap-1.5 px-1">
-                              <ZoomOut className={`${isBatch ? "h-4 w-4" : "h-6 w-6"} text-white/30 flex-shrink-0 cursor-pointer`} onClick={() => setCardZoom(card.pin.id, Math.min(ZOOM_MAX, card.zoomLevel + ZOOM_CLICK_STEP))} data-testid={`btn-zoom-out-${card.pin.id}`} />
-                              <Slider
-                                value={[ZOOM_MAX - card.zoomLevel + ZOOM_MIN]}
-                                min={ZOOM_MIN}
-                                max={ZOOM_MAX}
-                                step={ZOOM_STEP}
-                                onValueChange={([v]) => setCardZoom(card.pin.id, ZOOM_MAX - v + ZOOM_MIN)}
-                                className="flex-1"
-                                data-testid={`slider-zoom-${card.pin.id}`}
-                              />
-                              <ZoomIn className={`${isBatch ? "h-4 w-4" : "h-6 w-6"} text-white/30 flex-shrink-0 cursor-pointer`} onClick={() => setCardZoom(card.pin.id, Math.max(ZOOM_MIN, card.zoomLevel - ZOOM_CLICK_STEP))} data-testid={`btn-zoom-in-${card.pin.id}`} />
-                            </div>
+                            {!card.pin.stickerGeometry && (
+                              <div className="flex items-center gap-1.5 px-1">
+                                <ZoomOut className={`${isBatch ? "h-4 w-4" : "h-6 w-6"} text-white/30 flex-shrink-0 cursor-pointer`} onClick={() => setCardZoom(card.pin.id, Math.min(ZOOM_MAX, card.zoomLevel + ZOOM_CLICK_STEP))} data-testid={`btn-zoom-out-${card.pin.id}`} />
+                                <Slider
+                                  value={[ZOOM_MAX - card.zoomLevel + ZOOM_MIN]}
+                                  min={ZOOM_MIN}
+                                  max={ZOOM_MAX}
+                                  step={ZOOM_STEP}
+                                  onValueChange={([v]) => setCardZoom(card.pin.id, ZOOM_MAX - v + ZOOM_MIN)}
+                                  className="flex-1"
+                                  data-testid={`slider-zoom-${card.pin.id}`}
+                                />
+                                <ZoomIn className={`${isBatch ? "h-4 w-4" : "h-6 w-6"} text-white/30 flex-shrink-0 cursor-pointer`} onClick={() => setCardZoom(card.pin.id, Math.max(ZOOM_MIN, card.zoomLevel - ZOOM_CLICK_STEP))} data-testid={`btn-zoom-in-${card.pin.id}`} />
+                              </div>
+                            )}
                           </div>
                         )}
                         {card.result && phase === "results" && (
@@ -2613,23 +2677,27 @@ export default function LabelScannerTab({
                       zoomLevel={card.zoomLevel}
                       panX={card.panX}
                       panY={card.panY}
-                      onPan={(px, py) => setCardPan(card.pin.id, px, py)}
+                      onPan={card.pin.stickerGeometry ? undefined : (px, py) => setCardPan(card.pin.id, px, py)}
                       size={isBatch ? 200 : 180}
+                      stickerGeometry={card.pin.stickerGeometry}
+                      photoRotation={((batchMode || isFromOtherPhoto) ? (batchPhotoObj || cardPhotoObj || pinPhotoObj) : photo)?.rotation ?? 0}
                     />
                   </div>
-                  <div className="flex items-center gap-1.5 px-1">
-                    <ZoomOut className={`${isBatch ? "h-4 w-4" : "h-6 w-6"} text-white/30 flex-shrink-0 cursor-pointer`} onClick={() => setCardZoom(card.pin.id, Math.min(ZOOM_MAX, card.zoomLevel + ZOOM_CLICK_STEP))} data-testid={`btn-zoom-out-${card.pin.id}`} />
-                    <Slider
-                      value={[ZOOM_MAX - card.zoomLevel + ZOOM_MIN]}
-                      min={ZOOM_MIN}
-                      max={ZOOM_MAX}
-                      step={ZOOM_STEP}
-                      onValueChange={([v]) => setCardZoom(card.pin.id, ZOOM_MAX - v + ZOOM_MIN)}
-                      className="flex-1"
-                      data-testid={`slider-zoom-${card.pin.id}`}
-                    />
-                    <ZoomIn className={`${isBatch ? "h-4 w-4" : "h-6 w-6"} text-white/30 flex-shrink-0 cursor-pointer`} onClick={() => setCardZoom(card.pin.id, Math.max(ZOOM_MIN, card.zoomLevel - ZOOM_CLICK_STEP))} data-testid={`btn-zoom-in-${card.pin.id}`} />
-                  </div>
+                  {!card.pin.stickerGeometry && (
+                    <div className="flex items-center gap-1.5 px-1">
+                      <ZoomOut className={`${isBatch ? "h-4 w-4" : "h-6 w-6"} text-white/30 flex-shrink-0 cursor-pointer`} onClick={() => setCardZoom(card.pin.id, Math.min(ZOOM_MAX, card.zoomLevel + ZOOM_CLICK_STEP))} data-testid={`btn-zoom-out-${card.pin.id}`} />
+                      <Slider
+                        value={[ZOOM_MAX - card.zoomLevel + ZOOM_MIN]}
+                        min={ZOOM_MIN}
+                        max={ZOOM_MAX}
+                        step={ZOOM_STEP}
+                        onValueChange={([v]) => setCardZoom(card.pin.id, ZOOM_MAX - v + ZOOM_MIN)}
+                        className="flex-1"
+                        data-testid={`slider-zoom-${card.pin.id}`}
+                      />
+                      <ZoomIn className={`${isBatch ? "h-4 w-4" : "h-6 w-6"} text-white/30 flex-shrink-0 cursor-pointer`} onClick={() => setCardZoom(card.pin.id, Math.max(ZOOM_MIN, card.zoomLevel - ZOOM_CLICK_STEP))} data-testid={`btn-zoom-in-${card.pin.id}`} />
+                    </div>
+                  )}
                 </div>
               )}
 
