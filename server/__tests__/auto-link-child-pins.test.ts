@@ -27,6 +27,7 @@ import {
   users,
   userSettings,
 } from "@shared/schema";
+import { createGreenStickerGeometry } from "@shared/greenStickerGeometry";
 import {
   AUTO_LINK_CONFIDENCE_THRESHOLD,
   evaluateChildPinMatch,
@@ -791,6 +792,352 @@ describe("Auto-link child pins API, settings persistence, and collaborator sync"
     } finally {
       await db.delete(pins).where(eq(pins.id, child.id));
       await db.delete(pins).where(eq(pins.id, parent.id));
+    }
+  });
+
+  test("preparePinComparisonCrops extracts calibrated sticker reading squares with EXIF and manual rotation", async (t) => {
+    await req("PATCH", "/api/settings", { autoLinkChildPins: true });
+
+    // Build EXIF-oriented 1200x800 child and parent layouts, then store them
+    // with EXIF orientations 6 (90° CW) and 8 (270° CW) plus manual rotations
+    // 90° and 270°. Legacy xPercent/yPercent coordinates sit in the neutral
+    // background so any fallback away from calibrated reading squares fails.
+    const childOrientedSvg = `<svg width="1200" height="800" xmlns="http://www.w3.org/2000/svg">
+      <rect width="1200" height="800" fill="#202020"/>
+      <rect x="0" y="0" width="450" height="220" fill="#e02020"/>
+      <rect x="0" y="220" width="450" height="220" fill="#2020e0"/>
+    </svg>`;
+    const childImage = await sharp(Buffer.from(childOrientedSvg))
+      .rotate(270)
+      .withMetadata({ orientation: 6 })
+      .jpeg({ quality: 95 })
+      .toBuffer();
+
+    const parentOrientedSvg = `<svg width="1200" height="800" xmlns="http://www.w3.org/2000/svg">
+      <rect width="1200" height="800" fill="#202020"/>
+      <rect x="700" y="190" width="450" height="225" fill="#20e020"/>
+      <rect x="700" y="415" width="450" height="225" fill="#e0e020"/>
+    </svg>`;
+    const parentImage = await sharp(Buffer.from(parentOrientedSvg))
+      .rotate(90)
+      .withMetadata({ orientation: 8 })
+      .jpeg({ quality: 95 })
+      .toBuffer();
+
+    const parentKey = `/uploads/cal-vision-parent-${randomUUID()}.jpg`;
+    const childKey = `/uploads/cal-vision-child-${randomUUID()}.jpg`;
+    const imagesByKey = new Map<string, Buffer>([
+      [parentKey, parentImage],
+      [childKey, childImage],
+    ]);
+
+    const [calParentPhoto] = await db.insert(photos).values({
+      sessionId,
+      userId,
+      objectStorageKey: parentKey,
+      aisle: "A",
+      section: "09",
+      isDetailShot: false,
+      parentPhotoId: null,
+      rotation: 270,
+    }).returning();
+    const [calChildPhoto] = await db.insert(photos).values({
+      sessionId,
+      userId,
+      objectStorageKey: childKey,
+      aisle: "A",
+      section: "09",
+      isDetailShot: true,
+      parentPhotoId: calParentPhoto.id,
+      rotation: 90,
+    }).returning();
+
+    const childGeometry = createGreenStickerGeometry(
+      { left: 200, top: 200, width: 50, height: 30 },
+      1200, 800, "cal-child-region", "rev-child-1", 90,
+    );
+    const parentGeometry = createGreenStickerGeometry(
+      { left: 900, top: 400, width: 50, height: 30 },
+      1200, 800, "cal-parent-region", "rev-parent-1", 270,
+    );
+
+    const [parentPin] = await db.insert(pins).values({
+      photoId: calParentPhoto.id,
+      xPercent: 15,
+      yPercent: 15,
+      label: "CAL-PARENT",
+      stickerGeometry: parentGeometry,
+    }).returning();
+    const [childPin] = await db.insert(pins).values({
+      photoId: calChildPhoto.id,
+      xPercent: 85,
+      yPercent: 85,
+      label: "CAL-CHILD",
+      stickerGeometry: childGeometry,
+    }).returning();
+
+    await storage.upsertScanResults([{
+      sessionId,
+      photoId: calParentPhoto.id,
+      pinId: parentPin.id,
+      pinLabel: "CAL-PARENT",
+      rawText: "CUSTOM REEL ALPHA 500FT LOT8",
+      readable: true,
+      scannedBy: userId,
+      geometryRevision: parentGeometry.revision,
+    }]);
+
+    t.mock.method(objectStorageClient, "bucket", (() => ({
+      file: (name: string) => ({
+        exists: async () => [imagesByKey.has(name)],
+        createReadStream: () => Readable.from([imagesByKey.get(name)!]),
+      }),
+    })) as any);
+    t.mock.method(getPoeProvider(), "completeVision", async () => ({
+      model: "Claude-Sonnet-4.6", retries: 0, labels: ["CUSTOM REEL ALPHA 500FT"],
+    }));
+
+    const pixelAt = (
+      raw: { data: Buffer; info: { width: number; channels: number } },
+      x: number,
+      y: number,
+    ) => {
+      const idx = (y * raw.info.width + x) * raw.info.channels;
+      return [raw.data[idx], raw.data[idx + 1], raw.data[idx + 2]] as const;
+    };
+
+    const capturedCrops: Array<[Buffer, Buffer]> = [];
+    const compare = t.mock.method(getPoeProvider(), "compareVision", async (args) => {
+      const imageItems = args.messages[0].content.filter((item) => item.type === "image_url");
+      assert.equal(imageItems.length, 2);
+      const buffers = imageItems.map((item) => {
+        const prefix = "data:image/jpeg;base64,";
+        assert.ok(item.image_url.url.startsWith(prefix));
+        return Buffer.from(item.image_url.url.slice(prefix.length), "base64");
+      });
+      capturedCrops.push([buffers[0], buffers[1]]);
+      return { model: args.modelId!, retries: 0, matchScore: 0.98 };
+    });
+
+    try {
+      for (const endpoint of [
+        `/api/photos/${calChildPhoto.id}/analyze-labels`,
+        `/api/sessions/${sessionId}/analyze-labels`,
+      ]) {
+        await storage.updatePin(childPin.id, { parentPinId: null });
+        const response = await req("POST", endpoint, {
+          pins: [{
+            pinId: childPin.id,
+            photoId: calChildPhoto.id,
+            x: 85,
+            y: 85,
+            zoomLevel: 0.15,
+            geometryRevision: childGeometry.revision,
+          }],
+        });
+        assert.equal(response.status, 200, JSON.stringify(response.body));
+        assert.equal(response.body.autoLinkSummary.linkedCount, 1);
+        assert.equal((await storage.getPin(childPin.id))?.parentPinId, parentPin.id);
+      }
+
+      assert.equal(compare.mock.callCount(), 2);
+      for (const [childCropBuf, parentCropBuf] of capturedCrops) {
+        // Child reading square clips top by 10px -> 450x440, then manual 90° CW rotation -> 440x450:
+        // original top (red) rotates to right half, original bottom (blue) rotates to left half.
+        const childRaw = await sharp(childCropBuf).raw().toBuffer({ resolveWithObject: true });
+        assert.equal(childRaw.info.width, 440);
+        assert.equal(childRaw.info.height, 450);
+        const [clR, clG, clB] = pixelAt(childRaw, 80, 225);
+        assert.ok(clB > 150 && clR < 80 && clG < 80, `expected blue on rotated child left half, got rgb(${clR},${clG},${clB})`);
+        const [crR, crG, crB] = pixelAt(childRaw, 360, 225);
+        assert.ok(crR > 150 && crG < 80 && crB < 80, `expected red on rotated child right half, got rgb(${crR},${crG},${crB})`);
+
+        // Parent reading square is 450x450, then manual 270° CW (90° CCW) rotation -> 450x450:
+        // original top (green) rotates to left half, original bottom (yellow) rotates to right half.
+        const parentRaw = await sharp(parentCropBuf).raw().toBuffer({ resolveWithObject: true });
+        assert.equal(parentRaw.info.width, 450);
+        assert.equal(parentRaw.info.height, 450);
+        const [plR, plG, plB] = pixelAt(parentRaw, 80, 225);
+        assert.ok(plG > 150 && plR < 80 && plB < 80, `expected green on rotated parent left half, got rgb(${plR},${plG},${plB})`);
+        const [prR, prG, prB] = pixelAt(parentRaw, 370, 225);
+        assert.ok(prR > 150 && prG > 150 && prB < 80, `expected yellow on rotated parent right half, got rgb(${prR},${prG},${prB})`);
+      }
+    } finally {
+      await db.delete(pins).where(eq(pins.id, childPin.id));
+      await db.delete(pins).where(eq(pins.id, parentPin.id));
+      await db.delete(photos).where(eq(photos.id, calChildPhoto.id));
+      await db.delete(photos).where(eq(photos.id, calParentPhoto.id));
+    }
+  });
+
+  test("needsCorrection and mismatched source dimensions fall back to deterministic scoring without aborting OCR persistence", async (t) => {
+    await req("PATCH", "/api/settings", { autoLinkChildPins: true });
+
+    const photoBuf = await sharp({
+      create: { width: 400, height: 400, channels: 3, background: "white" },
+    }).jpeg().toBuffer();
+
+    const parentKey = `/uploads/fallback-parent-${randomUUID()}.jpg`;
+    const childKey = `/uploads/fallback-child-${randomUUID()}.jpg`;
+    const imagesByKey = new Map<string, Buffer>([
+      [parentKey, photoBuf],
+      [childKey, photoBuf],
+    ]);
+
+    const [fbParentPhoto] = await db.insert(photos).values({
+      sessionId,
+      userId,
+      objectStorageKey: parentKey,
+      aisle: "A",
+      section: "10",
+      isDetailShot: false,
+      parentPhotoId: null,
+    }).returning();
+    const [fbChildPhoto] = await db.insert(photos).values({
+      sessionId,
+      userId,
+      objectStorageKey: childKey,
+      aisle: "A",
+      section: "10",
+      isDetailShot: true,
+      parentPhotoId: fbParentPhoto.id,
+    }).returning();
+
+    const validChildGeometry = createGreenStickerGeometry(
+      { left: 100, top: 100, width: 50, height: 30 },
+      400, 400, "fb-child-region", "rev-fb-child", 0,
+    );
+    const uncertainParentGeometry = createGreenStickerGeometry(
+      { left: 100, top: 100, width: 10, height: 10 },
+      400, 400, "fb-uncertain-region", "rev-fb-uncertain", 0,
+    );
+    assert.equal(uncertainParentGeometry.needsCorrection, true);
+
+    const mismatchedParentGeometry = createGreenStickerGeometry(
+      { left: 100, top: 100, width: 50, height: 30 },
+      1000, 800, "fb-mismatch-region", "rev-fb-mismatch", 0,
+    );
+    assert.equal(mismatchedParentGeometry.needsCorrection, false);
+
+    const [borderlineParent] = await db.insert(pins).values({
+      photoId: fbParentPhoto.id,
+      xPercent: 50,
+      yPercent: 50,
+      label: "FB-BORDERLINE-PARENT",
+      stickerGeometry: uncertainParentGeometry,
+    }).returning();
+    const [deterministicParent] = await db.insert(pins).values({
+      photoId: fbParentPhoto.id,
+      xPercent: 25,
+      yPercent: 25,
+      label: "FB-DET-PARENT",
+      wireDetails: "THHN12BK500",
+      vendorCode: "COP",
+      footage: 500,
+    }).returning();
+    const [borderlineChild] = await db.insert(pins).values({
+      photoId: fbChildPhoto.id,
+      xPercent: 50,
+      yPercent: 50,
+      label: "FB-BORDERLINE-CHILD",
+      stickerGeometry: validChildGeometry,
+    }).returning();
+    const [deterministicChild] = await db.insert(pins).values({
+      photoId: fbChildPhoto.id,
+      xPercent: 25,
+      yPercent: 25,
+      label: "FB-DET-CHILD",
+    }).returning();
+
+    await storage.upsertScanResults([{
+      sessionId,
+      photoId: fbParentPhoto.id,
+      pinId: borderlineParent.id,
+      pinLabel: "FB-BORDERLINE-PARENT",
+      rawText: "CUSTOM REEL ALPHA 500FT LOT8",
+      readable: true,
+      scannedBy: userId,
+      geometryRevision: uncertainParentGeometry.revision,
+    }]);
+
+    t.mock.method(objectStorageClient, "bucket", (() => ({
+      file: (name: string) => ({
+        exists: async () => [imagesByKey.has(name)],
+        createReadStream: () => Readable.from([imagesByKey.get(name)!]),
+      }),
+    })) as any);
+    t.mock.method(getPoeProvider(), "completeVision", async () => ({
+      model: "Claude-Sonnet-4.6",
+      retries: 0,
+      labels: ["CUSTOM REEL ALPHA 500FT", "THHN12BK500"],
+    }));
+    const compare = t.mock.method(getPoeProvider(), "compareVision", async () => {
+      throw new Error("compareVision must not be called when sticker crop validation fails");
+    });
+
+    try {
+      for (const scenario of [
+        { name: "needsCorrection", geometry: uncertainParentGeometry },
+        { name: "mismatchedDimensions", geometry: mismatchedParentGeometry },
+      ]) {
+        await storage.updatePin(borderlineParent.id, { stickerGeometry: scenario.geometry });
+        for (const endpoint of [
+          `/api/photos/${fbChildPhoto.id}/analyze-labels`,
+          `/api/sessions/${sessionId}/analyze-labels`,
+        ]) {
+          await storage.updatePin(borderlineChild.id, { parentPinId: null });
+          await storage.updatePin(deterministicChild.id, { parentPinId: null });
+
+          const response = await req("POST", endpoint, {
+            pins: [
+              {
+                pinId: borderlineChild.id,
+                photoId: fbChildPhoto.id,
+                x: 50,
+                y: 50,
+                zoomLevel: 0.15,
+                geometryRevision: validChildGeometry.revision,
+              },
+              {
+                pinId: deterministicChild.id,
+                photoId: fbChildPhoto.id,
+                x: 25,
+                y: 25,
+                zoomLevel: 0.15,
+              },
+            ],
+          });
+
+          assert.equal(response.status, 200, `${scenario.name} (${endpoint}): ${JSON.stringify(response.body)}`);
+          assert.equal(response.body.autoLinkSummary.linkedCount, 1, `${scenario.name}: deterministic match should still link`);
+          assert.equal(response.body.autoLinkSummary.skippedCount, 1, `${scenario.name}: borderline pin should fall back to skipped`);
+          assert.equal(response.body.autoLinkSummary.skipped[0].childPinId, borderlineChild.id);
+          assert.equal(response.body.autoLinkSummary.skipped[0].reason, "low_confidence");
+
+          assert.equal((await storage.getPin(borderlineChild.id))?.parentPinId, null);
+          assert.equal((await storage.getPin(deterministicChild.id))?.parentPinId, deterministicParent.id);
+
+          const persistedScans = await storage.getPhotoScanResults(fbChildPhoto.id);
+          assert.equal(
+            persistedScans.find((scan) => scan.pinId === borderlineChild.id)?.rawText,
+            "CUSTOM REEL ALPHA 500FT",
+            `${scenario.name}: borderline child OCR scan must remain persisted`,
+          );
+          assert.equal(
+            persistedScans.find((scan) => scan.pinId === deterministicChild.id)?.rawText,
+            "THHN12BK500",
+            `${scenario.name}: deterministic child OCR scan must remain persisted`,
+          );
+        }
+      }
+      assert.equal(compare.mock.callCount(), 0);
+    } finally {
+      await db.delete(pins).where(eq(pins.id, borderlineChild.id));
+      await db.delete(pins).where(eq(pins.id, deterministicChild.id));
+      await db.delete(pins).where(eq(pins.id, borderlineParent.id));
+      await db.delete(pins).where(eq(pins.id, deterministicParent.id));
+      await db.delete(photos).where(eq(photos.id, fbChildPhoto.id));
+      await db.delete(photos).where(eq(photos.id, fbParentPhoto.id));
     }
   });
 });
