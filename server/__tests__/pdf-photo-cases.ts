@@ -17,6 +17,7 @@ import { loadPdfPhoto, readPdfPhoto, PDF_PHOTO_READ_TIMEOUT_MS } from "../lib/pd
 import { pdfCloudPhotos } from "../lib/pdfCloudPhoto";
 import { taskTracker } from "../lib/taskTracker";
 import { storage } from "../storage";
+import { formatPdfTocAisleLabel } from "../routes";
 import { deriveKEK, encryptEntry, generateDataKey, generateSalt, UNREADABLE_SENTINEL, wrapKey } from "../encryption";
 
 type Context = {
@@ -1419,4 +1420,164 @@ export function registerPdfPhotoTests(build: () => Promise<Context>) {
       assert.ok(Number.isFinite(Date.parse(signing.expires_at)));
     });
   }
+
+  test("formatPdfTocAisleLabel omits Aisle prefix only for Receiving and Damages Area", () => {
+    assert.equal(formatPdfTocAisleLabel("Receiving"), "Receiving");
+    assert.equal(formatPdfTocAisleLabel("Damages Area"), "Damages Area");
+    assert.equal(formatPdfTocAisleLabel("  receiving  "), "receiving");
+    assert.equal(formatPdfTocAisleLabel("  DAMAGES AREA\t"), "DAMAGES AREA");
+    assert.equal(formatPdfTocAisleLabel("rEcEiViNg"), "rEcEiViNg");
+    assert.equal(formatPdfTocAisleLabel("A"), "Aisle A");
+    assert.equal(formatPdfTocAisleLabel("001"), "Aisle 001");
+    assert.equal(formatPdfTocAisleLabel("Damages"), "Aisle Damages");
+    assert.equal(formatPdfTocAisleLabel("Receiving Dock"), "Aisle Receiving Dock");
+    assert.equal(formatPdfTocAisleLabel(""), "Aisle —");
+    assert.equal(formatPdfTocAisleLabel("   "), "Aisle —");
+    assert.equal(formatPdfTocAisleLabel(null), "Aisle —");
+    assert.equal(formatPdfTocAisleLabel(undefined), "Aisle —");
+  });
+
+  pdfCase("PDF TOC omits Aisle prefix for Receiving and Damages Area across standard and exploded layouts", { timeout: 45_000 }, async t => {
+    const f = await fixture(t);
+    await db.update(entries).set({
+      aisle: "A", section: "1", reelTag: "REGULAR-ALPHA-REEL", footage: 100, reelCount: 1,
+    }).where(eq(entries.id, f.entryId));
+    await db.insert(entries).values([
+      {
+        sessionId: f.sessionId, userId: f.userId,
+        aisle: "Receiving", section: "001", reelTag: "RECEIVING-PRIMARY-REEL", footage: 250, reelCount: 2,
+      },
+      {
+        sessionId: f.sessionId, userId: f.userId,
+        aisle: "Damages Area", section: "002", reelTag: "DAMAGES-PRIMARY-REEL", footage: 175, reelCount: 3,
+      },
+      {
+        sessionId: f.sessionId, userId: f.userId,
+        aisle: "  receiving  ", section: "003", reelTag: "RECEIVING-TRIMMED-REEL", footage: 90, reelCount: 1,
+      },
+      {
+        sessionId: f.sessionId, userId: f.userId,
+        aisle: "  DAMAGES AREA ", section: "004", reelTag: "DAMAGES-TRIMMED-REEL", footage: 60, reelCount: 1,
+      },
+      {
+        sessionId: f.sessionId, userId: f.userId,
+        aisle: "12", section: "2", reelTag: "NUMERIC-AISLE-REEL", footage: 320, reelCount: 4,
+      },
+      {
+        sessionId: f.sessionId, userId: f.userId,
+        aisle: "", section: "5", reelTag: "EMPTY-AISLE-REEL", footage: 45, reelCount: 1,
+      },
+    ]);
+    t.mock.method(pdfCloudPhotos, "open", async (_bucket: string, key: string) => {
+      const bytes = f.images.get(path.basename(key));
+      assert.ok(bytes);
+      return Readable.from([bytes]);
+    });
+
+    const base = `${f.baseUrl}/api/sessions/${f.sessionId}/export/pdf`;
+    const standardResp = await fetchPdf(`${base}?quality=standard`);
+    assert.equal(standardResp.status, 200, await standardResp.clone().text());
+    const standardPdf = drawnImages(Buffer.from(await standardResp.arrayBuffer()));
+    const explodedPdf = await explodedReport(base, "standard");
+
+    const expectedSections = [
+      {
+        aisle: "Receiving", section: "001", reelTag: "RECEIVING-PRIMARY-REEL",
+        tocText: "Receiving / Section 001 — 1 entries, 2 reels, 250 ft",
+      },
+      {
+        aisle: "Damages Area", section: "002", reelTag: "DAMAGES-PRIMARY-REEL",
+        tocText: "Damages Area / Section 002 — 1 entries, 3 reels, 175 ft",
+      },
+      {
+        aisle: "  receiving  ", section: "003", reelTag: "RECEIVING-TRIMMED-REEL",
+        tocText: "receiving / Section 003 — 1 entries, 1 reels, 90 ft",
+      },
+      {
+        aisle: "  DAMAGES AREA ", section: "004", reelTag: "DAMAGES-TRIMMED-REEL",
+        tocText: "DAMAGES AREA / Section 004 — 1 entries, 1 reels, 60 ft",
+      },
+      {
+        aisle: "A", section: "1", reelTag: "REGULAR-ALPHA-REEL", hasPhoto: true,
+        tocText: "Aisle A / Section 1 — 1 entries, 1 reels, 100 ft",
+      },
+      {
+        aisle: "12", section: "2", reelTag: "NUMERIC-AISLE-REEL",
+        tocText: "Aisle 12 / Section 2 — 1 entries, 4 reels, 320 ft",
+      },
+      {
+        aisle: "", section: "5", reelTag: "EMPTY-AISLE-REEL",
+        tocText: "Aisle — / Section 5 — 1 entries, 1 reels, 45 ft",
+      },
+    ];
+
+    const measureDoc = new PDFDocument({ autoFirstPage: false });
+
+    for (const [layoutName, pdf] of [["standard", standardPdf], ["exploded", explodedPdf]] as const) {
+      const { destinations } = sectionLinks(pdf);
+      // PDFKit encodes em-dash (U+2014) as WinAnsi byte 0x97 in Helvetica text streams.
+      const normalizePdfText = (value: string) => value.replace(/\x97/g, "—");
+      const tocRuns = pdf.textRuns
+        .filter(run => run.text.includes(" / Section ") && run.text.includes(" entries, "))
+        .map(run => ({ ...run, text: normalizePdfText(run.text) }));
+      const tocTexts = tocRuns.map(run => run.text);
+
+      for (const forbidden of [
+        "Aisle Receiving / Section",
+        "Aisle Damages Area / Section",
+        "Aisle   receiving   / Section",
+        "Aisle   DAMAGES AREA  / Section",
+      ]) {
+        assert.ok(!tocTexts.some(text => text.includes(forbidden)),
+          `${layoutName} TOC must not include "${forbidden}"`);
+      }
+
+      const linkRectsByPageAndDest = new Map<string, number[]>();
+      for (const [pageIdx, [, pageObj]] of pdf.pages.entries()) {
+        const annotsMatch = /\/Annots\s*\[([^\]]*)\]/.exec(pageObj);
+        if (!annotsMatch) continue;
+        for (const refMatch of annotsMatch[1].matchAll(/(\d+) 0 R/g)) {
+          const object = pdf.objects.get(Number(refMatch[1])) || "";
+          if (!/\/Subtype\s*\/Link/.test(object)) continue;
+          const rectMatch = /\/Rect\s*\[\s*([-\d.]+)\s+([-\d.]+)\s+([-\d.]+)\s+([-\d.]+)\s*\]/.exec(object);
+          const actionRef = /\/A\s+(\d+) 0 R/.exec(object);
+          const action = actionRef ? pdf.objects.get(Number(actionRef[1])) || "" : object;
+          const destMatch = /\/D\s+\((location-section-[^)]*)\)/.exec(action);
+          if (rectMatch && destMatch) {
+            linkRectsByPageAndDest.set(`${pageIdx + 1}:${destMatch[1]}`, [
+              Number(rectMatch[1]), Number(rectMatch[2]), Number(rectMatch[3]), Number(rectMatch[4]),
+            ]);
+          }
+        }
+      }
+
+      for (const expected of expectedSections) {
+        const tocRun = tocRuns.find(run => run.text === expected.tocText);
+        assert.ok(tocRun, `${layoutName} TOC must contain "${expected.tocText}" (got: ${JSON.stringify(tocTexts)})`);
+
+        const destName = `location-section-${encodeURIComponent(JSON.stringify([expected.aisle, expected.section]))}`;
+        const targetPageId = destinations.get(destName);
+        assert.ok(targetPageId, `${layoutName} must have named destination ${destName}`);
+        const targetPage = pdf.pages.findIndex(([id]) => id === targetPageId) + 1;
+        assert.ok(targetPage > 1, `${layoutName} destination ${destName} must point to a body page`);
+        if (layoutName === "exploded" && "hasPhoto" in expected && expected.hasPhoto) {
+          assert.ok(pdf.drawn.some(img => img.page === targetPage),
+            `${layoutName} photo-backed destination ${destName} must navigate to its photo page`);
+        } else {
+          assert.ok(pdf.textRuns.some(run => run.page === targetPage && run.text.includes(expected.reelTag)),
+            `${layoutName} destination ${destName} must navigate to page containing ${expected.reelTag}`);
+        }
+
+        const rect = linkRectsByPageAndDest.get(`${tocRun.page}:${destName}`);
+        assert.ok(rect, `${layoutName} TOC must have clickable link hitbox on page ${tocRun.page} for ${destName}`);
+        measureDoc.font("Helvetica").fontSize(tocRun.fontSize);
+        const expectedWidth = Math.min(measureDoc.widthOfString(expected.tocText), 720 - 20);
+        const actualWidth = rect[2] - rect[0];
+        assert.ok(Math.abs(rect[0] - 44) < 0.5,
+          `${layoutName} TOC link hitbox for "${expected.tocText}" should start at x=44 (got ${rect[0]})`);
+        assert.ok(Math.abs(actualWidth - expectedWidth) < 0.5,
+          `${layoutName} link hitbox width for "${expected.tocText}" should match text width (${actualWidth} vs ${expectedWidth})`);
+      }
+    }
+  });
 }

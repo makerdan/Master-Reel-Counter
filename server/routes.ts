@@ -229,6 +229,20 @@ export {
 } from "./routes/pdf-jobs";
 export type { PdfExportJob, PdfJobDownloadResult } from "./routes/pdf-jobs";
 
+const PDF_TOC_UNPREFIXED_AISLES = new Set(["receiving", "damages area"]);
+
+export function formatPdfTocAisleLabel(aisle: string | null | undefined): string {
+  const raw = aisle || "";
+  const trimmed = raw.trim();
+  if (!trimmed) {
+    return "Aisle —";
+  }
+  if (PDF_TOC_UNPREFIXED_AISLES.has(trimmed.toLowerCase())) {
+    return trimmed;
+  }
+  return `Aisle ${raw}`;
+}
+
 function formatPinLabel(label: string): string {
   if (/^\d+$/.test(label)) {
     return `P${label.padStart(3, "0")}`;
@@ -1874,7 +1888,7 @@ export async function registerRoutes(
           }
           const secFootage = sec.entries.reduce((s: number, e: any) => s + (e.footage || 0), 0);
           const secReels = sec.entries.reduce((s: number, e: any) => s + (e.reelCount || 1), 0);
-          const tocLabel = `Aisle ${sec.aisle || "—"} / Section ${sec.section || "—"} — ${sec.entries.length} entries, ${secReels} reels, ${fmtFootage(secFootage)} ${pdfULabel}`;
+          const tocLabel = `${formatPdfTocAisleLabel(sec.aisle)} / Section ${sec.section || "—"} — ${sec.entries.length} entries, ${secReels} reels, ${fmtFootage(secFootage)} ${pdfULabel}`;
           const destination = sectionDestinations.get(pdfLocationSectionKey(sec.aisle, sec.section));
           if (!destination) {
             throw new Error(`Missing PDF section destination for aisle ${sec.aisle} section ${sec.section}`);
