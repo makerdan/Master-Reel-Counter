@@ -31,6 +31,12 @@ const vite = await createViteServer({
 });
 
 httpServer.on("request", (request, response) => {
+  if (request.url === "/api/healthz") {
+    response.statusCode = 200;
+    response.setHeader("Content-Type", "application/json");
+    response.end(JSON.stringify({ ok: true }));
+    return;
+  }
   vite.middlewares(request, response, () => {
     response.statusCode = 404;
     response.end("Not found");

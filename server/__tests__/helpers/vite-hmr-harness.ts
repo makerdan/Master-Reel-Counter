@@ -305,7 +305,7 @@ if (import.meta.hot) {
       },
       (value) =>
         value.length >= 1 &&
-        (isPreview || output.includes("Server ready on port")),
+        (isPreview || output.includes("[dev-supervisor] Server ready on port")),
       20000,
     );
 
