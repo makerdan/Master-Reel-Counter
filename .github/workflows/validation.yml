@@ -172,6 +172,13 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends poppler-utils
 
+      - name: Build native better-sqlite3 addon
+        shell: bash
+        run: |
+          set -euo pipefail
+          npm rebuild better-sqlite3
+          node -e 'const Database = require("better-sqlite3"); const db = new Database(":memory:"); db.close();'
+
       - name: Install Playwright browser engines on cache miss
         if: ${{ steps.playwright-cache.outputs.cache-hit != 'true' }}
         shell: bash

@@ -428,6 +428,7 @@ test("workflow provisions and checks the test prerequisites", () => {
   assert.match(browserLaunch, /chromium\.launch/);
   assert.doesNotMatch(browserLaunch, /\bwebkit\b/);
   assert.match(workflow, /poppler-utils/);
+  assert.match(workflow, /npm rebuild better-sqlite3/);
   assert.match(workflow, /DATABASE_URL:\s+postgresql:\/\/postgres:postgres@localhost:5432\/master_reel_counter_test/);
   assert.match(workflow, /SMOKE_EXPECTED_DATABASE:\s+master_reel_counter_test/);
   assert.match(workflow, /Verify blank-database startup and test authentication/);
