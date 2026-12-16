@@ -176,6 +176,16 @@ export type ScannerRouteContext = {
   toStorageObjectName: (key: string) => string;
 };
 
+function isPinStickerCalibrationError(error: unknown): boolean {
+  if (error instanceof StickerNeedsCorrectionError || error instanceof StaleStickerGeometryError) {
+    return true;
+  }
+  if (error instanceof LabelScanResourceError && error.statusCode === 400) {
+    return true;
+  }
+  return error instanceof Error && /Sticker geometry|Sticker bounds|Sticker region/.test(error.message);
+}
+
 export function registerScannerRoutes(app: Express, context: ScannerRouteContext): void {
   const { uploadsDir: UPLOADS_DIR, bucketName: BUCKET_NAME, toStorageObjectName } = context;
   const labelResultsCache = new Map<number, {
@@ -237,15 +247,22 @@ export function registerScannerRoutes(app: Express, context: ScannerRouteContext
         parentPhoto.sessionId !== sessionId || !childPhoto.isDetailShot ||
         childPhoto.parentPhotoId !== parentPhoto.id || parentPhoto.isDetailShot ||
         parentPhoto.parentPhotoId != null || child.parentPinId != null || parent.parentPinId != null) return null;
-    const pins = await resolveStickerScanPins([child, parent].map((pin) => ({
-      pinId: pin.id, photoId: pin.photoId,
-      x: pin.xPercent, y: pin.yPercent, zoomLevel: 0.15,
-    })), undefined, sessionId);
-    await authorizeLabelScanPins(sessionId, pins, (id) => storage.getPin(id), (id) => storage.getPhoto(id));
-    const prepared = await prepareLabelScan(sessionId, pins, (id) => storage.getPhoto(id), loadPhotoBuffer);
-    const childCrop = prepared.crops.find((crop) => crop.pinId === child.id);
-    const parentCrop = prepared.crops.find((crop) => crop.pinId === parent.id);
-    return childCrop && parentCrop ? [childCrop.base64, parentCrop.base64] : null;
+    try {
+      const pins = await resolveStickerScanPins([child, parent].map((pin) => ({
+        pinId: pin.id, photoId: pin.photoId,
+        x: pin.xPercent, y: pin.yPercent, zoomLevel: 0.15,
+      })), undefined, sessionId);
+      await authorizeLabelScanPins(sessionId, pins, (id) => storage.getPin(id), (id) => storage.getPhoto(id));
+      const prepared = await prepareLabelScan(sessionId, pins, (id) => storage.getPhoto(id), loadPhotoBuffer);
+      const childCrop = prepared.crops.find((crop) => crop.pinId === child.id);
+      const parentCrop = prepared.crops.find((crop) => crop.pinId === parent.id);
+      return childCrop && parentCrop ? [childCrop.base64, parentCrop.base64] : null;
+    } catch (error) {
+      if (isPinStickerCalibrationError(error)) {
+        return null;
+      }
+      throw error;
+    }
   }
 
   app.post("/api/photos/:photoId/analyze-labels", isAuthenticated, cropAiRateLimiter, async (req: any, res) => {

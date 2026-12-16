@@ -10,6 +10,7 @@ import { Readable } from "node:stream";
 import { createChildPinVisionConfirm, CHILD_PIN_VISION_LIMITS } from "../lib/childPinVisionConfirm";
 import { getPoeProvider, type PoeProvider } from "../providers/poe";
 import { registerScannerRoutes } from "../routes/scanner";
+import { cropAiRateLimiter } from "../routes/rate-limiters";
 import { objectStorageClient } from "../replit_integrations/object_storage";
 import { createIsolatedTestSchema, type IsolatedTestSchema } from "./helpers/isolated-test-schema";
 
@@ -1138,6 +1139,217 @@ describe("Auto-link child pins API, settings persistence, and collaborator sync"
       await db.delete(pins).where(eq(pins.id, deterministicParent.id));
       await db.delete(photos).where(eq(photos.id, fbChildPhoto.id));
       await db.delete(photos).where(eq(photos.id, fbParentPhoto.id));
+    }
+  });
+
+  test("batch scan isolates uncalibrated parent pin from valid borderline confirmation", async (t) => {
+    cropAiRateLimiter.resetKey(userId);
+    await req("PATCH", "/api/settings", { autoLinkChildPins: true });
+
+    const photoBuf = await sharp({
+      create: { width: 400, height: 400, channels: 3, background: "white" },
+    }).jpeg().toBuffer();
+
+    const uncalParentKey = `/uploads/batch-uncal-parent-${randomUUID()}.jpg`;
+    const uncalChildKey = `/uploads/batch-uncal-child-${randomUUID()}.jpg`;
+    const validParentKey = `/uploads/batch-valid-parent-${randomUUID()}.jpg`;
+    const validChildKey = `/uploads/batch-valid-child-${randomUUID()}.jpg`;
+    const imagesByKey = new Map<string, Buffer>([
+      [uncalParentKey, photoBuf],
+      [uncalChildKey, photoBuf],
+      [validParentKey, photoBuf],
+      [validChildKey, photoBuf],
+    ]);
+
+    const [uncalParentPhoto] = await db.insert(photos).values({
+      sessionId,
+      userId,
+      objectStorageKey: uncalParentKey,
+      aisle: "A",
+      section: "11",
+      isDetailShot: false,
+      parentPhotoId: null,
+    }).returning();
+    const [uncalChildPhoto] = await db.insert(photos).values({
+      sessionId,
+      userId,
+      objectStorageKey: uncalChildKey,
+      aisle: "A",
+      section: "11",
+      isDetailShot: true,
+      parentPhotoId: uncalParentPhoto.id,
+    }).returning();
+    const [validParentPhoto] = await db.insert(photos).values({
+      sessionId,
+      userId,
+      objectStorageKey: validParentKey,
+      aisle: "A",
+      section: "12",
+      isDetailShot: false,
+      parentPhotoId: null,
+    }).returning();
+    const [validChildPhoto] = await db.insert(photos).values({
+      sessionId,
+      userId,
+      objectStorageKey: validChildKey,
+      aisle: "A",
+      section: "12",
+      isDetailShot: true,
+      parentPhotoId: validParentPhoto.id,
+    }).returning();
+
+    const uncertainParentGeometry = createGreenStickerGeometry(
+      { left: 100, top: 100, width: 10, height: 10 },
+      400, 400, "batch-uncertain-parent", "rev-batch-uncertain", 0,
+    );
+    assert.equal(uncertainParentGeometry.needsCorrection, true);
+
+    const mismatchedParentGeometry = createGreenStickerGeometry(
+      { left: 100, top: 100, width: 50, height: 30 },
+      1000, 800, "batch-mismatch-parent", "rev-batch-mismatch", 0,
+    );
+    assert.equal(mismatchedParentGeometry.needsCorrection, false);
+
+    const validUncalChildGeometry = createGreenStickerGeometry(
+      { left: 100, top: 100, width: 50, height: 30 },
+      400, 400, "batch-uncal-child", "rev-batch-uncal-child", 0,
+    );
+    const validParentGeometry = createGreenStickerGeometry(
+      { left: 120, top: 120, width: 50, height: 30 },
+      400, 400, "batch-valid-parent", "rev-batch-valid-parent", 0,
+    );
+    const validChildGeometry = createGreenStickerGeometry(
+      { left: 120, top: 120, width: 50, height: 30 },
+      400, 400, "batch-valid-child", "rev-batch-valid-child", 0,
+    );
+
+    const [uncalParentPin] = await db.insert(pins).values({
+      photoId: uncalParentPhoto.id,
+      xPercent: 50,
+      yPercent: 50,
+      label: "BATCH-UNCAL-PARENT",
+      stickerGeometry: uncertainParentGeometry,
+    }).returning();
+    const [uncalChildPin] = await db.insert(pins).values({
+      photoId: uncalChildPhoto.id,
+      xPercent: 50,
+      yPercent: 50,
+      label: "BATCH-UNCAL-CHILD",
+      stickerGeometry: validUncalChildGeometry,
+    }).returning();
+    const [validParentPin] = await db.insert(pins).values({
+      photoId: validParentPhoto.id,
+      xPercent: 50,
+      yPercent: 50,
+      label: "BATCH-VALID-PARENT",
+      stickerGeometry: validParentGeometry,
+    }).returning();
+    const [validChildPin] = await db.insert(pins).values({
+      photoId: validChildPhoto.id,
+      xPercent: 50,
+      yPercent: 50,
+      label: "BATCH-VALID-CHILD",
+      stickerGeometry: validChildGeometry,
+    }).returning();
+
+    await storage.upsertScanResults([
+      {
+        sessionId,
+        photoId: uncalParentPhoto.id,
+        pinId: uncalParentPin.id,
+        pinLabel: "BATCH-UNCAL-PARENT",
+        rawText: "CUSTOM REEL ALPHA 500FT LOT8",
+        readable: true,
+        scannedBy: userId,
+        geometryRevision: uncertainParentGeometry.revision,
+      },
+      {
+        sessionId,
+        photoId: validParentPhoto.id,
+        pinId: validParentPin.id,
+        pinLabel: "BATCH-VALID-PARENT",
+        rawText: "CUSTOM REEL BETA 500FT LOT9",
+        readable: true,
+        scannedBy: userId,
+        geometryRevision: validParentGeometry.revision,
+      },
+    ]);
+
+    t.mock.method(objectStorageClient, "bucket", (() => ({
+      file: (name: string) => ({
+        exists: async () => [imagesByKey.has(name)],
+        createReadStream: () => Readable.from([imagesByKey.get(name)!]),
+      }),
+    })) as any);
+    t.mock.method(getPoeProvider(), "completeVision", async () => ({
+      model: "Claude-Sonnet-4.6",
+      retries: 0,
+      labels: ["CUSTOM REEL ALPHA 500FT", "CUSTOM REEL BETA 500FT"],
+    }));
+    const compare = t.mock.method(getPoeProvider(), "compareVision", async (args) => ({
+      model: args.modelId!,
+      retries: 0,
+      matchScore: 0.98,
+    }));
+
+    try {
+      let expectedCompareCalls = 0;
+      for (const scenario of [
+        { name: "needsCorrection", geometry: uncertainParentGeometry },
+        { name: "mismatchedDimensions", geometry: mismatchedParentGeometry },
+      ]) {
+        await storage.updatePin(uncalParentPin.id, { stickerGeometry: scenario.geometry });
+        await storage.updatePin(uncalChildPin.id, { parentPinId: null });
+        await storage.updatePin(validChildPin.id, { parentPinId: null });
+
+        // Put the uncalibrated pair first so any tripped request-wide circuit breaker
+        // would block vision confirmation for the second valid borderline pair.
+        const response = await req("POST", `/api/sessions/${sessionId}/analyze-labels`, {
+          pins: [
+            {
+              pinId: uncalChildPin.id,
+              photoId: uncalChildPhoto.id,
+              x: 50,
+              y: 50,
+              zoomLevel: 0.15,
+              geometryRevision: validUncalChildGeometry.revision,
+            },
+            {
+              pinId: validChildPin.id,
+              photoId: validChildPhoto.id,
+              x: 50,
+              y: 50,
+              zoomLevel: 0.15,
+              geometryRevision: validChildGeometry.revision,
+            },
+          ],
+        });
+
+        expectedCompareCalls += 1;
+        assert.equal(response.status, 200, `${scenario.name}: ${JSON.stringify(response.body)}`);
+        assert.equal(compare.mock.callCount(), expectedCompareCalls,
+          `${scenario.name}: compareVision should skip uncalibrated pair and run once for valid pair`);
+        assert.equal(response.body.autoLinkSummary.linkedCount, 1,
+          `${scenario.name}: valid borderline child pin should still link`);
+        assert.equal(response.body.autoLinkSummary.linked[0].childPinId, validChildPin.id);
+        assert.equal(response.body.autoLinkSummary.linked[0].parentPinId, validParentPin.id);
+        assert.equal(response.body.autoLinkSummary.skippedCount, 1,
+          `${scenario.name}: uncalibrated borderline child pin should stay skipped`);
+        assert.equal(response.body.autoLinkSummary.skipped[0].childPinId, uncalChildPin.id);
+        assert.equal(response.body.autoLinkSummary.skipped[0].reason, "low_confidence");
+
+        assert.equal((await storage.getPin(uncalChildPin.id))?.parentPinId, null);
+        assert.equal((await storage.getPin(validChildPin.id))?.parentPinId, validParentPin.id);
+      }
+    } finally {
+      await db.delete(pins).where(eq(pins.id, uncalChildPin.id));
+      await db.delete(pins).where(eq(pins.id, uncalParentPin.id));
+      await db.delete(pins).where(eq(pins.id, validChildPin.id));
+      await db.delete(pins).where(eq(pins.id, validParentPin.id));
+      await db.delete(photos).where(eq(photos.id, uncalChildPhoto.id));
+      await db.delete(photos).where(eq(photos.id, uncalParentPhoto.id));
+      await db.delete(photos).where(eq(photos.id, validChildPhoto.id));
+      await db.delete(photos).where(eq(photos.id, validParentPhoto.id));
     }
   });
 });
