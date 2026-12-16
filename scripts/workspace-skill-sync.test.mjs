@@ -19,7 +19,7 @@ const REQUIRED_UNIT_TESTS = [
   "client/src/lib/__tests__/uploadBackoff.test.ts",
   "server/__tests__/invite-email.test.ts",
 ];
-const PROTECTED_SCRIPTS_SHA256 = "d8840bf10d1a8201e1c402cdf9b80f93ce3549a2675fcc19c8bf41c8f9672f44";
+const PROTECTED_SCRIPTS_SHA256 = "4f63dd26af4eee5e9ad238fcf745ac60b9a5e1d40d7ac52a9a63406155867221";
 const body = "private fixture instruction\n";
 const revision = "private-fixture-revision";
 // Independent encoding oracle: path NUL bytes NUL, in locale-sorted path order.

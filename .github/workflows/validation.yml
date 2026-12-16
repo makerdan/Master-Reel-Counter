@@ -46,6 +46,8 @@ jobs:
       DATABASE_URL: postgresql://postgres:postgres@localhost:5432/master_reel_counter_test
       SMOKE_EXPECTED_DATABASE: master_reel_counter_test
       SESSION_SECRET: github-actions-test-session-secret-not-production
+      CLERK_PUBLISHABLE_KEY: pk_test_Z2l0aHViLWFjdGlvbnMtdmFsaWRhdGlvbi5leGFtcGxlLmludmFsaWQk
+      VITE_CLERK_PUBLISHABLE_KEY: pk_test_Z2l0aHViLWFjdGlvbnMtdmFsaWRhdGlvbi5leGFtcGxlLmludmFsaWQk
       CLERK_SECRET_KEY: sk_test_github_actions_validation_not_production
       REPL_ID: github-actions-validation
       # These are intentionally test-only values. The suite mocks AI calls and
@@ -121,7 +123,7 @@ jobs:
         with:
           path: ~/.cache/ms-playwright
           # package-lock.json records the exact Playwright version used by npm ci.
-          key: playwright-browsers-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('package-lock.json') }}
+          key: playwright-chromium-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('package-lock.json') }}
 
       - name: Verify PostgreSQL readiness
         shell: bash
@@ -168,20 +170,17 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          npx playwright install --with-deps chromium webkit
+          npx playwright install --with-deps chromium
 
       - name: Launch-check Playwright browser engines
         shell: bash
         run: |
           set -euo pipefail
           node --input-type=module <<'NODE'
-          import { chromium, webkit } from "@playwright/test";
+          import { chromium } from "@playwright/test";
           const chromiumBrowser = await chromium.launch({ headless: true });
           await chromiumBrowser.close();
           console.log("Chromium launch check passed.");
-          const webkitBrowser = await webkit.launch({ headless: true });
-          await webkitBrowser.close();
-          console.log("WebKit launch check passed.");
           NODE
 
       - name: Run canonical validation
@@ -189,7 +188,7 @@ jobs:
         run: |
           set -o pipefail
           mkdir -p ci-artifacts
-          npm run ci 2>&1 | tee ci-artifacts/canonical-validation.log
+          node scripts/run-ci-portable.mjs 2>&1 | tee ci-artifacts/canonical-validation.log
 
       - name: Upload diagnostic validation artifacts
         if: ${{ always() }}

@@ -3,10 +3,19 @@ import { readdirSync, readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import test from "node:test";
 import {
+  parseSyntheticClerkPublishableKey,
   SUPPORTED_POSTGRES_IMAGE,
   SUPPORTED_POSTGRES_MAJOR_VERSION,
+  SYNTHETIC_CI_CLERK_FRONTEND_API_HOST,
+  SYNTHETIC_CI_CLERK_PUBLISHABLE_KEY,
+  SYNTHETIC_CI_CLERK_SECRET_KEY,
 } from "../lib/github-actions-validation-contract.mjs";
 import { parseWorkflowYaml } from "../lib/workflow-yaml.mjs";
+import {
+  EXTRA_PORTABLE_STANDARD_STEPS,
+  LOCAL_ONLY_EXCLUDED_STEPS,
+  resolvePortableCiPlan,
+} from "../run-ci-portable.mjs";
 
 const root = resolve(import.meta.dirname, "../..");
 const workflowPath = resolve(root, ".github/workflows/validation.yml");
@@ -361,8 +370,30 @@ test("workflow provisions and checks the test prerequisites", () => {
   assert.match(workflow, /REPL_ID:\s+github-actions-validation/);
   assert.match(
     workflow,
-    /CLERK_SECRET_KEY:\s+sk_test_github_actions_validation_not_production/,
+    new RegExp(`CLERK_PUBLISHABLE_KEY:\\s+${SYNTHETIC_CI_CLERK_PUBLISHABLE_KEY}\\b`),
+    "isolated CI startup must provide a matched synthetic Clerk publishable key",
+  );
+  assert.match(
+    workflow,
+    new RegExp(`VITE_CLERK_PUBLISHABLE_KEY:\\s+${SYNTHETIC_CI_CLERK_PUBLISHABLE_KEY}\\b`),
+    "isolated CI startup must provide a matched synthetic VITE Clerk publishable key",
+  );
+  assert.deepEqual(
+    parseSyntheticClerkPublishableKey(SYNTHETIC_CI_CLERK_PUBLISHABLE_KEY),
+    {
+      instanceType: "development",
+      frontendApi: SYNTHETIC_CI_CLERK_FRONTEND_API_HOST,
+    },
+  );
+  assert.match(
+    workflow,
+    new RegExp(`CLERK_SECRET_KEY:\\s+${SYNTHETIC_CI_CLERK_SECRET_KEY}\\b`),
     "isolated CI startup must provide only a synthetic Clerk secret",
+  );
+  assert.doesNotMatch(
+    workflow,
+    /\bsecrets\./i,
+    "PR canonical validation workflow must never reference GitHub secrets",
   );
   const browserCache = sectionBetween(
     "      - name: Cache Playwright browser engines",
@@ -373,7 +404,7 @@ test("workflow provisions and checks the test prerequisites", () => {
   assert.match(browserCache, /path:\s+~\/\.cache\/ms-playwright/);
   assert.match(
     browserCache,
-    /key:\s+playwright-browsers-\$\{\{\s*runner\.os\s*\}\}-\$\{\{\s*runner\.arch\s*\}\}-\$\{\{\s*hashFiles\(['"]package-lock\.json['"]\)\s*\}\}/,
+    /key:\s+playwright-chromium-\$\{\{\s*runner\.os\s*\}\}-\$\{\{\s*runner\.arch\s*\}\}-\$\{\{\s*hashFiles\(['"]package-lock\.json['"]\)\s*\}\}/,
   );
   const browserInstall = sectionBetween(
     "      - name: Install Playwright browser engines on cache miss",
@@ -383,14 +414,19 @@ test("workflow provisions and checks the test prerequisites", () => {
     browserInstall,
     /if:\s+\$\{\{\s*steps\.playwright-cache\.outputs\.cache-hit\s+!=\s+'true'\s*\}\}/,
   );
-  assert.match(browserInstall, /playwright install --with-deps chromium webkit/);
+  assert.match(browserInstall, /playwright install --with-deps chromium\s*$/m);
+  assert.doesNotMatch(
+    browserInstall,
+    /\bwebkit\b/,
+    "portable PR CI must not install unused WebKit browser engines",
+  );
   const browserLaunch = sectionBetween(
     "      - name: Launch-check Playwright browser engines",
     "      - name: Run canonical validation",
   );
-  assert.match(browserLaunch, /import \{ chromium, webkit \} from "@playwright\/test"/);
-  assert.match(browserLaunch, /webkit\.launch/);
+  assert.match(browserLaunch, /import \{ chromium \} from "@playwright\/test"/);
   assert.match(browserLaunch, /chromium\.launch/);
+  assert.doesNotMatch(browserLaunch, /\bwebkit\b/);
   assert.match(workflow, /DATABASE_URL:\s+postgresql:\/\/postgres:postgres@localhost:5432\/master_reel_counter_test/);
   assert.match(workflow, /SMOKE_EXPECTED_DATABASE:\s+master_reel_counter_test/);
   assert.match(workflow, /Verify blank-database startup and test authentication/);
@@ -437,7 +473,7 @@ test("startup smoke verifies the connected PostgreSQL major before launching the
   assert.match(startupSmoke, /Refusing to start rather than silently falling back/);
 });
 
-test("workflow routes validation through the canonical command", () => {
+test("workflow routes validation through the secret-free portable manifest runner", () => {
   const validationJob = sectionBetween("  validate:", "  validation-result:");
   const canonicalStep = sectionBetween(
     "      - name: Run canonical validation",
@@ -452,8 +488,64 @@ test("workflow routes validation through the canonical command", () => {
   assert.deepEqual(commands, [
     "set -o pipefail",
     "mkdir -p ci-artifacts",
-    "npm run ci 2>&1 | tee ci-artifacts/canonical-validation.log",
-  ], "GitHub Actions must execute the complete canonical command and preserve its exit status");
+    "node scripts/run-ci-portable.mjs 2>&1 | tee ci-artifacts/canonical-validation.log",
+  ], "GitHub Actions must execute the secret-free portable CI runner and preserve its exit status");
+
+  const portablePlan = resolvePortableCiPlan(validationManifest);
+  assert.deepEqual(portablePlan.excludedSteps, ["browser-tests"]);
+  assert.deepEqual(LOCAL_ONLY_EXCLUDED_STEPS, ["browser-tests"]);
+  assert.deepEqual(EXTRA_PORTABLE_STANDARD_STEPS, ["clerk-release-contract"]);
+  const heavyPortableNames = validationManifest.tiers["test-heavy"].steps
+    .map((step) => step.name)
+    .filter((name) => name !== "browser-tests");
+  assert.equal(heavyPortableNames.length, 19);
+  assert.deepEqual(
+    portablePlan.steps.map((step) => step.name),
+    [...heavyPortableNames, "clerk-release-contract"],
+    "portable CI runner must execute all 19 portable test-heavy steps plus clerk-release-contract",
+  );
+  assert.ok(
+    !portablePlan.steps.some((step) => step.name === "browser-tests"),
+    "Clerk-backed browser-tests must remain explicitly local-only in PR CI",
+  );
+  const clerkContractStep = portablePlan.steps.find(
+    (step) => step.name === "clerk-release-contract",
+  );
+  assert.deepEqual(clerkContractStep?.command, [
+    "npm",
+    "run",
+    "test:managed-clerk-release-contract",
+  ]);
+
+  assert.throws(
+    () => resolvePortableCiPlan({ tiers: {} }),
+    /missing tiers\['test-heavy'\]\.steps/,
+  );
+  assert.throws(
+    () =>
+      resolvePortableCiPlan({
+        tiers: {
+          "test-heavy": {
+            steps: [{ name: "typecheck", kind: "typecheck", command: ["npm", "run", "typecheck"] }],
+          },
+          "test-standard": validationManifest.tiers["test-standard"],
+        },
+      }),
+    /expected local-only step 'browser-tests' was not found/,
+  );
+  assert.throws(
+    () =>
+      resolvePortableCiPlan({
+        tiers: {
+          "test-heavy": validationManifest.tiers["test-heavy"],
+          "test-standard": {
+            steps: [{ name: "typecheck", kind: "typecheck", command: ["npm", "run", "typecheck"] }],
+          },
+        },
+      }),
+    /expected portable step 'clerk-release-contract' was not found/,
+  );
+
   assert.equal(packageJson.scripts.ci, "npm run test-heavy");
   assert.equal(
     packageJson.scripts["test-heavy"],
@@ -465,7 +557,7 @@ test("workflow routes validation through the canonical command", () => {
   assert.match(browserRunner, /merge-reports/);
   assert.match(browserRunner, /PLAYWRIGHT_JSON_OUTPUT_NAME:\s*"test-results\/failure-gate\/playwright\.json"/);
   assert.doesNotMatch(validationJob, /strategy:\s*\n\s+matrix:/,
-    "CI must use the same canonical sharded runner as local test-heavy");
+    "CI must use a single portable runner job without hidden matrix drift");
   assert.equal(
     packageJson.scripts["test:e2e"],
     "VALIDATION_LOCK_TIMEOUT_MS=${VALIDATION_LOCK_TIMEOUT_MS:-600000} VALIDATION_LOCK_MAX_HOLD_MS=${VALIDATION_LOCK_MAX_HOLD_MS:-900000} node scripts/validation-lock.mjs --advanced --resource e2e-port --priority 3 -- node scripts/run-typechecked-playwright.mjs",

@@ -29,6 +29,8 @@ import {
 import {
   postgresMajorVersion,
   SUPPORTED_POSTGRES_MAJOR_VERSION,
+  SYNTHETIC_CI_CLERK_PUBLISHABLE_KEY,
+  SYNTHETIC_CI_CLERK_SECRET_KEY,
 } from "../lib/github-actions-validation-contract.mjs";
 
 const root = resolve(import.meta.dirname, "../..");
@@ -1149,7 +1151,9 @@ test("GitHub Actions boots the app against a blank disposable database", async (
       NODE_ENV: "test",
       DATABASE_URL: disposableUrl,
       SESSION_SECRET: "github-actions-test-session-secret-not-production",
-      CLERK_SECRET_KEY: "sk_test_github_actions_validation_not_production",
+      CLERK_PUBLISHABLE_KEY: SYNTHETIC_CI_CLERK_PUBLISHABLE_KEY,
+      VITE_CLERK_PUBLISHABLE_KEY: SYNTHETIC_CI_CLERK_PUBLISHABLE_KEY,
+      CLERK_SECRET_KEY: SYNTHETIC_CI_CLERK_SECRET_KEY,
       REPL_ID: "github-actions-validation",
       AI_INTEGRATIONS_OPENAI_API_KEY: "test-only-unavailable",
       AI_INTEGRATIONS_OPENAI_BASE_URL: "http://127.0.0.1:9",
