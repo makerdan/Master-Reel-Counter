@@ -9,26 +9,39 @@ Master Reel Counter under the build-aware `install-github-actions` skill and
 - **Repository:** `makerdan/Master-Reel-Counter`
 - **Visibility (read-only GitHub evidence):** **public** (satisfies the
   unrestricted public path of the mandatory visibility gate).
-- **Default branch (observed remote state):** `main` at `9930bd45`,
-  `protected: false` (no active branch protection or required-check policy
-  observed remotely).
-- **Local vs. remote boundary:** Workflow edits in this repository are local
-  until pushed to GitHub. YAML presence does not prove remote workflow
-  activation, passing remote runs, or enforced branch protection.
+- **Default branch (observed remote state):** `main` at `6a99073e`
+  (`6a99073e51bb19915183f3e1f4f4dcc683bc40b8`), `protected: true`.
+- **Active branch protection (verified via read-only GitHub API):**
+  - `required_status_checks.strict: true`
+  - Required checks (GitHub Actions, `app_id: 15368`): `Validation result` and
+    `Audit locked dependencies`
+  - `allow_force_pushes: false`, `allow_deletions: false`,
+    `enforce_admins: false`
+- **Observed passing remote runs at `6a99073e`:**
+  - `Canonical validation` (`push` to `main`): run `49710076517` (attempt 1) —
+    `Validate canonical contract` (job `153128202354`, `success`, ~8m18s) and
+    `Validation result` (job `153132059182`, `success`, 4s).
+  - `Dependency security audit` (`workflow_dispatch` on `main`): run
+    `49711366008` (attempt 1) — `Audit locked dependencies` (`success`, ~18s).
+- **Local vs. remote boundary:** Documentation-only edits after `6a99073e`
+  trigger a new push run once pushed; YAML presence alone never proves remote
+  activation, passing runs, or enforced branch protection.
 
 ## Local-to-remote coverage
 
 | Canonical local check | Exact remote command / job | Coverage | Event scope | Evidence |
 |---|---|---|---|---|
-| `node --test scripts/__tests__/github-actions-workflow.test.mjs` | `.github/workflows/validation.yml` → `validate` (`Check workflow contract`) and `npm run ci` (`unit-tests`) | direct (preflight + unit suite) | `pull_request`, `push` (`main`), `merge_group`, `workflow_dispatch` | local observed; remote unrun for local edits |
-| `NODE_ENV=production npm run build` + fresh `dist/` verification | `.github/workflows/validation.yml` → `validate` (`Build production bundle and verify fresh artifacts`) | direct | `pull_request`, `push` (`main`), `merge_group`, `workflow_dispatch` | local observed; remote unrun for local edits |
-| `node --test scripts/__tests__/github-actions-empty-database.test.mjs` | `.github/workflows/validation.yml` → `validate` (`Verify blank-database startup and test authentication`) and `npm run ci` (`startup-smoke-boundaries`) | direct | `pull_request`, `push` (`main`), `merge_group`, `workflow_dispatch` | local observed; remote unrun for local edits |
-| `npm run ci` (`npm run test-heavy`, 20 manifest steps including typecheck, storage lint, port scan, unit tests, contract suites, Vite HMR recovery, serial lock, port authority, reentrancy, collision smoke, and 4-shard Playwright Chromium + mobile-Chromium E2E) | `.github/workflows/validation.yml` → `validate` (`Run canonical validation`) → `Validation result` aggregator | direct | `pull_request`, `push` (`main`), `merge_group`, `workflow_dispatch` | local `test-standard` + build observed; remote unrun for local edits |
-| `npm audit --audit-level=high` | `.github/workflows/dependency-audit.yml` → `audit` (`Audit locked dependencies`) | direct (single owner; not duplicated in `docs/validation/manifest.json`) | `pull_request`, `merge_group`, `schedule` (weekly Monday 08:17 UTC), `workflow_dispatch` | local contract verified; remote unrun for local edits |
+| `node --test scripts/__tests__/github-actions-workflow.test.mjs` | `.github/workflows/validation.yml` → `validate` (`Check workflow contract`) and `node scripts/run-ci-portable.mjs` (`unit-tests`) | direct (preflight + unit suite) | `pull_request`, `push` (`main`), `merge_group`, `workflow_dispatch` | observed remote pass (`49710076517` at `6a99073e`) + local |
+| `NODE_ENV=production npm run build` + fresh `dist/` verification | `.github/workflows/validation.yml` → `validate` (`Build production bundle and verify fresh artifacts`) | direct | `pull_request`, `push` (`main`), `merge_group`, `workflow_dispatch` | observed remote pass (`49710076517` at `6a99073e`) + local |
+| `node --test scripts/__tests__/github-actions-empty-database.test.mjs` | `.github/workflows/validation.yml` → `validate` (`Verify blank-database startup and test authentication`) and `node scripts/run-ci-portable.mjs` (`startup-smoke-boundaries`) | direct (isolated pre-push + manifest step) | `pull_request`, `push` (`main`), `merge_group`, `workflow_dispatch` | observed remote pass (`49710076517` at `6a99073e`) + local |
+| Portable `test-heavy` checks (19 of 20 manifest steps: `startup-smoke`, `startup-smoke-boundaries`, `schema-check`, `migration-contract`, `release-schema-contract`, `workspace-skill-contract`, `typecheck`, `storage-lint`, `port-reference-scan`, `storage-lint-contract`, `unit-tests`, `vite-hmr-recovery-tests`, `validation-contracts`, `unified-gate-contract`, `serial-lock-tests`, `port-authority-tests`, `manifest-parity`, `nested-tier-regression`, `collision-smoke`) | `.github/workflows/validation.yml` → `validate` (`Run canonical validation`: `node scripts/run-ci-portable.mjs`) → `Validation result` aggregator | direct (secret-free portable manifest runner) | `pull_request`, `push` (`main`), `merge_group`, `workflow_dispatch` | observed remote pass (`49710076517` at `6a99073e`) |
+| `npm run test:managed-clerk-release-contract` (`clerk-release-contract`, 5 portable files from `test-standard` / `test-standard-plus`) | `.github/workflows/validation.yml` → `validate` (`Run canonical validation`: `node scripts/run-ci-portable.mjs`, step 20) → `Validation result` | direct | `pull_request`, `push` (`main`), `merge_group`, `workflow_dispatch` | observed remote pass (`49710076517` at `6a99073e`) + local |
+| `browser-tests` (`node scripts/run-browser-tests.mjs` / `npm run test:e2e`, `test-heavy` step 20) | None in PR CI (explicitly excluded by `scripts/run-ci-portable.mjs`) | intentionally local-only | N/A in GitHub Actions PR CI (runs locally via `npm run test-heavy` / `npm run test:e2e`) | `tests/global-setup.ts` calls the live Clerk Backend API; excluded from untrusted PR CI to preserve zero-secret PR security (owner-approved) |
+| `npm audit --audit-level=high` | `.github/workflows/dependency-audit.yml` → `audit` (`Audit locked dependencies`) | direct (single owner; not duplicated in `docs/validation/manifest.json`) | `pull_request`, `merge_group`, `schedule` (weekly Monday 08:17 UTC), `workflow_dispatch` | observed remote pass (`49711366008` at `6a99073e`) |
 | `npm run verify:managed-clerk-published` | `.github/workflows/managed-clerk-release.yml` → `require-trusted-main` → `verify-managed-clerk` | direct | `workflow_dispatch` only (`refs/heads/main`, `environment: production`) | contract verified; requires manual dispatch with production env |
 | `npm run release:build` (`scripts/build-and-verify-release.sh`) | None in PR CI | intentional production-only gap | N/A in PR CI (Replit `[deployment]` build command) | requires live managed-Clerk candidate credentials, TLS proxy for `master-reel-counter-ai.replit.app`, and release smoke DB; excluded from PR CI to avoid production secrets |
 | `artifacts/mockup-sandbox` (`vite build`) | None in CI | non-production exclusion | N/A | design/component preview sandbox artifact; not part of `.replit` `[deployment]` `build`/`run` targets |
-| `npm run test-fast`, `npm run test-standard`, `npm run test-standard-plus` | Covered by `npm run ci` (`test-heavy`) except `npm run test:managed-clerk-release-contract` (runs in local `test-standard` / `test-standard-plus`) | indirect / local Failure Gate tiers | local task admission | local observed |
+| `npm run test-fast`, `npm run test-standard`, `npm run test-standard-plus` | All portable steps covered by `node scripts/run-ci-portable.mjs` in `validation.yml` | indirect / local Failure Gate tiers | local task admission | observed remote pass (`49710076517`) + local `test-standard` pass |
 
 ## Production build target mapping
 
@@ -88,23 +101,33 @@ Production targets are traced from `.replit` (`[deployment]`), `package.json`,
   - This cancels only superseded `pull_request` runs on the same PR while never
     cancelling `push` to `main`, `merge_group`, `schedule`, `workflow_dispatch`,
     or release runs.
-- **Caching:** `setup-node` caches npm packages and `actions/cache` caches
-  Playwright browser engines (`~/.cache/ms-playwright`) keyed by runner OS,
-  architecture, and `package-lock.json`. Build outputs (`dist/`) are never cached.
+- **Caching and runner setup:** `setup-node` caches npm packages and
+  `actions/cache` caches Playwright Chromium (`~/.cache/ms-playwright`, key
+  `playwright-chromium-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('package-lock.json') }}`,
+  needed for `vite-hmr-recovery-tests`; unused WebKit installation is omitted).
+  Dependencies install via `npm ci --ignore-scripts --no-audit --no-fund`,
+  followed by a scoped `npm rebuild better-sqlite3` step for the local SQLite
+  addon used by `validation-contracts` / `unified-gate-contract`, and
+  `poppler-utils` (`pdfinfo`) for PDF unit tests. Build outputs (`dist/`) are
+  never cached.
 - **Before/after efficiency note:** Superseded rapid pushes to the same PR now
   cancel older `validation.yml` and `dependency-audit.yml` runs instead of
-  queuing full duplicate runs (reducing both wait time and wasted runner
-  minutes), while `validation.yml` adds one production bundle step (`npm run build`)
-  to close the bundling coverage gap. Exact remote before/after runner minutes
-  are **unknown** locally because remote benchmark runs were not triggered.
+  queuing full duplicate runs. Observed passing wall times on `6a99073e`:
+  `Canonical validation` completed in ~8m29s (run `49710076517`) and
+  `Dependency security audit` completed in ~18s (run `49711366008`).
 
 ## Remaining manual GitHub settings
 
-Repository workflow edits do not change remote GitHub settings. The repository
-owner must configure or verify these settings in GitHub when ready:
+Branch protection on `main` is already enabled and verified (`protected: true`,
+requiring `Validation result` and `Audit locked dependencies` with
+`strict: true`, `allow_force_pushes: false`, `allow_deletions: false`,
+`enforce_admins: false`). The repository owner only needs to configure or verify
+these optional settings when ready:
 
-1. Enable branch protection or a repository ruleset on `main` requiring the
-   stable `Validation result` check (and optionally `Audit locked dependencies`).
+1. Decide whether to enable `enforce_admins: true` or required pull-request
+   review approvals on `main` (currently `enforce_admins: false` and
+   `required_pull_request_reviews: null` so the owner can administer `main`
+   directly).
 2. Verify whether GitHub Merge Queue is desired; `merge_group` triggers are
    already wired and non-cancellable.
 3. Ensure the `production` GitHub environment defines `PRODUCTION_BASE_URL`,
