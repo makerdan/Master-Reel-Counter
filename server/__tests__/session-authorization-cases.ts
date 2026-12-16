@@ -282,10 +282,16 @@ export function registerSessionAuthorizationTests(buildContext: () => Promise<Ro
         }
         return session;
       }
-      const aggregates = async () => ({
-        performance: await storage.getSharedSessionPerformance(caller),
-        roles: await storage.getRoleComparisonStats(caller),
-      });
+      const aggregates = async () => {
+        const roles = await storage.getRoleComparisonStats(caller);
+        return {
+          performance: await storage.getSharedSessionPerformance(caller),
+          roles: {
+            ...roles,
+            currentUserRoles: [...roles.currentUserRoles].sort(),
+          },
+        };
+      };
 
       const active = await addSession(owner, [
         { userId: editor, role: "editor" }, { userId: caller, role: "viewer" },

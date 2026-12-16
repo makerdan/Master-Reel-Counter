@@ -165,6 +165,13 @@ jobs:
               SET approved = true, rejected = false, role = 'Admin';
           "
 
+      - name: Install PDF inspection tools
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends poppler-utils
+
       - name: Install Playwright browser engines on cache miss
         if: ${{ steps.playwright-cache.outputs.cache-hit != 'true' }}
         shell: bash
