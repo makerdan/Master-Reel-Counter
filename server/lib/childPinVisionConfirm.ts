@@ -3,6 +3,7 @@ import type { VisionConfirmFn, VisionConfirmInput } from "./childPinAutoLinker";
 
 export const CHILD_PIN_VISION_LIMITS = Object.freeze({
   comparisons: 4,
+  cropPreparations: 16,
   deadlineMs: 20_000,
   comparisonTimeoutMs: 8_000,
   maxTokens: 128,
@@ -23,21 +24,34 @@ export function createChildPinVisionConfirm(options: {
 }): VisionConfirmFn {
   const now = options.now ?? Date.now;
   let deadline: number | undefined;
-  let attempts = 0;
+  let comparisons = 0;
+  let cropPreparations = 0;
   let unavailable = false;
   return async (input) => {
     deadline ??= now() + CHILD_PIN_VISION_LIMITS.deadlineMs;
-    if (unavailable || attempts >= CHILD_PIN_VISION_LIMITS.comparisons || now() >= deadline) return null;
-    attempts++;
+    if (
+      unavailable ||
+      comparisons >= CHILD_PIN_VISION_LIMITS.comparisons ||
+      cropPreparations >= CHILD_PIN_VISION_LIMITS.cropPreparations ||
+      now() >= deadline
+    ) {
+      return null;
+    }
     try {
       // Reject unknown or incompatible settings before loading any image.
       selectPoeModel("vision-json", options.useCase, options.modelId);
       const provider = options.provider ?? getPoeProvider();
-      if (!provider.compareVision) return null;
+      if (!provider.compareVision) {
+        unavailable = true;
+        return null;
+      }
+      cropPreparations++;
       const crops = await options.prepareCrops(input);
       if (!crops) return null;
+      if (unavailable || comparisons >= CHILD_PIN_VISION_LIMITS.comparisons) return null;
       const remaining = deadline - now();
       if (remaining < 100) return null;
+      comparisons++;
       const timeoutMs = Math.min(CHILD_PIN_VISION_LIMITS.comparisonTimeoutMs, remaining);
       const controller = new AbortController();
       let timer: ReturnType<typeof setTimeout> | undefined;

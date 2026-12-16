@@ -302,6 +302,77 @@ describe("childPinAutoLinker — confidence scoring and safety gates", () => {
     assert.equal(calls, before + 1);
   });
 
+  test("uncalibrated crop skips do not exhaust vision comparison budget", async () => {
+    const input = {
+      childPin: makeCandidate({ id: 1, photoId: 1 }).pin,
+      parentPin: makeCandidate({ id: 2, photoId: 2 }).pin,
+      childRawText: null, parentRawText: null, baseScore: 0.76,
+    };
+
+    // 4 uncalibrated pairs returning null must not block a 5th valid borderline pair
+    // from invoking compareVision and returning its matchScore.
+    let prepCalls = 0;
+    let compareCalls = 0;
+    const confirm = createChildPinVisionConfirm({
+      modelId: "Claude-Sonnet-4.6",
+      useCase: "session-scan",
+      userId: "actor",
+      prepareCrops: async () => {
+        prepCalls++;
+        if (prepCalls <= CHILD_PIN_VISION_LIMITS.comparisons) return null;
+        return ["Y2hpbGQ=", "cGFyZW50"];
+      },
+      provider: {
+        compareVision: async () => {
+          compareCalls++;
+          return { model: "Claude-Sonnet-4.6", retries: 0, matchScore: 0.94 };
+        },
+      } as unknown as PoeProvider,
+    });
+
+    for (let i = 0; i < CHILD_PIN_VISION_LIMITS.comparisons; i++) {
+      assert.equal(await confirm(input), null);
+    }
+    assert.equal(compareCalls, 0);
+
+    // The 5th pair has valid crops and still gets all 4 provider comparison slots.
+    for (let i = 0; i < CHILD_PIN_VISION_LIMITS.comparisons; i++) {
+      assert.equal(await confirm(input), 0.94);
+    }
+    assert.equal(compareCalls, CHILD_PIN_VISION_LIMITS.comparisons);
+    assert.equal(prepCalls, CHILD_PIN_VISION_LIMITS.comparisons * 2);
+
+    // A further call after all provider comparisons are used must stop without preparing crops.
+    assert.equal(await confirm(input), null);
+    assert.equal(compareCalls, CHILD_PIN_VISION_LIMITS.comparisons);
+    assert.equal(prepCalls, CHILD_PIN_VISION_LIMITS.comparisons * 2);
+
+    // Repeated null crop preparations must still stop at the bounded crop-prep cap.
+    let boundedPrepCalls = 0;
+    let boundedCompareCalls = 0;
+    const boundedConfirm = createChildPinVisionConfirm({
+      modelId: "Claude-Sonnet-4.6",
+      useCase: "session-scan",
+      userId: "actor",
+      prepareCrops: async () => {
+        boundedPrepCalls++;
+        return null;
+      },
+      provider: {
+        compareVision: async () => {
+          boundedCompareCalls++;
+          return { model: "Claude-Sonnet-4.6", retries: 0, matchScore: 0.98 };
+        },
+      } as unknown as PoeProvider,
+    });
+
+    for (let i = 0; i < CHILD_PIN_VISION_LIMITS.cropPreparations + 5; i++) {
+      assert.equal(await boundedConfirm(input), null);
+    }
+    assert.equal(boundedPrepCalls, CHILD_PIN_VISION_LIMITS.cropPreparations);
+    assert.equal(boundedCompareCalls, 0);
+  });
+
   test("adapter aborts timed-out comparison and ignores late success", async (t) => {
     t.mock.timers.enable({ apis: ["setTimeout"] });
     let signal: AbortSignal | undefined;
