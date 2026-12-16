@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { existsSync, readFileSync, mkdtempSync, copyFileSync, rmSync, readdirSync } from "node:fs";
+import { existsSync, readFileSync, mkdtempSync, mkdirSync, copyFileSync, rmSync, readdirSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { createRequire } from "node:module";
 import { dirname, join } from "node:path";
@@ -157,6 +157,7 @@ test("Zod consumers use patched compatible adapters and bound oversized collecti
 const releaseLines = new Map([
   ["picomatch", { 2: "2.3.2", 3: "3.0.2", 4: "4.0.4" }],
   ["nanoid", { 3: "3.3.18", 5: "5.1.16" }],
+  ["semver", { 6: "6.3.2", 7: "7.8.6" }],
 ]);
 
 test("portable locked installs retain fixed Zod and compatible adapters", { timeout: 190000 }, async () => {
@@ -167,18 +168,20 @@ test("portable locked installs retain fixed Zod and compatible adapters", { time
   delete env.NODE_TEST_CONTEXT;
   try {
     for (const base of ["", "artifacts/mockup-sandbox/"]) {
+      const installDir = join(directory, base ? "sandbox" : "root");
+      mkdirSync(installDir, { recursive: true });
       for (const file of ["package.json", "package-lock.json"]) {
-        copyFileSync(new URL(`${base}${file}`, root), join(directory, file));
+        copyFileSync(new URL(`${base}${file}`, root), join(installDir, file));
       }
       let output = "";
       const result = await runOwnedProcessGroup("npm", ["ci", "--ignore-scripts", "--no-audit", "--no-fund"], {
-        cwd: directory, env, signal: controller.signal,
+        cwd: installDir, env, signal: controller.signal,
         terminationGraceMs: 250, terminationWaitMs: 1500,
         onOutput(chunk) { output = (output + chunk.toString()).slice(-16384); },
       });
       assert.equal(result.status, 0, output);
       assert.equal(result.groupGone, true);
-      const installed = createRequire(join(directory, "package.json"));
+      const installed = createRequire(join(installDir, "package.json"));
       for (const name of base ? ["@hookform/resolvers"] : ["drizzle-zod", "openai", "zod-validation-error", "@hookform/resolvers"]) {
         patched(metadata(from(installed, name).resolve("zod"), "zod").version, "4.6.6");
       }
@@ -206,6 +209,14 @@ test("portable locked installs retain fixed Zod and compatible adapters", { time
         patched(metadata(proxy.resolve("follow-redirects"), "follow-redirects").version, "1.16.2");
         patched(metadata(from(installed, "@google-cloud/storage").resolve("fast-xml-parser"),
           "fast-xml-parser").version, "5.12.0");
+        patched(metadata(from(installed, "sharp").resolve("semver"), "semver").version, "7.8.6");
+        const installedNodeAbi = from(from(from(installed, "better-sqlite3"), "prebuild-install"), "node-abi");
+        patched(metadata(installedNodeAbi.resolve("semver"), "semver").version, "7.8.6");
+        const installedBabel = from(from(installed, "@vitejs/plugin-react"), "@babel/core");
+        patched(metadata(installedBabel.resolve("semver"), "semver").version, "6.3.2");
+      } else {
+        const installedSandboxBabel = from(installed, "@babel/core");
+        patched(metadata(installedSandboxBabel.resolve("semver"), "semver").version, "6.3.2");
       }
     }
   } finally {
@@ -311,6 +322,42 @@ test("tooling consumers and every installed lockfile copy exclude affected versi
   for (const consumer of picomatchConsumers) {
     assignedPatched("picomatch", metadata(consumer.resolve("picomatch"), "picomatch").version);
   }
+
+  const rootBabel = from(from(require, "@vitejs/plugin-react"), "@babel/core");
+  const rootNodeAbi = from(from(from(require, "better-sqlite3"), "prebuild-install"), "node-abi");
+  for (const [minimum, consumer] of [
+    ["7.8.6", from(require, "sharp")],
+    ["7.8.6", rootNodeAbi],
+    ["6.3.2", rootBabel],
+    ["6.3.2", from(rootBabel, "@babel/helper-compilation-targets")],
+  ]) {
+    patched(metadata(consumer.resolve("semver"), "semver").version, minimum);
+  }
+});
+
+test("semver consumers preserve range checks and bound crafted v/= range strings", { timeout: 15_000 }, () => {
+  const rootBabel = from(from(require, "@vitejs/plugin-react"), "@babel/core");
+  const rootNodeAbi = from(from(from(require, "better-sqlite3"), "prebuild-install"), "node-abi");
+  const semverConsumers = [
+    ["sharp", from(require, "sharp")],
+    ["node-abi", rootNodeAbi],
+    ["root @babel/core", rootBabel],
+    ...(sandboxInstalled ? [["sandbox @babel/core", from(from(sandbox, "@vitejs/plugin-react"), "@babel/core")]] : []),
+  ];
+  for (const [label, consumer] of semverConsumers) {
+    boundedFixture(`
+      const assert = require("node:assert/strict");
+      const semver = require(${JSON.stringify(consumer.resolve("semver"))});
+      assert.equal(semver.satisfies("7.8.6", ">=7.0.0 <8.0.0"), true, ${JSON.stringify(label)});
+      assert.equal(semver.satisfies("7.8.5", ">=7.8.6"), false, ${JSON.stringify(label)});
+      assert.ok(semver.validRange("^7.8.6"), ${JSON.stringify(label)});
+      // GHSA-rfgr-cjwv-66j6: long runs of '=' or 'v' in range parsing caused quadratic CPU use.
+      for (const crafted of ["=".repeat(64_000) + "1.0.0", "v".repeat(64_000) + "1.0.0"]) {
+        assert.equal(semver.validRange(crafted), null);
+      }
+      console.log("fixture passed");
+    `);
+  }
 });
 
 test("version guards reject the previously installed vulnerable versions", () => {
@@ -348,6 +395,7 @@ test("assigned advisory guards reject every original active package/version find
     ["baseline-browser-mapping", ["2.10.9"]],
     ["@babel/core", ["7.29.0"]],
     ["esbuild", ["0.27.4", "0.28.0"]],
+    ["semver", ["6.3.1", "7.8.5"]],
   ]) {
     for (const version of versions) {
       assert.throws(() => assignedPatched(name, version), undefined, `${name}@${version}`);
@@ -357,6 +405,7 @@ test("assigned advisory guards reject every original active package/version find
     ...[...floors].map(([name, minimum]) => [name, [minimum]]),
     ["picomatch", ["2.3.2", "3.0.2", "4.0.4"]],
     ["nanoid", ["3.3.18", "5.1.16"]],
+    ["semver", ["6.3.2", "7.8.6"]],
     ["glob", ["14.0.6", "14.0.9"]],
     ["esbuild", ["0.25.12", "0.27.2", "0.28.1", "0.28.2"]],
   ]) {
@@ -390,7 +439,7 @@ for (const base of ["", "artifacts/mockup-sandbox/"]) {
     }
     for (const name of base
       ? ["vite", "postcss", "source-map-js", "browserslist", "picomatch", "nanoid",
-        "lodash", "baseline-browser-mapping", "@babel/core", "esbuild"]
+        "semver", "lodash", "baseline-browser-mapping", "@babel/core", "esbuild"]
       : [...floors.keys(), ...releaseLines.keys(), "esbuild"]) {
       assert.ok(seen.has(name), `missing ${name} from ${base || "root/"} lockfile`);
     }
@@ -410,6 +459,8 @@ test("sandbox Vite, CSS and Babel consumers resolve patched dependencies", sandb
     ["source-map-js", node],
     ["browserslist", from(babel, "@babel/helper-compilation-targets")],
     ["@babel/core", from(sandbox, "@vitejs/plugin-react")],
+    ["semver", babel],
+    ["semver", from(babel, "@babel/helper-compilation-targets")],
     ["picomatch", from(sandbox, "micromatch")],
     ["picomatch", from(sandbox, "vite")],
     ["picomatch", from(from(sandbox, "vite"), "tinyglobby")],
