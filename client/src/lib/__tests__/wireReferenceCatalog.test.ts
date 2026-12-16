@@ -27,6 +27,16 @@ const PREEXISTING_UNPARSED_SER_IDENTITIES = new Set([
   "COP|SER4446CU1000",
 ]);
 
+const REQUESTED_CATALOG_CODES = new Set(
+  fs.readFileSync(
+    path.resolve(process.cwd(), "attached_assets/wire-catalog-names-aisles-11-12_1797383291309.txt"),
+    "utf8",
+  )
+    .split(/\r?\n/)
+    .map((code) => code.trim())
+    .filter(Boolean),
+);
+
 describe("built-in wire catalog integrity", () => {
   it("contains zero duplicate vendor/catalog identities", () => {
     const seen = new Set<string>();
@@ -38,6 +48,43 @@ describe("built-in wire catalog integrity", () => {
     }
     assert.deepEqual(duplicates, [], "built-in CATALOG must not contain duplicate vendor/catalog identities");
     assert.equal(PARSED_CATALOG.length, CATALOG.length);
+  });
+
+  it("excludes the exact requested codes without matching unmatched codes fuzzily", () => {
+    assert.equal(REQUESTED_CATALOG_CODES.size, 276);
+
+    const exactMatches = new Set(
+      MASTER_REEL_SPREADSHEET_ROWS
+        .map(([, catalog]) => catalog)
+        .filter((catalog) => REQUESTED_CATALOG_CODES.has(catalog)),
+    );
+    const unmatchedCodes = [...REQUESTED_CATALOG_CODES].filter((catalog) => !exactMatches.has(catalog));
+
+    assert.equal(exactMatches.size, 107, "expected 107 exact built-in catalog-code matches");
+    assert.equal(unmatchedCodes.length, 169, "report all supplied codes with no exact match");
+    assert.equal(CATALOG.length, 1042, "remove only the 107 exact matches from the original catalog");
+
+    for (const catalog of REQUESTED_CATALOG_CODES) {
+      assert.ok(!CATALOG.some((entry) => entry.catalog === catalog), `${catalog} must be absent from CATALOG`);
+      assert.ok(!PARSED_CATALOG.some((entry) => entry.catalog === catalog), `${catalog} must be absent from PARSED_CATALOG`);
+      assert.ok(
+        !lookupCatalog(catalog).some((entry) => entry.catalog === catalog),
+        `${catalog} must not be returned by lookupCatalog`,
+      );
+    }
+
+    for (const catalog of unmatchedCodes) {
+      assert.ok(!exactMatches.has(catalog), `${catalog} must remain classified as unmatched`);
+    }
+
+    for (const [vendor, catalog] of [
+      ["COP", "BARE20ST1000"],
+      ["COR", "SEOOW123BK250"],
+      ["COP", "RX103WG2500"],
+    ]) {
+      const exactHit = lookupCatalog(catalog).find((entry) => entry.vendor === vendor && entry.catalog === catalog);
+      assert.ok(exactHit, `retained ${vendor}|${catalog} must still resolve`);
+    }
   });
 
   it("prefers explicit reelLength over description parsing while keeping description fallback", () => {
@@ -65,13 +112,11 @@ describe("built-in wire catalog integrity", () => {
     const cases: Array<[string, string, string]> = [
       ["COR", "S00W103BK1000", "SOOW"],
       ["COR", "SOOW103BK1000", "SOOW"],
-      ["COR", "SE00W104BK250", "SEOOW"],
       ["COR", "SEOOW104BK250", "SEOOW"],
       ["COR", "SJ00W123BK250", "SJOOW"],
       ["COR", "SJOOW123BK250", "SJOOW"],
       ["COR", "SJE00W164BK250", "SJEOOW"],
       ["COR", "SJEOOW164BK250", "SJEOOW"],
-      ["COR", "SJEW123BK250", "SJEW"],
       ["COR", "SJ162BK250", "SJ"],
     ];
     for (const [vendor, catalog, expectedType] of cases) {
@@ -85,11 +130,15 @@ describe("built-in wire catalog integrity", () => {
 });
 
 describe("Master Reel spreadsheet coverage and lookup", () => {
-  it("resolves all 475 Master Reel spreadsheet rows in PARSED_CATALOG with expected reel lengths", () => {
+  it("resolves all retained Master Reel spreadsheet rows with expected reel lengths", () => {
     assert.equal(MASTER_REEL_SPREADSHEET_ROWS.length, 475);
     const byId = new Map(PARSED_CATALOG.map((e) => [wireCatalogIdentity(e), e]));
+    const retainedRows = MASTER_REEL_SPREADSHEET_ROWS.filter(
+      ([, catalog]) => !REQUESTED_CATALOG_CODES.has(catalog),
+    );
+    assert.equal(retainedRows.length, 368);
 
-    for (const [vendor, catalog, expectedLength] of MASTER_REEL_SPREADSHEET_ROWS) {
+    for (const [vendor, catalog, expectedLength] of retainedRows) {
       const id = wireCatalogIdentity({ vendor, catalog });
       const entry = byId.get(id);
       assert.ok(entry, `missing spreadsheet entry ${id} from PARSED_CATALOG`);
@@ -138,11 +187,9 @@ describe("Master Reel spreadsheet coverage and lookup", () => {
   it("resolves both digit-zero and letter-O codes via lookupCatalog", () => {
     const pairs: Array<[string, string, string, number]> = [
       ["COR", "S00W103BK1000", "SOOW103BK1000", 1000],
-      ["COR", "SE00W123BK250", "SEOOW123BK250", 250],
       ["COR", "SJ00W123BK250", "SJOOW123BK250", 250],
       ["COR", "SJE00W164BK250", "SJEOOW164BK250", 250],
       ["COP", "BARE4S0L200", "BARE4SOL200", 200],
-      ["COP", "XHHW10ST0R500", "XHHW10STOR500", 500],
       ["COP", "THHN100R5000", "THHN10OR5000", 5000],
       ["ALU", "XHHW100R5000", "XHHW10OR5000", 5000],
     ];
@@ -166,26 +213,18 @@ describe("Master Reel spreadsheet coverage and lookup", () => {
     const byId = new Map(PARSED_CATALOG.map((e) => [wireCatalogIdentity(e), e]));
     const cases: Array<[string, string, string, string, string | undefined, number]> = [
       ["COP", "RX122WG250", "RX", "12/2", undefined, 250],
-      ["COP", "RX123WG250", "RX", "12/3", undefined, 250],
       ["COP", "THHN100R5000", "THHN", "1/0", "OR", 5000],
       ["COP", "THHN10R5000", "THHN", "1", "OR", 5000],
       ["COP", "THHN20R5000", "THHN", "2", "OR", 5000],
       ["COP", "THHN3000R2500", "THHN", "300", "OR", 2500],
       ["COP", "THHN300R5000", "THHN", "3/0", "OR", 5000],
       ["COP", "THHN80R5000", "THHN", "8", "OR", 5000],
-      ["COP", "UF82WG500", "UF", "8/2", undefined, 500],
-      ["COP", "UF143WG250", "UF", "14/3", "BK", 250],
-      ["COR", "SE00W104BK250", "SEOOW", "10/4", "BK", 250],
       ["COR", "SEOOW104BK250", "SEOOW", "10/4", "BK", 250],
-      ["COR", "SJEW123BK250", "SJEW", "12/3", "BK", 250],
       ["COR", "SJ00W123BK250", "SJOOW", "12/3", "BK", 250],
       ["COR", "SJOOW123BK250", "SJOOW", "12/3", "BK", 250],
       ["ALU", "SER11131000", "SER", "1", "GY", 1000],
       ["ALU", "URD2221000", "URD", "2", "YL", 1000],
       ["ALU", "URD40402041000", "URD", "4/0", undefined, 1000],
-      ["COP", "XHHW10STBK500", "XHHW", "10", "BK", 500],
-      ["COP", "XHHW12STBK500", "XHHW", "12", "BK", 500],
-      ["COP", "XHHW10ST0R500", "XHHW", "10", "OR", 500],
       ["COP", "XHHW10STOR500", "XHHW", "10", "OR", 500],
       ["COP", "BARE4S0L200", "BARE", "4", undefined, 200],
       ["COP", "BARE4SOL200", "BARE", "4", undefined, 200],
