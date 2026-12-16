@@ -59,17 +59,23 @@ for (const name of FORBIDDEN_PUBLISHED_SMOKE_INPUTS) {
 publishedReadOnlyEnvironment.RELEASE_SMOKE_PUBLISHED_READ_ONLY = "1";
 publishedReadOnlyEnvironment.RELEASE_PUBLISHED_SMOKE_MODE = "read-only";
 publishedReadOnlyEnvironment.RELEASE_PUBLISHED_SMOKE_TARGET = publishedTarget.origin;
+publishedReadOnlyEnvironment.VALIDATION_LOCK_FILE ??= resolve(
+  root,
+  ".local",
+  "validation-lock-managed-clerk-release.lock",
+);
+publishedReadOnlyEnvironment.VALIDATION_LOCK_TIMEOUT_MS ??= "600000";
+publishedReadOnlyEnvironment.VALIDATION_LOCK_MAX_HOLD_MS = "900000";
 
 const result = spawnSync(
   process.execPath,
   [
-    resolve(root, "scripts/serial-lock.mjs"),
+    resolve(root, "scripts/validation-lock.mjs"),
+    "--advanced",
     "--resource",
     "managed-clerk-release",
     "--priority",
     "3",
-    "--timeout-ms",
-    "900000",
     "--",
     process.execPath,
     resolve(root, "node_modules/@playwright/test/cli.js"),

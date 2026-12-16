@@ -1,73 +1,71 @@
-# Current migration status
-
-The older implementation described below remains wired for compatibility, but its
-historical “verified” labels do not certify the capability-scoped revision.
-See `docs/validation/port-authority-migration.md`. The replacement package is
-STAGED; do not invoke legacy cleanup merely to test the replacement, silently
-replace it with inventory, add advanced flags or clear uncertain leases.
-
 # Port Authority Runtime Hygiene
+
+## Current readiness
+
+Canonical Port Authority runtime controls (`standing-quiescent-recovery`, pin
+`7d1a118513773befa92239e1d88cbcda14c967e2b86aeff110d403e4cc313722`) are active
+in `scripts/`. See `docs/validation/port-authority-migration.md` and
+`docs/validation/port-authority-adoption.json` for full caller mappings and
+acceptance evidence.
+
+- Read-only port inventory (`scripts/free-ports.mjs`): **CORE_VERIFIED**
+- Managed startup & smoke lifecycle (`scripts/dev-supervisor.mjs`, `scripts/startup-smoke.sh`): **CORE_VERIFIED**
+- Non-reclaim version-2 serialization (`scripts/validation-lock.mjs --advanced`): **ADVANCED_VERIFIED**
+- Standing quiescent recovery (`scripts/recover-lock.mjs`): **INSTALLED**
+- Live reclaim of pre-existing listeners (`scripts/host-capabilities.mjs`): **NOT_ENABLED**
 
 ## Audit record
 
-The September 4, 2026 audit found one Express/Vite application service, one
-PostgreSQL pool, Playwright browser tests, and no separate worker service. The
-application uses port `5000`; startup smoke tests use an isolated `5001`.
-Ports `23636`–`23638` are configured by Replit but have no project-owned
-listener or validation target. The project has no generated-code step and no
-standalone WebSocket service; application WebSockets and Vite HMR remain
-covered by the existing native ping behavior.
+The project has one Express/Vite application service, one PostgreSQL pool,
+Playwright browser tests, and no separate worker service. The application uses
+`PORT` (5000 in development); startup smoke tests use an isolated `SMOKE_PORT`
+(default 5001). Ports 23636–23638 are configured by Replit and have no
+project-owned listener or validation target.
 
 The app workflow is the only project workflow that must remain long-lived.
-Validation, e2e, lint, typecheck, audit, and schema checks are on-demand
-registered commands, not background workflows. A single PostgreSQL pool error
-listener is installed in `server/db.ts`, and health probes use the backend
-route `/api/healthz`.
+Validation, e2e, lint, typecheck, and schema checks are on-demand registered
+commands, not background workflows. A single PostgreSQL pool error listener is
+installed in `server/db.ts`, and health probes verify `/api/healthz` (HTTP 200,
+JSON `{ "ok": true }`, no unexpected redirects).
 
 ## Ownership rules
 
-- `scripts/free-ports.mjs` is the only port cleanup command. It requires
-  explicit ports, rejects production execution, excludes its caller tree,
-  terminates supervised descendants only after revalidating their `/proc`
-  process identity and original socket inode, escalates from SIGTERM to
-  SIGKILL using the same snapshots, and verifies release. It fails closed for
-  shared holders or a process that also owns an unrequested listener. Forced
-  cleanup is logged as an `INCIDENT`.
-- `scripts/serial-lock.mjs` is the only validation lock. Resources are striped
-  by name, waiter manifests are written while queued, priorities are 1–9, and
-  dead, stale, or overlong holders are reclaimed loudly.
-- `VALIDATION_LOCK_FILE` and `VALIDATION_LOCK_WAITERS_DIR` can isolate smoke
-  checks. `SERIAL_LOCK_PATH` remains supported for older callers.
-- Playwright cleanup is part of its `webServer.command`, before the server is
-  created; `globalSetup` only waits for and exercises the already healthy
-  backend.
-- `scripts/port-reference-scan.mjs` is the focused scanner contract for
-  executable service references. Its synthetic fixtures reject fixed bind
-  ports, fixed loopback or wildcard-host URLs, and quoted fixed ports while
-  accepting `process.env.PORT`, interpolated URLs, and ephemeral port `0`.
+- `scripts/free-ports.mjs` is **read-only port inventory** by default. It
+  requires explicit ports (1–65535), rejects `NODE_ENV=production` and
+  `REPLIT_DEPLOYMENT=1` (while admitting `REPLIT_ENVIRONMENT=production` on
+  development workspaces), never signals pre-existing listeners, and returns
+  `FREE` (0), `INVALID`/`PROHIBITED` (2), `PROTECTED_BUSY`/`SKIPPED` (3), or
+  `UNKNOWN` (4). Live reclaim remains disabled (`scripts/host-capabilities.mjs`
+  throws unavailable).
+- `scripts/dev-supervisor.mjs` and `scripts/startup-smoke.sh` check target
+  ports with `node scripts/free-ports.mjs --dry-run <port>`, manage only their
+  own child server process groups with bounded `SIGTERM` -> `SIGKILL` shutdown,
+  and confirm real `/api/healthz` JSON health before reporting ready.
+- `scripts/validation-lock.mjs` is the only validation lease engine (legacy
+  `scripts/serial-lock.mjs` is retired). Active callers (`scripts/run-tier.mjs`,
+  `npm run test:e2e`, `npm run verify:managed-clerk-release`, and
+  `scripts/verify-published-release.mjs`) use the `--advanced` non-reclaim
+  profile for their named resources (`validation`, `e2e-port`,
+  `managed-clerk-release`), priorities 1–9, and verified v2 ancestor reentry
+  (`VALIDATION_LOCK_CONTEXT_*`), with explicit finite `VALIDATION_LOCK_TIMEOUT_MS`
+  and `VALIDATION_LOCK_MAX_HOLD_MS` limits and an independent IPC watchdog.
+- `scripts/recover-lock.mjs` is the standing, owner-authorized recovery route
+  for proven-quiescent retained v2 leases. It never signals processes or deletes
+  files; it quarantines proven-quiescent lease artifacts into
+  `<lock dir>/lock-recovery/<timestamp>-<name>/` with `recovery.json` and
+  blocks (`BLOCKED`, exit 4) on live, unknown, or corrupt state.
+- `scripts/port-reference-scan.mjs` enforces that executable source files do
+  not hardcode service ports.
 
 ## Capability checklist
 
-| Capability | Status | Evidence or gate decision |
+| Capability | Readiness | Evidence |
 |---|---|---|
-| Explicit port cleanup and input validation | Installed and verified | `scripts/free-ports.mjs`, `scripts/port-authority-test.mjs` |
-| Caller-tree and production protection | Installed and verified | Cleanup guard and process-tree tests |
-| Supervising process-tree termination | Installed and verified | `/proc` parent/descendant expansion in cleanup |
-| Crash-safe named-resource lock | Installed and verified | `scripts/serial-lock.mjs`, real-process lock tests |
-| Heartbeat, stale/dead/max-hold recovery | Installed and verified | `server/__tests__/ci-serial-lock.test.ts` |
-| Waiter manifests and priority queue | Installed and verified | Real-process priority test |
-| Reentrant lock acquisition | Installed and verified | Same-resource nested wrapper test |
-| Independent resource concurrency | Installed and verified | Resource striping test |
-| Child status and signal propagation | Installed and verified | Failure and SIGTERM tests |
-| Four registered validation tiers | Installed and verified | `docs/validation/manifest.json` and platform registrations |
-| Post-lock timeout budgets | Installed and verified | Tier manifest and lock `--timeout-ms` |
-| Playwright pre-server cleanup | Installed and verified | `playwright.config.ts` `webServer.command` |
-| Backend-reaching health checks | Installed and verified | `/api/healthz` in app, CI, and Playwright |
-| Database pool error handling | Installed and verified | Existing `pool.on("error")` handler |
-| Native WebSocket pings | Installed and verified | Existing app WebSocket path; no new machinery needed |
-| Generated-file serialization | Installed but not applicable | Audit found no generated-code pipeline |
-| Multiple-service port registry | Installed but not applicable | Audit found one project-owned service |
-| Separate worker/service workflow | Deliberately skipped | No worker/service gate exists |
-| Additional validation workflows | Deliberately skipped | Heavy-project budget reserves one app workflow |
-| Browser/e2e hygiene | Installed and verified | Playwright web server and full heavy tier |
-| Schema/data check | Installed and verified | Read-only migration/schema checker in heavy tier |
+| Read-only port inventory & production guards | `CORE_VERIFIED` | `scripts/free-ports.mjs`, `scripts/port-authority-test.mjs` |
+| Managed dev supervisor & startup smoke lifecycle | `CORE_VERIFIED` | `scripts/dev-supervisor.mjs`, `scripts/startup-smoke.sh`, `scripts/__tests__/dev-supervisor.test.mjs`, `scripts/__tests__/github-actions-empty-database.test.mjs` |
+| Version-2 lease exclusion, watchdog & descendant cleanup | `ADVANCED_VERIFIED` | `scripts/validation-lock.mjs`, `server/__tests__/ci-serial-lock.test.ts` |
+| Named resources, advisory priorities & verified v2 reentry | `ADVANCED_VERIFIED` | `scripts/run-tier.mjs`, `scripts/ci-collision-test.mjs`, `server/__tests__/ci-serial-lock.test.ts` |
+| Standing proven-quiescent lease recovery | `INSTALLED` | `scripts/recover-lock.mjs`, `server/__tests__/ci-serial-lock.test.ts` |
+| Live reclaim of pre-existing listeners | `NOT_ENABLED` | `scripts/host-capabilities.mjs` (deliberately unavailable), `scripts/port-authority-test.mjs` |
+| Backend-reaching JSON health checks | `CORE_VERIFIED` | `/api/healthz` checks in `dev-supervisor.mjs`, `startup-smoke.sh`, and Playwright |
+| Source port-reference scanning | `CORE_VERIFIED` | `scripts/port-reference-scan.mjs` |

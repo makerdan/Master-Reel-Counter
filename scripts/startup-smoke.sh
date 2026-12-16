@@ -239,11 +239,43 @@ NODE
   fi
 }
 
+check_service_health() {
+  local response
+  if ! response="$(
+    curl --silent --show-error --max-time 2 --max-redirs 0 \
+      --header "Accept: application/json" \
+      --write-out $'\n%{http_code}\n%{content_type}\nEND' \
+      "http://127.0.0.1:${SMOKE_PORT}/api/healthz" 2>/dev/null
+  )"; then
+    return 1
+  fi
+  HEALTH_RESPONSE="$response" node --input-type=module -e '
+    const lines = (process.env.HEALTH_RESPONSE ?? "").split("\n");
+    if (lines.pop() !== "END" || lines.length < 3) process.exit(1);
+    const contentType = (lines.pop() ?? "").trim().toLowerCase();
+    const statusCode = (lines.pop() ?? "").trim();
+    const body = lines.join("\n").trim();
+    if (statusCode !== "200") process.exit(1);
+    if (contentType && !contentType.startsWith("application/json")) process.exit(1);
+    const parsed = JSON.parse(body);
+    process.exit(parsed && parsed.ok === true ? 0 : 1);
+  ' >/dev/null 2>&1
+}
+
 check_postgres_version
 
-echo "  [startup-smoke] Starting server on port ${SMOKE_PORT} ..."
+echo "  [startup-smoke] Checking port ${SMOKE_PORT} with read-only inventory ..."
 
-node scripts/free-ports.mjs "$SMOKE_PORT"
+set +e
+inventory_output="$(node scripts/free-ports.mjs --dry-run "$SMOKE_PORT" 2>&1)"
+inventory_status=$?
+set -e
+if [[ "$inventory_status" -ne 0 ]]; then
+  echo "  [startup-smoke] FAIL — read-only port inventory for port ${SMOKE_PORT} returned exit ${inventory_status} (pre-existing listeners are never signaled): ${inventory_output}" >&2
+  exit "$inventory_status"
+fi
+
+echo "  [startup-smoke] Starting server on port ${SMOKE_PORT} ..."
 PORT="$SMOKE_PORT" setsid node node_modules/tsx/dist/cli.mjs "$SERVER_ENTRYPOINT" > "$SMOKE_LOG" 2>&1 &
 SERVER_PID=$!
 SERVER_PGID="$SERVER_PID"
@@ -273,8 +305,8 @@ while [[ $elapsed -lt $TIMEOUT ]]; do
     exit 1
   fi
 
-  # Check if the server is listening (curl health check)
-  if curl --silent --fail --max-time 2 "http://localhost:${SMOKE_PORT}/api/healthz" > /dev/null 2>&1; then
+  # Check if the server is listening and healthy (status 200, JSON, ok: true, no redirects)
+  if check_service_health; then
     bound=1
     break
   fi

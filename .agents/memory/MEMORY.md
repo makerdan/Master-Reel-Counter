@@ -116,3 +116,4 @@
 - [Aggregate report tie ordering](aggregate-report-tie-ordering.md) — when SQL orders grouped results only by a metric, tests must not assume a stable order among ties.
 - [Playwright wheel readiness](playwright-wheel-readiness.md) — establish stable locator actionability before sampling coordinates and sending real off-center wheel input.
 - [Isolated browser test runner](isolated-browser-runner.md) — use the runner that allocates a non-preview port and disposable database for focused local browser checks.
+- [Port Authority lock-file env](port-authority-lock-file-env.md) — callers of validation-lock.mjs must pass VALIDATION_LOCK_FILE explicitly or recover-lock.mjs treats them as contenders for every lock.

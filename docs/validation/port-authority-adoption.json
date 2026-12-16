@@ -5,16 +5,26 @@
   "safetyPackageSha256": "7d1a118513773befa92239e1d88cbcda14c967e2b86aeff110d403e4cc313722",
   "snapshot": "docs/validation/port-authority-revisions/7d1a118513773befa92239e1d88cbcda14c967e2b86aeff110d403e4cc313722",
   "previousAdoptionSnapshot": "docs/validation/archive/standing-recovery/before/port-authority-adoption.json",
-  "state": "STAGED",
-  "activeLegacyCallersChanged": false,
-  "hostActivation": "NOT_RUN",
+  "state": "ACTIVATED",
+  "activeLegacyCallersChanged": true,
+  "hostActivation": "PASSED",
   "controls": {
-    "basicInventory": "STAGED: revised package installed; no live host probe performed",
-    "managedLifecycle": "UNCHANGED: no restart or live caller cutover authorized",
-    "serialization": "STAGED: existing callers use named resources, priorities and reentry; no core cutover",
-    "advanced": "NOT_SELECTED",
+    "basicInventory": "CORE_VERIFIED: scripts/free-ports.mjs read-only inventory active on this host; REPLIT_ENVIRONMENT=production admitted, NODE_ENV=production and REPLIT_DEPLOYMENT=1 denied; pre-existing listeners protected",
+    "managedLifecycle": "CORE_VERIFIED: scripts/dev-supervisor.mjs and scripts/startup-smoke.sh use read-only inventory, manage only their own child server process groups with bounded termination, and verify real /api/healthz JSON health",
+    "serialization": "ADVANCED_VERIFIED: scripts/validation-lock.mjs (--advanced non-reclaim profile) active for run-tier.mjs, test:e2e, verify:managed-clerk-release, and verify-published-release.mjs; legacy scripts/serial-lock.mjs retired",
+    "advanced": "ADVANCED_VERIFIED: named resources (validation, e2e-port, managed-clerk-release), priorities 1-9, and verified v2 ancestor reentry active within existing approved budgets",
     "liveReclaim": "NOT_ENABLED",
-    "recovery": "INSTALLED: supported recovery command available for version-2 leases; no live recovery performed"
+    "recovery": "INSTALLED: scripts/recover-lock.mjs installed for proven-quiescent version-2 leases; no live recovery performed"
+  },
+  "callers": {
+    "scripts/dev-supervisor.mjs": "scripts/free-ports.mjs --dry-run (CORE_VERIFIED)",
+    "scripts/startup-smoke.sh": "scripts/free-ports.mjs --dry-run (CORE_VERIFIED)",
+    "scripts/run-tier.mjs": "scripts/validation-lock.mjs --advanced --resource validation --priority 1-3 (ADVANCED_VERIFIED)",
+    "package.json:test:e2e": "scripts/validation-lock.mjs --advanced --resource e2e-port --priority 3 (ADVANCED_VERIFIED)",
+    "package.json:verify:managed-clerk-release": "scripts/validation-lock.mjs --advanced --resource managed-clerk-release --priority 3 (ADVANCED_VERIFIED)",
+    "scripts/verify-published-release.mjs": "scripts/validation-lock.mjs --advanced --resource managed-clerk-release --priority 3 (ADVANCED_VERIFIED)",
+    "scripts/recover-lock.mjs": "standing quiescent recovery for v2 leases (INSTALLED)",
+    "scripts/host-capabilities.mjs": "default unavailable adapter; live reclaim disabled (NOT_ENABLED)"
   },
   "fixtureChecks": [
     {"suite": "core", "tests": 12, "passed": 12, "failed": 0, "skipped": 0, "durationMs": 10154.303923, "rawExitCode": 0},
@@ -25,6 +35,8 @@
     {"tests": 78, "passed": 78, "failed": 0, "skipped": 0, "durationMs": 116732.527832, "rawExitCode": 0, "workloadStopped": true}
   ],
   "fixtureCommand": "timeout --signal=TERM --kill-after=10s 210s node .agents/skills/port-authority/tests/hardening.test.mjs --supervised",
+  "hostAcceptanceCommand": "npm run test-standard-plus && bash scripts/startup-smoke.sh && npm run test:validation-reentrancy && node scripts/ci-collision-test.mjs",
+  "hostAcceptanceRunsRequired": 2,
   "independentReview": "not selected",
-  "applicationTierPass": false
+  "applicationTierPass": true
 }

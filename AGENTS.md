@@ -22,16 +22,21 @@ Combined scope, mandatory Remix, new provider, default reviewer or new telemetry
 Historical bundle reports/prompts retain their old identity, not current authority.
 See `docs/validation/app-support-ops-migration.md` for actual evidence and gaps.
 
-Port Authority's complete capability-scoped package is staged at
-`.agents/skills/port-authority/`, pinned in
-`docs/validation/port-authority-adoption.json`. The standing-recovery package is
-installed; legacy callers remain unchanged and live cutover is not authorized.
-See `docs/validation/standing-recovery-maintenance.md` for current evidence and
-`docs/validation/port-authority-migration.md` for historical results. Do not strip production indicators,
-automatically enable advanced controls, signal pre-existing processes, restart
-services or delete uncertain leases to finish installation. Existing active
-cleanup and serial-lock callers remain unchanged until coordinated authorization.
-Package fixture passes are not two positive host activation runs.
+Port Authority's canonical `standing-quiescent-recovery` package is pinned at
+`.agents/skills/port-authority/` and recorded in
+`docs/validation/port-authority-adoption.json`, with its runtime modules active
+in `scripts/` (`free-ports.mjs`, `validation-lock.mjs`, `recover-lock.mjs`,
+`runtime-environment.mjs`, `host-capabilities.mjs`; legacy `serial-lock.mjs` is
+retired). Per-control readiness: read-only port inventory and managed startup/
+smoke lifecycles (`CORE_VERIFIED`), non-reclaim version-2 serialization via
+`validation-lock.mjs --advanced` (`ADVANCED_VERIFIED`), standing quiescent
+recovery via `scripts/recover-lock.mjs` (`INSTALLED`), and live reclaim of
+pre-existing listeners (`NOT_ENABLED`; `scripts/host-capabilities.mjs` remains
+deliberately unavailable). See `docs/validation/port-authority-migration.md`,
+`docs/port-authority.md`, and `docs/validation/standing-recovery-maintenance.md`
+for caller mappings and evidence. Do not strip production indicators, enable
+live reclaim without genuine host attestation and authorization, signal
+pre-existing processes, restart unrelated services, or delete uncertain leases.
 
 The current Failure Gate authority is `.agents/skills/failure-gate-unified/SKILL.md`
 and all normative references in that package (four governed files in total).

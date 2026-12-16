@@ -1,357 +1,297 @@
 #!/usr/bin/env node
 /**
- * Canonical Port Authority cleanup.
- *
- * Ports are deliberately explicit: a missing or malformed port is an error,
- * never an invitation to sweep a default production port.
+ * Linux-only, cooperative TCP cleanup. No PID is authorized by its port/name.
+ * Default: node free-ports.mjs [--dry-run] PORT... (read-only).
+ * Advanced: node free-ports.mjs --advanced [--dry-run] [--ownership-manifest FILE]
+ *           [--authorized-cleanup] [--include-own-tree] PORT...
+ * --advanced selects a feature profile, never supplies authorization.
+ * Ownership manifest v2 additionally binds task/approved-plan/run.
+ * Host attests runtime; the authorized reclaim provider verifies and claims scope.
+ * Neither a local manifest nor an action flag authenticates approval.
+ * States: FREE=0, failed=1, invalid/production=2, busy/skipped=3, unknown=4.
+ * Adapt host wiring/manifest generation with approval; do not weaken guards.
  */
-
+import { readFileSync, readdirSync, readlinkSync } from "node:fs";
+import { performance } from "node:perf_hooks";
+import { createHash, randomUUID } from "node:crypto";
 import {
-  existsSync,
-  readFileSync,
-  readdirSync,
-  readlinkSync,
-} from "fs";
-import { basename } from "path";
+  classifyRuntimeEnvironment, runtimeBinding, verifiedHostAttestation, boundedHostCall, readBoundedJSON,
+} from "./runtime-environment.mjs";
+import { beginReclaim } from "./host-capabilities.mjs";
 
-if (process.env.NODE_ENV === "production" || process.env.REPLIT_DEPLOYMENT === "1") {
-  console.error("[free-ports] Refusing to run during production execution.");
-  process.exit(2);
+const output = (state, code, details = {}) => {
+  console.log(JSON.stringify({ tool: "free-ports", state, ...details }));
+  process.exit(code);
+};
+if (process.platform !== "linux") output("UNKNOWN", 4, { reason: "Linux /proc required" });
+const advanced = process.argv[2] === "--advanced";
+const admission = await classifyRuntimeEnvironment(process.env);
+if (!admission.allowed) output("PROHIBITED", 2, { reason: admission.reason });
+if (process.env.FREE_PORTS_DISABLE === "1" || process.env.FREE_PORTS_RUNNING === "1") {
+  output("SKIPPED", 3, { reason: "disabled/recursive; no free-port claim" });
 }
-if (process.env.FREE_PORTS_GUARD === "1") {
-  process.exit(0);
+const args = process.argv.slice(advanced ? 3 : 2);
+if (!advanced && args.some(a => a.startsWith("--") && a !== "--dry-run")) {
+  output("INVALID", 2, { reason: "core inventory is read-only; reclaim/manifest options require the separately authorized advanced profile" });
 }
-process.env.FREE_PORTS_GUARD = "1";
-
-const rawPorts = process.argv.slice(2);
-if (rawPorts.length === 0) {
-  console.error("[free-ports] ERROR: provide at least one TCP port (1-65535).");
-  process.exit(2);
+let manifestPath, dryRun = false, action = false, includeOwn = false;
+const ports = [];
+for (let i = 0; i < args.length; i++) {
+  const a = args[i];
+  if (a === "--ownership-manifest" && args[i + 1] && !args[i + 1].startsWith("--")) manifestPath = args[++i];
+  else if (a === "--dry-run") dryRun = true;
+  else if (a === "--authorized-cleanup") action = true;
+  else if (a === "--include-own-tree") includeOwn = true;
+  else if (/^\d+$/.test(a) && Number(a) >= 1 && Number(a) <= 65535) ports.push(Number(a));
+  else output("INVALID", 2, { reason: "invalid option or port" });
 }
-
-const ports = rawPorts.map((raw) => {
-  if (!/^[0-9]+$/.test(raw)) {
-    console.error(`[free-ports] ERROR: invalid port '${raw}'; expected an integer from 1 to 65535.`);
-    process.exit(2);
-  }
-  const port = Number(raw);
-  if (!Number.isInteger(port) || port < 1 || port > 65535) {
-    console.error(`[free-ports] ERROR: invalid port '${raw}'; expected an integer from 1 to 65535.`);
-    process.exit(2);
-  }
-  return port;
-});
-if (new Set(ports).size !== ports.length) {
-  console.error("[free-ports] ERROR: duplicate ports are not accepted.");
-  process.exit(2);
-}
-
-const graceMs = Number.parseInt(process.env.FREE_PORTS_GRACE_MS ?? "3000", 10);
-if (!Number.isInteger(graceMs) || graceMs < 0) {
-  console.error("[free-ports] ERROR: FREE_PORTS_GRACE_MS must be a non-negative integer.");
-  process.exit(2);
-}
-const beforeSignalMs = Number.parseInt(process.env.FREE_PORTS_BEFORE_SIGNAL_MS ?? "0", 10);
-if (!Number.isInteger(beforeSignalMs) || beforeSignalMs < 0) {
-  console.error("[free-ports] ERROR: FREE_PORTS_BEFORE_SIGNAL_MS must be a non-negative integer.");
-  process.exit(2);
-}
-
-function sleep(ms) {
-  return new Promise((resolve) => setTimeout(resolve, ms));
-}
-
-function getParentPid(pid) {
+if (!ports.length || (dryRun && action)) output("INVALID", 2, { reason: "ports required; choose dry-run or action" });
+if (action && !manifestPath) output("INVALID", 2, { reason: "action mode requires an ownership manifest" });
+const wanted = [...new Set(ports)];
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+function incarnation(pid) {
   try {
+    const raw = readFileSync(`/proc/${pid}/stat`, "utf8");
+    const fields = raw.slice(raw.lastIndexOf(")") + 2).trim().split(/\s+/);
     const status = readFileSync(`/proc/${pid}/status`, "utf8");
-    const match = status.match(/^PPid:\s+(\d+)/m);
-    return match ? Number(match[1]) : 0;
-  } catch {
-    return 0;
+    return { pid, state: fields[0], ppid: Number(fields[1]), startTime: fields[19],
+      uid: Number(status.match(/^Uid:\s+(\d+)/m)?.[1]) };
+  } catch (e) {
+    if (e.code === "ENOENT" || e.code === "ESRCH") return null;
+    throw e;
   }
 }
-
-function getSelfTree() {
-  const tree = new Set();
-  let pid = process.pid;
-  while (pid > 1) {
-    tree.add(String(pid));
-    pid = getParentPid(pid);
+function socketMap() {
+  const tables = [readFileSync("/proc/net/tcp", "utf8")];
+  try { tables.push(readFileSync("/proc/net/tcp6", "utf8")); }
+  catch (e) {
+    // Some Linux hosts disable IPv6 at module initialization. An absent table
+    // is safe to omit ONLY with positive independent kernel capability proof.
+    if (e.code !== "ENOENT" ||
+        readFileSync("/sys/module/ipv6/parameters/disable", "utf8").trim() !== "1" ||
+        /^\s*TCPv6\s/m.test(readFileSync("/proc/net/protocols", "utf8"))) throw e;
   }
-  return tree;
-}
-
-function getCommandLine(pid) {
-  try {
-    return readFileSync(`/proc/${pid}/cmdline`, "utf8").replace(/\0/g, " ").trim();
-  } catch {
-    return "";
+  const byPort = new Map(wanted.map(p => [p, new Set()]));
+  for (const table of tables) for (const line of table.split("\n").slice(1)) {
+    const cols = line.trim().split(/\s+/);
+    if (cols.length < 10 || cols[3] !== "0A") continue;
+    const port = parseInt(cols[1].split(":").at(-1), 16);
+    if (byPort.has(port)) byPort.get(port).add(cols[9]);
   }
+  return byPort;
 }
-
-function getListeningPortInodes() {
-  const portInodes = new Map();
-  for (const file of ["/proc/net/tcp", "/proc/net/tcp6"]) {
-    if (!existsSync(file)) continue;
-    for (const line of readFileSync(file, "utf8").split("\n").slice(1)) {
-      const columns = line.trim().split(/\s+/);
-      if (columns.length < 10 || columns[3] !== "0A") continue;
-      const port = Number.parseInt(columns[1].split(":")[1], 16);
-      if (!Number.isInteger(port)) continue;
-      const inodes = portInodes.get(port) ?? new Set();
-      inodes.add(columns[9]);
-      portInodes.set(port, inodes);
-    }
-  }
-  return portInodes;
-}
-
-function getPortInodes(port, listeningPortInodes = getListeningPortInodes()) {
-  return listeningPortInodes.get(port) ?? new Set();
-}
-
-function pidHoldsInode(pid, inodes) {
-  const fdDir = `/proc/${pid}/fd`;
-  if (!existsSync(fdDir)) return false;
-  try {
-    for (const fd of readdirSync(fdDir)) {
-      try {
-        const link = readlinkSync(`${fdDir}/${fd}`);
-        const match = link.match(/^socket:\[(\d+)\]$/);
-        if (match && inodes.has(match[1])) return true;
-      } catch {
-        // A descriptor can disappear during the scan.
+function inventory() {
+  socketMap(); // verify discovery capability before any PID inspection
+  const sockets = new Map();
+  const processes = new Map();
+  for (const name of readdirSync("/proc").filter(n => /^\d+$/.test(n))) {
+    const pid = Number(name), info = incarnation(pid);
+    if (!info) continue;
+    processes.set(pid, info);
+    try {
+      for (const fd of readdirSync(`/proc/${pid}/fd`)) {
+        try {
+          const inode = readlinkSync(`/proc/${pid}/fd/${fd}`).match(/^socket:\[(\d+)\]$/)?.[1];
+          if (inode) {
+            if (!sockets.has(inode)) sockets.set(inode, new Set());
+            sockets.get(inode).add(pid);
+          }
+        } catch (e) {
+          if (e.code !== "ENOENT" && e.code !== "ESRCH") throw e;
+        }
       }
+    } catch (e) {
+      // Unreadable foreign fds cannot authorize cleanup. Unmapped listener
+      // inodes below produce UNKNOWN rather than a false free-port result.
+      if (!["ENOENT", "ESRCH", "EACCES", "EPERM"].includes(e.code)) throw e;
     }
-  } catch {
-    // The process can exit during the scan.
+  }
+  // Socket closure between the table snapshot and fd walk is normal during
+  // shutdown. Re-read tables: vanished inodes are not unknown live listeners.
+  const byPort = socketMap();
+  const holders = new Set();
+  for (const inodes of byPort.values()) for (const inode of inodes) {
+    if (!sockets.get(inode)?.size) throw new Error("listener ownership unavailable");
+    for (const pid of sockets.get(inode)) holders.add(pid);
+  }
+  return { byPort, processes, holders };
+}
+let initial;
+try { initial = inventory(); } catch (e) { output("UNKNOWN", 4, { reason: e.message }); }
+if (!initial.holders.size && !action) output("FREE", 0, { ports: wanted });
+const holders = [...initial.holders].map(pid => initial.processes.get(pid));
+if (!manifestPath) output("PROTECTED_BUSY", 3, { reason: "ownership manifest required", ports: wanted, holders });
+let manifest, bootId;
+try {
+  manifest = readBoundedJSON(manifestPath);
+  bootId = readFileSync("/proc/sys/kernel/random/boot_id", "utf8").trim();
+  if (manifest.version !== 2 || manifest.bootId !== bootId ||
+      !Number.isFinite(manifest.expiresAt) || manifest.expiresAt <= Date.now() ||
+      typeof manifest.authorizationReference !== "string" || !manifest.authorizationReference.trim() ||
+      !Array.isArray(manifest.ports) || !wanted.every(p => manifest.ports.includes(p)) ||
+      !Array.isArray(manifest.processes) ||
+      !["taskId", "approvedPlanBinding", "runId"].every(k =>
+        typeof manifest.runBinding?.[k] === "string" && manifest.runBinding[k].trim() &&
+        manifest.runBinding[k].length <= 512)) throw new Error("invalid/expired manifest scope or run binding");
+} catch (e) { output("UNKNOWN", 4, { reason: e.message }); }
+const targets = new Map();
+for (const target of manifest.processes) {
+  if (!target || typeof target !== "object" || Array.isArray(target) ||
+      !Number.isInteger(target.pid) || target.pid <= 1 ||
+      typeof target.startTime !== "string" || !/^\d+$/.test(target.startTime) ||
+      targets.has(target.pid)) output("INVALID", 2, { reason: "invalid/duplicate process identity" });
+  targets.set(target.pid, target);
+}
+const ancestors = new Set([1]);
+let p = process.pid;
+while (p > 1 && !ancestors.has(p)) {
+  ancestors.add(p);
+  const info = incarnation(p);
+  if (!info) break;
+  p = info.ppid;
+}
+function inOwnTree(pid, all) {
+  const seen = new Set();
+  while (pid > 1 && !seen.has(pid)) {
+    seen.add(pid);
+    const parent = all.get(pid)?.ppid;
+    if (!parent || parent <= 1) return false;
+    if (ancestors.has(parent)) return true;
+    pid = parent;
   }
   return false;
 }
-
-function findHolders(inodes, selfTree) {
-  if (inodes.size === 0) return [];
-  const holders = [];
-  try {
-    for (const pid of readdirSync("/proc").filter((entry) => /^\d+$/.test(entry))) {
-      if (!selfTree.has(pid) && pidHoldsInode(pid, inodes)) holders.push(Number(pid));
-    }
-  } catch {
-    // Best effort; final port verification remains authoritative.
-  }
-  return holders;
-}
-
-function getListeningPortsForPid(pid, listeningPortInodes) {
-  return [...listeningPortInodes.entries()]
-    .filter(([, inodes]) => pidHoldsInode(pid, inodes))
-    .map(([port]) => port);
-}
-
-function getProcessIdentity(pid) {
-  try {
-    const stat = readFileSync(`/proc/${pid}/stat`, "utf8");
-    const commandEnd = stat.lastIndexOf(")");
-    if (commandEnd < 0) return null;
-    const fields = stat.slice(commandEnd + 2).trim().split(/\s+/);
-    // The starttime field is field 22 in procfs, and field 3 is the first
-    // value after the command name.
-    const startTime = fields[19];
-    if (!startTime) return null;
-    return {
-      pid: Number(pid),
-      startTime,
-      command: getCommandLine(pid),
-    };
-  } catch {
-    return null;
-  }
-}
-
-function sameProcessIdentity(expected, actual) {
-  return Boolean(
-    expected &&
-    actual &&
-    expected.pid === actual.pid &&
-    expected.startTime === actual.startTime &&
-    expected.command === actual.command,
-  );
-}
-
-function getProcessParents() {
-  const parents = new Map();
-  try {
-    for (const pid of readdirSync("/proc").filter((entry) => /^\d+$/.test(entry))) {
-      const parent = getParentPid(pid);
-      if (parent > 0) parents.set(pid, String(parent));
-    }
-  } catch {
-    // Best effort.
-  }
-  return parents;
-}
-
-function getDescendants(pid, parents) {
-  const descendants = new Set();
-  let changed = true;
-  while (changed) {
-    changed = false;
-    for (const [candidate, parent] of parents) {
-      if ((parent === String(pid) || descendants.has(parent)) && !descendants.has(candidate)) {
-        descendants.add(candidate);
-        changed = true;
-      }
+function preflight(current) {
+  if (manifest.expiresAt <= Date.now()) throw new Error("manifest expired");
+  for (const pid of current.holders) if (!targets.has(pid)) throw new Error("unapproved listener");
+  for (const target of targets.values()) {
+    const info = current.processes.get(target.pid);
+    if (!info) continue; // exact incarnation already gone
+    if (info.startTime !== target.startTime || info.uid !== process.getuid() ||
+        ancestors.has(target.pid)) throw new Error("changed identity, foreign uid, or caller ancestor");
+    if (inOwnTree(target.pid, current.processes) && !(includeOwn && manifest.allowOwnTree === true)) {
+      throw new Error("protected own tree");
     }
   }
-  return descendants;
-}
-
-function getSafeSupervisors(pid, selfTree) {
-  const supervisors = new Set();
-  let current = String(pid);
-  while (true) {
-    const parent = getParentPid(current);
-    if (parent <= 1 || selfTree.has(String(parent))) break;
-    const command = getCommandLine(String(parent));
-    if (/\b(pid0|pid1|pid2)\b|\/mnt\/pid2|portauthority-vsock-port/.test(command)) break;
-    const executable = basename(command.split(/\s+/)[0] || "");
-    if (!["bash", "sh", "zsh", "npm", "npx", "node", "tsx"].includes(executable)) break;
-    supervisors.add(parent);
-    current = String(parent);
-  }
-  return supervisors;
-}
-
-function findKillTargets(holders, selfTree) {
-  const parents = getProcessParents();
-  const targets = new Map();
-  const ownedTargetPids = new Set();
-  for (const holder of holders) {
-    if (selfTree.has(String(holder))) continue;
-    targets.set(holder, { pid: holder, holder });
-    ownedTargetPids.add(holder);
-    for (const child of getDescendants(holder, parents)) {
-      if (!selfTree.has(child)) {
-        const pid = Number(child);
-        targets.set(pid, { pid, holder });
-        ownedTargetPids.add(pid);
-      }
-    }
-    for (const supervisor of getSafeSupervisors(holder, selfTree)) {
-      const unrelatedDescendant = [...getDescendants(supervisor, parents)]
-        .some((descendant) => !ownedTargetPids.has(Number(descendant)));
-      if (unrelatedDescendant) continue;
-      targets.set(supervisor, { pid: supervisor, holder });
-      ownedTargetPids.add(supervisor);
+  // No inferred wrappers and no unapproved descendant may be swept along.
+  for (const info of current.processes.values()) {
+    if (targets.has(info.ppid) && !targets.has(info.pid) && !["Z", "X"].includes(info.state)) {
+      throw new Error("unapproved descendant");
     }
   }
-  return [...targets.values()].filter(
-    (target) => target.pid > 1 && !selfTree.has(String(target.pid)),
-  );
 }
-
-function signalPid(pid, signal) {
-  try {
-    process.kill(pid, signal);
-    return true;
-  } catch (error) {
-    if (error?.code === "ESRCH") return false;
-    throw error;
-  }
-}
-
-const selfTree = getSelfTree();
-const requestedPorts = new Set(ports);
-for (const port of ports) {
-  console.log(`[free-ports] Clearing port ${port}…`);
-  const listeningPortInodes = getListeningPortInodes();
-  const inodes = getPortInodes(port, listeningPortInodes);
-  if (inodes.size === 0) {
-    console.log(`[free-ports] Port ${port} is already free.`);
-    continue;
-  }
-
-  const holders = findHolders(inodes, selfTree);
-  if (holders.length === 0) {
-    console.error(`[free-ports] INCIDENT: Port ${port} has listeners but no accessible holder PIDs.`);
-    process.exitCode = 1;
-    continue;
-  }
-
-  const sharedHolders = holders.filter((pid) =>
-    getListeningPortsForPid(pid, listeningPortInodes)
-      .some((heldPort) => !requestedPorts.has(heldPort)),
-  );
-  if (holders.length > 1 || sharedHolders.length > 0) {
-    const reason = holders.length > 1
-      ? "multiple holder processes share the requested port"
-      : `holder(s) also own listener(s) outside the requested set: ${sharedHolders.join(", ")}`;
-    console.error(
-      `[free-ports] WARNING: Port ${port} is shared; refusing to terminate holder process(es) (${reason}).`,
-    );
-    process.exitCode = 1;
-    continue;
-  }
-
-  const targets = findKillTargets(holders, selfTree);
-  const holderIdentities = new Map(
-    holders.map((pid) => [pid, getProcessIdentity(pid)]),
-  );
-  const targetIdentities = targets.map((target) => ({
-    ...target,
-    holderIdentity: holderIdentities.get(target.holder),
-    identity: getProcessIdentity(target.pid),
-    inodes,
-  }));
-  const validTargets = targetIdentities.filter(
-    (target) => target.holderIdentity && target.identity,
-  );
-  if (validTargets.length === 0) {
-    console.error(`[free-ports] WARNING: Port ${port} ownership changed before cleanup; refusing to terminate any process.`);
-    process.exitCode = 1;
-    continue;
-  }
-
-  function targetStillOwned(target) {
-    const holderIdentity = getProcessIdentity(target.holder);
-    const identity = getProcessIdentity(target.pid);
-    return (
-      sameProcessIdentity(target.holderIdentity, holderIdentity) &&
-      sameProcessIdentity(target.identity, identity) &&
-      pidHoldsInode(target.holder, target.inodes)
-    );
-  }
-
-  function signalOwnedTarget(target, signal) {
-    if (!targetStillOwned(target)) {
-      console.error(
-        `[free-ports] WARNING: Port ${port} ownership changed for PID ${target.pid}; skipping ${signal}.`,
-      );
-      return false;
+try { preflight(initial); } catch (e) { output("PROTECTED_BUSY", 3, { reason: e.message, holders }); }
+if (dryRun || !action) output("PROTECTED_BUSY", 3, { reason: "dry-run inventory; no signals sent", holders, targets: [...targets.values()] });
+process.env.FREE_PORTS_RUNNING = "1";
+const binding = runtimeBinding();
+const operationId = randomUUID();
+const requestedScope = {
+  ports: [...wanted].sort((a, b) => a - b),
+  processes: [...targets.values()].map(({ pid, startTime }) => ({ pid, startTime })).sort((a, b) => a.pid - b.pid),
+  allowOwnTree: includeOwn && manifest.allowOwnTree === true,
+  signals: ["SIGTERM", "SIGKILL"], graceMs: 3000, killVerificationMs: 5000,
+};
+const scopeDigest = createHash("sha256").update(JSON.stringify(requestedScope)).digest("hex");
+let authorization, outcomeAttempted = false, signalsAttempted = false;
+const signalOutcomes = [];
+const verificationObservations = [];
+async function signalTargets(signal) {
+  const guard = await classifyRuntimeEnvironment(process.env);
+  if (!guard.allowed) throw new Error(`runtime guard blocked before signal: ${guard.reason}`);
+  const attestation = await verifiedHostAttestation();
+  if (attestation.attestationId !== authorization.attestationId) throw new Error("operation attestation changed; renewed authorization required");
+  const permit = await boundedHostCall(authorization.checkBeforeSignal.bind(authorization), {
+    operationId, binding, requestedScope, scopeDigest, attestation, signal,
+  });
+  if (permit !== true) throw new Error("Failure Gate rejected signal intent");
+  const current = inventory();
+  preflight(current); // all-or-nothing scope check before each escalation
+  for (const target of targets.values()) {
+    const info = incarnation(target.pid);
+    if (!info || ["Z", "X"].includes(info.state)) continue;
+    if (info.startTime !== target.startTime) throw new Error("PID incarnation changed before signal");
+    if (authorization.expiresAt <= Date.now() || attestation.expiresAt <= Date.now()) {
+      throw new Error("authority or attestation expired before signal");
     }
-    return signalPid(target.pid, signal);
+    signalsAttempted = true;
+    console.error(JSON.stringify({ incident: "authorized-process-signal", pid: target.pid, startTime: target.startTime, signal }));
+    try {
+      process.kill(target.pid, signal);
+      signalOutcomes.push({ pid: target.pid, startTime: target.startTime, signal, result: "delivered" });
+    } catch (e) {
+      signalOutcomes.push({ pid: target.pid, startTime: target.startTime, signal, result: e.code ?? "failed" });
+      if (e.code !== "ESRCH") throw e;
+    }
   }
-
-  console.error(
-    `[free-ports] INCIDENT: Port ${port} held by ${holders.join(", ")}; terminating process tree ${validTargets.map((target) => target.pid).join(", ")}.`,
-  );
-  if (beforeSignalMs > 0) await sleep(beforeSignalMs);
-  for (const target of validTargets) signalOwnedTarget(target, "SIGTERM");
-  await sleep(graceMs);
-
-  const survivors = validTargets.filter(
-    (target) => targetStillOwned(target) && signalPid(target.pid, 0),
-  );
-  if (survivors.length > 0) {
-    console.error(`[free-ports] INCIDENT: Port ${port} has ${survivors.length} survivor(s) after SIGTERM; sending SIGKILL.`);
-    for (const target of survivors) signalOwnedTarget(target, "SIGKILL");
-    await sleep(500);
+}
+function stoppedAndFree() {
+  const current = inventory();
+  preflight(current);
+  return current.holders.size === 0 && [...targets.values()].every(t => {
+    const info = current.processes.get(t.pid);
+    return !info || info.startTime !== t.startTime || ["Z", "X"].includes(info.state);
+  });
+}
+async function wait(ms) {
+  const until = performance.now() + ms;
+  do {
+    try { if (stoppedAndFree()) return true; }
+    catch (e) {
+      // Read-only shutdown snapshots may race exiting processes. Re-observe
+      // only known transient discovery gaps within the existing finite budget.
+      // Never retry a claim/write/signal or escalate on an unknown final snapshot.
+      if (!["ENOENT", "ESRCH"].includes(e.code) && e.message !== "listener ownership unavailable") throw e;
+      const observation = { incident: "transient-shutdown-discovery", reason: e.message };
+      verificationObservations.push(observation);
+      console.error(JSON.stringify(observation));
+    }
+    await sleep(50);
+  } while (performance.now() < until);
+  // A known final snapshot is mandatory, including before deciding escalation.
+  return stoppedAndFree();
+}
+async function finish(state, code, details) {
+  const rawOutcome = { state, exitCode: code, ...details, verificationObservations };
+  if (authorization && !outcomeAttempted) {
+    outcomeAttempted = true;
+    try {
+      const recorded = await boundedHostCall(authorization.recordOutcome.bind(authorization), {
+        operationId, rawOutcome, signalOutcomes, scopeDigest, binding,
+      });
+      if (recorded !== true) throw new Error("Failure Gate did not acknowledge operation evidence");
+    } catch (e) {
+      output("UNKNOWN", 4, { reason: e.message, rawOutcome, evidenceRecorded: false,
+        requiresRecovery: true, operationId });
+    }
   }
-
-  if (getPortInodes(port).size === 0) {
-    console.log(`[free-ports] Port ${port} is now free after forced cleanup.`);
-  } else {
-    console.error(`[free-ports] WARNING: Port ${port} is still in use after cleanup.`);
-    process.exitCode = 1;
+  output(state, code, { ...details, verificationObservations, operationId, evidenceRecorded: Boolean(authorization) });
+}
+try {
+  const attestation = await verifiedHostAttestation();
+  authorization = await boundedHostCall(beginReclaim, {
+    operationId, operation: "runtime.process-reclaim", manifest, binding,
+    requestedScope, scopeDigest, attestation,
+  });
+  if (authorization?.protocolVersion !== 1 ||
+      typeof authorization.authorizationId !== "string" || !authorization.authorizationId.trim() ||
+      authorization.operationId !== operationId || authorization.scopeDigest !== scopeDigest ||
+      authorization.attestationId !== attestation.attestationId ||
+      !Number.isSafeInteger(authorization.expiresAt) || authorization.expiresAt <= Date.now() ||
+      authorization.expiresAt > manifest.expiresAt ||
+      !["taskId", "approvedPlanBinding", "runId"].every(k =>
+        authorization.runBinding?.[k] === manifest.runBinding[k]) ||
+      typeof authorization.checkBeforeSignal !== "function" ||
+      typeof authorization.recordOutcome !== "function") {
+    authorization = null;
+    throw new Error("Failure Gate returned an invalid or mismatched operation handle; claim outcome uncertain");
   }
+  await signalTargets("SIGTERM");
+  if (!await wait(3000)) {
+    await signalTargets("SIGKILL");
+    if (!await wait(5000)) await finish("CLEANUP_FAILED", 1, { reason: "targets or listener survived" });
+  }
+  await finish("FREE", 0, { ports: wanted, verifiedTargetsStopped: true });
+} catch (e) {
+  await finish("UNKNOWN", 4, { reason: e.message, requiresRecovery: true,
+    signalsAttempted, authorizationEstablished: Boolean(authorization) });
 }

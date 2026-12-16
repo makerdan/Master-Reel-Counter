@@ -63,11 +63,16 @@ if (!executeOnly) {
     console.error(error.message);
     process.exit(2);
   }
+  const resourceName = entry.resource ?? "validation";
+  const executionBudgetMs = String(entry.timeoutMs ?? 300000);
+  const queueBudgetMs = process.env.VALIDATION_LOCK_TIMEOUT_MS ?? "600000";
+  const lockFile = process.env.VALIDATION_LOCK_FILE ??
+    resolve(root, ".local", `validation-lock-${resourceName}.lock`);
   const lockArgs = [
-    resolve(root, "scripts/serial-lock.mjs"),
-    "--resource", entry.resource ?? "validation",
+    resolve(root, "scripts/validation-lock.mjs"),
+    "--advanced",
+    "--resource", resourceName,
     "--priority", String(entry.priority ?? 2),
-    "--timeout-ms", String(entry.timeoutMs ?? 300000),
     "--",
     process.execPath,
     resolve(root, "scripts/run-tier.mjs"),
@@ -77,7 +82,12 @@ if (!executeOnly) {
   const child = spawnSync(process.execPath, lockArgs, {
     cwd: root,
     stdio: "inherit",
-    env: process.env,
+    env: {
+      ...process.env,
+      VALIDATION_LOCK_FILE: lockFile,
+      VALIDATION_LOCK_TIMEOUT_MS: queueBudgetMs,
+      VALIDATION_LOCK_MAX_HOLD_MS: executionBudgetMs,
+    },
   });
   process.exit(child.status ?? 1);
 }
@@ -89,20 +99,28 @@ if (process.env.CI_SMOKE_TEST === "1") {
 }
 
 // A manifest step may intentionally invoke another registered tier (for
-// example, the CI alias). The outer serial-lock process owns the resource and
-// places a resource-specific holder PID in the environment. Keep only that
-// marker for child steps: serial-lock.mjs verifies that the PID is an actual
-// ancestor before taking the reentrant path. Markers for other resources must
-// not cross the manifest boundary.
+// example, the CI alias). The outer validation-lock process owns the resource
+// and places a verified v2 context key for its canonical lock path in the
+// environment. Keep only that context key for child steps: validation-lock.mjs
+// verifies the ancestor lease chain before taking the nested reentry path.
+// Contexts for other resources and legacy PID-only markers must not cross the
+// manifest boundary.
 const stepEnv = { ...process.env };
-const resource = String(entry.resource ?? "validation").toUpperCase().replace(/[^A-Z0-9]/g, "_");
-const ownedMarker = `VALIDATION_LOCK_HELD_PID_${resource}`;
+const resourceName = String(entry.resource ?? "validation");
 for (const key of Object.keys(stepEnv)) {
   if (
-    key === "SERIAL_LOCK_HOLDER_PID" && resource !== "GLOBAL" ||
-    key.startsWith("VALIDATION_LOCK_HELD_PID_") && key !== ownedMarker
+    key === "SERIAL_LOCK_HOLDER_PID" ||
+    key === "VALIDATION_LOCK_HELD_PID" ||
+    key.startsWith("VALIDATION_LOCK_HELD_PID_")
   ) {
     delete stepEnv[key];
+  } else if (key.startsWith("VALIDATION_LOCK_CONTEXT_")) {
+    try {
+      const parsed = JSON.parse(stepEnv[key] ?? "");
+      if (parsed?.resource !== resourceName) delete stepEnv[key];
+    } catch {
+      delete stepEnv[key];
+    }
   }
 }
 

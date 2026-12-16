@@ -468,7 +468,7 @@ test("workflow routes validation through the canonical command", () => {
     "CI must use the same canonical sharded runner as local test-heavy");
   assert.equal(
     packageJson.scripts["test:e2e"],
-    "node scripts/serial-lock.mjs --resource e2e-port --priority 3 --timeout-ms 900000 -- node scripts/run-typechecked-playwright.mjs",
+    "VALIDATION_LOCK_TIMEOUT_MS=${VALIDATION_LOCK_TIMEOUT_MS:-600000} VALIDATION_LOCK_MAX_HOLD_MS=${VALIDATION_LOCK_MAX_HOLD_MS:-900000} node scripts/validation-lock.mjs --advanced --resource e2e-port --priority 3 -- node scripts/run-typechecked-playwright.mjs",
   );
   const jobMinutes = Number(validationJob.match(/^\s+timeout-minutes:\s+(\d+)\s*$/m)?.[1]);
   assert.equal(jobMinutes, 75);

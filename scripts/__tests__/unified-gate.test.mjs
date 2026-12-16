@@ -940,7 +940,9 @@ test("independent heavy runner propagates manifest deadlines and cancels over-bu
     const root = fixture(t, { timeoutMs: 1200, command: [process.execPath, "-e", code],
       extra: [{ name: "later", kind: "test", command: [process.execPath, "-e", "process.exit(0)"] }] });
     mkdirSync(join(root, ".local"), { recursive: true });
-    copyFileSync(join(project, "scripts/serial-lock.mjs"), join(root, "scripts/serial-lock.mjs"));
+    for (const file of ["validation-lock.mjs", "runtime-environment.mjs", "host-capabilities.mjs"]) {
+      copyFileSync(join(project, "scripts", file), join(root, "scripts", file));
+    }
     const manifestPath = join(root, "docs/validation/manifest.json");
     const manifest = JSON.parse(readFileSync(manifestPath));
     manifest.version = 1;
@@ -948,16 +950,20 @@ test("independent heavy runner propagates manifest deadlines and cancels over-bu
       manifest.tiers["test-heavy"].timeoutMs = budget;
       write(root, "docs/validation/manifest.json", manifest);
       return spawnSync(process.execPath, ["scripts/run-tier.mjs", "test-heavy"], {
-        cwd: root, encoding: "utf8", timeout: 8000,
+        cwd: root, encoding: "utf8", timeout: 10000,
         env: { PATH: process.env.PATH,
           VALIDATION_LOCK_FILE: join(root, ".local/budget.lock"),
           VALIDATION_LOCK_WAITERS_DIR: join(root, ".local/budget-waiters"),
-          SERIAL_LOCK_PRIORITY_GRACE_MS: "0", SERIAL_LOCK_CLEANUP_GRACE_MS: "150" },
+          VALIDATION_LOCK_TIMEOUT_MS: "5000",
+          VALIDATION_LOCK_POLL_MS: "50",
+          VALIDATION_LOCK_STOP_GRACE_MS: "250",
+          VALIDATION_LOCK_STOP_KILL_MS: "500" },
       });
     };
     const assertStopped = (result, budget) => {
       assert.ifError(result.error);
-      assert.equal(result.status, 124, result.stdout + result.stderr);
+      assert.equal(result.status, 1, result.stdout + result.stderr);
+      assert.match(result.stdout, /"reason":"execution-budget"/);
       assert.match(result.stdout, new RegExp(`budget ${budget}ms starts after lock acquisition`));
       assert.match(result.stderr, /INCOMPLETE: fixture-probe/);
       assert.match(result.stderr, /NOT REACHED: later/);
@@ -971,13 +977,13 @@ test("independent heavy runner propagates manifest deadlines and cancels over-bu
       }
     };
     assertStopped(launch(1200), 1200);
-    const pass = launch(2400);
+    const pass = launch(3500);
     assert.ifError(pass.error);
     assert.equal(pass.status, 0, pass.stdout + pass.stderr);
-    assert.match(pass.stdout, /budget 2400ms starts after lock acquisition/);
+    assert.match(pass.stdout, /budget 3500ms starts after lock acquisition/);
     assert.match(pass.stdout, /PASS: test-heavy completed/);
     write(root, ".local/hang", "");
-    assertStopped(launch(2400), 2400);
+    assertStopped(launch(2000), 2000);
   });
 
 test("single flight rejects another run and amendment while the first is supervised", async (t) => {
