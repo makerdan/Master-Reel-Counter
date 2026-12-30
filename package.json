@@ -198,7 +198,7 @@
     "express-rate-limit": {
       "ip-address": "^10.7.4"
     },
-    "postcss-selector-parser": "^7.1.7",
+    "postcss-selector-parser": "^7.2.1",
     "node-abi": {
       "semver": "^7.8.6"
     },
